@@ -21,7 +21,7 @@ esac
 
 if [ "$(id -u)" = "0" ]; then
 	for dir in "$DATA_DIR" "$DATA_DIR/datasets" "$DATA_DIR/models" "$DATA_DIR/reviews" \
-		"$DATA_DIR/runs" "$DATA_DIR/exports" "$DATA_DIR/cache" "$DATA_DIR/tmp"; do
+		"$DATA_DIR/runs" "$DATA_DIR/exports" "$DATA_DIR/prelabel" "$DATA_DIR/cache" "$DATA_DIR/tmp"; do
 		if ! mkdir -p "$dir"; then
 			warn "无法创建目录 $dir"
 			continue

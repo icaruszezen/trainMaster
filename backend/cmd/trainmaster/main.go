@@ -23,6 +23,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/hostinfo"
 	"github.com/icaruszezen/trainmaster/backend/internal/httpapi"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
+	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
 	"github.com/icaruszezen/trainmaster/backend/internal/review"
 	"github.com/icaruszezen/trainmaster/backend/internal/storage"
@@ -124,6 +125,10 @@ func run() error {
 	})
 	reviews := review.NewService(review.Options{DB: db.Pool, Storage: store, Logger: log, Datasets: datasets,
 		Models: models, Projects: projects})
+	prelabelSvc := prelabel.NewService(prelabel.Options{
+		DB: db.Pool, Storage: store, Logger: log,
+		Datasets: datasets, Projects: projects, Models: models, Reviews: reviews,
+	})
 	trainingJobs := training.NewService(training.Options{DB: db.Pool, Storage: store,
 		StorageNodes: storageNodes, Logger: log, Projects: projects, DataVersions: dataVersions, Models: models})
 	models.Start(ctx)
@@ -136,6 +141,10 @@ func run() error {
 		return interrupted(ctx, log, err)
 	}
 	defer reviews.Stop()
+	if err := prelabelSvc.Start(ctx); err != nil {
+		return interrupted(ctx, log, err)
+	}
+	defer prelabelSvc.Stop()
 	if err := dataVersions.Start(ctx); err != nil {
 		return interrupted(ctx, log, err)
 	}
@@ -168,6 +177,7 @@ func run() error {
 		}),
 		Models:            models,
 		Reviews:           reviews,
+		Prelabel:          prelabelSvc,
 		DataVersions:      dataVersions,
 		Training:          trainingJobs,
 		Evaluations:       evaluations,

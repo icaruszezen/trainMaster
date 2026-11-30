@@ -63,6 +63,7 @@ flowchart LR
 | `internal/augment` | 数据版本的离线增强：翻转与旋转（二面体群 D4 中的一个方向，框精确变换）、亮度 / 对比度、模糊、噪声，确定的增强计划，输出格式与编码；EXIF / TIFF 方向标记的识别与重置（`orientation.go`）。纯函数，没有数据库与文件 |
 | `internal/training` | 训练任务：Ultralytics YOLO 全量 86 项训练参数的规格、官方默认值与校验（`params.go`），训练任务的创建、修改、停止、重试、删除、日志增量读取、产物文件读取与权重注册到模型仓库（`jobs.go`），实现 `model.TaskSource` 的领取队列、租约续期、数据集与基础模型的流式下发、产物原子接收（`queue.go`）。面向用户的错误为 `training.Error`（见第 14 节） |
 | `internal/evaluation` | 模型评估：数据源预览与类别按名对齐（`preview.go`）、批量创建与管理（`create.go`）、实现 `model.TaskSource`（`model_evaluation`）的任务调度与结果上传（`queue.go`）、精确 COCO 10-IoU mAP / 101 点曲线 / 混淆矩阵 / 工业 OK/NG 指标动态计算引擎（`metrics.go`）、样本筛选与多模型同源逐图差异对比（`analysis.go`）、离线 HTML/CSV/JSON 报告生成（`report.go`）。面向用户的错误为 `evaluation.Error`（见第 15 节） |
+| `internal/prelabel` | 智能预标注：6 大预标注模型目录与 4 套推荐流程（`catalog.go`）、VLM 接口预设与脱敏管理（`vlm_presets.go`）、平台服务端并发三栏/两栏/整图多票 VLM 审核引擎（`vlm.go`）、本地模型权重分片上传与训练节点下载（`weights.go`）、单模型独立调用（`invoke.go`）、多数据集 OK 正样本选取与多步编排及完成后自动生成审图任务（`jobs.go`）、实现 `model.TaskSource`（`prelabel_invoke`、`prelabel_step`、`prelabel_weight_download`）的任务队列（`queue.go`）、COCO + RLE + `masks/*.png` + `summary.json` 导出（`export.go`）。面向用户的错误为 `prelabel.Error`（见第 16 节） |
 | `internal/compute` | 计算资源：训练节点的注册与心跳、上报数据的规范化与校验、在线状态判定、删除与重新检测、内存中的指标历史 |
 | `internal/hostinfo` | 平台服务器自身的 CPU、内存、负载、cgroup 限制与 NVIDIA 显卡（读 `/proc`、`/sys`，根目录可替换以便测试）；后台每 5 秒采样一次 CPU 利用率 |
 | `internal/httpapi` | chi 路由、中间件、统一 JSON 响应与错误信封、各 handler |
@@ -71,7 +72,7 @@ flowchart LR
 ### 启动流程
 
 1. 加载配置，初始化 slog（`TM_LOG_FORMAT=text|json`）。
-2. 初始化存储目录：创建根目录和 7 个子目录（见第 5 节）并做可写探测，失败则退出并提示检查挂载目录权限 / PUID、PGID。
+2. 初始化存储目录：创建根目录和 8 个子目录（见第 5 节）并做可写探测，失败则退出并提示检查挂载目录权限 / PUID、PGID。
 3. 连接数据库：指数退避重试，最长约 60 秒（数据库容器还在启动时会等待），仍失败则以非 0 退出。
 4. `TM_DB_AUTO_MIGRATE=true`（默认）时执行待执行的迁移。
 5. 恢复上次关闭时未完成的数据集导入任务，补齐图片的排序键（见第 6 节“图片顺序”），整理崩溃留下的回收站文件夹（见第 12 节“文件夹”），然后启动任务执行器（见第 6 节）；启动模型仓库的后台任务（见第 10 节“存储与版本号”）、模型评估的后台任务（租约过期恢复与临时目录清理，见第 15 节）、模型审图的后台任务（先把上次运行中断的合并记为失败、删除它们没有生成完的审图版本，见第 11 节“存储”）、数据版本的后台任务（先把上次运行中断的生成记为失败，再开始生成排队中的版本，见第 13 节“生成”），以及训练任务的后台任务（租约过期恢复与临时上传清理，见第 14 节）。
@@ -443,6 +444,7 @@ JSON 接口都带 `Cache-Control: no-store`；原图与缩略图带 `?v=<版本>
 | `datasets` | `datasets/` | 数据集文件夹：每个数据集一个子目录，图片与 VOC 标注直接以文件保存（见第 6 节） |
 | `models` | `models/` | 模型仓库：每个模型一个文件夹 `project-<项目ID>/v<版本号>/`，其中有 `model.pt`、`model.json` 与转换缓存 `onnx/`（见第 10 节） |
 | `reviews` | `reviews/` | 模型审图：每个审图任务一个文件夹 `review-<任务ID>/`，其中有任务说明 `review.json` 与审图标注（VOC），目录结构与审图包相同（见第 11 节） |
+| `prelabel` | `prelabel/` | 智能预标注：`models/` 存放 5 个本地视觉模型权重（`dinov2/`、`groundingdino/`、`sam3/`、`locateanything/`、`anomalib/`），`jobs/job-<任务ID>/` 存放每个预标注任务的 `masks/*.png`、`heatmaps/*.png` 与 `summary.json`（见第 16 节） |
 | `runs` | `runs/` | 训练运行产物：每个训练任务一个文件夹 `job-<任务ID>/`（含实时日志 `train.log`、轮次汇总 `results.csv`、`args.yaml`、评估曲线图与权重 `weights/best.pt`、`weights/last.pt`；上传中先写同目录下的临时文件 `.upload-*` 再原子改名，见第 14 节） |
 | `exports` | `exports/` | 数据版本：每个版本一个文件夹 `data-versions/project-<项目ID>/v<版本号>/`，Ultralytics 布局的训练集（`images/`、`labels/`、`data.yaml`、`train.txt` / `val.txt` / `test.txt`、`classes.txt`、`version.json`；生成中带 `.pending` 标记），原图为数据集文件的硬链接（不能硬链接时为副本）；删除中的版本文件夹 `data-versions/.deleting-<数据版本ID>-<纳秒>/`（见第 13 节“存储”）。下载的压缩包边打包边下载，不保存在这里 |
 | `cache` | `cache/` | 缩略图等可再生的缓存（数据集的 `thumbs/<数据集ID>/`，数据版本的 `data-versions/<数据版本ID>/`），可随时删除，不需要备份 |
@@ -1223,5 +1225,47 @@ exports/data-versions/
 | `POST /api/v1/compute/agent/evaluations/{id}/results` | 节点上传 gzip 压缩的原始预测框与测速汇总，服务端落盘并计算默认指标 |
 | `POST /api/v1/compute/agent/evaluations/{id}/complete` | 节点提交运行摘要完成评估并原子置为 `succeeded` |
 | `POST /api/v1/compute/agent/evaluations/{id}/fail` | 节点上报评估执行失败与异常堆栈 |
+
+## 16. 智能预标注
+
+智能预标注（`/annotation/prelabel`，后端 `internal/prelabel`，训练节点 `trainer/trainmaster_trainer/prelabel/`，前端 `src/features/prelabel/`）集成 **DINOv2、Anomalib、GroundingDINO、LocateAnything-3B、SAM 3、多模态 VLM 审核** 6 大视觉模型：每个模型既支持通过独立 REST 接口与交互式单图试跑面板单独调用，也支持按内置推荐流程或自定义链路多步串联；批量任务完成后自动生成 `source_kind = 'prelabel'` 的就绪模型审图任务，纳入平台现有的“人工审图 / 本地离线审图 → 合并审图版本 → 冻结数据版本 → 训练”闭环。
+
+### 数据模型（`0022_prelabel.sql`）
+
+| 表 | 内容 |
+|---|---|
+| `prelabel_vlm_presets` | 多模态 VLM 接口预设（`protocol`：`openai` / `anthropic`、`api_base`、`api_key`、`model`、`default_votes`、`timeout_seconds`、`is_default`）；列表接口永远脱敏展示 API Key，且绝不下发至训练节点 |
+| `prelabel_jobs` | 批量预标注任务：`project_id`、`preset_key`、`input_box_source`、`pipeline`（有序步骤数组）、`reference_dataset_id` / `reference_image_id`（VLM 对比参考 OK 图）、`status` / `current_step_index` / `stage` / `progress_done` / `progress_total`、`node_id` / `attempts` / `lease_expires_at`、`summary`、`generated_review_id` |
+| `prelabel_job_datasets` | 任务关联的 1–50 个数据集（`ok_all` 标记是否整数据集作为 OK 正样本） |
+| `prelabel_job_images` | 任务中的每张图片：`role`（`target` / `ok_sample` / `ok_reference`）、`status`、`last_step_index`、`boxes`（含 VLM 审核理由、严重度、一致性、被剔除标记与 SAM 3 `mask_path` / `mask_rle`）、`step_outputs`、`image_verdict`（整图级 VLM 判定）、`heatmap_path` |
+| `prelabel_invocations` | 单图独立调用记录（Playground 与外部 API）：`model`、`status`、`request`、`result`（含检测框、VLM 判定、热力图与掩码叠加图）、`elapsed_ms` |
+| `prelabel_weight_uploads` / `prelabel_weight_downloads` | 本地模型权重浏览器分片上传会话与训练节点在线下载任务 |
+| `prelabel_node_capabilities` | 训练节点上报的各本地模型虚拟环境与权重就绪状态（`runtime_ready` / `weights_ready`） |
+| `reviews` / `review_images` / `recycled_review_images` 扩展 | `reviews` 新增 `source_kind`（`model` / `prelabel`）、`prelabel_job_id`、`prelabel_ref`；`review_images` 与 `recycled_review_images` 同步新增 `ai_metadata jsonb` 保存 VLM 依据与 SAM 3 掩码/热力图链接 |
+
+### 执行架构与训练节点复用
+
+- **复用现有训练节点 Docker（无额外容器/端口）**：`trainer/Dockerfile` 在保留 `INSTALL_PRELABEL=true` 构建参数下，基于系统 PyTorch/CUDA 以 `--system-site-packages` 隔离出 3 套轻量虚拟环境：`/opt/venvs/prelabel-core`（DINOv2、GroundingDINO、SAM 3）、`/opt/venvs/prelabel-locate`（LocateAnything-3B）、`/opt/venvs/prelabel-anomalib`（Anomalib），由常驻节点进程按需以子进程方式调用（`python -m trainmaster_trainer.prelabel.worker`），严格遵守常驻进程不导入 ML 库的原则。
+- **VLM 平台服务端并发执行**：VLM 步骤与独立调用由 Go 后端直接并发调用预设端点（`internal/prelabel/vlm.go`），支持三栏对比拼图（候选放大 + OK 参照同区域 + 全图定位）、两栏拼图、整图 OK/NG 判定与多票一致性投票，不占用 GPU 训练节点算力。
+- **权重按需挂载与分发**：权重不打入镜像，统一存放于 `/data/prelabel/models/`（按模型子目录组织）；同机训练节点通过挂载 `/data/prelabel/models` 零拷贝读取，远程节点可配置 `TM_PRELABEL_MODELS_DIR` 或经由 `GET /api/v1/compute/agent/prelabel/weights/{model}` 自动拉取并缓存。
+- **OK 正样本与审图闭环**：用户勾选的 OK 正常参考样本（缩略图点选、整数据集勾选或子目录前缀）仅作为 DINOv2 / Anomalib 特征库或 VLM 星标参照，不参与待检推理且不进入自动生成的审图任务；所有待检目标图在生成的审图任务中以 `pending` 状态等待人工复核，审图编辑器右侧栏直接展示 VLM 理由、严重度、一致性及 SAM 3 掩码 / 异常热力图链接。
+
+### 接口一览
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /api/v1/prelabel/models` | 查询 6 大模型规格、权重文件完备度与各在线训练节点就绪情况 |
+| `GET /api/v1/prelabel/presets` | 获取内置推荐流程模板（缺陷检测、Anomalib 异常检测、开放词汇、LocateAnything） |
+| `POST /api/v1/prelabel/models/{model}/invoke` | 独立调用任意单个模型（支持 `wait_seconds` 同步等待或异步轮询） |
+| `GET /api/v1/prelabel/invocations` / `GET .../{id}` | 查询独立调用历史与详情 |
+| `POST /api/v1/prelabel/models/{model}/weights/uploads` / `PUT .../{id}` / `POST .../commit` / `POST .../cancel` | 浏览器分片上传模型权重文件或 `.zip` / `.tar.gz` 权重包 |
+| `POST /api/v1/prelabel/models/{model}/weights/download` / `DELETE .../weights` | 触发训练节点在线下载权重或清理本地权重目录 |
+| `GET/POST /api/v1/prelabel/vlm-presets` / `PATCH/DELETE .../{id}` / `POST .../test` | VLM 接口预设 CRUD、脱敏展示与连通性测试 |
+| `GET/POST /api/v1/prelabel/jobs` / `GET/PATCH/DELETE .../{id}` / `POST .../cancel` / `POST .../retry` | 批量预标注任务管理 |
+| `GET /api/v1/prelabel/jobs/{id}/images` / `GET .../artifacts/{kind}/{file}` | 查询任务图片结果（含每步框、VLM 理由、掩码与热力图）及产物预览 |
+| `POST /api/v1/prelabel/jobs/{id}/exports` / `GET .../exports/{token}` | 流式导出 `coco.json` + RLE + `masks/*.png` + `summary.json` ZIP 包 |
+| `POST /api/v1/compute/agent/prelabel/capabilities` | 训练节点上报本地预标注模型运行时与权重就绪状态 |
+| `GET/POST /api/v1/compute/agent/prelabel/{steps,invocations,weight-downloads}/*` | 训练节点拉取图源/权重、上报批次结果与完成/失败回调 |
+
 
 

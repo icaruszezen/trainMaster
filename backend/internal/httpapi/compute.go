@@ -58,6 +58,9 @@ func (s *server) computeRoutes(r chi.Router) {
 		if s.evaluations != nil {
 			s.agentEvaluationRoutes(r)
 		}
+		if s.prelabel != nil {
+			s.agentPrelabelRoutes(r)
+		}
 	})
 }
 

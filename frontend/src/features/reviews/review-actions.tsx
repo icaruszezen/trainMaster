@@ -137,7 +137,7 @@ export function ReviewActionsMenu({
           <Pencil />
           修改名称和说明
         </DropdownMenuItem>
-        {review.status === "failed" && (
+        {review.status === "failed" && review.source_kind !== "prelabel" && (
           <DropdownMenuItem
             onSelect={() => actions.retry(review)}
             disabled={actions.retrying === review.id || !review.model_exists}

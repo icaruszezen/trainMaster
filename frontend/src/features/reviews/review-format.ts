@@ -57,17 +57,24 @@ const nameCollator = new Intl.Collator("zh-CN", { numeric: true })
 
 // ---- 模型 ----
 
-/** 模型快照的标题：`<项目名> v<版本>`。 */
+/** 模型快照的标题：`<项目名> v<版本>`；智能预标注来源时显示预标注链路名称。 */
 export function reviewModelTitle(
-  model: Pick<ReviewModelRef, "project_name" | "version">
+  model: Pick<ReviewModelRef, "project_name" | "version"> &
+    Partial<Pick<ReviewModelRef, "yolo_version" | "file_name">>
 ) {
+  if (model.yolo_version === "prelabel") {
+    return model.file_name?.trim() || "智能预标注"
+  }
   return `${model.project_name} v${model.version}`
 }
 
-/** 模型的版本与任务，如 `YOLO11 · 检测`。 */
+/** 模型的版本与任务，如 `YOLO11 · 检测`；智能预标注来源时返回 `智能预标注`。 */
 export function reviewModelText(
   model: Pick<ReviewModelRef, "yolo_version" | "task">
 ) {
+  if (model.yolo_version === "prelabel") {
+    return "智能预标注"
+  }
   return `${yoloVersionLabel(model.yolo_version)} · ${taskLabel(model.task)}`
 }
 

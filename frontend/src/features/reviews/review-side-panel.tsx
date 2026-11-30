@@ -1,5 +1,13 @@
-import { RotateCcw } from "lucide-react"
+import {
+  ExternalLink,
+  Flame,
+  Layers,
+  RotateCcw,
+  Sparkles,
+} from "lucide-react"
+import { Link } from "react-router"
 
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { Label } from "@/components/ui/label"
@@ -13,6 +21,7 @@ import {
   type Notice,
 } from "@/features/annotation/side-panel"
 import type {
+  ReviewImageAIMetadata,
   ReviewImageDetail,
   ReviewImageStatus,
   ReviewPrediction,
@@ -263,6 +272,209 @@ export function PredictionList({
   )
 }
 
+/** 严重度中文标签。 */
+function severityLabel(severity?: string) {
+  switch (severity) {
+    case "high":
+    case "severe":
+      return "严重"
+    case "medium":
+    case "moderate":
+      return "中等"
+    case "low":
+    case "mild":
+      return "轻微"
+    case "none":
+      return "无"
+    default:
+      return severity || ""
+  }
+}
+
+/**
+ * 智能预标注 AI 判定依据：展示 VLM 整图结论、各候选框的 VLM 审核理由/置信度/一致性、
+ * SAM 3 掩码及异常热力图入口。仅在图片携带 `ai_metadata` 时渲染。
+ */
+export function PrelabelAIMetadataCard({
+  aiMetadata,
+  prelabelJobId,
+  local = false,
+}: {
+  aiMetadata: ReviewImageAIMetadata | null | undefined
+  prelabelJobId?: number | null
+  local?: boolean
+}) {
+  if (!aiMetadata) {
+    return null
+  }
+  const boxes = aiMetadata.boxes ?? []
+  const verdict = aiMetadata.image_verdict ?? null
+  const heatmapUrl = aiMetadata.heatmap_url
+  const jobId = aiMetadata.prelabel_job_id ?? prelabelJobId ?? null
+  if (boxes.length === 0 && !verdict && !heatmapUrl) {
+    return null
+  }
+  const acceptedCount = boxes.filter((b) => !b.rejected).length
+  const rejectedCount = boxes.filter((b) => b.rejected).length
+
+  return (
+    <PanelSection
+      title="AI 预标注依据"
+      action={
+        !local && jobId ? (
+          <Link
+            to={`/annotation/prelabel/${jobId}`}
+            className="inline-flex items-center gap-1 text-xs text-primary underline-offset-4 hover:underline"
+          >
+            <Sparkles className="size-3" />
+            预标注任务
+          </Link>
+        ) : (
+          <Badge variant="outline" className="gap-1 px-1.5 py-0 text-[10px]">
+            <Sparkles className="size-2.5" />
+            智能预标注
+          </Badge>
+        )
+      }
+    >
+      <div className="grid gap-2.5 rounded-lg border bg-card p-3 text-xs">
+        {verdict && (
+          <div className="grid gap-1 rounded-md border bg-muted/40 p-2">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="font-medium text-foreground">整图 VLM 结论</span>
+              <Badge
+                variant={verdict.is_defect ? "destructive" : "secondary"}
+                className="px-1.5 py-0 text-[10px]"
+              >
+                {verdict.is_defect ? `NG · ${verdict.label || "异常"}` : "OK · 正常"}
+              </Badge>
+            </div>
+            <p className="leading-relaxed text-muted-foreground">
+              {verdict.reason || "未提供文字说明"}
+            </p>
+            <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+              {verdict.severity && <span>严重度：{severityLabel(verdict.severity)}</span>}
+              <span>置信度：{formatConfidence(verdict.confidence)}</span>
+              <span>一致性：{Math.round(verdict.consistency * 100)}%</span>
+              {verdict.votes > 0 && <span>{verdict.votes} 票</span>}
+            </div>
+          </div>
+        )}
+
+        {boxes.length > 0 && (
+          <div className="grid gap-1.5">
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+              <span>候选框审核明细</span>
+              <span className="tabular-nums">
+                保留 {formatNumber(acceptedCount)}
+                {rejectedCount > 0 ? ` · 剔除 ${formatNumber(rejectedCount)}` : ""}
+              </span>
+            </div>
+            <ul className="grid max-h-60 gap-1.5 overflow-y-auto pr-0.5">
+              {boxes.map((box, index) => (
+                <li
+                  key={index}
+                  className={cn(
+                    "grid gap-1 rounded-md border p-2",
+                    box.rejected
+                      ? "border-dashed bg-muted/30 text-muted-foreground"
+                      : "bg-background"
+                  )}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-foreground">
+                      #{index + 1} {box.label || "defect"}
+                    </span>
+                    {box.vlm?.type_raw && box.vlm.type_raw !== box.label && (
+                      <span className="text-[11px] text-muted-foreground">
+                        （{box.vlm.type_raw}）
+                      </span>
+                    )}
+                    <Badge
+                      variant={box.rejected ? "outline" : "secondary"}
+                      className={cn(
+                        "ml-auto px-1.5 py-0 text-[10px]",
+                        box.rejected
+                          ? "border-destructive/40 text-destructive"
+                          : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                      )}
+                    >
+                      {box.rejected ? "VLM 已剔除" : "保留"}
+                    </Badge>
+                  </div>
+
+                  {box.vlm && (
+                    <>
+                      {box.vlm.reason && (
+                        <p className="leading-relaxed text-muted-foreground">
+                          {box.vlm.reason}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+                        {box.vlm.severity && (
+                          <span>严重度：{severityLabel(box.vlm.severity)}</span>
+                        )}
+                        <span>置信度：{formatConfidence(box.vlm.confidence)}</span>
+                        <span>
+                          一致性：{Math.round(box.vlm.consistency * 100)}%
+                          {box.vlm.votes > 0 ? `（${box.vlm.votes}票）` : ""}
+                        </span>
+                      </div>
+                    </>
+                  )}
+
+                  {box.mask_url && !local && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] text-muted-foreground">
+                      <a
+                        href={box.mask_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
+                      >
+                        <Layers className="size-3" />
+                        SAM 3 掩码
+                        <ExternalLink className="size-2.5" />
+                      </a>
+                      {typeof box.mask_area === "number" && box.mask_area > 0 && (
+                        <span className="tabular-nums">
+                          面积 {formatNumber(Math.round(box.mask_area))} px²
+                        </span>
+                      )}
+                      {typeof box.mask_score === "number" && box.mask_score > 0 && (
+                        <span className="tabular-nums">
+                          IoU {formatConfidence(box.mask_score)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {heatmapUrl && !local && (
+          <div className="flex items-center justify-between border-t pt-2">
+            <span className="inline-flex items-center gap-1 text-muted-foreground">
+              <Flame className="size-3.5 text-amber-500" />
+              异常特征热力图
+            </span>
+            <a
+              href={heatmapUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
+            >
+              查看原图
+              <ExternalLink className="size-3" />
+            </a>
+          </div>
+        )}
+      </div>
+    </PanelSection>
+  )
+}
+
 /** 审图图片的信息：数据集、路径、尺寸、识别与审图标注文件。 */
 export function ReviewImageInfo({
   detail,
@@ -323,3 +535,4 @@ export function ReviewImageInfo({
     </PanelSection>
   )
 }
+

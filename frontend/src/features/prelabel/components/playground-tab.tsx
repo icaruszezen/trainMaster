@@ -1,0 +1,494 @@
+import { useMemo, useState } from "react"
+import { useNavigate } from "react-router"
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
+import {
+  ArrowRight,
+  Flame,
+  Layers,
+  Play,
+  Sparkles,
+  Trash2,
+} from "lucide-react"
+import { toast } from "sonner"
+
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Label } from "@/components/ui/label"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { Spinner } from "@/components/ui/spinner"
+import { Switch } from "@/components/ui/switch"
+import {
+  datasetsQuery,
+  fileUrl,
+  imagesQuery,
+  thumbnailUrl,
+  type ImageFilters,
+} from "@/features/datasets/api"
+import {
+  getPrelabelInvocation,
+  invokePrelabelModel,
+  MODEL_LABELS,
+  type Invocation,
+  type ModelStatus,
+  type PrelabelBox,
+  type PrelabelModelKey,
+  type VLMPreset,
+} from "@/features/prelabel/api"
+import { ModelParamsEditor } from "@/features/prelabel/components/model-params-editor"
+import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
+
+const ALL_IMAGES: ImageFilters = { status: "all", label: "", q: "" }
+
+type Props = {
+  models: ModelStatus[]
+  vlmPresets: VLMPreset[]
+  initialModel?: PrelabelModelKey
+}
+
+export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdino" }: Props) {
+  const navigate = useNavigate()
+  const [selectedModel, setSelectedModel] = useState<PrelabelModelKey>(initialModel)
+  const currentSpec = useMemo(
+    () => models.find((m) => m.key === selectedModel) ?? models[0],
+    [models, selectedModel]
+  )
+  const [params, setParams] = useState<Record<string, unknown>>(
+    () => ({ ...(currentSpec?.default_params ?? {}) })
+  )
+  const [datasetId, setDatasetId] = useState<number | null>(null)
+  const [imageId, setImageId] = useState<number | null>(null)
+  const [okDatasetId, setOkDatasetId] = useState<number | null>(null)
+  const [refImageId, setRefImageId] = useState<number | null>(null)
+  const [manualBoxes, setManualBoxes] = useState<PrelabelBox[]>([])
+  const [running, setRunning] = useState(false)
+  const [invocation, setInvocation] = useState<Invocation | null>(null)
+  const [showHeatmap, setShowHeatmap] = useState(true)
+  const [showMask, setShowMask] = useState(true)
+  const [showRejected, setShowRejected] = useState(true)
+
+  const dsQuery = useQuery(datasetsQuery())
+  const datasets = dsQuery.data?.items ?? []
+  const activeDatasetId = datasetId ?? datasets[0]?.id ?? null
+
+  const imgsQuery = useInfiniteQuery({
+    ...imagesQuery(activeDatasetId ?? 0, ALL_IMAGES),
+    enabled: Boolean(activeDatasetId),
+  })
+  const images = useMemo(
+    () => imgsQuery.data?.pages.flatMap((page) => page.items) ?? [],
+    [imgsQuery.data]
+  )
+  const activeImage =
+    images.find((i) => i.id === imageId) ?? images[0] ?? null
+
+  const handleModelChange = (next: PrelabelModelKey) => {
+    setSelectedModel(next)
+    const spec = models.find((m) => m.key === next)
+    setParams({ ...(spec?.default_params ?? {}) })
+    setInvocation(null)
+  }
+
+  const handleRun = async () => {
+    if (!activeDatasetId || !activeImage) {
+      toast.error("请先选择测试数据集与图片")
+      return
+    }
+    if (currentSpec?.needs_ok_samples && !okDatasetId) {
+      toast.error("异常检测模型需要选择一个 OK 正样本数据集")
+      return
+    }
+    if (currentSpec?.needs_input_boxes && manualBoxes.length === 0) {
+      toast.error("请先在右侧图片上拖动画出至少一个候选框")
+      return
+    }
+    setRunning(true)
+    setInvocation(null)
+    try {
+      let inv = await invokePrelabelModel(selectedModel, {
+        dataset_id: activeDatasetId,
+        image_id: activeImage.id,
+        ...(okDatasetId ? { ok_dataset_id: okDatasetId } : {}),
+        ...(refImageId ? { reference_image_id: refImageId } : {}),
+        ...(manualBoxes.length > 0 ? { boxes: manualBoxes } : {}),
+        params,
+        wait_seconds: 30,
+      })
+      setInvocation(inv)
+      // Poll briefly if queued/running on GPU trainer node.
+      for (let i = 0; i < 30 && (inv.status === "queued" || inv.status === "running"); i++) {
+        await new Promise((r) => setTimeout(r, 1500))
+        inv = await getPrelabelInvocation(inv.id)
+        setInvocation(inv)
+      }
+      if (inv.status === "succeeded") {
+        toast.success(`${MODEL_LABELS[selectedModel]} 单图调用完成`)
+      } else if (inv.status === "failed") {
+        toast.error(inv.error || "单图调用失败")
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "调用失败")
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  const displayBoxes =
+    invocation?.status === "succeeded" && invocation.result
+      ? invocation.result.boxes
+      : manualBoxes
+  const heatmapUrl = invocation?.result?.heatmap_b64
+    ? `data:image/png;base64,${invocation.result.heatmap_b64}`
+    : null
+  const maskUrl = invocation?.result?.mask_overlay_b64
+    ? `data:image/png;base64,${invocation.result.mask_overlay_b64}`
+    : null
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-12">
+      {/* 左侧配置 */}
+      <Card className="lg:col-span-5">
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Sparkles className="size-4 text-primary" />
+            单模型独立调用与调参
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="grid gap-4">
+          <div className="grid gap-1.5">
+            <Label className="text-xs">选择要独立调用的模型</Label>
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+              {models.map((m) => (
+                <Button
+                  key={m.key}
+                  type="button"
+                  size="xs"
+                  variant={selectedModel === m.key ? "default" : "outline"}
+                  className="justify-start truncate"
+                  onClick={() => handleModelChange(m.key)}
+                >
+                  {MODEL_LABELS[m.key]}
+                </Button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-1.5">
+              <Label className="text-xs">目标图片数据集</Label>
+              <Select
+                value={activeDatasetId ? String(activeDatasetId) : ""}
+                onValueChange={(v) => {
+                  setDatasetId(Number(v))
+                  setImageId(null)
+                  setManualBoxes([])
+                  setInvocation(null)
+                }}
+              >
+                <SelectTrigger className="h-8 text-xs">
+                  <SelectValue placeholder="选择数据集" />
+                </SelectTrigger>
+                <SelectContent>
+                  {datasets.map((d) => (
+                    <SelectItem key={d.id} value={String(d.id)}>
+                      {d.name} ({d.image_count} 张)
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {(currentSpec?.needs_ok_samples || selectedModel === "vlm") && (
+              <div className="grid gap-1.5">
+                <Label className="text-xs">
+                  {selectedModel === "vlm" ? "OK 对照参考数据集（可选）" : "OK 正样本数据集（必填）"}
+                </Label>
+                <Select
+                  value={okDatasetId ? String(okDatasetId) : "none"}
+                  onValueChange={(v) => setOkDatasetId(v === "none" ? null : Number(v))}
+                >
+                  <SelectTrigger className="h-8 text-xs">
+                    <SelectValue placeholder="选择 OK 数据集" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">不指定</SelectItem>
+                    {datasets.map((d) => (
+                      <SelectItem key={d.id} value={String(d.id)}>
+                        {d.name} ({d.image_count} 张)
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+          </div>
+
+          {images.length > 0 && (
+            <div className="grid gap-1.5">
+              <Label className="text-xs">选择测试图片（点击缩略图切换）</Label>
+              <div className="grid max-h-36 grid-cols-5 gap-1.5 overflow-y-auto rounded-md border p-1.5">
+                {images.slice(0, 20).map((img) => {
+                  const selected = activeImage?.id === img.id
+                  return (
+                    <button
+                      key={img.id}
+                      type="button"
+                      onClick={() => {
+                        setImageId(img.id)
+                        setInvocation(null)
+                      }}
+                      className={`relative aspect-square overflow-hidden rounded border transition ${
+                        selected
+                          ? "ring-2 ring-primary border-primary"
+                          : "border-transparent opacity-80 hover:opacity-100"
+                      }`}
+                    >
+                      <img
+                        src={thumbnailUrl(img.dataset_id, img, "sm")}
+                        alt={img.file_name}
+                        className="h-full w-full object-cover"
+                      />
+                    </button>
+                  )
+                })}
+              </div>
+              {selectedModel === "vlm" && images.length > 1 && (
+                <div className="flex items-center gap-2 pt-1 text-xs">
+                  <Label className="shrink-0 text-xs">正常对照图：</Label>
+                  <Select
+                    value={refImageId ? String(refImageId) : "none"}
+                    onValueChange={(v) => setRefImageId(v === "none" ? null : Number(v))}
+                  >
+                    <SelectTrigger className="h-7 text-xs">
+                      <SelectValue placeholder="不指定参考图" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">不使用参考图</SelectItem>
+                      {images.slice(0, 20).map((img) => (
+                        <SelectItem key={img.id} value={String(img.id)}>
+                          {img.file_name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="rounded-md border bg-muted/20 p-3">
+            <div className="mb-2 text-xs font-medium">模型参数</div>
+            <ModelParamsEditor
+              model={selectedModel}
+              params={params}
+              onChange={setParams}
+              vlmPresets={vlmPresets}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              className="flex-1"
+              onClick={() => void handleRun()}
+              disabled={running || !activeImage}
+            >
+              {running ? <Spinner /> : <Play className="size-4" />}
+              {running ? "正在调用模型…" : `独立调用 ${MODEL_LABELS[selectedModel]}`}
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() =>
+                navigate("/annotation/prelabel/new", {
+                  state: {
+                    prefillModel: selectedModel,
+                    prefillParams: params,
+                    prefillDatasetId: activeDatasetId,
+                  },
+                })
+              }
+            >
+              带入批量任务
+              <ArrowRight className="size-4" />
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 右侧画布与结果 */}
+      <Card className="lg:col-span-7">
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="text-base">
+              实时画布与调用结果
+              {selectedModel === "sam3" || selectedModel === "vlm" ? (
+                <span className="ml-2 text-xs font-normal text-muted-foreground">
+                  （可直接在图上拖拽画候选框）
+                </span>
+              ) : null}
+            </CardTitle>
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              {manualBoxes.length > 0 && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    setManualBoxes([])
+                    setInvocation(null)
+                  }}
+                >
+                  <Trash2 className="size-3.5" />
+                  清空手动框 ({manualBoxes.length})
+                </Button>
+              )}
+              {heatmapUrl && (
+                <label className="flex items-center gap-1.5">
+                  <Switch size="sm" checked={showHeatmap} onCheckedChange={setShowHeatmap} />
+                  <Flame className="size-3.5 text-orange-500" />
+                  热图
+                </label>
+              )}
+              {maskUrl && (
+                <label className="flex items-center gap-1.5">
+                  <Switch size="sm" checked={showMask} onCheckedChange={setShowMask} />
+                  <Layers className="size-3.5 text-cyan-500" />
+                  Mask
+                </label>
+              )}
+              <label className="flex items-center gap-1.5">
+                <Switch size="sm" checked={showRejected} onCheckedChange={setShowRejected} />
+                显示拒检框
+              </label>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="grid gap-4">
+          {activeImage ? (
+            <div className="flex justify-center rounded-lg bg-zinc-950/90 p-2">
+              <PrelabelCanvas
+                imageUrl={fileUrl(activeImage.dataset_id, activeImage)}
+                width={activeImage.width}
+                height={activeImage.height}
+                boxes={displayBoxes}
+                points={invocation?.result?.points}
+                showRejected={showRejected}
+                heatmapUrl={heatmapUrl}
+                showHeatmap={showHeatmap}
+                maskOverlayUrl={maskUrl}
+                showMaskOverlay={showMask}
+                drawable={selectedModel === "sam3" || selectedModel === "vlm"}
+                onAddBox={(b) => setManualBoxes((prev) => [...prev, b])}
+              />
+            </div>
+          ) : (
+            <div className="flex h-64 items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground">
+              暂无可用测试图片，请先导入数据集
+            </div>
+          )}
+
+          {invocation && (
+            <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Badge
+                    variant={invocation.status === "succeeded" ? "default" : "outline"}
+                    className={
+                      invocation.status === "succeeded"
+                        ? "bg-emerald-600 hover:bg-emerald-600"
+                        : invocation.status === "failed"
+                          ? "border-destructive text-destructive"
+                          : ""
+                    }
+                  >
+                    {invocation.status === "succeeded"
+                      ? "调用成功"
+                      : invocation.status === "failed"
+                        ? "调用失败"
+                        : "等待训练节点执行…"}
+                  </Badge>
+                  {invocation.result?.device && (
+                    <span className="text-muted-foreground">设备：{invocation.result.device}</span>
+                  )}
+                  {invocation.result?.elapsed_seconds !== undefined && (
+                    <span className="text-muted-foreground">
+                      耗时：{invocation.result.elapsed_seconds.toFixed(2)}s
+                    </span>
+                  )}
+                </div>
+                <span className="font-mono text-muted-foreground">
+                  POST /api/v1/prelabel/models/{selectedModel}/invoke
+                </span>
+              </div>
+
+              {invocation.error && (
+                <p className="text-destructive">{invocation.error}</p>
+              )}
+
+              {invocation.result?.image_verdict && (
+                <div className="rounded-md border bg-background p-2.5">
+                  <div className="flex items-center gap-2 font-medium">
+                    <Badge
+                      variant={invocation.result.image_verdict.is_defect ? "destructive" : "default"}
+                    >
+                      整图判定：{invocation.result.image_verdict.is_defect ? "NG 缺陷" : "OK 正常"}
+                    </Badge>
+                    <span>{invocation.result.image_verdict.label}</span>
+                    <span className="text-muted-foreground">
+                      置信度 {(invocation.result.image_verdict.confidence * 100).toFixed(0)}% ·
+                      投票一致性 {(invocation.result.image_verdict.consistency * 100).toFixed(0)}%
+                    </span>
+                  </div>
+                  <p className="mt-1 text-muted-foreground">
+                    依据：{invocation.result.image_verdict.reason}
+                  </p>
+                </div>
+              )}
+
+              {invocation.result && invocation.result.boxes.length > 0 && (
+                <div className="grid gap-1.5">
+                  <div className="font-medium">
+                    输出目标框（{invocation.result.boxes.length}）
+                  </div>
+                  {invocation.result.boxes.map((b, i) => (
+                    <div
+                      key={i}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded border bg-background px-2.5 py-1.5"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant={b.rejected ? "destructive" : "secondary"}>
+                          {b.rejected ? "VLM 拒绝" : b.label}
+                        </Badge>
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          [{Math.round(b.x1)}, {Math.round(b.y1)}, {Math.round(b.x2)}, {Math.round(b.y2)}]
+                        </span>
+                        <span className="tabular-nums text-muted-foreground">
+                          置信度 {(b.score * 100).toFixed(1)}%
+                        </span>
+                        {b.mask_area ? (
+                          <span className="text-cyan-600 dark:text-cyan-400">
+                            Mask 面积 {Math.round(b.mask_area)} px²
+                          </span>
+                        ) : null}
+                      </div>
+                      {b.vlm && (
+                        <div className="w-full text-[11px] text-muted-foreground">
+                          VLM 依据：{b.vlm.reason}（一致性 {(b.vlm.consistency * 100).toFixed(0)}%，严重度{" "}
+                          {b.vlm.severity}）
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

@@ -42,11 +42,29 @@ type InferenceOptions = reviewfile.Options
 // Prediction is a box the model predicted.
 type Prediction = reviewfile.Prediction
 
+// Review source kinds.
+const (
+	SourceKindModel    = "model"
+	SourceKindPrelabel = "prelabel"
+)
+
+// PrelabelRef snapshots the pre-annotation job that generated a review.
+type PrelabelRef struct {
+	JobID     int64    `json:"job_id"`
+	JobName   string   `json:"job_name"`
+	PresetKey string   `json:"preset_key"`
+	Models    []string `json:"models"`
+	StepCount int      `json:"step_count"`
+}
+
 // Review is a model review (审图任务).
 type Review struct {
 	ID            int64            `json:"id"`
 	Name          string           `json:"name"`
 	Description   string           `json:"description"`
+	SourceKind    string           `json:"source_kind"`
+	PrelabelJobID *int64           `json:"prelabel_job_id,omitempty"`
+	Prelabel      *PrelabelRef     `json:"prelabel,omitempty"`
 	Model         ModelRef         `json:"model"`
 	ModelExists   bool             `json:"model_exists"` // false after the model was deleted
 	Project       *ProjectRef      `json:"project"`      // the model's project; nil once it is deleted
@@ -145,7 +163,8 @@ type ImageDetail struct {
 	DatasetName string                     `json:"dataset_name"`
 	// AnnotationError says why the VOC file cannot be used ("" if fine);
 	// the editor is then read-only until a forced save replaces it.
-	AnnotationError string `json:"annotation_error"`
+	AnnotationError string          `json:"annotation_error"`
+	AIMetadata      json.RawMessage `json:"ai_metadata,omitempty"`
 }
 
 // Neighbors locates an image among the images matching a filter, in

@@ -1,0 +1,565 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
+)
+
+const (
+	maxPrelabelPayloadBytes = 32 << 20 // 32 MiB for base64 single-image invokes or mask batches
+	maxWeightChunkUpload    = 64 << 20 // 64 MiB per weight chunk
+)
+
+func (s *server) prelabelRoutes(r chi.Router) {
+	r.Get("/presets", s.listPrelabelPresets)
+
+	r.Route("/models", func(r chi.Router) {
+		r.Get("/", s.listPrelabelModels)
+		r.Route("/{modelKey}", func(r chi.Router) {
+			r.Post("/invoke", s.invokePrelabelModel)
+			r.Route("/weights", func(r chi.Router) {
+				r.Delete("/", s.deletePrelabelWeights)
+				r.Post("/download", s.startPrelabelWeightDownload)
+				r.Get("/downloads/{downloadID}", s.getPrelabelWeightDownload)
+				r.Route("/uploads", func(r chi.Router) {
+					r.Post("/", s.startPrelabelWeightUpload)
+					r.Route("/{uploadID}", func(r chi.Router) {
+						r.Get("/", s.getPrelabelWeightUpload)
+						r.Put("/", s.putPrelabelWeightChunk)
+						r.Post("/commit", s.commitPrelabelWeightUpload)
+						r.Post("/cancel", s.cancelPrelabelWeightUpload)
+					})
+				})
+			})
+		})
+	})
+
+	r.Route("/vlm-presets", func(r chi.Router) {
+		r.Get("/", s.listPrelabelVLMPresets)
+		r.Post("/", s.createPrelabelVLMPreset)
+		r.Post("/test", s.testPrelabelVLM)
+		r.Route("/{presetID}", func(r chi.Router) {
+			r.Patch("/", s.updatePrelabelVLMPreset)
+			r.Delete("/", s.deletePrelabelVLMPreset)
+			r.Post("/test", s.testPrelabelVLMPreset)
+		})
+	})
+
+	r.Route("/invocations", func(r chi.Router) {
+		r.Get("/", s.listPrelabelInvocations)
+		r.Get("/{invocationID}", s.getPrelabelInvocation)
+	})
+
+	r.Route("/jobs", func(r chi.Router) {
+		r.Get("/", s.listPrelabelJobs)
+		r.Post("/", s.createPrelabelJob)
+		r.Route("/{jobID}", func(r chi.Router) {
+			r.Get("/", s.getPrelabelJob)
+			r.Patch("/", s.updatePrelabelJob)
+			r.Delete("/", s.deletePrelabelJob)
+			r.Post("/cancel", s.cancelPrelabelJob)
+			r.Post("/retry", s.retryPrelabelJob)
+			r.Get("/images", s.listPrelabelJobImages)
+			r.Get("/artifacts/{kind}/{fileName}", s.getPrelabelJobArtifact)
+			r.Post("/exports", s.createPrelabelJobExport)
+			r.Get("/exports/{token}", s.downloadPrelabelJobExport)
+		})
+	})
+}
+
+func (s *server) prelabelError(w http.ResponseWriter, r *http.Request, err error) {
+	var pe *prelabel.Error
+	if errors.As(err, &pe) {
+		status, code := prelabelErrorStatus(pe.Kind)
+		writeError(w, status, code, pe.Message)
+		return
+	}
+	s.unexpectedError(w, r, err)
+}
+
+func prelabelErrorStatus(kind error) (int, string) {
+	switch kind {
+	case prelabel.ErrNotFound:
+		return http.StatusNotFound, codeNotFound
+	case prelabel.ErrInvalid:
+		return http.StatusUnprocessableEntity, codeValidationFailed
+	case prelabel.ErrConflict:
+		return http.StatusConflict, codeConflict
+	case prelabel.ErrBadRequest:
+		return http.StatusBadRequest, codeBadRequest
+	case prelabel.ErrInsufficientStorage:
+		return http.StatusInsufficientStorage, codeInsufficientStorage
+	case prelabel.ErrUploadOffsetMismatch:
+		return http.StatusConflict, codeUploadOffsetMismatch
+	}
+	return http.StatusInternalServerError, codeInternal
+}
+
+func decodeJSONWithLimit(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	body := http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(body)
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, codePayloadTooLarge, "请求内容过大")
+			return false
+		}
+		badRequest(w, msgMalformedRequest)
+		return false
+	}
+	return true
+}
+
+func (s *server) listPrelabelPresets(w http.ResponseWriter, _ *http.Request) {
+	items := s.prelabel.ListPresets()
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+func (s *server) listPrelabelModels(w http.ResponseWriter, r *http.Request) {
+	items, err := s.prelabel.ListModels(r.Context())
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+// ---- VLM presets ----
+
+func (s *server) listPrelabelVLMPresets(w http.ResponseWriter, r *http.Request) {
+	items, err := s.prelabel.ListVLMPresets(r.Context())
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+func (s *server) createPrelabelVLMPreset(w http.ResponseWriter, r *http.Request) {
+	var req prelabel.CreateVLMPresetInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	p, err := s.prelabel.CreateVLMPreset(r.Context(), req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, p)
+}
+
+func (s *server) updatePrelabelVLMPreset(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "presetID", "VLM 预设不存在")
+	if !ok {
+		return
+	}
+	var req prelabel.UpdateVLMPresetInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	p, err := s.prelabel.UpdateVLMPreset(r.Context(), id, req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *server) deletePrelabelVLMPreset(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "presetID", "VLM 预设不存在")
+	if !ok {
+		return
+	}
+	if err := s.prelabel.DeleteVLMPreset(r.Context(), id); err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *server) testPrelabelVLM(w http.ResponseWriter, r *http.Request) {
+	var req prelabel.VLMTestInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	res, err := s.prelabel.TestVLM(r.Context(), req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *server) testPrelabelVLMPreset(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "presetID", "VLM 预设不存在")
+	if !ok {
+		return
+	}
+	res, err := s.prelabel.TestVLM(r.Context(), prelabel.VLMTestInput{PresetID: id})
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// ---- Weights ----
+
+func (s *server) startPrelabelWeightUpload(w http.ResponseWriter, r *http.Request) {
+	modelKey := chi.URLParam(r, "modelKey")
+	var req prelabel.StartWeightUploadInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	up, err := s.prelabel.StartWeightUpload(r.Context(), modelKey, req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, up)
+}
+
+func (s *server) getPrelabelWeightUpload(w http.ResponseWriter, r *http.Request) {
+	modelKey := chi.URLParam(r, "modelKey")
+	uploadID, ok := pathIDOr404(w, r, "uploadID", "权重上传记录不存在")
+	if !ok {
+		return
+	}
+	up, err := s.prelabel.GetWeightUpload(r.Context(), modelKey, uploadID)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, up)
+}
+
+func (s *server) putPrelabelWeightChunk(w http.ResponseWriter, r *http.Request) {
+	modelKey := chi.URLParam(r, "modelKey")
+	uploadID, ok := pathIDOr404(w, r, "uploadID", "权重上传记录不存在")
+	if !ok {
+		return
+	}
+	rawOff := strings.TrimSpace(r.URL.Query().Get("offset"))
+	offset, err := strconv.ParseInt(rawOff, 10, 64)
+	if err != nil || offset < 0 {
+		badRequest(w, "缺少或无效的 offset 参数")
+		return
+	}
+	up, err := s.prelabel.AppendWeightChunk(r.Context(), modelKey, uploadID, offset, http.MaxBytesReader(w, r.Body, maxWeightChunkUpload+1))
+	if err != nil {
+		// Drain unread bytes so browsers receive the error cleanly.
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4<<20))
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, up)
+}
+
+func (s *server) commitPrelabelWeightUpload(w http.ResponseWriter, r *http.Request) {
+	modelKey := chi.URLParam(r, "modelKey")
+	uploadID, ok := pathIDOr404(w, r, "uploadID", "权重上传记录不存在")
+	if !ok {
+		return
+	}
+	up, err := s.prelabel.CommitWeightUpload(r.Context(), modelKey, uploadID)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, up)
+}
+
+func (s *server) cancelPrelabelWeightUpload(w http.ResponseWriter, r *http.Request) {
+	modelKey := chi.URLParam(r, "modelKey")
+	uploadID, ok := pathIDOr404(w, r, "uploadID", "权重上传记录不存在")
+	if !ok {
+		return
+	}
+	up, err := s.prelabel.CancelWeightUpload(r.Context(), modelKey, uploadID)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, up)
+}
+
+func (s *server) deletePrelabelWeights(w http.ResponseWriter, r *http.Request) {
+	modelKey := chi.URLParam(r, "modelKey")
+	if err := s.prelabel.DeleteModelWeights(r.Context(), modelKey); err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *server) startPrelabelWeightDownload(w http.ResponseWriter, r *http.Request) {
+	modelKey := chi.URLParam(r, "modelKey")
+	var req struct {
+		Source string `json:"source"`
+	}
+	if r.ContentLength != 0 {
+		_ = decodeJSON(w, r, &req)
+	}
+	wd, err := s.prelabel.StartWeightDownload(r.Context(), modelKey, req.Source)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, wd)
+}
+
+func (s *server) getPrelabelWeightDownload(w http.ResponseWriter, r *http.Request) {
+	modelKey := chi.URLParam(r, "modelKey")
+	downloadID, ok := pathIDOr404(w, r, "downloadID", "权重下载任务不存在")
+	if !ok {
+		return
+	}
+	wd, err := s.prelabel.GetWeightDownload(r.Context(), modelKey, downloadID)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, wd)
+}
+
+// ---- Standalone model invocations ----
+
+func (s *server) invokePrelabelModel(w http.ResponseWriter, r *http.Request) {
+	modelKey := chi.URLParam(r, "modelKey")
+	var req prelabel.InvokeInput
+	if !decodeJSONWithLimit(w, r, &req, maxPrelabelPayloadBytes) {
+		return
+	}
+	inv, err := s.prelabel.InvokeModel(r.Context(), modelKey, req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	status := http.StatusOK
+	if inv.Status == prelabel.StatusQueued || inv.Status == prelabel.StatusRunning {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, inv)
+}
+
+func (s *server) listPrelabelInvocations(w http.ResponseWriter, r *http.Request) {
+	limit, ok := intParam(w, r, "limit", 20, 1, 100)
+	if !ok {
+		return
+	}
+	items, err := s.prelabel.ListInvocations(r.Context(), r.URL.Query().Get("model"), limit)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+func (s *server) getPrelabelInvocation(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "invocationID", "单图调用记录不存在")
+	if !ok {
+		return
+	}
+	inv, err := s.prelabel.GetInvocation(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, inv)
+}
+
+// ---- Batch pre-annotation jobs ----
+
+func (s *server) listPrelabelJobs(w http.ResponseWriter, r *http.Request) {
+	q := prelabel.ListJobsQuery{
+		Search: strings.TrimSpace(r.URL.Query().Get("q")),
+		Status: strings.TrimSpace(r.URL.Query().Get("status")),
+	}
+	if v := strings.TrimSpace(r.URL.Query().Get("project_id")); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || id <= 0 {
+			badRequest(w, "project_id 参数无效")
+			return
+		}
+		q.ProjectID = id
+	}
+	if v := strings.TrimSpace(r.URL.Query().Get("dataset_id")); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || id <= 0 {
+			badRequest(w, "dataset_id 参数无效")
+			return
+		}
+		q.DatasetID = id
+	}
+	items, err := s.prelabel.ListJobs(r.Context(), q)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+func (s *server) createPrelabelJob(w http.ResponseWriter, r *http.Request) {
+	var req prelabel.CreateJobInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	job, err := s.prelabel.CreateJob(r.Context(), req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, job)
+}
+
+func (s *server) getPrelabelJob(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	job, err := s.prelabel.GetJob(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *server) updatePrelabelJob(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	var req prelabel.UpdateJobInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	job, err := s.prelabel.UpdateJob(r.Context(), id, req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *server) deletePrelabelJob(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	if err := s.prelabel.DeleteJob(r.Context(), id); err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *server) cancelPrelabelJob(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	job, err := s.prelabel.CancelJob(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *server) retryPrelabelJob(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	job, err := s.prelabel.RetryJob(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *server) listPrelabelJobImages(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	offset, ok := intParam(w, r, "offset", 0, 0, 10_000_000)
+	if !ok {
+		return
+	}
+	limit, ok := intParam(w, r, "limit", 60, 1, 200)
+	if !ok {
+		return
+	}
+	items, total, err := s.prelabel.ListJobImages(r.Context(), id, prelabel.JobImagesQuery{
+		Offset: offset,
+		Limit:  limit,
+		Role:   strings.TrimSpace(r.URL.Query().Get("role")),
+		Filter: strings.TrimSpace(r.URL.Query().Get("filter")),
+		Search: strings.TrimSpace(r.URL.Query().Get("q")),
+	})
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, total))
+}
+
+func (s *server) getPrelabelJobArtifact(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	kind := chi.URLParam(r, "kind")
+	fileName := chi.URLParam(r, "fileName")
+	f, fi, err := s.prelabel.OpenJobArtifact(id, kind, fileName)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+}
+
+func (s *server) createPrelabelJobExport(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	ticket, err := s.prelabel.CreateExport(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, ticket)
+}
+
+func (s *server) downloadPrelabelJobExport(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	token := chi.URLParam(r, "token")
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="prelabel-job-%d-coco-masks.zip"`, id))
+	if _, err := s.prelabel.StreamExport(r.Context(), id, token, w); err != nil {
+		// Note: headers may already be sent if error happens mid-stream.
+		var pe *prelabel.Error
+		if errors.As(err, &pe) && pe.Kind == prelabel.ErrNotFound {
+			s.prelabelError(w, r, err)
+		}
+	}
+}

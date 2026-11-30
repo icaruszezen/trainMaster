@@ -120,7 +120,15 @@ def test_export_end_to_end(platform, tmp_path, fake_ml, caplog):
     assert all(r["headers"]["X-Node-Key"] == NODE_KEY for r in requests)
     assert all(r["headers"]["Authorization"] == f"Bearer {TOKEN}" for r in requests)
     claim = platform.claims[0]
-    kinds = ["model_export", "review_inference", "training_job", "model_evaluation"]
+    kinds = [
+        "model_export",
+        "review_inference",
+        "training_job",
+        "model_evaluation",
+        "prelabel_invoke",
+        "prelabel_step",
+        "prelabel_weight_download",
+    ]
     assert claim == {"node_key": NODE_KEY, "kinds": kinds, "wait_seconds": 25}
     messages = [r.getMessage() for r in caplog.records]
     assert any(f"model export {export_id} started" in m for m in messages)
@@ -226,7 +234,15 @@ def test_claim_uses_long_timeout():
     assert all(s["timeout"] == 25 + 15 for s in seen)
     assert seen[0]["payload"] == {
         "node_key": NODE_KEY,
-        "kinds": ["model_export", "review_inference", "training_job", "model_evaluation"],
+        "kinds": [
+            "model_export",
+            "review_inference",
+            "training_job",
+            "model_evaluation",
+            "prelabel_invoke",
+            "prelabel_step",
+            "prelabel_weight_download",
+        ],
         "wait_seconds": 25,
     }
     # 空结果立即返回（假时钟没有走）时稍等再领，避免空转
@@ -726,13 +742,24 @@ def test_missing_capabilities_are_rechecked(platform, tmp_path, caplog):
             "review_inference",
             "training_job",
             "model_evaluation",
+            "prelabel_invoke",
+            "prelabel_step",
+            "prelabel_weight_download",
         ]
         installed.add("onnx")
         clock.now += 300  # 下一次检查时 model_export 也可以领取
         wait_until(
             lambda: (
                 platform.claims[-1]["kinds"]
-                == ["model_export", "review_inference", "training_job", "model_evaluation"]
+                == [
+                    "model_export",
+                    "review_inference",
+                    "training_job",
+                    "model_evaluation",
+                    "prelabel_invoke",
+                    "prelabel_step",
+                    "prelabel_weight_download",
+                ]
             )
         )
     messages = [r.getMessage() for r in caplog.records]
@@ -763,6 +790,9 @@ def test_review_inference_needs_torch_and_ultralytics_only():
         "review_inference": ("torch", "ultralytics"),
         "training_job": ("torch", "ultralytics"),
         "model_evaluation": ("torch", "ultralytics"),
+        "prelabel_invoke": ("torch", "ultralytics"),
+        "prelabel_step": ("torch", "ultralytics"),
+        "prelabel_weight_download": ("torch", "ultralytics"),
     }
 
 

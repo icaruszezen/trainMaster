@@ -121,6 +121,7 @@ import {
 } from "@/features/reviews/params"
 import { ReviewImageList } from "@/features/reviews/review-image-list"
 import {
+  PrelabelAIMetadataCard,
   PredictionList,
   ReviewImageInfo,
   ReviewMarkButtons,
@@ -1100,6 +1101,11 @@ function Editor({
             change(updateObject(doc.objects, uid, patch))
           }
           onDelete={(uid) => change(removeObject(doc.objects, uid), null)}
+        />
+        <PrelabelAIMetadataCard
+          aiMetadata={latest.ai_metadata}
+          prelabelJobId={review.prelabel_job_id}
+          local={local}
         />
         <PredictionList
           predictions={predictions}

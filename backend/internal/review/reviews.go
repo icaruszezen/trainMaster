@@ -96,13 +96,16 @@ func (s *Service) UpdateReview(ctx context.Context, id int64, in UpdateInput) (R
 // the images not inferred yet.
 func (s *Service) RetryReview(ctx context.Context, id int64) (Review, error) {
 	var modelID *int64
-	var status string
-	err := s.db.QueryRow(ctx, "SELECT status, model_id FROM reviews WHERE id = $1", id).Scan(&status, &modelID)
+	var status, sourceKind string
+	err := s.db.QueryRow(ctx, "SELECT status, source_kind, model_id FROM reviews WHERE id = $1", id).Scan(&status, &sourceKind, &modelID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Review{}, errReviewNotFound
 	}
 	if err != nil {
 		return Review{}, err
+	}
+	if sourceKind == SourceKindPrelabel {
+		return Review{}, &Error{Kind: ErrConflict, Message: "预标注生成的审图任务不支持重新模型识别，请在智能预标注页面重试预标注任务"}
 	}
 	if status != StatusFailed {
 		return Review{}, &Error{Kind: ErrConflict, Message: "只有识别失败的审图任务可以重试"}

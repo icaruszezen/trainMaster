@@ -11,9 +11,12 @@ import { EvaluationDetailPage } from "@/features/evaluation/evaluation-detail-pa
 import { EvaluationsPage } from "@/features/evaluation/evaluations-page"
 import { NewEvaluationPage } from "@/features/evaluation/new-evaluation-page"
 import { GuidePage } from "@/features/guide/guide-page"
+import { PrelabelPage } from "@/features/annotation/prelabel-page"
 import { InferencePage } from "@/features/models/inference-page"
 import { ModelDetailPage } from "@/features/models/model-detail-page"
 import { ModelsPage } from "@/features/models/models-page"
+import { NewPrelabelJobPage } from "@/features/prelabel/new-prelabel-job-page"
+import { PrelabelJobDetailPage } from "@/features/prelabel/prelabel-job-detail-page"
 import { ProjectDetailPage } from "@/features/projects/project-detail-page"
 import { ReviewDetailPage } from "@/features/reviews/review-detail-page"
 import { ReviewWorkspacePage } from "@/features/reviews/review-workspace-page"
@@ -127,6 +130,20 @@ describe("routes", () => {
     expect(leafComponent("/datasets/reviews/3/extra")).toBe(NotFoundPage)
     // 数据集详情不受影响。
     expect(leafComponent("/datasets/12")).toBe(DatasetDetailPage)
+  })
+
+  it("routes prelabel hub, wizard, and job detail pages", () => {
+    expect(leafComponent("/annotation/prelabel")).toBe(PrelabelPage)
+    expect(leafComponent("/annotation/prelabel/new")).toBe(NewPrelabelJobPage)
+    expect(leafComponent("/annotation/prelabel/18")).toBe(PrelabelJobDetailPage)
+    expect(leafComponent("/annotation/prelabel/18/extra")).toBe(NotFoundPage)
+    for (const path of [
+      "/annotation/prelabel",
+      "/annotation/prelabel/new",
+      "/annotation/prelabel/18",
+    ]) {
+      expect(leaf(path)?.handle, path).toBeUndefined()
+    }
   })
 
   it("routes model evaluations and their subpages", () => {

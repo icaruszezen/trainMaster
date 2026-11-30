@@ -23,12 +23,13 @@ const (
 	Reviews  Key = "reviews"  // model reviews: one folder per review with the VOC files of its predictions as reviewed
 	Runs     Key = "runs"     // training/evaluation run artifacts (logs, curves, checkpoints)
 	Exports  Key = "exports"  // exported training sets (YOLO/VOC/COCO), packaged exports and reports
+	Prelabel Key = "prelabel" // pre-annotation model weights, job artifacts (masks, heatmaps) and temporary uploads
 	Cache    Key = "cache"    // regenerable data such as thumbnails; safe to delete at any time
 	Tmp      Key = "tmp"      // temporary files such as in-progress uploads
 )
 
 // Keys lists every managed subdirectory in display order.
-var Keys = []Key{Datasets, Models, Reviews, Runs, Exports, Cache, Tmp}
+var Keys = []Key{Datasets, Models, Reviews, Runs, Exports, Prelabel, Cache, Tmp}
 
 // ErrInvalidPath is returned by Resolve for paths that are absolute or
 // would escape the target directory.

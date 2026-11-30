@@ -169,10 +169,72 @@ export type ReviewMerge = {
   finished_at: string | null
 }
 
+/** 审图任务的来源：模型识别（默认）或智能预标注自动生成。 */
+export type ReviewSourceKind = "model" | "prelabel"
+
+/** 自动生成审图任务的智能预标注快照。 */
+export type ReviewPrelabelRef = {
+  job_id: number
+  job_name: string
+  preset_key: string
+  models: string[]
+  step_count: number
+}
+
+/** 预标注图片上单个框的 VLM 审核依据。 */
+export type ReviewImageAIBoxVLM = {
+  is_defect: boolean
+  type: string
+  type_raw?: string
+  reason: string
+  severity?: string
+  confidence: number
+  consistency: number
+  votes: number
+}
+
+/** 预标注图片上单个框的 AI 元数据（含 VLM 与 SAM 3 掩码）。 */
+export type ReviewImageAIBox = {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+  label: string
+  score: number
+  source_model?: string
+  rejected?: boolean
+  vlm?: ReviewImageAIBoxVLM
+  mask_url?: string
+  mask_area?: number
+  mask_score?: number
+}
+
+/** 整图级 VLM 判定结果（无候选框时使用）。 */
+export type ReviewImageVerdict = {
+  is_defect: boolean
+  label: string
+  reason: string
+  severity?: string
+  confidence: number
+  consistency: number
+  votes: number
+}
+
+/** 智能预标注写入审图图片的 AI 辅助元数据。 */
+export type ReviewImageAIMetadata = {
+  prelabel_job_id?: number
+  boxes?: ReviewImageAIBox[]
+  image_verdict?: ReviewImageVerdict | null
+  heatmap_url?: string
+}
+
 export type Review = {
   id: number
   name: string
   description: string
+  source_kind?: ReviewSourceKind
+  prelabel_job_id?: number | null
+  prelabel?: ReviewPrelabelRef | null
   model: ReviewModelRef
   /** 模型被删除后为 false。 */
   model_exists: boolean
@@ -218,7 +280,17 @@ export type ReviewSummary = Pick<
   | "counts"
   | "datasets"
 > &
-  Partial<Pick<Review, "project" | "model_exists" | "queue_position">>
+  Partial<
+    Pick<
+      Review,
+      | "project"
+      | "model_exists"
+      | "queue_position"
+      | "source_kind"
+      | "prelabel_job_id"
+      | "prelabel"
+    >
+  >
 
 export type ReviewLabelCount = { name: string; count: number }
 
@@ -278,6 +350,8 @@ export type ReviewImageDetail = ReviewImage & {
   dataset_name: string
   /** 审图标注文件无法使用的原因（不应该发生），这时只能查看。 */
   annotation_error: string
+  /** 智能预标注任务附带的 VLM 判定依据、SAM 3 掩码与热力图引用。 */
+  ai_metadata?: ReviewImageAIMetadata | null
 }
 
 /** 当前图片在符合筛选条件的图片中的位置与前后的图片（当前图片本身不一定符合）。 */

@@ -54,7 +54,7 @@ func TestKeys(t *testing.T) {
 	for _, k := range Keys {
 		got = append(got, string(k))
 	}
-	want := []string{"datasets", "models", "reviews", "runs", "exports", "cache", "tmp"}
+	want := []string{"datasets", "models", "reviews", "runs", "exports", "prelabel", "cache", "tmp"}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("Keys = %v, want %v", got, want)
 	}

@@ -1,0 +1,6 @@
+# Anomalib 独立虚拟环境（prelabel-anomalib，复用基础镜像中的 PyTorch >= 2.10）：
+# 覆盖 PatchCore / CFA / AnomalyDINO 工业异常检测。
+anomalib>=2.0.0
+timm>=1.0.15
+safetensors>=0.4.5
+huggingface_hub>=0.27.0

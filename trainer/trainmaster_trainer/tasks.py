@@ -27,6 +27,7 @@ from typing import Any, Protocol
 from . import __version__
 from . import evaluation as evaluation_mod
 from . import model_export as model_export_mod
+from . import prelabel as prelabel_mod
 from . import review_inference as review_inference_mod
 from . import training as training_mod
 from .backoff import Backoff
@@ -50,6 +51,9 @@ REQUIRED_MODULES: dict[str, tuple[str, ...]] = {
     review_inference_mod.KIND: ("torch", "ultralytics"),
     training_mod.KIND: ("torch", "ultralytics"),
     evaluation_mod.KIND: ("torch", "ultralytics"),
+    prelabel_mod.KIND_INVOKE: ("torch", "ultralytics"),
+    prelabel_mod.KIND_STEP: ("torch", "ultralytics"),
+    prelabel_mod.KIND_WEIGHT_DOWNLOAD: ("torch", "ultralytics"),
 }
 # 各类任务在状态目录 work/ 中的工作目录；任务线程启动时删除上次运行（进程崩溃、被强制结束）的残留。
 WORK_DIR_PATTERNS = (
@@ -57,6 +61,7 @@ WORK_DIR_PATTERNS = (
     f"{review_inference_mod.WORK_DIR_PREFIX}*",
     f"{training_mod.WORK_DIR_PREFIX}*",
     f"{evaluation_mod.WORK_DIR_PREFIX}*",
+    f"{prelabel_mod.WORK_DIR_PREFIX}*",
 )
 
 
@@ -119,6 +124,7 @@ class TaskWorker:
         inference_command: Sequence[str] | None = None,
         training_command: Sequence[str] | None = None,
         evaluation_command: Sequence[str] | None = None,
+        prelabel_command: Sequence[str] | None = None,
         dataset_cache: training_mod.DatasetCacheManager | None = None,
     ) -> None:
         self.client = client
@@ -134,6 +140,7 @@ class TaskWorker:
         self.inference_command = list(inference_command) if inference_command else None
         self.training_command = list(training_command) if training_command else None
         self.evaluation_command = list(evaluation_command) if evaluation_command else None
+        self.prelabel_command = list(prelabel_command) if prelabel_command else None
         self.dataset_cache = dataset_cache or training_mod.DatasetCacheManager(state_dir)
         self._find_spec = find_spec
         self._wait_fn = wait
@@ -147,6 +154,7 @@ class TaskWorker:
 
         self._kinds: list[str] | None = None
         self._kinds_checked_at: float | None = None
+        self._prelabel_reported_at: float | None = None
         self._unsupported = False  # 平台没有任务接口（已记录日志）
         self._last_error: tuple[Any, ...] | None = None
         self.tasks_run = 0
@@ -206,6 +214,8 @@ class TaskWorker:
         model_export_mod.clean_work_dirs(self.state_dir, WORK_DIR_PATTERNS)
         while not self._stop.is_set():
             try:
+                if self.registration.wait_registered(0.0) is not None:
+                    self._maybe_report_prelabel_capabilities(self.kinds())
                 self._step()
             except Exception:  # 防御：任何意外错误都不应让任务线程退出
                 log.exception("unexpected error in the task worker")
@@ -235,6 +245,23 @@ class TaskWorker:
         self._kinds = kinds
         self._kinds_checked_at = now
         return kinds
+
+    def _maybe_report_prelabel_capabilities(self, kinds: Sequence[str]) -> None:
+        if prelabel_mod.KIND_STEP not in kinds:
+            return
+        now = self._clock()
+        if (
+            self._prelabel_reported_at is not None
+            and now - self._prelabel_reported_at < CAPABILITY_RECHECK
+        ):
+            return
+        self._prelabel_reported_at = now
+        try:
+            models_dir = prelabel_mod.resolve_models_dir(self.data_dir, self.state_dir)
+            caps = prelabel_mod.probe_capabilities(models_dir)
+            prelabel_mod.report_capabilities(self.client, self.node_key, models_dir, caps)
+        except Exception:
+            log.debug("failed to probe/report prelabel capabilities", exc_info=True)
 
     def _step(self) -> None:
         epoch = self.registration.wait_registered(REGISTRATION_POLL)
@@ -363,6 +390,33 @@ class TaskWorker:
                 dataset_cache=self.dataset_cache,
                 command=self.training_command,
                 progress_interval=self.progress_interval,
+            )
+        if kind == prelabel_mod.KIND_STEP:
+            return prelabel_mod.PrelabelStepTask(
+                task,
+                client=self.client,
+                node_key=self.node_key,
+                state_dir=self.state_dir,
+                data_dir=self.data_dir,
+                command=self.prelabel_command,
+                progress_interval=self.progress_interval,
+            )
+        if kind == prelabel_mod.KIND_INVOKE:
+            return prelabel_mod.PrelabelInvokeTask(
+                task,
+                client=self.client,
+                node_key=self.node_key,
+                state_dir=self.state_dir,
+                data_dir=self.data_dir,
+                command=self.prelabel_command,
+            )
+        if kind == prelabel_mod.KIND_WEIGHT_DOWNLOAD:
+            return prelabel_mod.PrelabelWeightDownloadTask(
+                task,
+                client=self.client,
+                node_key=self.node_key,
+                state_dir=self.state_dir,
+                data_dir=self.data_dir,
             )
         return None
 

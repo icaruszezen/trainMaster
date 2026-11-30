@@ -86,6 +86,22 @@ describe("navigation config", () => {
       path: "/evaluation",
       apiPath: "/api/v1/evaluations",
     })
+    expect(getNavItem("prelabel")).toMatchObject({
+      status: "ready",
+      title: "智能预标注",
+      path: "/annotation/prelabel",
+      apiPath: "/api/v1/prelabel",
+    })
+    expect(findActiveNavItem("/annotation/prelabel/new")).toMatchObject({
+      group: { id: "annotation" },
+      item: { id: "prelabel" },
+      exact: false,
+    })
+    expect(findActiveNavItem("/annotation/prelabel/42")).toMatchObject({
+      group: { id: "annotation" },
+      item: { id: "prelabel" },
+      exact: false,
+    })
   })
 
   it("marks the model repository as implemented with its API", () => {

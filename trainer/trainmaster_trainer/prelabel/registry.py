@@ -1,0 +1,208 @@
+"""预标注模型注册表、隔离虚拟环境定位与能力探测（常驻进程不导入 torch）。"""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ..client import ApiError, Client, TransportError
+
+log = logging.getLogger(__name__)
+
+CAPABILITIES_PATH = "/api/v1/compute/agent/prelabel/capabilities"
+DEFAULT_VENVS_DIR = Path("/opt/trainmaster-trainer/venvs")
+
+
+@dataclass(frozen=True)
+class LocalModelSpec:
+    key: str
+    venv: str
+    required_modules: tuple[str, ...]
+    weight_paths: tuple[tuple[str, bool], ...]  # (relative_path, is_dir)
+
+
+MODEL_SPECS: dict[str, LocalModelSpec] = {
+    "dinov2": LocalModelSpec(
+        key="dinov2",
+        venv="prelabel-core",
+        required_modules=("torch", "timm", "cv2", "numpy"),
+        weight_paths=(("dinov2_vits14_pretrain.pth", False),),
+    ),
+    "groundingdino": LocalModelSpec(
+        key="groundingdino",
+        venv="prelabel-core",
+        required_modules=("torch", "transformers", "cv2", "numpy"),
+        weight_paths=(
+            ("groundingdino_swint_ogc.pth", False),
+            ("bert-base-uncased", True),
+        ),
+    ),
+    "sam3": LocalModelSpec(
+        key="sam3",
+        venv="prelabel-core",
+        required_modules=("torch", "cv2", "numpy"),
+        weight_paths=(("sam3/sam3.pt", False),),
+    ),
+    "locateanything": LocalModelSpec(
+        key="locateanything",
+        venv="prelabel-locate",
+        required_modules=("torch", "transformers", "PIL", "numpy"),
+        weight_paths=(("locateanything", True),),
+    ),
+    "anomalib": LocalModelSpec(
+        key="anomalib",
+        venv="prelabel-anomalib",
+        required_modules=("torch", "anomalib", "timm", "cv2", "numpy"),
+        weight_paths=(("dinov2_vitb14_timm", True),),
+    ),
+}
+
+LOCAL_MODELS = tuple(MODEL_SPECS.keys())
+
+
+def resolve_models_dir(
+    data_dir: Path | None,
+    state_dir: Path,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """按优先级解析预标注权重目录：TM_PRELABEL_MODELS_DIR → <data_dir>/prelabel/models → <state_dir>/prelabel-models。"""
+    source = os.environ if env is None else env
+    raw = source.get("TM_PRELABEL_MODELS_DIR", "").strip()
+    if raw:
+        return Path(raw)
+    if data_dir is not None and data_dir.is_dir():
+        return data_dir / "prelabel" / "models"
+    return state_dir / "prelabel-models"
+
+
+def resolve_venvs_dir(env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    raw = source.get("TM_PRELABEL_VENVS_DIR", "").strip()
+    if raw:
+        return Path(raw)
+    return DEFAULT_VENVS_DIR
+
+
+def resolve_python_for_model(
+    model_key: str,
+    *,
+    venvs_dir: Path | None = None,
+    fallback: str | None = None,
+) -> str:
+    """定位执行该模型子进程所使用的 Python 解释器（优先使用容器内隔离 venv，不存在时回退到当前解释器）。"""
+    spec = MODEL_SPECS.get(model_key)
+    base = venvs_dir or resolve_venvs_dir()
+    if spec is not None:
+        candidates = (
+            base / spec.venv / "bin" / "python",
+            base / spec.venv / "Scripts" / "python.exe",
+        )
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+    return fallback or sys.executable
+
+
+def _probe_modules_in_python(python_exe: str, modules: tuple[str, ...]) -> list[str]:
+    """在目标 Python 解释器中用 importlib.util.find_spec 检查模块是否存在（不导入 torch）。"""
+    code = (
+        "import importlib.util, json, sys; "
+        "mods = sys.argv[1:]; "
+        "missing = [m for m in mods if importlib.util.find_spec(m) is None]; "
+        "print(json.dumps(missing))"
+    )
+    try:
+        proc = subprocess.run(
+            [python_exe, "-c", code, *modules],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+    except Exception:
+        return list(modules)
+    if proc.returncode != 0:
+        return list(modules)
+    try:
+        import json
+
+        data = json.loads(proc.stdout.strip() or "[]")
+        if isinstance(data, list):
+            return [str(x) for x in data]
+    except Exception:
+        pass
+    return list(modules)
+
+
+def _check_weights_present(models_dir: Path, spec: LocalModelSpec) -> tuple[bool, list[str]]:
+    missing: list[str] = []
+    for rel, is_dir in spec.weight_paths:
+        target = models_dir / rel
+        if is_dir:
+            if not target.is_dir() or not any(target.rglob("*")):
+                missing.append(rel)
+        else:
+            if not target.is_file() or target.stat().st_size <= 0:
+                missing.append(rel)
+    return len(missing) == 0, missing
+
+
+def probe_capabilities(
+    models_dir: Path,
+    *,
+    venvs_dir: Path | None = None,
+    module_probe: Any = None,
+) -> dict[str, dict[str, Any]]:
+    """探测本机 5 个预标注模型的运行环境与本地权重就绪状态。"""
+    probe_fn = module_probe or _probe_modules_in_python
+    result: dict[str, dict[str, Any]] = {}
+    for key, spec in MODEL_SPECS.items():
+        py_exe = resolve_python_for_model(key, venvs_dir=venvs_dir)
+        missing_mods = probe_fn(py_exe, spec.required_modules)
+        weights_ok, missing_weights = _check_weights_present(models_dir, spec)
+        runtime_ok = len(missing_mods) == 0
+        reason = ""
+        if not runtime_ok:
+            reason = f"缺少 Python 依赖：{', '.join(missing_mods)}"
+        elif not weights_ok:
+            reason = f"本地缺少权重：{', '.join(missing_weights)}（执行时若平台已存放将自动拉取）"
+        result[key] = {
+            "runtime_ready": runtime_ok,
+            "weights_ready": weights_ok,
+            "venv_path": py_exe,
+            "missing": missing_mods + missing_weights,
+            "reason": reason,
+        }
+    return result
+
+
+def report_capabilities(
+    client: Client,
+    node_key: str,
+    models_dir: Path,
+    capabilities: dict[str, dict[str, Any]],
+) -> bool:
+    """将预标注能力上报给平台。旧平台返回 404/405 时静默忽略。"""
+    try:
+        client.post(
+            CAPABILITIES_PATH,
+            {"models_dir": str(models_dir), "capabilities": capabilities},
+            headers={"X-Node-Key": node_key},
+            timeout=15.0,
+        )
+        return True
+    except ApiError as exc:
+        if exc.status in (404, 405, 501):
+            log.debug("platform does not support prelabel capabilities endpoint yet")
+            return False
+        log.warning("report prelabel capabilities failed: HTTP %s %s", exc.status, exc.message)
+        return False
+    except TransportError as exc:
+        log.debug("report prelabel capabilities transport error: %s", exc)
+        return False

@@ -20,6 +20,7 @@ import {
   RotateCcw,
   ScanEye,
   Server,
+  Sparkles,
   SquareX,
   TriangleAlert,
   Upload,
@@ -30,6 +31,7 @@ import { toast } from "sonner"
 import { PageHeader } from "@/components/page-header"
 import { StatCard } from "@/components/stat-card"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -321,6 +323,7 @@ function ReviewDetail({ id }: { id: number }) {
 }
 
 function ReviewMeta({ review }: { review: Review }) {
+  const isPrelabel = review.source_kind === "prelabel"
   const model = (
     <>
       <Boxes className="size-3.5 shrink-0" />
@@ -332,7 +335,38 @@ function ReviewMeta({ review }: { review: Review }) {
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
       <ReviewTaskStatusBadge review={review} />
-      {review.model_exists ? (
+      {isPrelabel ? (
+        review.prelabel_job_id ? (
+          <Link
+            to={`/annotation/prelabel/${review.prelabel_job_id}`}
+            className="inline-flex min-w-0 items-center gap-1.5 underline-offset-4 hover:text-foreground hover:underline"
+          >
+            <Badge
+              variant="secondary"
+              className="gap-1 px-1.5 py-0 font-normal"
+            >
+              <Sparkles className="size-3" />
+              智能预标注
+            </Badge>
+            <span className="max-w-60 truncate">
+              {reviewModelTitle(review.model)}
+            </span>
+          </Link>
+        ) : (
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Badge
+              variant="secondary"
+              className="gap-1 px-1.5 py-0 font-normal"
+            >
+              <Sparkles className="size-3" />
+              智能预标注
+            </Badge>
+            <span className="max-w-60 truncate">
+              {reviewModelTitle(review.model)}
+            </span>
+          </span>
+        )
+      ) : review.model_exists ? (
         <Link
           to={`/models/${review.model.id}`}
           className="inline-flex min-w-0 items-center gap-1 underline-offset-4 hover:text-foreground hover:underline"
@@ -949,6 +983,7 @@ function Step({
 }
 
 function InferenceInfoCard({ review }: { review: Review }) {
+  const isPrelabel = review.source_kind === "prelabel"
   const report = inferenceReport(review.result)
   const speed = inferenceSpeedText(report)
   const { options } = review
@@ -956,72 +991,110 @@ function InferenceInfoCard({ review }: { review: Review }) {
   return (
     <Card className="min-w-0">
       <CardHeader>
-        <CardTitle>识别信息</CardTitle>
-        <CardDescription>{reviewOptionsText(options)}</CardDescription>
+        <CardTitle>{isPrelabel ? "预标注来源" : "识别信息"}</CardTitle>
+        <CardDescription>
+          {isPrelabel
+            ? `由智能预标注任务自动生成${review.prelabel?.step_count ? `（${formatNumber(review.prelabel.step_count)} 步流程）` : ""}`
+            : reviewOptionsText(options)}
+        </CardDescription>
       </CardHeader>
       <CardContent>
         <dl className="grid gap-y-2 text-sm">
-          <Fact label="模型">
-            {review.model_exists ? (
-              <Link
-                to={`/models/${review.model.id}`}
-                className="underline-offset-4 hover:underline"
-              >
-                {reviewModelTitle(review.model)}
-              </Link>
-            ) : (
-              `${reviewModelTitle(review.model)}（已删除）`
-            )}
-            <span className="text-muted-foreground">
-              {" "}
-              · {reviewModelText(review.model)} ·{" "}
-              {formatNumber(review.model.class_names.length)} 类
-            </span>
-          </Fact>
-          <Fact label="置信度阈值">
-            <span className="tabular-nums">{options.conf}</span>
-          </Fact>
-          <Fact label="IoU 阈值">
-            <span className="tabular-nums">{options.iou}</span>
-          </Fact>
-          <Fact label="输入尺寸">
-            <span className="tabular-nums">{imgSizeText(options.imgsz)}</span>
-          </Fact>
-          <Fact label="最多检测框数">
-            <span className="tabular-nums">
-              {formatNumber(options.max_det)}
-            </span>
-          </Fact>
-          <Fact label="训练节点">
-            {nodeName ? (
-              <span className="inline-flex items-center gap-1">
-                <Server className="size-3.5 text-muted-foreground" />
-                {nodeName}
-                {report?.device && (
-                  <span className="text-muted-foreground">
-                    （{report.device}）
-                  </span>
+          {isPrelabel ? (
+            <>
+              <Fact label="预标注任务">
+                {review.prelabel_job_id ? (
+                  <Link
+                    to={`/annotation/prelabel/${review.prelabel_job_id}`}
+                    className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
+                  >
+                    <Sparkles className="size-3.5" />
+                    {review.prelabel?.job_name || `任务 #${review.prelabel_job_id}`}
+                  </Link>
+                ) : (
+                  <span className="text-muted-foreground">—</span>
                 )}
-              </span>
-            ) : (
-              <span className="text-muted-foreground">—</span>
-            )}
-          </Fact>
-          {speed && <Fact label="识别用时">{speed}</Fact>}
-          {(report?.ultralyticsVersion || report?.torchVersion) && (
-            <Fact label="版本">
-              <span className="font-mono text-xs">
-                {[
-                  report.ultralyticsVersion &&
-                    `ultralytics ${report.ultralyticsVersion}`,
-                  report.torchVersion && `torch ${report.torchVersion}`,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </span>
-            </Fact>
+              </Fact>
+              <Fact label="模型链路">
+                <span>
+                  {review.prelabel?.models?.length
+                    ? review.prelabel.models.join(" → ")
+                    : reviewModelTitle(review.model)}
+                </span>
+              </Fact>
+              <Fact label="候选类别">
+                <span className="tabular-nums">
+                  {formatNumber(review.model.class_names.length)} 类
+                </span>
+              </Fact>
+            </>
+          ) : (
+            <>
+              <Fact label="模型">
+                {review.model_exists ? (
+                  <Link
+                    to={`/models/${review.model.id}`}
+                    className="underline-offset-4 hover:underline"
+                  >
+                    {reviewModelTitle(review.model)}
+                  </Link>
+                ) : (
+                  `${reviewModelTitle(review.model)}（已删除）`
+                )}
+                <span className="text-muted-foreground">
+                  {" "}
+                  · {reviewModelText(review.model)} ·{" "}
+                  {formatNumber(review.model.class_names.length)} 类
+                </span>
+              </Fact>
+              <Fact label="置信度阈值">
+                <span className="tabular-nums">{options.conf}</span>
+              </Fact>
+              <Fact label="IoU 阈值">
+                <span className="tabular-nums">{options.iou}</span>
+              </Fact>
+              <Fact label="输入尺寸">
+                <span className="tabular-nums">
+                  {imgSizeText(options.imgsz)}
+                </span>
+              </Fact>
+              <Fact label="最多检测框数">
+                <span className="tabular-nums">
+                  {formatNumber(options.max_det)}
+                </span>
+              </Fact>
+              <Fact label="训练节点">
+                {nodeName ? (
+                  <span className="inline-flex items-center gap-1">
+                    <Server className="size-3.5 text-muted-foreground" />
+                    {nodeName}
+                    {report?.device && (
+                      <span className="text-muted-foreground">
+                        （{report.device}）
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span className="text-muted-foreground">—</span>
+                )}
+              </Fact>
+              {speed && <Fact label="识别用时">{speed}</Fact>}
+              {(report?.ultralyticsVersion || report?.torchVersion) && (
+                <Fact label="版本">
+                  <span className="font-mono text-xs">
+                    {[
+                      report.ultralyticsVersion &&
+                        `ultralytics ${report.ultralyticsVersion}`,
+                      report.torchVersion && `torch ${report.torchVersion}`,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                </Fact>
+              )}
+            </>
           )}
-          <Fact label="开始识别">
+          <Fact label={isPrelabel ? "开始时间" : "开始识别"}>
             {review.started_at ? (
               formatDateTime(review.started_at)
             ) : (

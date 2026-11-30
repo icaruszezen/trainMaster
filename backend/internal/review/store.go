@@ -21,7 +21,7 @@ import (
 // bin counts as deleted. A queued review whose model is in the bin waits
 // outside the queue (claimOne skips it): it has no position and does not
 // count in the others'.
-const reviewSelect = `SELECT r.id, r.name, r.description,
+const reviewSelect = `SELECT r.id, r.name, r.description, r.source_kind, r.prelabel_job_id, r.prelabel_ref,
 		EXISTS (SELECT 1 FROM models m WHERE m.id = r.model_id AND m.deleted_at IS NULL), r.model_ref, r.options, r.status,
 		r.stage, r.attempts, r.node_id, n.name, r.error, r.error_detail, r.result, r.project_id, p.name,
 		CASE WHEN r.status = 'queued' AND NOT EXISTS (SELECT 1 FROM models m WHERE m.id = r.model_id AND m.deleted_at IS NOT NULL)
@@ -42,7 +42,7 @@ func scanReview(row pgx.Row) (Review, error) {
 		position    *int64
 		result      []byte
 	)
-	err := row.Scan(&r.ID, &r.Name, &r.Description, &r.ModelExists, &r.Model, &r.Options, &r.Status,
+	err := row.Scan(&r.ID, &r.Name, &r.Description, &r.SourceKind, &r.PrelabelJobID, &r.Prelabel, &r.ModelExists, &r.Model, &r.Options, &r.Status,
 		&r.Stage, &r.Attempts, &nodeID, &nodeName, &r.Error, &r.ErrorDetail, &result, &projectID, &projectName,
 		&position, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -50,6 +50,12 @@ func scanReview(row pgx.Row) (Review, error) {
 	}
 	if err != nil {
 		return r, err
+	}
+	if r.SourceKind == "" {
+		r.SourceKind = SourceKindModel
+	}
+	if r.Prelabel != nil && r.Prelabel.Models == nil {
+		r.Prelabel.Models = []string{}
 	}
 	if nodeID != nil {
 		r.Node = &NodeRef{ID: *nodeID}
@@ -351,6 +357,7 @@ func sortedLabels(counts map[string]int) []dataset.LabelCount {
 type imageRow struct {
 	Image
 	predictions []Prediction
+	aiMetadata  []byte
 	// The package whose uploaded results last changed the image and the
 	// revision they made (nil: none did).
 	uploadPackageID *string
@@ -368,7 +375,7 @@ func (r *imageRow) continues(packageID string) bool {
 // queryImageRow reads a review image with its predictions; forUpdate
 // locks the row.
 func queryImageRow(ctx context.Context, q querier, reviewID, imageID int64, forUpdate bool) (imageRow, error) {
-	sql := "SELECT " + imageColumns + ", ri.predictions, ri.upload_package_id, ri.upload_revision" +
+	sql := "SELECT " + imageColumns + ", ri.predictions, ri.ai_metadata, ri.upload_package_id, ri.upload_revision" +
 		" FROM review_images ri WHERE ri.id = $1 AND ri.review_id = $2"
 	if forUpdate {
 		sql += " FOR UPDATE"
@@ -380,7 +387,7 @@ func queryImageRow(ctx context.Context, q querier, reviewID, imageID int64, forU
 		&img.Position, &img.Path, &img.FileName, &img.PackagePath, &img.AnnotationPath, &img.Width, &img.Height,
 		&img.ImageVersion, &img.Inferred, &img.InferenceError, &img.ObjectCount, &labels, &img.PredictionCount,
 		&img.Edited, &img.Status, &img.Revision, &img.ReviewedAt, &img.MergedAt, &img.AnnotationVersion,
-		&r.predictions, &r.uploadPackageID, &r.uploadRevision)
+		&r.predictions, &r.aiMetadata, &r.uploadPackageID, &r.uploadRevision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, errImageNotFound
 	}
