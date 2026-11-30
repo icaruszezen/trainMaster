@@ -69,16 +69,16 @@ type Service struct {
 	clock      func() time.Time
 	usage      func() (storage.Usage, error)
 
-	base     context.Context
-	stop     context.CancelFunc
-	loops    sync.WaitGroup
-	jobs     sync.WaitGroup
-	vlmMu    sync.Mutex
-	vlmRun   map[int64]context.CancelFunc // active Go VLM step runners by job ID
-	invMu    sync.Mutex
-	invWait  map[int64][]chan struct{} // waiters for synchronous single-model invocations
-	expMu    sync.Mutex
-	exports  map[string]exportEntry
+	base    context.Context
+	stop    context.CancelFunc
+	loops   sync.WaitGroup
+	jobs    sync.WaitGroup
+	vlmMu   sync.Mutex
+	vlmRun  map[int64]context.CancelFunc // active Go VLM step runners by job ID
+	invMu   sync.Mutex
+	invWait map[int64][]chan struct{} // waiters for synchronous single-model invocations
+	expMu   sync.Mutex
+	exports map[string]exportEntry
 }
 
 type exportEntry struct {
@@ -130,8 +130,10 @@ type taskSourceAdapter struct {
 	claim func(ctx context.Context, nodeID int64) (any, error)
 }
 
-func (a taskSourceAdapter) Kind() string                                      { return a.kind }
-func (a taskSourceAdapter) Claim(ctx context.Context, nodeID int64) (any, error) { return a.claim(ctx, nodeID) }
+func (a taskSourceAdapter) Kind() string { return a.kind }
+func (a taskSourceAdapter) Claim(ctx context.Context, nodeID int64) (any, error) {
+	return a.claim(ctx, nodeID)
+}
 
 // Start prepares prelabel directories, recovers any interrupted VLM jobs, and
 // launches lease recovery & cleanup loops.

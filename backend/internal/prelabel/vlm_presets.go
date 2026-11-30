@@ -12,12 +12,12 @@ import (
 )
 
 const (
-	maxPresetNameRunes  = 64
-	maxAPIBaseRunes     = 512
-	maxAPIKeyRunes      = 512
-	maxModelNameRunes   = 128
-	defaultVLMVotes     = 2
-	defaultVLMTimeout   = 60
+	maxPresetNameRunes = 64
+	maxAPIBaseRunes    = 512
+	maxAPIKeyRunes     = 512
+	maxModelNameRunes  = 128
+	defaultVLMVotes    = 2
+	defaultVLMTimeout  = 60
 )
 
 func maskAPIKey(key string) string {

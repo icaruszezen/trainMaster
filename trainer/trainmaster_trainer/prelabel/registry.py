@@ -71,7 +71,9 @@ def resolve_models_dir(
     state_dir: Path,
     env: Mapping[str, str] | None = None,
 ) -> Path:
-    """按优先级解析预标注权重目录：TM_PRELABEL_MODELS_DIR → <data_dir>/prelabel/models → <state_dir>/prelabel-models。"""
+    """按优先级解析预标注权重目录：
+    TM_PRELABEL_MODELS_DIR → <data_dir>/prelabel/models → <state_dir>/prelabel-models。
+    """
     source = os.environ if env is None else env
     raw = source.get("TM_PRELABEL_MODELS_DIR", "").strip()
     if raw:

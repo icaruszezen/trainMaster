@@ -13,7 +13,8 @@
 - 之后 stdin 每行读一条请求：
   {"id": 123, "path": "/abs/img.jpg", "boxes": [...]}
 - stdout 每行输出一条响应：
-  {"id": 123, "ok": true, "width": W, "height": H, "boxes": [...], "masks_b64": [...], "heatmap_b64": "...", "max_score": 0.8}
+  {"id": 123, "ok": true, "width": W, "height": H, "boxes": [...],
+   "masks_b64": [...], "heatmap_b64": "...", "max_score": 0.8}
 - 读到空行或 EOF 正常退出并释放显存。
 """
 
@@ -54,7 +55,9 @@ def _read_bgr(path: str) -> Any:
         data = f.read()
     if not data:
         raise ValueError("图片文件为空")
-    img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+    img = cv2.imdecode(
+        np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION
+    )
     if img is not None:
         return img
     from PIL import Image
@@ -120,7 +123,9 @@ def _heatmap_to_boxes_and_png(
     import cv2
     import numpy as np
 
-    resized = cv2.resize(score_map.astype(np.float32), (width, height), interpolation=cv2.INTER_CUBIC)
+    resized = cv2.resize(
+        score_map.astype(np.float32), (width, height), interpolation=cv2.INTER_CUBIC
+    )
     max_score = float(np.max(resized)) if resized.size else 0.0
     norm = np.clip(resized, 0.0, 1.0)
     if max_score > 1.0:
@@ -326,7 +331,9 @@ class GroundingDINORunner:
             if cfg_path is None:
                 import groundingdino
 
-                pkg_cfg = Path(groundingdino.__file__).parent / "config" / "GroundingDINO_SwinT_OGC.py"
+                pkg_cfg = (
+                    Path(groundingdino.__file__).parent / "config" / "GroundingDINO_SwinT_OGC.py"
+                )
                 cfg_path = pkg_cfg
             args = SLConfig.fromfile(str(cfg_path))
             args.device = self.device
@@ -339,7 +346,8 @@ class GroundingDINORunner:
             self.mode = "classic"
         except Exception as exc:
             raise RuntimeError(
-                f"加载 GroundingDINO 经典权重失败（{exc}）。请确认训练节点已安装 groundingdino 或放置 HuggingFace 格式权重目录 groundingdino-hf/"
+                f"加载 GroundingDINO 经典权重失败（{exc}）。"
+                "请确认训练节点已安装 groundingdino 或放置 HuggingFace 格式权重目录 groundingdino-hf/"
             ) from exc
 
     def infer(self, path: str, _input_boxes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -544,7 +552,11 @@ class SAM3Runner:
                 res = self.model.predict(
                     source=bgr, bboxes=[[x1, y1, x2, y2]], device=self.device, verbose=False
                 )
-                if res and getattr(res[0], "masks", None) is not None and len(res[0].masks.data) > 0:
+                if (
+                    res
+                    and getattr(res[0], "masks", None) is not None
+                    and len(res[0].masks.data) > 0
+                ):
                     m = res[0].masks.data[0].detach().cpu().numpy()
                     m = cv2.resize(m.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
                     mask_bin = (m > 0.5).astype(np.uint8)
@@ -629,21 +641,29 @@ class LocateAnythingRunner:
         max_boxes = int(self.params.get("max_boxes", 30))
 
         if mode == "ground":
-            prompt = f"Locate all instances of: {phrase or 'defect'}. Return bounding boxes in JSON."
+            prompt = (
+                f"Locate all instances of: {phrase or 'defect'}. Return bounding boxes in JSON."
+            )
         elif mode == "point":
             prompt = f"Point to all instances of: {phrase or ', '.join(categories) or 'defect'}. Return points in JSON."
         else:
             cats = ", ".join(categories) if categories else (phrase or "defect")
             prompt = f"Detect all objects of categories [{cats}] and output bounding boxes as JSON."
 
-        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}]
-        text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        messages = [
+            {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}
+        ]
+        text = self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
         inputs = self.processor(text=[text], images=[pil], return_tensors="pt").to(self.device)
         with torch.no_grad():
             gen = self.model.generate(**inputs, max_new_tokens=1024, do_sample=False)
         trimmed = gen[:, inputs["input_ids"].shape[1] :]
         decoded = self.processor.batch_decode(trimmed, skip_special_tokens=True)[0]
-        boxes, points = _parse_locate_output(decoded, w, h, default_label=phrase or (categories[0] if categories else "object"))
+        boxes, points = _parse_locate_output(
+            decoded, w, h, default_label=phrase or (categories[0] if categories else "object")
+        )
         return {
             "ok": True,
             "width": w,
@@ -665,7 +685,11 @@ def _parse_locate_output(
     if match:
         with contextlib.suppress(Exception):
             parsed = json.loads(match.group(1))
-            items = parsed if isinstance(parsed, list) else parsed.get("boxes", parsed.get("objects", []))
+            items = (
+                parsed
+                if isinstance(parsed, list)
+                else parsed.get("boxes", parsed.get("objects", []))
+            )
             for it in items:
                 if not isinstance(it, dict):
                     continue
@@ -752,9 +776,9 @@ class AnomalibRunner:
 
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         resized = cv2.resize(rgb, (self.img_size, self.img_size), interpolation=cv2.INTER_AREA)
-        arr = (resized.astype(np.float32) / 255.0 - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array(
-            [0.229, 0.224, 0.225], dtype=np.float32
-        )
+        arr = (
+            resized.astype(np.float32) / 255.0 - np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        ) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
         tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device)
         with torch.no_grad():
             feats = self.model.forward_features(tensor)

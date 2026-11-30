@@ -66,19 +66,19 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 		ImageVerdict *ImageVerdict `json:"image_verdict,omitempty"`
 	}
 	type cocoAnn struct {
-		ID           int      `json:"id"`
-		ImageID      int      `json:"image_id"`
-		CategoryID   int      `json:"category_id"`
+		ID           int        `json:"id"`
+		ImageID      int        `json:"image_id"`
+		CategoryID   int        `json:"category_id"`
 		BBox         [4]float64 `json:"bbox"`
-		Area         float64  `json:"area"`
-		IsCrowd      int      `json:"iscrowd"`
-		Score        float64  `json:"confidence"`
-		Type         string   `json:"type,omitempty"`
-		TypeRaw      string   `json:"type_raw,omitempty"`
-		Reason       string   `json:"reason,omitempty"`
-		Severity     string   `json:"severity,omitempty"`
-		Segmentation *MaskRLE `json:"segmentation,omitempty"`
-		MaskFile     string   `json:"mask_file,omitempty"`
+		Area         float64    `json:"area"`
+		IsCrowd      int        `json:"iscrowd"`
+		Score        float64    `json:"confidence"`
+		Type         string     `json:"type,omitempty"`
+		TypeRaw      string     `json:"type_raw,omitempty"`
+		Reason       string     `json:"reason,omitempty"`
+		Severity     string     `json:"severity,omitempty"`
+		Segmentation *MaskRLE   `json:"segmentation,omitempty"`
+		MaskFile     string     `json:"mask_file,omitempty"`
 	}
 	type cocoCat struct {
 		ID   int    `json:"id"`

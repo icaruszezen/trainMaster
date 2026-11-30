@@ -103,15 +103,15 @@ type ModelSpec struct {
 // ModelStatus extends ModelSpec with live readiness across platform storage & training nodes.
 type ModelStatus struct {
 	ModelSpec
-	WeightsReady       bool                `json:"weights_ready"`
-	WeightFiles        []WeightFileStatus  `json:"weight_files"`
-	ModelsDir          string              `json:"models_dir"`
-	RuntimeReadyNodes  int                 `json:"runtime_ready_nodes"`
-	FullReadyNodes     int                 `json:"full_ready_nodes"`
-	WorkersOnline      int                 `json:"workers_online"`
-	ActiveDownload     *WeightDownload     `json:"active_download,omitempty"`
-	VLMPresetsCount    int                 `json:"vlm_presets_count,omitempty"`
-	NodeDetails        []NodeModelReadiness `json:"node_details"`
+	WeightsReady      bool                 `json:"weights_ready"`
+	WeightFiles       []WeightFileStatus   `json:"weight_files"`
+	ModelsDir         string               `json:"models_dir"`
+	RuntimeReadyNodes int                  `json:"runtime_ready_nodes"`
+	FullReadyNodes    int                  `json:"full_ready_nodes"`
+	WorkersOnline     int                  `json:"workers_online"`
+	ActiveDownload    *WeightDownload      `json:"active_download,omitempty"`
+	VLMPresetsCount   int                  `json:"vlm_presets_count,omitempty"`
+	NodeDetails       []NodeModelReadiness `json:"node_details"`
 }
 
 // NodeModelReadiness summarizes one online node's readiness for a model.
@@ -264,9 +264,9 @@ type Box struct {
 // InputBoxSource selects where existing boxes are read from when the first step
 // is a standalone VLM or SAM 3 step.
 type InputBoxSource struct {
-	Kind       string           `json:"kind"` // none, dataset_base, dataset_version, review
-	VersionIDs map[int64]int64  `json:"version_ids,omitempty"`
-	ReviewID   int64            `json:"review_id,omitempty"`
+	Kind       string          `json:"kind"` // none, dataset_base, dataset_version, review
+	VersionIDs map[int64]int64 `json:"version_ids,omitempty"`
+	ReviewID   int64           `json:"review_id,omitempty"`
 }
 
 // PipelineStep is one ordered step in a pre-annotation job.
@@ -305,14 +305,14 @@ type JobDataset struct {
 
 // JobCounts aggregates target and OK image counts for a job.
 type JobCounts struct {
-	TargetTotal      int `json:"target_total"`
-	TargetDone       int `json:"target_done"`
-	TargetFailed     int `json:"target_failed"`
-	OKSamples        int `json:"ok_samples"`
-	ImagesWithBoxes  int `json:"images_with_boxes"`
-	AcceptedBoxes    int `json:"accepted_boxes"`
-	RejectedBoxes    int `json:"rejected_boxes"`
-	MaskCount        int `json:"mask_count"`
+	TargetTotal     int `json:"target_total"`
+	TargetDone      int `json:"target_done"`
+	TargetFailed    int `json:"target_failed"`
+	OKSamples       int `json:"ok_samples"`
+	ImagesWithBoxes int `json:"images_with_boxes"`
+	AcceptedBoxes   int `json:"accepted_boxes"`
+	RejectedBoxes   int `json:"rejected_boxes"`
+	MaskCount       int `json:"mask_count"`
 }
 
 // StepSummary tracks stats recorded when each step completes.
@@ -367,40 +367,40 @@ type Job struct {
 
 // JobImage represents one image inside a pre-annotation job.
 type JobImage struct {
-	ID            int64                 `json:"id"`
-	JobID         int64                 `json:"job_id"`
-	DatasetID     int64                 `json:"dataset_id"`
-	DatasetName   string                `json:"dataset_name,omitempty"`
-	ImageID       int64                 `json:"image_id"`
-	Position      int                   `json:"position"`
-	RelPath       string                `json:"rel_path"`
-	FileName      string                `json:"file_name"`
-	Width         *int                  `json:"width"`
-	Height        *int                  `json:"height"`
-	Role          string                `json:"role"`
-	Status        string                `json:"status"`
-	LastStepIndex int                   `json:"last_step_index"`
-	Error         string                `json:"error"`
-	Boxes         []Box                 `json:"boxes"`
+	ID            int64                      `json:"id"`
+	JobID         int64                      `json:"job_id"`
+	DatasetID     int64                      `json:"dataset_id"`
+	DatasetName   string                     `json:"dataset_name,omitempty"`
+	ImageID       int64                      `json:"image_id"`
+	Position      int                        `json:"position"`
+	RelPath       string                     `json:"rel_path"`
+	FileName      string                     `json:"file_name"`
+	Width         *int                       `json:"width"`
+	Height        *int                       `json:"height"`
+	Role          string                     `json:"role"`
+	Status        string                     `json:"status"`
+	LastStepIndex int                        `json:"last_step_index"`
+	Error         string                     `json:"error"`
+	Boxes         []Box                      `json:"boxes"`
 	StepOutputs   map[string]json.RawMessage `json:"step_outputs,omitempty"`
-	ImageVerdict  *ImageVerdict         `json:"image_verdict,omitempty"`
-	HeatmapPath   string                `json:"heatmap_path,omitempty"`
-	UpdatedAt     time.Time             `json:"updated_at"`
+	ImageVerdict  *ImageVerdict              `json:"image_verdict,omitempty"`
+	HeatmapPath   string                     `json:"heatmap_path,omitempty"`
+	UpdatedAt     time.Time                  `json:"updated_at"`
 }
 
 // CreateJobInput creates a new batch pre-annotation job.
 type CreateJobInput struct {
-	Name               string         `json:"name"`
-	Description        string         `json:"description"`
-	ProjectID          *int64         `json:"project_id"`
-	PresetKey          string         `json:"preset_key"`
-	DatasetIDs         []int64        `json:"dataset_ids"`
-	OKDatasetIDs       []int64        `json:"ok_dataset_ids"`       // entire datasets marked as OK positive samples
-	OKPrefixes         []OKPrefixSpec `json:"ok_prefixes"`          // subfolder prefixes marked as OK positive samples
-	OKImageIDs         []int64        `json:"ok_image_ids"`         // individually picked OK positive sample image IDs
-	ReferenceImageID   *int64         `json:"reference_image_id"`   // optional specific OK reference image for VLM
-	InputBoxSource     InputBoxSource `json:"input_box_source"`
-	Pipeline           []PipelineStep `json:"pipeline"`
+	Name             string         `json:"name"`
+	Description      string         `json:"description"`
+	ProjectID        *int64         `json:"project_id"`
+	PresetKey        string         `json:"preset_key"`
+	DatasetIDs       []int64        `json:"dataset_ids"`
+	OKDatasetIDs     []int64        `json:"ok_dataset_ids"`     // entire datasets marked as OK positive samples
+	OKPrefixes       []OKPrefixSpec `json:"ok_prefixes"`        // subfolder prefixes marked as OK positive samples
+	OKImageIDs       []int64        `json:"ok_image_ids"`       // individually picked OK positive sample image IDs
+	ReferenceImageID *int64         `json:"reference_image_id"` // optional specific OK reference image for VLM
+	InputBoxSource   InputBoxSource `json:"input_box_source"`
+	Pipeline         []PipelineStep `json:"pipeline"`
 }
 
 // OKPrefixSpec marks all images inside dataset_id whose rel_path starts with prefix as OK samples.
@@ -451,17 +451,17 @@ type InvokeInput struct {
 
 // InvokeResult holds the structured output of a single-model invocation.
 type InvokeResult struct {
-	Model          string        `json:"model"`
-	Width          int           `json:"width,omitempty"`
-	Height         int           `json:"height,omitempty"`
-	Boxes          []Box         `json:"boxes"`
-	Points         [][2]float64  `json:"points,omitempty"`
-	ImageVerdict   *ImageVerdict `json:"image_verdict,omitempty"`
-	MaxScore       *float64      `json:"max_score,omitempty"`
-	HeatmapB64     string        `json:"heatmap_b64,omitempty"`
-	MaskOverlayB64 string        `json:"mask_overlay_b64,omitempty"`
-	ElapsedSeconds float64       `json:"elapsed_seconds,omitempty"`
-	Device         string        `json:"device,omitempty"`
+	Model          string         `json:"model"`
+	Width          int            `json:"width,omitempty"`
+	Height         int            `json:"height,omitempty"`
+	Boxes          []Box          `json:"boxes"`
+	Points         [][2]float64   `json:"points,omitempty"`
+	ImageVerdict   *ImageVerdict  `json:"image_verdict,omitempty"`
+	MaxScore       *float64       `json:"max_score,omitempty"`
+	HeatmapB64     string         `json:"heatmap_b64,omitempty"`
+	MaskOverlayB64 string         `json:"mask_overlay_b64,omitempty"`
+	ElapsedSeconds float64        `json:"elapsed_seconds,omitempty"`
+	Device         string         `json:"device,omitempty"`
 	Meta           map[string]any `json:"meta,omitempty"`
 }
 

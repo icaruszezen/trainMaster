@@ -1,5 +1,6 @@
 """训练节点预标注任务执行器：
-- PrelabelStepTask：执行批量预标注流水线中的一个本地视觉模型步骤（DINOv2 / GroundingDINO / SAM 3 / LocateAnything-3B / Anomalib）
+- PrelabelStepTask：执行批量预标注流水线中的一个本地视觉模型步骤
+  （DINOv2 / GroundingDINO / SAM 3 / LocateAnything-3B / Anomalib）
 - PrelabelInvokeTask：执行单图独立模型调用（API 与前端单图试跑面板）
 - PrelabelWeightDownloadTask：有网环境下按模型定义拉取权重到本地 / 共享模型目录
 """
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import procs
-from ..client import ApiError, Client, TransportError
+from ..client import ApiError, Client
 from ..environment import _kill
 from ..model_export import (
     PROGRESS_INTERVAL,
@@ -189,7 +190,9 @@ class PrelabelWorkerProcess:
             kind, payload = self._messages.get(timeout=self.startup_timeout)
         except queue.Empty:
             self.cancel()
-            raise RuntimeError(f"加载模型 {self.model_key} 超时（{int(self.startup_timeout)} 秒）") from None
+            raise RuntimeError(
+                f"加载模型 {self.model_key} 超时（{int(self.startup_timeout)} 秒）"
+            ) from None
         if kind != "msg":
             raise RuntimeError(f"预标注子进程异常退出：{self.stderr_tail() or '无输出'}")
         if payload.get("ready") is not True:
@@ -198,7 +201,9 @@ class PrelabelWorkerProcess:
             raise RuntimeError(f"{err}" + (f"\n{detail}" if detail else ""))
         return payload
 
-    def infer(self, item_id: Any, path: str, boxes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def infer(
+        self, item_id: Any, path: str, boxes: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
         proc = self._proc
         assert proc is not None and proc.stdin is not None
         req = {"id": item_id, "path": path, "boxes": boxes or []}
@@ -429,7 +434,9 @@ class PrelabelStepTask:
             return "failed"
         except ApiError as exc:
             if exc.status in (404, 409):
-                log.info("prelabel step %s abandoned (HTTP %s: %s)", job_id, exc.status, exc.message)
+                log.info(
+                    "prelabel step %s abandoned (HTTP %s: %s)", job_id, exc.status, exc.message
+                )
                 return "abandoned"
             url = fail_url_of(self.task)
             if url:
@@ -448,7 +455,9 @@ class PrelabelStepTask:
                     self.client,
                     self.node_key,
                     url,
-                    TaskFailed(str(exc), detail=self._worker.stderr_tail() if self._worker else None),
+                    TaskFailed(
+                        str(exc), detail=self._worker.stderr_tail() if self._worker else None
+                    ),
                     attempts=1,
                 )
             return "failed"
@@ -562,7 +571,9 @@ class PrelabelInvokeTask:
                     self.client,
                     self.node_key,
                     url,
-                    TaskFailed(str(exc), detail=self._worker.stderr_tail() if self._worker else None),
+                    TaskFailed(
+                        str(exc), detail=self._worker.stderr_tail() if self._worker else None
+                    ),
                     attempts=1,
                 )
             return "failed"
@@ -630,7 +641,10 @@ class PrelabelWeightDownloadTask:
                     self._progress("downloading", f"正在下载 {rel}...")
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     tmp = dest.with_suffix(dest.suffix + ".part")
-                    with urllib.request.urlopen(dl_url, timeout=600) as resp, open(tmp, "wb") as out:
+                    with (
+                        urllib.request.urlopen(dl_url, timeout=600) as resp,
+                        open(tmp, "wb") as out,
+                    ):
                         total = int(resp.headers.get("Content-Length") or 0)
                         got = 0
                         last_rep = time.monotonic()
@@ -689,7 +703,9 @@ class PrelabelWeightDownloadTask:
                         check=False,
                     )
                     if proc.returncode != 0:
-                        raise RuntimeError(f"HuggingFace 拉取 {hf_repo} 失败：{proc.stderr[-1000:]}")
+                        raise RuntimeError(
+                            f"HuggingFace 拉取 {hf_repo} 失败：{proc.stderr[-1000:]}"
+                        )
 
             # Refresh capabilities immediately after download completes.
             caps = probe_capabilities(models_dir)

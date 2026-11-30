@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import base64
-import json
 import sys
 from pathlib import Path
 from typing import Any
 
 from trainmaster_trainer import prelabel
-from trainmaster_trainer.prelabel import registry, tasks as prelabel_tasks, worker
+from trainmaster_trainer.prelabel import registry, worker
+from trainmaster_trainer.prelabel import tasks as prelabel_tasks
 
 
 class _DummyClient:
@@ -24,7 +24,9 @@ class _DummyClient:
         self.posts: list[tuple[str, Any]] = []
         self.gets: list[str] = []
 
-    def get(self, path: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0) -> Any:
+    def get(
+        self, path: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0
+    ) -> Any:
         self.gets.append(path)
         if "/images" in path:
             return self.pages.pop(0) if self.pages else {"items": [], "remaining": 0}
@@ -106,10 +108,14 @@ def test_resolve_models_dir_and_venv(tmp_path: Path) -> None:
     data_dir.mkdir()
     state_dir.mkdir()
 
-    assert registry.resolve_models_dir(data_dir, state_dir, env={}) == data_dir / "prelabel" / "models"
+    assert (
+        registry.resolve_models_dir(data_dir, state_dir, env={}) == data_dir / "prelabel" / "models"
+    )
     custom = tmp_path / "custom-models"
     assert (
-        registry.resolve_models_dir(data_dir, state_dir, env={"TM_PRELABEL_MODELS_DIR": str(custom)})
+        registry.resolve_models_dir(
+            data_dir, state_dir, env={"TM_PRELABEL_MODELS_DIR": str(custom)}
+        )
         == custom
     )
 
@@ -119,7 +125,10 @@ def test_resolve_models_dir_and_venv(tmp_path: Path) -> None:
     locate_py.write_text("#!/bin/sh\n", encoding="utf-8")
 
     assert registry.resolve_python_for_model("locateanything", venvs_dir=venvs) == str(locate_py)
-    assert registry.resolve_python_for_model("dinov2", venvs_dir=venvs, fallback="/usr/bin/py") == "/usr/bin/py"
+    assert (
+        registry.resolve_python_for_model("dinov2", venvs_dir=venvs, fallback="/usr/bin/py")
+        == "/usr/bin/py"
+    )
 
 
 def test_probe_capabilities(tmp_path: Path) -> None:
@@ -130,7 +139,9 @@ def test_probe_capabilities(tmp_path: Path) -> None:
     def fake_probe(_py: str, mods: tuple[str, ...]) -> list[str]:
         return [m for m in mods if m == "anomalib"]
 
-    caps = registry.probe_capabilities(models_dir, venvs_dir=tmp_path / "no-venvs", module_probe=fake_probe)
+    caps = registry.probe_capabilities(
+        models_dir, venvs_dir=tmp_path / "no-venvs", module_probe=fake_probe
+    )
     assert set(caps.keys()) == {"dinov2", "groundingdino", "sam3", "locateanything", "anomalib"}
     assert caps["dinov2"]["runtime_ready"] is True
     assert caps["dinov2"]["weights_ready"] is True
@@ -141,7 +152,10 @@ def test_probe_capabilities(tmp_path: Path) -> None:
 
 
 def test_parse_locate_output() -> None:
-    raw = '```json\n[{"bbox_2d": [0.1, 0.2, 0.5, 0.6], "label": "scratch", "score": 0.88}, {"point_2d": [0.25, 0.75]}]\n```'
+    raw = (
+        '```json\n[{"bbox_2d": [0.1, 0.2, 0.5, 0.6], "label": "scratch", "score": 0.88}, '
+        '{"point_2d": [0.25, 0.75]}]\n```'
+    )
     boxes, points = worker._parse_locate_output(raw, 1000, 500, default_label="defect")
     assert len(boxes) == 1
     assert boxes[0]["x1"] == 100.0
