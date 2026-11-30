@@ -113,6 +113,19 @@ def resolve_python_for_model(
 
 def _probe_modules_in_python(python_exe: str, modules: tuple[str, ...]) -> list[str]:
     """在目标 Python 解释器中用 importlib.util.find_spec 检查模块是否存在（不导入 torch）。"""
+    if python_exe == sys.executable:
+        import importlib.util
+
+        importlib.invalidate_caches()
+        missing: list[str] = []
+        for mod in modules:
+            try:
+                found = importlib.util.find_spec(mod) is not None
+            except (ImportError, ValueError):
+                found = False
+            if not found:
+                missing.append(mod)
+        return missing
     code = (
         "import importlib.util, json, sys; "
         "mods = sys.argv[1:]; "

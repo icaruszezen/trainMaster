@@ -228,9 +228,12 @@ class TaskWorker:
         checked = self._kinds_checked_at
         if self._kinds is not None and checked is not None and now - checked < CAPABILITY_RECHECK:
             return self._kinds
+        # 同一轮检查里对每个模块只查一次，确保共享相同依赖的多类任务看到一致的快照。
+        unique_modules = list(dict.fromkeys(m for mods in REQUIRED_MODULES.values() for m in mods))
+        missing_all = set(missing_modules(unique_modules, self._find_spec))
         kinds = []
         for kind, modules in REQUIRED_MODULES.items():
-            missing = missing_modules(modules, self._find_spec)
+            missing = [m for m in modules if m in missing_all]
             if not missing:
                 kinds.append(kind)
                 if self._kinds is not None and kind not in self._kinds:

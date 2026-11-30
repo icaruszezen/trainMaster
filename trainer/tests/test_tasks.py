@@ -796,6 +796,33 @@ def test_review_inference_needs_torch_and_ultralytics_only():
     }
 
 
+def test_kinds_checks_each_module_once_per_scan(tmp_path):
+    """同一轮 kinds() 扫描对每个依赖模块只探测一次，避免并发更新时产生撕裂的任务列表。"""
+    calls: list[str] = []
+
+    def flipping_find_spec(name: str):
+        calls.append(name)
+        if name == "torch":
+            return object()
+        # 模拟 ultralytics 在第一次查询后被安装：若每类任务重复查询就会出现半截列表。
+        if name == "ultralytics":
+            return object() if calls.count("ultralytics") > 1 else None
+        return None
+
+    worker = TaskWorker(
+        client=None,  # type: ignore[arg-type]
+        node_key=NODE_KEY,
+        registration=None,  # type: ignore[arg-type]
+        state_dir=tmp_path,
+        node_name="node-1",
+        export_timeout=60,
+        find_spec=flipping_find_spec,
+        clock=FakeClock(),
+    )
+    assert worker.kinds() == []
+    assert calls == ["torch", "ultralytics", "onnx"]
+
+
 def test_missing_modules_does_not_import(monkeypatch):
     assert missing_modules(["json", "trainmaster_no_such_module"]) == ["trainmaster_no_such_module"]
 
