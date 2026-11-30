@@ -21,6 +21,8 @@ import { GuidePage } from "@/features/guide/guide-page"
 import { InferencePage } from "@/features/models/inference-page"
 import { ModelDetailPage } from "@/features/models/model-detail-page"
 import { ModelsPage } from "@/features/models/models-page"
+import { NewPrelabelJobPage } from "@/features/prelabel/new-prelabel-job-page"
+import { PrelabelJobDetailPage } from "@/features/prelabel/prelabel-job-detail-page"
 import { ProjectDetailPage } from "@/features/projects/project-detail-page"
 import { ReviewDetailPage } from "@/features/reviews/review-detail-page"
 import { ReviewWorkspacePage } from "@/features/reviews/review-workspace-page"
@@ -120,6 +122,11 @@ export const routes: RouteObject[] = [
             path: "/annotation/workspace/:datasetId",
             Component: AnnotationEditorPage,
             handle: { fullBleed: true } satisfies RouteHandle,
+          },
+          { path: "/annotation/prelabel/new", Component: NewPrelabelJobPage },
+          {
+            path: "/annotation/prelabel/:jobId",
+            Component: PrelabelJobDetailPage,
           },
           { path: "/evaluation/new", Component: NewEvaluationPage },
           { path: "/evaluation/compare", Component: EvaluationComparePage },

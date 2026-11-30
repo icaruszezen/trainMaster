@@ -1,0 +1,6 @@
+# LocateAnything-3B 独立虚拟环境（prelabel-locate，复用基础镜像中的 PyTorch）：
+# 按 预标注.md 要求固定 transformers==4.57.1，与核心环境隔离避免版本冲突。
+transformers==4.57.1
+accelerate>=1.0.0
+einops>=0.8.0
+huggingface_hub>=0.27.0

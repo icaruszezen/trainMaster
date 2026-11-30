@@ -3,6 +3,8 @@ import annotationPickerImg from "@/features/guide/assets/annotation-picker.webp"
 import dataVersionDetailImg from "@/features/guide/assets/data-version-detail.webp"
 import dataVersionNewImg from "@/features/guide/assets/data-version-new.webp"
 import dataVersionsListImg from "@/features/guide/assets/data-versions-list.webp"
+import prelabelHubImg from "@/features/guide/assets/prelabel-hub.webp"
+import prelabelJobDetailImg from "@/features/guide/assets/prelabel-job-detail.webp"
 import reviewDetailImg from "@/features/guide/assets/review-detail.webp"
 import reviewWorkspaceImg from "@/features/guide/assets/review-workspace.webp"
 import reviewsListImg from "@/features/guide/assets/reviews-list.webp"
@@ -670,4 +672,151 @@ export const annotationAndReviewChapters: GuideChapter[] = [
       },
     ],
   },
+  {
+    id: "prelabel",
+    groupId: "annotation",
+    title: "智能预标注与自动审图闭环",
+    shortTitle: "智能预标注",
+    summary:
+      "集成 DINOv2、Anomalib、GroundingDINO、LocateAnything-3B、SAM 3 与多模态 VLM 审核 6 大模型：既支持任意单模型独立试跑与 API 调用，也支持勾选 OK 正样本并编排推荐流程，完成后自动生成待复核的模型审图任务。",
+    moduleId: "prelabel",
+    targetPath: "/annotation/prelabel",
+    targetLabel: "智能预标注",
+    keywords: [
+      "智能预标注",
+      "预标注",
+      "DINOv2",
+      "GroundingDINO",
+      "SAM 3",
+      "VLM",
+      "LocateAnything",
+      "Anomalib",
+      "OK 正样本",
+      "单图试跑",
+      "自动审图",
+      "COCO",
+      "Mask",
+    ],
+    sections: [
+      {
+        id: "prelabel-hub",
+        title: "智能预标注主工作区",
+        summary:
+          "在一个工作台内集中管理批量预标注任务、单模型单图试跑调参、6 大模型权重就绪状态与多模态 VLM 接口预设。",
+        figures: [
+          {
+            id: "fig-prelabel-hub",
+            src: prelabelHubImg,
+            alt: "智能预标注主页面截图，展示任务统计、四个功能标签页与直达人工审图入口",
+            caption:
+              "智能预标注工作区：KPI 概览、单图试跑/权重/VLM 预设切换与自动生成审图入口",
+            width: 1600,
+            height: 1044,
+            callouts: [
+              {
+                index: 1,
+                label: "单图试跑与新建批量任务",
+                description:
+                  "可先在「单图试跑」中对单个模型交互式调参验证，满意后再一键带入「新建预标注任务」发起批量运行。",
+                x: 28.0,
+                y: 17.5,
+                box: { x: 19.3, y: 15.2, width: 18.0, height: 4.5 },
+              },
+              {
+                index: 2,
+                label: "模型就绪度与在线算力概览",
+                description:
+                  "实时汇总已就绪模型数、在线训练节点数与 VLM 预设数；本地视觉模型直接复用现有训练节点 Docker 镜像，无需额外容器。",
+                x: 68.0,
+                y: 28.5,
+                box: { x: 59.0, y: 22.0, width: 39.0, height: 13.5 },
+              },
+              {
+                index: 3,
+                label: "四大功能页签",
+                description:
+                  "在「预标注任务」「单图试跑与调参」「模型与权重」「VLM 预设」之间快速切换，分别完成批量调度、独立调用、权重上传/拉取与 VLM 配置。",
+                x: 37.5,
+                y: 39.5,
+                box: { x: 19.3, y: 37.2, width: 37.0, height: 4.6 },
+              },
+              {
+                index: 4,
+                label: "一键进入自动生成的审图工作台",
+                description:
+                  "批量预标注完成后会自动创建待复核的模型审图任务（排除已选 OK 正样本），点击「进入人工审图」即可逐图核对并合并为审图版本。",
+                x: 85.0,
+                y: 54.5,
+                box: { x: 80.5, y: 51.8, width: 14.5, height: 4.5 },
+              },
+            ],
+          },
+        ],
+        steps: [
+          {
+            title: "配置模型权重与 VLM 预设",
+            description:
+              "在「模型与权重」页签检查本地权重状态（支持浏览器分片上传或由训练节点在线拉取），在「VLM 预设」中配置 OpenAI 兼容或 Anthropic 视觉大模型接口并测试连通性。",
+          },
+          {
+            title: "选择多数据集与 OK 正常正样本",
+            description:
+              "点击「新建预标注任务」，选择 1–50 个数据集并可选绑定项目；通过缩略图点选、整库 OK 开关或子目录前缀标记正常品 OK 正样本，并可星标 1 张作为 VLM 三栏对比参考图。",
+          },
+          {
+            title: "套用推荐流程或单模型/自定义链路",
+            description:
+              "直接选用「DINOv2 → VLM → SAM 3」「Anomalib → VLM → SAM 3」「GroundingDINO → VLM → SAM 3」等推荐流程，或仅选择单个模型独立执行。",
+          },
+        ],
+      },
+      {
+        id: "prelabel-detail-and-review",
+        title: "任务结果回看、导出与审图闭环",
+        summary:
+          "任务详情页完整呈现每步流水线产出、有效框/VLM 拒绝误报框统计与结果画廊，并自动衔接人工审图与 COCO + Mask 导出。",
+        figures: [
+          {
+            id: "fig-prelabel-job-detail",
+            src: prelabelJobDetailImg,
+            alt: "预标注任务详情页截图，显示 3 步流程链路、统计指标与带框/Mask 徽标的待预标注结果画廊",
+            caption:
+              "预标注任务详情：多步流水线状态、类别分布、结果筛选画廊与审图/导出入口",
+            width: 1600,
+            height: 1244,
+            callouts: [
+              {
+                index: 1,
+                label: "审图工作台直达与 COCO+Mask 导出",
+                description:
+                  "点击「进入人工审图工作台」打开自动生成的审图任务（右侧栏将展示 VLM 判定依据与 SAM 3 掩码/热力图链接）；或导出含 coco.json、RLE 掩码、masks/*.png 与 summary.json 的完整压缩包。",
+                x: 34.0,
+                y: 16.5,
+                box: { x: 19.3, y: 14.2, width: 37.0, height: 4.5 },
+              },
+              {
+                index: 2,
+                label: "流水线执行链路与自动生成审图状态",
+                description:
+                  "按步骤展示各模型产出框数与 VLM 拒检误报数，并在末端清晰标注自动生成的审图任务编号。",
+                x: 42.0,
+                y: 30.5,
+                box: { x: 20.5, y: 26.5, width: 48.0, height: 7.5 },
+              },
+              {
+                index: 3,
+                label: "结果画廊与多维筛选",
+                description:
+                  "在「待预标注结果」与「OK 正样本」之间切换，按有效框、无框/OK、含 VLM 拒绝框、含 SAM 3 Mask 筛选并点击任意缩略图查看热力图、掩码与 VLM 文字依据。",
+                x: 56.0,
+                y: 64.0,
+                box: { x: 20.5, y: 56.0, width: 76.5, height: 22.0 },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  },
 ]
+

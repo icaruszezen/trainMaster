@@ -274,6 +274,9 @@ func (s *Service) imageDetail(ctx context.Context, r imageRow) (ImageDetail, err
 		return ImageDetail{}, err
 	}
 	d := ImageDetail{Image: r.Image, Objects: a.file.Objects, Predictions: r.predictions, AnnotationError: a.err}
+	if len(r.aiMetadata) > 0 && string(r.aiMetadata) != "null" {
+		d.AIMetadata = r.aiMetadata
+	}
 	d.AnnotationVersion = a.version
 	err = s.db.QueryRow(ctx, `SELECT coalesce(d.name, rd.dataset_name) FROM review_datasets rd
 		LEFT JOIN datasets d ON d.id = rd.dataset_id WHERE rd.review_id = $1 AND rd.dataset_id = $2`,

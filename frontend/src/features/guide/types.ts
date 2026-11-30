@@ -8,6 +8,7 @@ export type GuideChapterId =
   | "projects"
   | "datasets"
   | "annotation"
+  | "prelabel"
   | "reviews"
   | "data-versions"
   | "training-jobs"

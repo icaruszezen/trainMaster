@@ -19,7 +19,7 @@ dependencies = [
 trainmaster-trainer = "trainmaster_trainer.__main__:main"
 
 [tool.setuptools]
-packages = ["trainmaster_trainer"]
+packages = ["trainmaster_trainer", "trainmaster_trainer.prelabel"]
 
 [tool.setuptools.package-data]
 trainmaster_trainer = ["torch_variants.txt"]

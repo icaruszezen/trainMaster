@@ -1,0 +1,731 @@
+"""训练节点预标注任务执行器：
+- PrelabelStepTask：执行批量预标注流水线中的一个本地视觉模型步骤
+  （DINOv2 / GroundingDINO / SAM 3 / LocateAnything-3B / Anomalib）
+- PrelabelInvokeTask：执行单图独立模型调用（API 与前端单图试跑面板）
+- PrelabelWeightDownloadTask：有网环境下按模型定义拉取权重到本地 / 共享模型目录
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import json
+import logging
+import os
+import queue
+import shutil
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from .. import procs
+from ..client import ApiError, Client
+from ..environment import _kill
+from ..model_export import (
+    PROGRESS_INTERVAL,
+    TaskFailed,
+    fail_url_of,
+    report_failure,
+)
+from ..review_inference import inference_env
+from .registry import (
+    MODEL_SPECS,
+    probe_capabilities,
+    report_capabilities,
+    resolve_models_dir,
+    resolve_python_for_model,
+)
+
+log = logging.getLogger(__name__)
+
+KIND_INVOKE = "prelabel_invoke"
+KIND_STEP = "prelabel_step"
+KIND_WEIGHT_DOWNLOAD = "prelabel_weight_download"
+WORK_DIR_PREFIX = "prelabel-"
+
+CHILD_MODULE = "trainmaster_trainer.prelabel.worker"
+DEFAULT_STARTUP_TIMEOUT = 300.0
+DEFAULT_IMAGE_TIMEOUT = 300.0
+FLUSH_COUNT = 8
+FLUSH_INTERVAL = 5.0
+
+
+def _download_file(
+    client: Client,
+    node_key: str,
+    url_path: str,
+    dest: Path,
+    *,
+    timeout: float = 120.0,
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    try:
+        client.download(url_path, tmp, headers={"X-Node-Key": node_key}, timeout=timeout)
+        tmp.replace(dest)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _sync_weights_if_needed(
+    client: Client,
+    node_key: str,
+    model_key: str,
+    weights_url: str,
+    models_dir: Path,
+    state_dir: Path,
+) -> Path:
+    """若本机 models_dir 已具备该模型权重则零拷贝直接使用；否则尝试从平台 HTTP 同步到节点本地缓存目录。"""
+    spec = MODEL_SPECS.get(model_key)
+    if spec is None:
+        return models_dir
+    ready = True
+    for rel, is_dir in spec.weight_paths:
+        p = models_dir / rel
+        if is_dir:
+            if not p.is_dir() or not any(p.rglob("*")):
+                ready = False
+                break
+        elif not p.is_file() or p.stat().st_size <= 0:
+            ready = False
+            break
+    if ready:
+        return models_dir
+
+    # Remote trainer node fallback: sync weights from platform /weights/{model} endpoint into state_dir/prelabel-models.
+    cache_dir = state_dir / "prelabel-models"
+    try:
+        listing = client.get(weights_url, headers={"X-Node-Key": node_key}, timeout=30.0)
+    except Exception as exc:
+        log.warning("could not query platform weight listing for %s: %s", model_key, exc)
+        return models_dir
+
+    items = listing.get("items") or []
+    if not items:
+        return models_dir
+
+    for entry in items:
+        rel_path = str(entry.get("path", "")).strip()
+        expected_size = int(entry.get("size_bytes", 0))
+        if not rel_path or ".." in rel_path.split("/"):
+            continue
+        dst = cache_dir / rel_path
+        if dst.is_file() and expected_size > 0 and dst.stat().st_size == expected_size:
+            continue
+        q = urllib.parse.urlencode({"path": rel_path})
+        _download_file(client, node_key, f"{weights_url}/file?{q}", dst, timeout=600.0)
+    return cache_dir
+
+
+class PrelabelWorkerProcess:
+    """管理单个预标注模型子进程（按模型自动选择隔离 venv 的 Python 解释器）。"""
+
+    def __init__(
+        self,
+        *,
+        model_key: str,
+        state_dir: Path,
+        command: Sequence[str] | None = None,
+        startup_timeout: float = DEFAULT_STARTUP_TIMEOUT,
+        image_timeout: float = DEFAULT_IMAGE_TIMEOUT,
+    ) -> None:
+        self.model_key = model_key
+        self.state_dir = state_dir
+        self.command = (
+            list(command)
+            if command is not None
+            else [resolve_python_for_model(model_key), "-m", CHILD_MODULE]
+        )
+        self.startup_timeout = startup_timeout
+        self.image_timeout = image_timeout
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._messages: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._stderr_chunks: list[bytes] = []
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            proc = self._proc
+        if proc is not None:
+            _kill(proc)
+
+    def stderr_tail(self) -> str:
+        raw = b"".join(self._stderr_chunks)[-8192:]
+        return raw.decode("utf-8", "replace").strip()
+
+    def start(self, spec: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if self._cancelled:
+                raise RuntimeError("任务已取消")
+            env = inference_env(self.state_dir)
+            # Ensure trainmaster_trainer package is importable even from an isolated venv.
+            pkg_root = str(Path(__file__).resolve().parents[2])
+            existing_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else pkg_root
+            self._proc = subprocess.Popen(
+                [*self.command, "--spec", json.dumps(spec, ensure_ascii=False)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                **procs.popen_kwargs(),
+            )
+            procs.attach(self._proc)
+            proc = self._proc
+
+        assert proc.stdout is not None and proc.stderr is not None
+        threading.Thread(target=self._read_stdout, args=(proc.stdout,), daemon=True).start()
+        threading.Thread(target=self._read_stderr, args=(proc.stderr,), daemon=True).start()
+
+        try:
+            kind, payload = self._messages.get(timeout=self.startup_timeout)
+        except queue.Empty:
+            self.cancel()
+            raise RuntimeError(
+                f"加载模型 {self.model_key} 超时（{int(self.startup_timeout)} 秒）"
+            ) from None
+        if kind != "msg":
+            raise RuntimeError(f"预标注子进程异常退出：{self.stderr_tail() or '无输出'}")
+        if payload.get("ready") is not True:
+            err = payload.get("error") or "模型启动失败"
+            detail = payload.get("detail") or self.stderr_tail()
+            raise RuntimeError(f"{err}" + (f"\n{detail}" if detail else ""))
+        return payload
+
+    def infer(
+        self, item_id: Any, path: str, boxes: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        proc = self._proc
+        assert proc is not None and proc.stdin is not None
+        req = {"id": item_id, "path": path, "boxes": boxes or []}
+        line = json.dumps(req, ensure_ascii=False) + "\n"
+        try:
+            proc.stdin.write(line.encode("utf-8"))
+            proc.stdin.flush()
+        except OSError as exc:
+            raise RuntimeError(f"写入预标注子进程失败：{exc}") from exc
+        try:
+            kind, payload = self._messages.get(timeout=self.image_timeout)
+        except queue.Empty:
+            self.cancel()
+            raise RuntimeError(f"单张图片推理超时（{int(self.image_timeout)} 秒）") from None
+        if kind != "msg":
+            raise RuntimeError(f"预标注子进程崩溃：{self.stderr_tail() or '进程意外退出'}")
+        return payload
+
+    def close(self) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        with contextlib.suppress(Exception):
+            if proc.stdin:
+                proc.stdin.write(b"\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            _kill(proc)
+
+    def _read_stdout(self, stream: Any) -> None:
+        try:
+            for raw in stream:
+                text = raw.decode("utf-8", "replace").strip()
+                if not text:
+                    continue
+                try:
+                    self._messages.put(("msg", json.loads(text)))
+                except json.JSONDecodeError:
+                    log.debug("ignoring non-JSON stdout from prelabel worker: %s", text[:200])
+        finally:
+            self._messages.put(("eof", None))
+
+    def _read_stderr(self, stream: Any) -> None:
+        while chunk := stream.read(4096):
+            self._stderr_chunks.append(chunk)
+            if len(self._stderr_chunks) > 64:
+                del self._stderr_chunks[:32]
+
+
+class PrelabelStepTask:
+    """执行平台下发的批量预标注步骤（prelabel_step）。"""
+
+    def __init__(
+        self,
+        task: Mapping[str, Any],
+        *,
+        client: Client,
+        node_key: str,
+        state_dir: Path,
+        data_dir: Path | None = None,
+        command: Sequence[str] | None = None,
+        progress_interval: float = PROGRESS_INTERVAL,
+    ) -> None:
+        self.task = dict(task)
+        self.client = client
+        self.node_key = node_key
+        self.state_dir = state_dir
+        self.data_dir = data_dir
+        self.command = list(command) if command is not None else None
+        self.progress_interval = progress_interval
+        self._cancel = threading.Event()
+        self._worker: PrelabelWorkerProcess | None = None
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        if self._worker is not None:
+            self._worker.cancel()
+
+    def _headers(self) -> dict[str, str]:
+        return {"X-Node-Key": self.node_key}
+
+    def _heartbeat(self, stage: str) -> None:
+        url = str(self.task.get("progress_url", ""))
+        if not url:
+            return
+        with contextlib.suppress(Exception):
+            self.client.post(url, {"stage": stage}, headers=self._headers(), timeout=15.0)
+
+    def run(self) -> str:
+        job_id = self.task.get("id")
+        step_index = int(self.task.get("step_index", 0))
+        model_key = str(self.task.get("model", ""))
+        params = dict(self.task.get("params") or {})
+        work_dir = self.state_dir / "work" / f"{WORK_DIR_PREFIX}step-{job_id}-{step_index}"
+        shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        started = time.monotonic()
+
+        try:
+            self._heartbeat("syncing_weights")
+            models_dir = resolve_models_dir(self.data_dir, self.state_dir)
+            weights_url = str(self.task.get("weights_url", ""))
+            if weights_url:
+                models_dir = _sync_weights_if_needed(
+                    self.client, self.node_key, model_key, weights_url, models_dir, self.state_dir
+                )
+
+            ok_dir = work_dir / "ok"
+            ok_paths: list[str] = []
+            for idx, ok_item in enumerate(self.task.get("ok_images") or []):
+                if self._cancel.is_set():
+                    raise TaskFailed("训练节点正在停止，预标注已中断", retryable=True)
+                url = str(ok_item.get("url", ""))
+                fname = Path(str(ok_item.get("file_name") or f"ok_{idx}.jpg")).name
+                dst = ok_dir / f"{idx:04d}_{fname}"
+                _download_file(self.client, self.node_key, url, dst)
+                ok_paths.append(str(dst))
+
+            self._heartbeat("loading_model")
+            worker = PrelabelWorkerProcess(
+                model_key=model_key,
+                state_dir=self.state_dir,
+                command=self.command,
+            )
+            self._worker = worker
+            worker.start(
+                {
+                    "model": model_key,
+                    "models_dir": str(models_dir),
+                    "params": params,
+                    "ok_paths": ok_paths,
+                }
+            )
+
+            self._heartbeat("inferring")
+            images_url = str(self.task["images_url"])
+            results_url = str(self.task["results_url"])
+            batch: list[dict[str, Any]] = []
+            last_flush = time.monotonic()
+            last_hb = time.monotonic()
+            input_boxes_total = 0
+            output_boxes_total = 0
+            masks_total = 0
+
+            def flush_batch() -> None:
+                nonlocal last_flush
+                if not batch:
+                    return
+                self.client.post(
+                    results_url,
+                    {"results": list(batch)},
+                    headers=self._headers(),
+                    timeout=120.0,
+                )
+                batch.clear()
+                last_flush = time.monotonic()
+
+            try:
+                after = 0
+                img_dir = work_dir / "targets"
+                img_dir.mkdir(parents=True, exist_ok=True)
+                while not self._cancel.is_set():
+                    sep = "&" if "?" in images_url else "?"
+                    page = self.client.get(
+                        f"{images_url}{sep}after={after}&limit=100",
+                        headers=self._headers(),
+                        timeout=30.0,
+                    )
+                    items = page.get("items") or []
+                    if not items:
+                        break
+                    for item in items:
+                        if self._cancel.is_set():
+                            raise TaskFailed("训练节点正在停止，预标注已中断", retryable=True)
+                        item_id = int(item["id"])
+                        after = max(after, item_id)
+                        fname = Path(str(item.get("file_name") or f"{item_id}.jpg")).name
+                        local_img = img_dir / f"{item_id}_{fname}"
+                        in_boxes = item.get("boxes") or []
+                        input_boxes_total += len(in_boxes)
+                        try:
+                            _download_file(self.client, self.node_key, str(item["url"]), local_img)
+                            res = worker.infer(item_id, str(local_img), in_boxes)
+                        except Exception as exc:
+                            res = {"id": item_id, "ok": False, "error": str(exc)}
+                        finally:
+                            with contextlib.suppress(OSError):
+                                local_img.unlink()
+
+                        if res.get("ok"):
+                            output_boxes_total += len(res.get("boxes") or [])
+                            masks_total += sum(1 for m in (res.get("masks_b64") or []) if m)
+                        batch.append(res)
+
+                        now = time.monotonic()
+                        if len(batch) >= FLUSH_COUNT or now - last_flush >= FLUSH_INTERVAL:
+                            flush_batch()
+                        if now - last_hb >= self.progress_interval:
+                            self._heartbeat("inferring")
+                            last_hb = now
+                flush_batch()
+            finally:
+                worker.close()
+                self._worker = None
+
+            summary = {
+                "step_index": step_index,
+                "model": model_key,
+                "input_boxes": input_boxes_total,
+                "output_boxes": output_boxes_total,
+                "masks_generated": masks_total,
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+            }
+            self.client.post(
+                str(self.task["complete_url"]),
+                summary,
+                headers=self._headers(),
+                timeout=60.0,
+            )
+            return "succeeded"
+        except TaskFailed as exc:
+            url = fail_url_of(self.task)
+            if url:
+                report_failure(self.client, self.node_key, url, exc, attempts=1)
+            return "failed"
+        except ApiError as exc:
+            if exc.status in (404, 409):
+                log.info(
+                    "prelabel step %s abandoned (HTTP %s: %s)", job_id, exc.status, exc.message
+                )
+                return "abandoned"
+            url = fail_url_of(self.task)
+            if url:
+                report_failure(
+                    self.client,
+                    self.node_key,
+                    url,
+                    TaskFailed(f"预标注上报失败：{exc.message}", retryable=exc.status >= 500),
+                    attempts=1,
+                )
+            return "failed"
+        except Exception as exc:
+            url = fail_url_of(self.task)
+            if url:
+                report_failure(
+                    self.client,
+                    self.node_key,
+                    url,
+                    TaskFailed(
+                        str(exc), detail=self._worker.stderr_tail() if self._worker else None
+                    ),
+                    attempts=1,
+                )
+            return "failed"
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+class PrelabelInvokeTask:
+    """执行单模型单图独立调用任务（prelabel_invoke）。"""
+
+    def __init__(
+        self,
+        task: Mapping[str, Any],
+        *,
+        client: Client,
+        node_key: str,
+        state_dir: Path,
+        data_dir: Path | None = None,
+        command: Sequence[str] | None = None,
+    ) -> None:
+        self.task = dict(task)
+        self.client = client
+        self.node_key = node_key
+        self.state_dir = state_dir
+        self.data_dir = data_dir
+        self.command = list(command) if command is not None else None
+        self._worker: PrelabelWorkerProcess | None = None
+
+    def cancel(self) -> None:
+        if self._worker is not None:
+            self._worker.cancel()
+
+    def run(self) -> str:
+        inv_id = self.task.get("id")
+        model_key = str(self.task.get("model", ""))
+        params = dict(self.task.get("params") or {})
+        work_dir = self.state_dir / "work" / f"{WORK_DIR_PREFIX}invoke-{inv_id}"
+        shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        started = time.monotonic()
+
+        try:
+            models_dir = resolve_models_dir(self.data_dir, self.state_dir)
+            weights_url = str(self.task.get("weights_url", ""))
+            if weights_url:
+                models_dir = _sync_weights_if_needed(
+                    self.client, self.node_key, model_key, weights_url, models_dir, self.state_dir
+                )
+
+            target_path = work_dir / "target.img"
+            image_b64 = str(self.task.get("image_b64") or "")
+            if image_b64:
+                if image_b64.startswith("data:") and "," in image_b64:
+                    image_b64 = image_b64.split(",", 1)[1]
+                target_path.write_bytes(base64.b64decode(image_b64))
+            else:
+                _download_file(self.client, self.node_key, str(self.task["image_url"]), target_path)
+
+            ok_paths: list[str] = []
+            for idx, ok_item in enumerate(self.task.get("ok_images") or []):
+                dst = work_dir / f"ok_{idx:04d}.img"
+                _download_file(self.client, self.node_key, str(ok_item["url"]), dst)
+                ok_paths.append(str(dst))
+
+            worker = PrelabelWorkerProcess(
+                model_key=model_key,
+                state_dir=self.state_dir,
+                command=self.command,
+            )
+            self._worker = worker
+            try:
+                ready = worker.start(
+                    {
+                        "model": model_key,
+                        "models_dir": str(models_dir),
+                        "params": params,
+                        "ok_paths": ok_paths,
+                    }
+                )
+                out = worker.infer(inv_id, str(target_path), self.task.get("boxes") or [])
+            finally:
+                worker.close()
+                self._worker = None
+
+            if not out.get("ok"):
+                raise RuntimeError(str(out.get("error") or "单图推理失败"))
+
+            result_payload = {
+                "model": model_key,
+                "width": int(out.get("width", 0)),
+                "height": int(out.get("height", 0)),
+                "boxes": out.get("boxes") or [],
+                "points": out.get("points") or [],
+                "max_score": out.get("max_score"),
+                "heatmap_b64": out.get("heatmap_b64") or "",
+                "mask_overlay_b64": out.get("mask_overlay_b64") or "",
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+                "device": str(ready.get("device") or "cpu"),
+            }
+            self.client.post(
+                str(self.task["complete_url"]),
+                result_payload,
+                headers={"X-Node-Key": self.node_key},
+                timeout=60.0,
+            )
+            return "succeeded"
+        except Exception as exc:
+            url = fail_url_of(self.task)
+            if url:
+                report_failure(
+                    self.client,
+                    self.node_key,
+                    url,
+                    TaskFailed(
+                        str(exc), detail=self._worker.stderr_tail() if self._worker else None
+                    ),
+                    attempts=1,
+                )
+            return "failed"
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+class PrelabelWeightDownloadTask:
+    """在有网络访问的训练节点上在线拉取指定模型权重到 models_dir。"""
+
+    def __init__(
+        self,
+        task: Mapping[str, Any],
+        *,
+        client: Client,
+        node_key: str,
+        state_dir: Path,
+        data_dir: Path | None = None,
+    ) -> None:
+        self.task = dict(task)
+        self.client = client
+        self.node_key = node_key
+        self.state_dir = state_dir
+        self.data_dir = data_dir
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def _progress(self, stage: str, message: str, done: int = 0, total: int = 0) -> None:
+        url = str(self.task.get("progress_url", ""))
+        if not url:
+            return
+        with contextlib.suppress(Exception):
+            self.client.post(
+                url,
+                {
+                    "stage": stage,
+                    "message": message,
+                    "progress_bytes": done,
+                    "total_bytes": total,
+                },
+                headers={"X-Node-Key": self.node_key},
+                timeout=15.0,
+            )
+
+    def run(self) -> str:
+        model_key = str(self.task.get("model", ""))
+        source = str(self.task.get("source", "auto"))
+        files = list(self.task.get("files") or [])
+        models_dir = resolve_models_dir(self.data_dir, self.state_dir)
+        models_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            for wf in files:
+                if self._cancel.is_set():
+                    raise TaskFailed("下载被节点停止中断", retryable=True)
+                rel = str(wf.get("path", "")).strip()
+                dest = models_dir / rel
+                dl_url = str(wf.get("download_url") or "")
+                hf_repo = str(wf.get("hf_repo") or "")
+                ms_repo = str(wf.get("ms_repo") or "")
+
+                if dl_url:
+                    self._progress("downloading", f"正在下载 {rel}...")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dest.with_suffix(dest.suffix + ".part")
+                    with (
+                        urllib.request.urlopen(dl_url, timeout=600) as resp,
+                        open(tmp, "wb") as out,
+                    ):
+                        total = int(resp.headers.get("Content-Length") or 0)
+                        got = 0
+                        last_rep = time.monotonic()
+                        while chunk := resp.read(1 << 20):
+                            if self._cancel.is_set():
+                                raise TaskFailed("下载已取消", retryable=True)
+                            out.write(chunk)
+                            got += len(chunk)
+                            if time.monotonic() - last_rep >= 3.0:
+                                self._progress("downloading", f"正在下载 {rel}", got, total)
+                                last_rep = time.monotonic()
+                    tmp.replace(dest)
+                elif ms_repo:
+                    self._progress("downloading", f"正在从 ModelScope 拉取 {ms_repo}...")
+                    target_dir = dest if wf.get("is_dir") else dest.parent
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    py = resolve_python_for_model(model_key)
+                    proc = subprocess.run(
+                        [
+                            py,
+                            "-c",
+                            "from modelscope.hub.snapshot_download import snapshot_download; "
+                            "import sys; snapshot_download(sys.argv[1], local_dir=sys.argv[2])",
+                            ms_repo,
+                            str(target_dir),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=3600,
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"ModelScope 拉取 {ms_repo} 失败：{proc.stderr[-1000:]}")
+                elif hf_repo:
+                    self._progress("downloading", f"正在从 HuggingFace 拉取 {hf_repo}...")
+                    dest.mkdir(parents=True, exist_ok=True)
+                    py = resolve_python_for_model(model_key)
+                    env = dict(os.environ)
+                    env.pop("HF_HUB_OFFLINE", None)
+                    env.pop("TRANSFORMERS_OFFLINE", None)
+                    if source in ("auto", "mirror"):
+                        env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+                    proc = subprocess.run(
+                        [
+                            py,
+                            "-c",
+                            "from huggingface_hub import snapshot_download; "
+                            "import sys; snapshot_download(sys.argv[1], local_dir=sys.argv[2])",
+                            hf_repo,
+                            str(dest),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=3600,
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        raise RuntimeError(
+                            f"HuggingFace 拉取 {hf_repo} 失败：{proc.stderr[-1000:]}"
+                        )
+
+            # Refresh capabilities immediately after download completes.
+            caps = probe_capabilities(models_dir)
+            report_capabilities(self.client, self.node_key, models_dir, caps)
+
+            self.client.post(
+                str(self.task["complete_url"]),
+                {"message": f"{model_key} 权重下载完成，已保存至 {models_dir}"},
+                headers={"X-Node-Key": self.node_key},
+                timeout=30.0,
+            )
+            return "succeeded"
+        except Exception as exc:
+            url = fail_url_of(self.task)
+            if url:
+                report_failure(
+                    self.client,
+                    self.node_key,
+                    url,
+                    TaskFailed(str(exc)),
+                    attempts=1,
+                )
+            return "failed"

@@ -57,6 +57,22 @@ RUN sed -i 's/\r$//' scripts/install-torch.sh scripts/lib/torch-variant.sh train
 COPY requirements.txt ./
 RUN python -m pip install -r requirements.txt
 
+# ---- 2.5 智能预标注隔离虚拟环境（复用现有训练节点 Docker 与基础 PyTorch，解决 transformers / anomalib 冲突）----
+# INSTALL_PRELABEL=false 时可跳过以构建极简 YOLO 训练节点镜像。
+ARG INSTALL_PRELABEL=true
+COPY requirements-prelabel-core.txt requirements-prelabel-locate.txt requirements-prelabel-anomalib.txt ./
+RUN set -eu; \
+    if [ "${INSTALL_PRELABEL}" = "true" ]; then \
+      mkdir -p /opt/trainmaster-trainer/venvs; \
+      python -m venv --system-site-packages /opt/trainmaster-trainer/venvs/prelabel-core; \
+      /opt/trainmaster-trainer/venvs/prelabel-core/bin/python -m pip install --index-url "${PIP_INDEX_URL}" -r requirements-prelabel-core.txt; \
+      python -m venv --system-site-packages /opt/trainmaster-trainer/venvs/prelabel-locate; \
+      /opt/trainmaster-trainer/venvs/prelabel-locate/bin/python -m pip install --index-url "${PIP_INDEX_URL}" -r requirements-prelabel-locate.txt; \
+      python -m venv --system-site-packages /opt/trainmaster-trainer/venvs/prelabel-anomalib; \
+      /opt/trainmaster-trainer/venvs/prelabel-anomalib/bin/python -m pip install --index-url "${PIP_INDEX_URL}" -r requirements-prelabel-anomalib.txt || \
+        echo "warning: anomalib venv installation skipped (requires torch >= 2.10 on this variant)"; \
+    fi
+
 # ---- 3. 训练节点程序 ----
 # 安装到 site-packages 后删除源码与构建产物，镜像中只有一份程序。
 COPY pyproject.toml src/pyproject.toml
@@ -77,6 +93,10 @@ ENV TM_TORCH_VARIANT=${TORCH_VARIANT} \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     CUDA_DEVICE_ORDER=PCI_BUS_ID \
     YOLO_OFFLINE=1 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    TM_PRELABEL_VENVS_DIR=/opt/trainmaster-trainer/venvs \
+    TM_PRELABEL_MODELS_DIR=/data/prelabel/models \
     TM_STATE_DIR=/var/lib/trainmaster \
     HOME=/var/lib/trainmaster
 

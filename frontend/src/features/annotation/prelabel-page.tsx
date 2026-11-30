@@ -1,5 +1,6 @@
-import { ModulePlaceholder } from "@/components/module-placeholder"
+import { PrelabelHubPage } from "@/features/prelabel/prelabel-page"
 
 export function PrelabelPage() {
-  return <ModulePlaceholder moduleId="prelabel" />
+  return <PrelabelHubPage />
 }
+

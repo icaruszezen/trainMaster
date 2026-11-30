@@ -22,7 +22,7 @@ import (
 )
 
 var (
-	reviewKeys = []string{"id", "name", "description", "model", "model_exists", "project", "options", "status", "stage",
+	reviewKeys = []string{"id", "name", "description", "source_kind", "model", "model_exists", "project", "options", "status", "stage",
 		"attempts", "node", "error", "error_detail", "result", "queue_position", "workers_online", "counts", "datasets",
 		"last_upload", "active_merge", "last_merge", "created_at", "updated_at", "started_at", "finished_at"}
 	reviewCountKeys = []string{"total", "inferred", "inference_failed", "pending", "approved", "needs_sample", "edited",

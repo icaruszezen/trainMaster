@@ -550,6 +550,9 @@ def test_task_worker_starts_after_registration_and_stops(platform, tmp_path):
             "review_inference",
             "training_job",
             "model_evaluation",
+            "prelabel_invoke",
+            "prelabel_step",
+            "prelabel_weight_download",
         ]
         with platform.lock:
             platform.nodes.clear()  # 重新注册不会再启动一个任务线程

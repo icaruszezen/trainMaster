@@ -42,6 +42,8 @@ x-trainer: &trainer
       # PyTorch 官方索引的镜像（PEP 503，自动拼接 /<变体>）或扁平目录镜像（如阿里云 pytorch-wheels）
       TORCH_INDEX_URL: ${TORCH_INDEX_URL:-}
       TORCH_FIND_LINKS: ${TORCH_FIND_LINKS:-}
+      # 智能预标注依赖（prelabel-core / prelabel-locate / prelabel-anomalib 隔离虚拟环境），设为 false 可跳过
+      INSTALL_PRELABEL: ${INSTALL_PRELABEL:-true}
   image: trainmaster-trainer:${TM_IMAGE_TAG:-latest}-${TM_TORCH_VARIANT:-cu130}
   restart: unless-stopped
   logging: *logging
@@ -68,6 +70,8 @@ x-trainer: &trainer
     # 审图识别时单张图片（以及加载模型）的时间上限，留空为 5 分钟
     TM_INFERENCE_IMAGE_TIMEOUT: ${TM_INFERENCE_IMAGE_TIMEOUT:-}
     TM_DATA_DIR: /data
+    # 预标注模型权重目录（默认复用共享挂载的 /data/prelabel/models，远程节点可指定本地挂载目录）
+    TM_PRELABEL_MODELS_DIR: ${TM_PRELABEL_MODELS_DIR:-/data/prelabel/models}
     TM_LOG_LEVEL: ${TM_LOG_LEVEL:-info}
     # 容器以 root 启动，修正状态目录属主后以 PUID:PGID 运行（与 app 相同，才能读写 /data 中的文件）
     PUID: ${PUID:-1000}

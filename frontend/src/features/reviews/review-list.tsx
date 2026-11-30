@@ -2,7 +2,7 @@
  * 审图任务列表：桌面宽度为表格（窄一些时隐藏次要的列），手机宽度为卡片。
  */
 import type { MouseEvent } from "react"
-import { ScanEye, TriangleAlert } from "lucide-react"
+import { ScanEye, Sparkles, TriangleAlert } from "lucide-react"
 import { Link, useNavigate } from "react-router"
 
 import { Badge } from "@/components/ui/badge"
@@ -51,15 +51,25 @@ export function ReviewList(props: ReviewListProps) {
   return wide ? <ReviewTable {...props} /> : <ReviewCards {...props} />
 }
 
-/** 模型的标题与版本，模型已被删除时带上标记。 */
+/** 模型的标题与版本，智能预标注来源展示专用徽标，模型已被删除时带上标记。 */
 function ModelCell({ review }: { review: Review }) {
+  const isPrelabel = review.source_kind === "prelabel"
   return (
     <span className="grid w-40 gap-0.5 xl:w-52">
       <span className="flex min-w-0 items-center gap-1.5">
+        {isPrelabel && (
+          <Badge
+            variant="secondary"
+            className="shrink-0 gap-1 px-1.5 py-0 font-normal"
+          >
+            <Sparkles className="size-3" />
+            智能预标注
+          </Badge>
+        )}
         <span className="truncate" title={reviewModelTitle(review.model)}>
           {reviewModelTitle(review.model)}
         </span>
-        {!review.model_exists && (
+        {!isPrelabel && !review.model_exists && (
           <Badge variant="outline" className="shrink-0 px-1.5 py-0 font-normal">
             已删除
           </Badge>
@@ -224,7 +234,9 @@ function ReviewCards({ reviews, actions }: ReviewListProps) {
                 <p className="truncate text-xs text-muted-foreground">
                   {reviewModelTitle(review.model)} ·{" "}
                   {reviewModelText(review.model)}
-                  {!review.model_exists && "（模型已删除）"}
+                  {review.source_kind !== "prelabel" &&
+                    !review.model_exists &&
+                    "（模型已删除）"}
                 </p>
               </div>
               <ReviewActionsMenu
@@ -235,6 +247,15 @@ function ReviewCards({ reviews, actions }: ReviewListProps) {
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               <ReviewTaskStatusBadge review={review} />
+              {review.source_kind === "prelabel" && (
+                <Badge
+                  variant="secondary"
+                  className="gap-1 px-1.5 py-0 font-normal"
+                >
+                  <Sparkles className="size-3" />
+                  智能预标注
+                </Badge>
+              )}
               {waitingForWorkers(review) && (
                 <Badge
                   variant="outline"
