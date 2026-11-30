@@ -13,6 +13,7 @@
 package reviewer
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -102,6 +103,7 @@ type ImageDetail struct {
 	Predictions     []reviewfile.Prediction    `json:"predictions"`
 	DatasetName     string                     `json:"dataset_name"`
 	AnnotationError string                     `json:"annotation_error"`
+	AIMetadata      json.RawMessage            `json:"ai_metadata,omitempty"`
 }
 
 // Neighbors locates an image among the images matching a filter, in
