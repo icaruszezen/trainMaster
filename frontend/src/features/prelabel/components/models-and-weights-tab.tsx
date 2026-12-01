@@ -6,6 +6,7 @@ import {
   CloudDownload,
   Copy,
   Cpu,
+  Flame,
   FolderOpen,
   HardDrive,
   Radio,
@@ -119,6 +120,15 @@ export function ModelsAndWeightsTab({
                       <Badge variant="secondary" className="text-[11px]">
                         {CATEGORY_LABELS[m.category]}
                       </Badge>
+                      {(m.produces_heatmaps || m.key === "dinov2" || m.key === "anomalib") && (
+                        <Badge
+                          variant="outline"
+                          className="gap-1 border-orange-500/40 bg-orange-500/10 text-[11px] text-orange-700 dark:text-orange-300"
+                        >
+                          <Flame className="size-3" />
+                          输出热力图
+                        </Badge>
+                      )}
                       <Badge
                         variant={m.weights_ready ? "default" : "outline"}
                         className={

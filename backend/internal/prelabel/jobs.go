@@ -658,7 +658,8 @@ func (s *Service) fillJobs(ctx context.Context, jobs []Job) error {
 			)) FILTER (WHERE role = 'target'), 0),
 			coalesce(sum((
 				SELECT count(*) FROM jsonb_array_elements(boxes) b WHERE coalesce(b->>'mask_path', '') <> ''
-			)) FILTER (WHERE role = 'target'), 0)
+			)) FILTER (WHERE role = 'target'), 0),
+			count(*) FILTER (WHERE role = 'target' AND heatmap_path <> '')
 		FROM prelabel_job_images
 		WHERE job_id = ANY($1)
 		GROUP BY job_id, dataset_id`, ids)
@@ -668,8 +669,8 @@ func (s *Service) fillJobs(ctx context.Context, jobs []Job) error {
 	defer crows.Close()
 	for crows.Next() {
 		var jid, did int64
-		var tTotal, tDone, tFail, okCnt, imgBoxes, accBoxes, rejBoxes, masks int
-		if err := crows.Scan(&jid, &did, &tTotal, &tDone, &tFail, &okCnt, &imgBoxes, &accBoxes, &rejBoxes, &masks); err != nil {
+		var tTotal, tDone, tFail, okCnt, imgBoxes, accBoxes, rejBoxes, masks, heatmaps int
+		if err := crows.Scan(&jid, &did, &tTotal, &tDone, &tFail, &okCnt, &imgBoxes, &accBoxes, &rejBoxes, &masks, &heatmaps); err != nil {
 			return err
 		}
 		j := index[jid]
@@ -681,6 +682,7 @@ func (s *Service) fillJobs(ctx context.Context, jobs []Job) error {
 		j.Counts.AcceptedBoxes += accBoxes
 		j.Counts.RejectedBoxes += rejBoxes
 		j.Counts.MaskCount += masks
+		j.Counts.HeatmapCount += heatmaps
 		for i := range j.Datasets {
 			if j.Datasets[i].ID == did {
 				j.Datasets[i].TargetCount = tTotal
@@ -853,7 +855,39 @@ func (s *Service) DeleteJob(ctx context.Context, id int64) error {
 	return nil
 }
 
-// ListJobImages returns paginated images of a pre-annotation job with filters.
+// extractStepAnomalyMeta returns the highest numeric max_score across step_outputs
+// along with the model key that produced it.
+func extractStepAnomalyMeta(stepOutputs map[string]json.RawMessage) (*float64, string) {
+	if len(stepOutputs) == 0 {
+		return nil, ""
+	}
+	var best float64
+	var bestModel string
+	found := false
+	for _, raw := range stepOutputs {
+		if len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
+		var snap struct {
+			Model    string   `json:"model"`
+			MaxScore *float64 `json:"max_score"`
+		}
+		if json.Unmarshal(raw, &snap) == nil && snap.MaxScore != nil {
+			if !found || *snap.MaxScore > best {
+				best = *snap.MaxScore
+				bestModel = snap.Model
+				found = true
+			}
+		}
+	}
+	if !found {
+		return nil, ""
+	}
+	v := best
+	return &v, bestModel
+}
+
+// ListJobImages returns paginated images of a pre-annotation job with filters and sorting.
 func (s *Service) ListJobImages(ctx context.Context, jobID int64, q JobImagesQuery) ([]JobImage, int, error) {
 	if _, err := s.GetJob(ctx, jobID); err != nil {
 		return nil, 0, err
@@ -894,6 +928,8 @@ func (s *Service) ListJobImages(ctx context.Context, jobID int64, q JobImagesQue
 		where += " AND EXISTS (SELECT 1 FROM jsonb_array_elements(ji.boxes) b WHERE coalesce((b->>'rejected')::boolean, false) = true)"
 	case "with_masks":
 		where += " AND EXISTS (SELECT 1 FROM jsonb_array_elements(ji.boxes) b WHERE coalesce(b->>'mask_path', '') <> '')"
+	case "with_heatmaps":
+		where += " AND ji.heatmap_path <> ''"
 	case "failed":
 		where += " AND ji.status = 'failed'"
 	default:
@@ -901,6 +937,17 @@ func (s *Service) ListJobImages(ctx context.Context, jobID int64, q JobImagesQue
 	}
 	if q.Search != "" {
 		where += " AND strpos(lower(ji.rel_path), lower(" + add(q.Search) + ")) > 0"
+	}
+
+	orderBy := "ji.position ASC"
+	switch q.Sort {
+	case "", "position":
+	case "score_desc":
+		orderBy = `(SELECT max((e.v->>'max_score')::double precision)
+			FROM jsonb_each(coalesce(ji.step_outputs, '{}'::jsonb)) AS e(k, v)
+			WHERE e.v ? 'max_score' AND jsonb_typeof(e.v->'max_score') = 'number') DESC NULLS LAST, ji.position ASC`
+	default:
+		return nil, 0, &Error{Kind: ErrBadRequest, Message: "sort 参数只能是 position 或 score_desc"}
 	}
 
 	var total int
@@ -913,7 +960,7 @@ func (s *Service) ListJobImages(ctx context.Context, jobID int64, q JobImagesQue
 		FROM prelabel_job_images ji
 		LEFT JOIN datasets d ON d.id = ji.dataset_id
 		LEFT JOIN prelabel_job_datasets jd ON jd.job_id = ji.job_id AND jd.dataset_id = ji.dataset_id
-		WHERE `+where+` ORDER BY ji.position LIMIT `+add(limit)+` OFFSET `+add(q.Offset), args...)
+		WHERE `+where+` ORDER BY `+orderBy+` LIMIT `+add(limit)+` OFFSET `+add(q.Offset), args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -930,6 +977,7 @@ func (s *Service) ListJobImages(ctx context.Context, jobID int64, q JobImagesQue
 		if it.Boxes == nil {
 			it.Boxes = []Box{}
 		}
+		it.MaxScore, _ = extractStepAnomalyMeta(it.StepOutputs)
 		it.UpdatedAt = it.UpdatedAt.UTC()
 		items = append(items, it)
 	}
@@ -1532,7 +1580,7 @@ func (s *Service) advanceStep(ctx context.Context, jobID int64, stepIdx int, ste
 // finalizeJob collects final boxes + AI metadata for every target image, writes
 // summary.json, automatically creates the linked ready review task, and marks the job succeeded.
 func (s *Service) finalizeJob(ctx context.Context, j Job) {
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, status, error, boxes, image_verdict, heatmap_path
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, status, error, boxes, step_outputs, image_verdict, heatmap_path
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target'
 		ORDER BY position`, j.ID)
@@ -1550,10 +1598,11 @@ func (s *Service) finalizeJob(ctx context.Context, j Job) {
 			relPath      string
 			st, imgErr   string
 			boxes        []Box
+			stepOutputs  map[string]json.RawMessage
 			verdict      *ImageVerdict
 			heatmapPath  string
 		)
-		if scanErr := rows.Scan(&id, &did, &iid, &relPath, &st, &imgErr, &boxes, &verdict, &heatmapPath); scanErr != nil {
+		if scanErr := rows.Scan(&id, &did, &iid, &relPath, &st, &imgErr, &boxes, &stepOutputs, &verdict, &heatmapPath); scanErr != nil {
 			s.failJob(j.ID, "读取预标注图片结果失败："+scanErr.Error(), "")
 			return
 		}
@@ -1596,8 +1645,9 @@ func (s *Service) finalizeJob(ctx context.Context, j Job) {
 				Ymax:       b.Y2,
 			})
 		}
+		maxScore, heatmapModel := extractStepAnomalyMeta(stepOutputs)
 		var aiMetaRaw json.RawMessage
-		if len(aiBoxes) > 0 || verdict != nil || heatmapPath != "" {
+		if len(aiBoxes) > 0 || verdict != nil || heatmapPath != "" || maxScore != nil {
 			meta := map[string]any{
 				"prelabel_job_id": j.ID,
 				"boxes":           aiBoxes,
@@ -1607,6 +1657,12 @@ func (s *Service) finalizeJob(ctx context.Context, j Job) {
 			}
 			if heatmapPath != "" {
 				meta["heatmap_url"] = fmt.Sprintf("/api/v1/prelabel/jobs/%d/artifacts/heatmaps/%s", j.ID, path.Base(heatmapPath))
+			}
+			if maxScore != nil {
+				meta["max_score"] = *maxScore
+			}
+			if heatmapModel != "" {
+				meta["heatmap_model"] = heatmapModel
 			}
 			if encoded, merr := json.Marshal(meta); merr == nil {
 				aiMetaRaw = encoded

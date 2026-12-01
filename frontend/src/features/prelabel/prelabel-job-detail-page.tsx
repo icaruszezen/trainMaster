@@ -1,15 +1,18 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
+  ArrowDownWideNarrow,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Download,
+  Eye,
   Flame,
   Layers,
   RotateCcw,
   ScanEye,
+  ShieldCheck,
   Square,
   Trash2,
   XCircle,
@@ -42,8 +45,18 @@ import {
   retryPrelabelJob,
   type PrelabelJobImage,
 } from "@/features/prelabel/api"
+import {
+  AnomalyScoreBadge,
+  DEFAULT_HEATMAP_OPACITY,
+  HeatmapControlBar,
+  HeatmapLegendBar,
+  type HeatmapViewMode,
+} from "@/features/prelabel/components/heatmap-controls"
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
 import { formatDateTime, formatNumber } from "@/lib/format"
+import { cn } from "@/lib/utils"
+
+type GalleryViewMode = "original" | "overlay" | "heatmap"
 
 export function PrelabelJobDetailPage() {
   const { jobId } = useParams()
@@ -53,9 +66,12 @@ export function PrelabelJobDetailPage() {
 
   const [roleTab, setRoleTab] = useState<"target" | "ok_sample">("target")
   const [filter, setFilter] = useState<string>("all")
+  const [sort, setSort] = useState<"position" | "score_desc">("position")
+  const [galleryView, setGalleryView] = useState<GalleryViewMode>("original")
   const [selectedImage, setSelectedImage] = useState<PrelabelJobImage | null>(null)
   const [showRejected, setShowRejected] = useState(true)
-  const [showHeatmap, setShowHeatmap] = useState(true)
+  const [heatmapMode, setHeatmapMode] = useState<HeatmapViewMode>("overlay")
+  const [heatmapOpacity, setHeatmapOpacity] = useState(DEFAULT_HEATMAP_OPACITY)
   const [showMask, setShowMask] = useState(true)
   const [exporting, setExporting] = useState(false)
 
@@ -67,6 +83,7 @@ export function PrelabelJobDetailPage() {
     ...prelabelJobImagesQuery(id, {
       role: roleTab,
       filter: roleTab === "target" ? filter : "all",
+      sort: roleTab === "target" ? sort : "position",
       limit: 60,
       offset: 0,
     }),
@@ -75,6 +92,13 @@ export function PrelabelJobDetailPage() {
 
   const job = jobQ.data
   const images = imagesQ.data?.items ?? []
+
+  const heatmapModel = useMemo(() => {
+    const found = job?.pipeline.find(
+      (s) => s.model === "dinov2" || s.model === "anomalib"
+    )
+    return found?.model
+  }, [job])
 
   if (jobQ.isPending) {
     return (
@@ -96,6 +120,14 @@ export function PrelabelJobDetailPage() {
     )
   }
 
+  const usesVLM = job.pipeline.some((s) => s.model === "vlm")
+  const usesSAM3 = job.pipeline.some((s) => s.model === "sam3")
+  const heatmapCount = job.counts.heatmap_count ?? 0
+  const hasHeatmaps =
+    heatmapCount > 0 ||
+    Boolean(heatmapModel) ||
+    images.some((img) => Boolean(img.heatmap_path))
+
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: prelabelKeys.job(job.id) })
     void qc.invalidateQueries({ queryKey: prelabelKeys.all })
@@ -111,7 +143,11 @@ export function PrelabelJobDetailPage() {
       document.body.appendChild(a)
       a.click()
       a.remove()
-      toast.success("正在下载 COCO + Mask 压缩包")
+      toast.success(
+        heatmapCount > 0
+          ? "正在下载 COCO + Mask + 热力图压缩包"
+          : "正在下载 COCO + Mask 压缩包"
+      )
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "导出失败")
     } finally {
@@ -125,6 +161,23 @@ export function PrelabelJobDetailPage() {
       : 0
 
   const selectedFirstMask = selectedImage?.boxes.find((b) => b.mask_path)?.mask_path
+  const selectedHeatmapUrl = selectedImage?.heatmap_path
+    ? prelabelArtifactUrl(job.id, "heatmaps", selectedImage.heatmap_path)
+    : null
+
+  const filterButtons = [
+    { key: "all", label: "全部" },
+    { key: "with_boxes", label: "有有效框" },
+    { key: "without_boxes", label: "无框 / OK" },
+    ...(hasHeatmaps ? [{ key: "with_heatmaps", label: "含异常热图" }] : []),
+    ...(usesVLM || job.counts.rejected_boxes > 0
+      ? [{ key: "rejected", label: "含 VLM 拒绝框" }]
+      : []),
+    ...(usesSAM3 || job.counts.mask_count > 0
+      ? [{ key: "with_masks", label: "含 SAM 3 Mask" }]
+      : []),
+    { key: "failed", label: "推理失败" },
+  ]
 
   return (
     <div className="mx-auto grid w-full max-w-7xl gap-6">
@@ -159,6 +212,24 @@ export function PrelabelJobDetailPage() {
                       ? "失败"
                       : "已取消"}
             </Badge>
+            {!usesVLM && (
+              <Badge
+                variant="outline"
+                className="gap-1 border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-700 dark:text-emerald-300"
+              >
+                <ShieldCheck className="size-3" />
+                纯本地 · 无 VLM
+              </Badge>
+            )}
+            {hasHeatmaps && (
+              <Badge
+                variant="outline"
+                className="gap-1 border-orange-500/40 bg-orange-500/10 text-[11px] text-orange-700 dark:text-orange-300"
+              >
+                <Flame className="size-3" />
+                异常热力图
+              </Badge>
+            )}
             {job.project && <Badge variant="secondary">项目：{job.project.name}</Badge>}
           </div>
           {job.description && (
@@ -194,7 +265,7 @@ export function PrelabelJobDetailPage() {
             onClick={() => void handleExport()}
           >
             {exporting ? <Spinner /> : <Download className="size-4" />}
-            导出 COCO + Mask 包
+            {heatmapCount > 0 ? "导出 COCO + Mask + 热图" : "导出 COCO + Mask 包"}
           </Button>
           {(job.status === "queued" || job.status === "running") && (
             <Button
@@ -252,6 +323,7 @@ export function PrelabelJobDetailPage() {
               const isCurrent =
                 (job.status === "running" || job.status === "queued") &&
                 idx === job.current_step_index
+              const stepMakesHeatmap = st.model === "dinov2" || st.model === "anomalib"
               return (
                 <div key={idx} className="flex items-center gap-2">
                   {idx > 0 && <ArrowRight className="size-4 text-muted-foreground" />}
@@ -269,6 +341,12 @@ export function PrelabelJobDetailPage() {
                       <span>
                         步骤 {idx + 1} · {MODEL_LABELS[st.model]}
                       </span>
+                      {stepMakesHeatmap && (
+                        <Flame
+                          className="size-3.5 text-orange-500"
+                          aria-label="生成异常热力图"
+                        />
+                      )}
                     </div>
                     {sum && (sum.output_boxes > 0 || sum.rejected_boxes || sum.masks_generated) ? (
                       <div className="text-[11px] text-muted-foreground">
@@ -299,7 +377,9 @@ export function PrelabelJobDetailPage() {
                   ? `已生成审图 #${job.generated_review.id}`
                   : "完成后自动生成审图任务"}
               </div>
-              <div className="text-[11px]">人工复核后手动合并版本</div>
+              <div className="text-[11px]">
+                {hasHeatmaps ? "支持画布叠加异常热力图复核" : "人工复核后手动合并版本"}
+              </div>
             </div>
           </div>
 
@@ -333,7 +413,12 @@ export function PrelabelJobDetailPage() {
           )}
 
           {/* 统计数字条 */}
-          <div className="grid grid-cols-2 gap-3 border-t pt-3 text-xs sm:grid-cols-3 lg:grid-cols-6">
+          <div
+            className={cn(
+              "grid grid-cols-2 gap-3 border-t pt-3 text-xs sm:grid-cols-3",
+              hasHeatmaps ? "lg:grid-cols-7" : "lg:grid-cols-6"
+            )}
+          >
             <div>
               <div className="text-muted-foreground">待预标注图片</div>
               <div className="mt-0.5 text-lg font-semibold tabular-nums">
@@ -358,6 +443,14 @@ export function PrelabelJobDetailPage() {
                 {formatNumber(job.counts.accepted_boxes)}
               </div>
             </div>
+            {hasHeatmaps && (
+              <div>
+                <div className="text-muted-foreground">异常热力图</div>
+                <div className="mt-0.5 text-lg font-semibold tabular-nums text-orange-600 dark:text-orange-400">
+                  {formatNumber(heatmapCount)}
+                </div>
+              </div>
+            )}
             <div>
               <div className="text-muted-foreground">VLM 拒绝误报框</div>
               <div className="mt-0.5 text-lg font-semibold tabular-nums text-rose-500">
@@ -388,41 +481,101 @@ export function PrelabelJobDetailPage() {
       {/* 图片结果画廊 */}
       <Card>
         <CardHeader className="pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <Tabs
-              value={roleTab}
-              onValueChange={(v) => setRoleTab(v as "target" | "ok_sample")}
-            >
-              <TabsList>
-                <TabsTrigger value="target">
-                  待预标注结果 ({formatNumber(job.counts.target_total)})
-                </TabsTrigger>
-                <TabsTrigger value="ok_sample">
-                  OK 正样本 ({formatNumber(job.counts.ok_samples)})
-                </TabsTrigger>
-              </TabsList>
-            </Tabs>
+          <div className="grid gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <Tabs
+                value={roleTab}
+                onValueChange={(v) => setRoleTab(v as "target" | "ok_sample")}
+              >
+                <TabsList>
+                  <TabsTrigger value="target">
+                    待预标注结果 ({formatNumber(job.counts.target_total)})
+                  </TabsTrigger>
+                  <TabsTrigger value="ok_sample">
+                    OK 正样本 ({formatNumber(job.counts.ok_samples)})
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+
+              {roleTab === "target" && hasHeatmaps && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* 画廊缩略图热力图预览切换 */}
+                  <div
+                    role="group"
+                    aria-label="画廊缩略图视图"
+                    className="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5 text-[11px]"
+                  >
+                    {(
+                      [
+                        { key: "original", label: "原图", icon: Eye },
+                        { key: "overlay", label: "热图叠加", icon: Layers },
+                        { key: "heatmap", label: "纯热图", icon: Flame },
+                      ] as const
+                    ).map((m) => {
+                      const Icon = m.icon
+                      const active = galleryView === m.key
+                      return (
+                        <button
+                          key={m.key}
+                          type="button"
+                          onClick={() => setGalleryView(m.key)}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition",
+                            active
+                              ? m.key === "original"
+                                ? "bg-background text-foreground shadow-xs"
+                                : "bg-orange-600 text-white shadow-xs"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          <Icon className="size-3" />
+                          {m.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+
+                  {/* 排序切换 */}
+                  <Button
+                    size="xs"
+                    variant={sort === "score_desc" ? "default" : "outline"}
+                    className={
+                      sort === "score_desc"
+                        ? "bg-orange-600 text-white hover:bg-orange-700"
+                        : ""
+                    }
+                    onClick={() =>
+                      setSort((prev) =>
+                        prev === "score_desc" ? "position" : "score_desc"
+                      )
+                    }
+                  >
+                    <ArrowDownWideNarrow className="size-3.5" />
+                    {sort === "score_desc" ? "按异常分降序中" : "按异常分排序"}
+                  </Button>
+                </div>
+              )}
+            </div>
 
             {roleTab === "target" && (
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  { key: "all", label: "全部" },
-                  { key: "with_boxes", label: "有有效框" },
-                  { key: "without_boxes", label: "无框 / OK" },
-                  { key: "rejected", label: "含 VLM 拒绝框" },
-                  { key: "with_masks", label: "含 SAM 3 Mask" },
-                  { key: "failed", label: "推理失败" },
-                ].map((f) => (
-                  <Button
-                    key={f.key}
-                    size="xs"
-                    variant={filter === f.key ? "default" : "outline"}
-                    onClick={() => setFilter(f.key)}
-                  >
-                    {f.label}
-                  </Button>
-                ))}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {filterButtons.map((f) => (
+                    <Button
+                      key={f.key}
+                      size="xs"
+                      variant={filter === f.key ? "default" : "outline"}
+                      onClick={() => setFilter(f.key)}
+                    >
+                      {f.label}
+                    </Button>
+                  ))}
+                </div>
               </div>
+            )}
+
+            {roleTab === "target" && hasHeatmaps && galleryView !== "original" && (
+              <HeatmapLegendBar model={heatmapModel} compact />
             )}
           </div>
         </CardHeader>
@@ -437,6 +590,14 @@ export function PrelabelJobDetailPage() {
                 const accepted = item.boxes.filter((b) => !b.rejected)
                 const rejected = item.boxes.filter((b) => b.rejected)
                 const hasMask = item.boxes.some((b) => Boolean(b.mask_path))
+                const itemHeatmapUrl = item.heatmap_path
+                  ? prelabelArtifactUrl(job.id, "heatmaps", item.heatmap_path)
+                  : null
+                const pureHeatmapThumb =
+                  roleTab === "target" && galleryView === "heatmap" && Boolean(itemHeatmapUrl)
+                const overlayHeatmapThumb =
+                  roleTab === "target" && galleryView === "overlay" && Boolean(itemHeatmapUrl)
+
                 return (
                   <button
                     key={item.id}
@@ -446,14 +607,26 @@ export function PrelabelJobDetailPage() {
                   >
                     <div className="relative aspect-[4/3] overflow-hidden bg-zinc-950">
                       <img
-                        src={thumbnailUrl(
-                          item.dataset_id,
-                          { id: item.image_id, version: "" },
-                          "sm"
-                        )}
+                        src={
+                          pureHeatmapThumb && itemHeatmapUrl
+                            ? itemHeatmapUrl
+                            : thumbnailUrl(
+                                item.dataset_id,
+                                { id: item.image_id, version: "" },
+                                "sm"
+                              )
+                        }
                         alt={item.file_name}
                         className="h-full w-full object-cover transition group-hover:scale-105"
                       />
+                      {overlayHeatmapThumb && itemHeatmapUrl && (
+                        <img
+                          src={itemHeatmapUrl}
+                          alt="异常热力图叠加"
+                          className="pointer-events-none absolute inset-0 h-full w-full object-cover transition group-hover:scale-105"
+                          style={{ opacity: 0.55 }}
+                        />
+                      )}
                       <div className="absolute top-1.5 left-1.5 flex flex-wrap gap-1">
                         {item.role !== "target" && (
                           <Badge className="bg-emerald-600 text-[10px]">
@@ -473,7 +646,22 @@ export function PrelabelJobDetailPage() {
                         {hasMask && (
                           <Badge className="bg-cyan-600 text-[10px]">Mask</Badge>
                         )}
+                        {itemHeatmapUrl && item.max_score == null && (
+                          <Badge className="gap-0.5 bg-orange-600 text-[10px]">
+                            <Flame className="size-2.5" />
+                            热图
+                          </Badge>
+                        )}
                       </div>
+                      {typeof item.max_score === "number" && (
+                        <div className="absolute top-1.5 right-1.5">
+                          <AnomalyScoreBadge
+                            score={item.max_score}
+                            compact
+                            className="border-orange-400/60 bg-zinc-950/80 text-orange-200 backdrop-blur-[1px]"
+                          />
+                        </div>
+                      )}
                     </div>
                     <div className="grid gap-0.5 p-2 text-xs">
                       <div className="truncate font-medium">{item.file_name}</div>
@@ -485,7 +673,9 @@ export function PrelabelJobDetailPage() {
                             : accepted.length > 0
                               ? accepted.map((b) => b.label).join("、")
                               : item.role === "target"
-                                ? "无检出框"
+                                ? itemHeatmapUrl
+                                  ? "无检出框（可查看热力图）"
+                                  : "无检出框"
                                 : item.dataset_name || ""}
                       </div>
                     </div>
@@ -504,7 +694,14 @@ export function PrelabelJobDetailPage() {
           if (!open) setSelectedImage(null)
         }}
       >
-        <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-4xl">
+        <DialogContent
+          className={cn(
+            "max-h-[92vh] overflow-y-auto",
+            selectedHeatmapUrl && heatmapMode === "split"
+              ? "sm:max-w-5xl"
+              : "sm:max-w-4xl"
+          )}
+        >
           {selectedImage && (
             <>
               <DialogHeader>
@@ -513,30 +710,57 @@ export function PrelabelJobDetailPage() {
                   <span className="font-mono text-xs font-normal text-muted-foreground">
                     {selectedImage.rel_path}
                   </span>
+                  {!selectedHeatmapUrl && typeof selectedImage.max_score === "number" && (
+                    <AnomalyScoreBadge
+                      score={selectedImage.max_score}
+                      model={heatmapModel}
+                    />
+                  )}
                 </DialogTitle>
               </DialogHeader>
 
               <div className="grid gap-4">
-                <div className="flex flex-wrap items-center gap-4 text-xs">
-                  <label className="flex items-center gap-1.5">
-                    <Switch size="sm" checked={showRejected} onCheckedChange={setShowRejected} />
-                    显示 VLM 拒绝框
-                  </label>
-                  {selectedImage.heatmap_path && (
-                    <label className="flex items-center gap-1.5">
-                      <Switch size="sm" checked={showHeatmap} onCheckedChange={setShowHeatmap} />
-                      <Flame className="size-3.5 text-orange-500" />
-                      叠加异常热图
-                    </label>
-                  )}
-                  {selectedFirstMask && (
-                    <label className="flex items-center gap-1.5">
-                      <Switch size="sm" checked={showMask} onCheckedChange={setShowMask} />
-                      <Layers className="size-3.5 text-cyan-500" />
-                      叠加 SAM 3 Mask
-                    </label>
-                  )}
-                </div>
+                {selectedHeatmapUrl && (
+                  <HeatmapControlBar
+                    mode={heatmapMode}
+                    onModeChange={setHeatmapMode}
+                    opacity={heatmapOpacity}
+                    onOpacityChange={setHeatmapOpacity}
+                    maxScore={selectedImage.max_score}
+                    model={heatmapModel}
+                    heatmapUrl={selectedHeatmapUrl}
+                    downloadName={`${selectedImage.file_name}-heatmap.png`}
+                    allowSplit
+                  />
+                )}
+
+                {(usesVLM ||
+                  selectedImage.boxes.some((b) => b.rejected) ||
+                  selectedFirstMask) && (
+                  <div className="flex flex-wrap items-center gap-4 text-xs">
+                    {(usesVLM || selectedImage.boxes.some((b) => b.rejected)) && (
+                      <label className="flex items-center gap-1.5">
+                        <Switch
+                          size="sm"
+                          checked={showRejected}
+                          onCheckedChange={setShowRejected}
+                        />
+                        显示 VLM 拒绝框
+                      </label>
+                    )}
+                    {selectedFirstMask && (
+                      <label className="flex items-center gap-1.5">
+                        <Switch
+                          size="sm"
+                          checked={showMask}
+                          onCheckedChange={setShowMask}
+                        />
+                        <Layers className="size-3.5 text-cyan-500" />
+                        叠加 SAM 3 Mask
+                      </label>
+                    )}
+                  </div>
+                )}
 
                 <div className="flex justify-center rounded-lg bg-zinc-950 p-2">
                   <PrelabelCanvas
@@ -548,12 +772,12 @@ export function PrelabelJobDetailPage() {
                     height={selectedImage.height}
                     boxes={selectedImage.boxes}
                     showRejected={showRejected}
-                    heatmapUrl={
-                      selectedImage.heatmap_path
-                        ? prelabelArtifactUrl(job.id, "heatmaps", selectedImage.heatmap_path)
-                        : null
-                    }
-                    showHeatmap={showHeatmap}
+                    heatmapUrl={selectedHeatmapUrl}
+                    heatmapMode={selectedHeatmapUrl ? heatmapMode : "original"}
+                    heatmapOpacity={heatmapOpacity}
+                    maxScore={selectedImage.max_score}
+                    heatmapModel={heatmapModel}
+                    showHeatmapLegend={Boolean(selectedHeatmapUrl)}
                     maskOverlayUrl={
                       selectedFirstMask
                         ? prelabelArtifactUrl(job.id, "masks", selectedFirstMask)

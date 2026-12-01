@@ -1,4 +1,5 @@
 import {
+  Download,
   ExternalLink,
   Flame,
   Layers,
@@ -11,6 +12,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { Label } from "@/components/ui/label"
+import { Slider } from "@/components/ui/slider"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import type { Size } from "@/features/annotation/geometry"
@@ -20,6 +22,10 @@ import {
   PanelSection,
   type Notice,
 } from "@/features/annotation/side-panel"
+import {
+  AnomalyScoreBadge,
+  HeatmapLegendBar,
+} from "@/features/prelabel/components/heatmap-controls"
 import type {
   ReviewImageAIMetadata,
   ReviewImageDetail,
@@ -299,10 +305,18 @@ export function PrelabelAIMetadataCard({
   aiMetadata,
   prelabelJobId,
   local = false,
+  heatmapMode = "overlay",
+  onHeatmapModeChange,
+  heatmapOpacity = 0.55,
+  onHeatmapOpacityChange,
 }: {
   aiMetadata: ReviewImageAIMetadata | null | undefined
   prelabelJobId?: number | null
   local?: boolean
+  heatmapMode?: "off" | "overlay" | "heatmap"
+  onHeatmapModeChange?: (mode: "off" | "overlay" | "heatmap") => void
+  heatmapOpacity?: number
+  onHeatmapOpacityChange?: (opacity: number) => void
 }) {
   if (!aiMetadata) {
     return null
@@ -310,6 +324,8 @@ export function PrelabelAIMetadataCard({
   const boxes = aiMetadata.boxes ?? []
   const verdict = aiMetadata.image_verdict ?? null
   const heatmapUrl = aiMetadata.heatmap_url
+  const maxScore = aiMetadata.max_score
+  const heatmapModel = aiMetadata.heatmap_model
   const jobId = aiMetadata.prelabel_job_id ?? prelabelJobId ?? null
   if (boxes.length === 0 && !verdict && !heatmapUrl) {
     return null
@@ -338,6 +354,121 @@ export function PrelabelAIMetadataCard({
       }
     >
       <div className="grid gap-2.5 rounded-lg border bg-card p-3 text-xs">
+        {heatmapUrl && !local && (
+          <div className="grid gap-2 rounded-md border border-orange-500/30 bg-orange-500/5 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                <Flame className="size-3.5 text-orange-500" />
+                异常特征热力图
+              </span>
+              {typeof maxScore === "number" && Number.isFinite(maxScore) && (
+                <AnomalyScoreBadge score={maxScore} model={heatmapModel} compact />
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                onHeatmapModeChange?.(heatmapMode === "off" ? "overlay" : "off")
+              }
+              title={
+                heatmapMode === "off"
+                  ? "点击在审图画布上叠加显示热力图"
+                  : "点击隐藏画布热力图"
+              }
+              className="group relative aspect-[16/10] w-full overflow-hidden rounded border bg-zinc-950 text-left"
+            >
+              <img
+                src={heatmapUrl}
+                alt="异常特征热力图预览"
+                className="h-full w-full object-contain transition group-hover:scale-[1.02]"
+              />
+              <span className="absolute right-1.5 bottom-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] text-white">
+                {heatmapMode === "off"
+                  ? "点击在画布叠加"
+                  : heatmapMode === "heatmap"
+                    ? "画布：纯热力图"
+                    : `画布叠加 ${Math.round(heatmapOpacity * 100)}%`}
+              </span>
+            </button>
+
+            {onHeatmapModeChange && (
+              <div className="grid grid-cols-3 gap-1 rounded-md border bg-background p-0.5 text-[11px]">
+                {(
+                  [
+                    { key: "off", label: "隐藏" },
+                    { key: "overlay", label: "画布叠加" },
+                    { key: "heatmap", label: "纯热图" },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.key}
+                    type="button"
+                    onClick={() => onHeatmapModeChange(m.key)}
+                    className={cn(
+                      "rounded px-1.5 py-1 font-medium transition",
+                      heatmapMode === m.key
+                        ? m.key === "off"
+                          ? "bg-muted text-foreground"
+                          : "bg-orange-600 text-white"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {heatmapMode === "overlay" && onHeatmapOpacityChange && (
+              <div className="flex items-center gap-2">
+                <span className="shrink-0 text-[11px] text-muted-foreground">
+                  透明度
+                </span>
+                <Slider
+                  aria-label="审图画布热力图透明度"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={[Math.round(heatmapOpacity * 100)]}
+                  onValueChange={([v]) => onHeatmapOpacityChange((v ?? 55) / 100)}
+                  className="flex-1"
+                />
+                <span className="w-8 shrink-0 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {Math.round(heatmapOpacity * 100)}%
+                </span>
+              </div>
+            )}
+
+            <HeatmapLegendBar
+              maxScore={maxScore}
+              model={heatmapModel}
+              compact
+              className="bg-background/80"
+            />
+
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <a
+                href={heatmapUrl}
+                download="anomaly-heatmap.png"
+                className="inline-flex items-center gap-1 text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+              >
+                <Download className="size-3" />
+                下载热力图
+              </a>
+              <a
+                href={heatmapUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
+              >
+                新窗口原图
+                <ExternalLink className="size-3" />
+              </a>
+            </div>
+          </div>
+        )}
+
         {verdict && (
           <div className="grid gap-1 rounded-md border bg-muted/40 p-2">
             <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -450,24 +581,6 @@ export function PrelabelAIMetadataCard({
                 </li>
               ))}
             </ul>
-          </div>
-        )}
-
-        {heatmapUrl && !local && (
-          <div className="flex items-center justify-between border-t pt-2">
-            <span className="inline-flex items-center gap-1 text-muted-foreground">
-              <Flame className="size-3.5 text-amber-500" />
-              异常特征热力图
-            </span>
-            <a
-              href={heatmapUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
-            >
-              查看原图
-              <ExternalLink className="size-3" />
-            </a>
           </div>
         )}
       </div>

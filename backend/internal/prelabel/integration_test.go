@@ -359,8 +359,22 @@ func TestIntegrationPrelabelEndToEnd(t *testing.T) {
 		t.Fatalf("expected succeeded job with GeneratedReview, got status=%s review=%+v err=%s",
 			finalJob.Status, finalJob.GeneratedReview, finalJob.Error)
 	}
-	if finalJob.Counts.AcceptedBoxes != 1 || finalJob.Counts.RejectedBoxes != 2 || finalJob.Counts.MaskCount != 1 {
+	if finalJob.Counts.AcceptedBoxes != 1 || finalJob.Counts.RejectedBoxes != 2 || finalJob.Counts.MaskCount != 1 || finalJob.Counts.HeatmapCount != 2 {
 		t.Fatalf("unexpected final counts: %+v", finalJob.Counts)
+	}
+
+	// Verify ListJobImages heatmap filter, max_score hydration, and score_desc sorting.
+	hmImgs, hmTotal, err := env.svc.ListJobImages(ctx, job.ID, JobImagesQuery{
+		Role:   RoleTarget,
+		Filter: "with_heatmaps",
+		Sort:   "score_desc",
+		Limit:  10,
+	})
+	if err != nil || hmTotal != 2 || len(hmImgs) != 2 {
+		t.Fatalf("ListJobImages with_heatmaps: len=%d total=%d err=%v", len(hmImgs), hmTotal, err)
+	}
+	if hmImgs[0].MaxScore == nil || hmImgs[1].MaxScore == nil || *hmImgs[0].MaxScore < *hmImgs[1].MaxScore {
+		t.Fatalf("expected descending max_score order, got %+v and %+v", hmImgs[0].MaxScore, hmImgs[1].MaxScore)
 	}
 
 	rev, err := env.reviews.GetReview(ctx, finalJob.GeneratedReview.ID)
@@ -388,8 +402,16 @@ func TestIntegrationPrelabelEndToEnd(t *testing.T) {
 	if len(img1Detail.Objects) != 1 || img1Detail.Objects[0].Name != "scratch" || img1Detail.Objects[0].Xmin != 24 {
 		t.Fatalf("unexpected VOC objects on ng_01: %+v", img1Detail.Objects)
 	}
-	if len(img1Detail.AIMetadata) == 0 || !strings.Contains(string(img1Detail.AIMetadata), "金属边缘存在清晰线性划伤") || !strings.Contains(string(img1Detail.AIMetadata), "masks/") {
-		t.Fatalf("expected AI metadata with VLM reason and mask_url, got: %s", string(img1Detail.AIMetadata))
+	if len(img1Detail.AIMetadata) == 0 || !strings.Contains(string(img1Detail.AIMetadata), "金属边缘存在清晰线性划伤") || !strings.Contains(string(img1Detail.AIMetadata), "masks/") || !strings.Contains(string(img1Detail.AIMetadata), "heatmaps/") {
+		t.Fatalf("expected AI metadata with VLM reason, mask_url, and heatmap_url, got: %s", string(img1Detail.AIMetadata))
+	}
+	var img1Meta struct {
+		HeatmapURL   string   `json:"heatmap_url"`
+		HeatmapModel string   `json:"heatmap_model"`
+		MaxScore     *float64 `json:"max_score"`
+	}
+	if err := json.Unmarshal(img1Detail.AIMetadata, &img1Meta); err != nil || img1Meta.MaxScore == nil || *img1Meta.MaxScore != 0.91 || img1Meta.HeatmapModel != ModelDINOv2 {
+		t.Fatalf("expected AI metadata max_score=0.91 and heatmap_model=dinov2, got: %+v (raw=%s err=%v)", img1Meta, string(img1Detail.AIMetadata), err)
 	}
 	img2Detail, err := env.reviews.GetImage(ctx, rev.ID, revImgs[1].ID)
 	if err != nil {
@@ -407,7 +429,7 @@ func TestIntegrationPrelabelEndToEnd(t *testing.T) {
 		t.Fatalf("expected rejected box metadata on ng_02, got: %s (err=%v)", string(img2Detail.AIMetadata), err)
 	}
 
-	// 8. Verify COCO + RLE + masks/*.png + summary.json ZIP export.
+	// 8. Verify COCO + RLE + masks/*.png + heatmaps/*.png + summary.json ZIP export.
 	ticket, err := env.svc.CreateExport(ctx, job.ID)
 	if err != nil {
 		t.Fatalf("CreateExport: %v", err)
@@ -430,13 +452,20 @@ func TestIntegrationPrelabelEndToEnd(t *testing.T) {
 		t.Fatalf("missing required export files: %v", files)
 	}
 	hasMask := false
+	hasHeatmap := false
 	for name := range files {
 		if strings.HasPrefix(name, "masks/") && strings.HasSuffix(name, ".png") {
 			hasMask = true
 		}
+		if strings.HasPrefix(name, "heatmaps/") && strings.HasSuffix(name, ".png") {
+			hasHeatmap = true
+		}
 	}
 	if !hasMask {
 		t.Fatalf("expected masks/*.png in export zip, got files: %v", files)
+	}
+	if !hasHeatmap {
+		t.Fatalf("expected heatmaps/*.png in export zip, got files: %v", files)
 	}
 }
 

@@ -138,15 +138,33 @@ import {
   unmatchedPredictions,
   waitingForModel,
 } from "@/features/reviews/review-status"
-import { ReviewToolbar } from "@/features/reviews/review-toolbar"
+import { parseHeatmapOpacity } from "@/features/prelabel/components/heatmap-controls"
+import {
+  ReviewToolbar,
+  type ReviewHeatmapMode,
+} from "@/features/reviews/review-toolbar"
 import { useMediaQuery } from "@/hooks/use-media-query"
 import { formatNumber } from "@/lib/format"
 import { readPreference, writePreference } from "@/lib/storage"
 
 const AUTO_ADVANCE_KEY = "trainmaster.review.autoAdvance"
 const PREDICTIONS_KEY = "trainmaster.review.predictions"
+const HEATMAP_MODE_KEY = "trainmaster.review.heatmapMode"
+const HEATMAP_OPACITY_KEY = "trainmaster.review.heatmapOpacity"
 const classKey = (source: ReviewSource) =>
   `trainmaster.review.class.${JSON.stringify(source.key)}`
+
+function readHeatmapMode(): ReviewHeatmapMode {
+  const raw = readPreference(HEATMAP_MODE_KEY)
+  if (raw === "off" || raw === "overlay" || raw === "heatmap") {
+    return raw
+  }
+  return "overlay"
+}
+
+function readHeatmapOpacity(): number {
+  return parseHeatmapOpacity(readPreference(HEATMAP_OPACITY_KEY))
+}
 
 const EMPTY_CLASSES: ReviewClass[] = []
 const EMPTY_LABELS: ReviewLabel[] = []
@@ -339,6 +357,10 @@ function Editor({
   const [showPredictions, setShowPredictionsState] = useState(
     () => readPreference(PREDICTIONS_KEY) !== "false"
   )
+  const [heatmapMode, setHeatmapModeState] =
+    useState<ReviewHeatmapMode>(readHeatmapMode)
+  const [heatmapOpacity, setHeatmapOpacityState] =
+    useState<number>(readHeatmapOpacity)
   // 这次审图中输入的新类别名称与给出过的候选顺序，见标注工作台。
   const [typedNames, setTypedNames] = useState<readonly string[]>([])
   const [shownNames, setShownNames] = useState<readonly string[]>([])
@@ -613,6 +635,15 @@ function Editor({
   const setShowPredictions = (value: boolean) => {
     setShowPredictionsState(value)
     writePreference(PREDICTIONS_KEY, String(value))
+  }
+  const setHeatmapMode = (value: ReviewHeatmapMode) => {
+    setHeatmapModeState(value)
+    writePreference(HEATMAP_MODE_KEY, value)
+  }
+  const setHeatmapOpacity = (value: number) => {
+    const clamped = Math.min(1, Math.max(0, value))
+    setHeatmapOpacityState(clamped)
+    writePreference(HEATMAP_OPACITY_KEY, String(clamped))
   }
 
   // ---- 编辑 ----
@@ -1106,6 +1137,10 @@ function Editor({
           aiMetadata={latest.ai_metadata}
           prelabelJobId={review.prelabel_job_id}
           local={local}
+          heatmapMode={heatmapMode}
+          onHeatmapModeChange={setHeatmapMode}
+          heatmapOpacity={heatmapOpacity}
+          onHeatmapOpacityChange={setHeatmapOpacity}
         />
         <PredictionList
           predictions={predictions}
@@ -1124,6 +1159,16 @@ function Editor({
         />
       </div>
     ) : null
+
+  const activeHeatmapUrl = !local ? (latest?.ai_metadata?.heatmap_url ?? null) : null
+  const activeHeatmapLayer =
+    activeHeatmapUrl && heatmapMode !== "off"
+      ? {
+          url: activeHeatmapUrl,
+          mode: heatmapMode,
+          opacity: heatmapOpacity,
+        }
+      : null
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -1157,6 +1202,13 @@ function Editor({
         onViewChange={setView}
         showPredictions={showPredictions}
         onShowPredictionsChange={setShowPredictions}
+        heatmapUrl={activeHeatmapUrl}
+        heatmapMode={heatmapMode}
+        onHeatmapModeChange={setHeatmapMode}
+        heatmapOpacity={heatmapOpacity}
+        onHeatmapOpacityChange={setHeatmapOpacity}
+        heatmapMaxScore={latest?.ai_metadata?.max_score}
+        heatmapModel={latest?.ai_metadata?.heatmap_model}
         autoAdvance={autoAdvance}
         onAutoAdvanceChange={setAutoAdvance}
         saveState={saveState}
@@ -1205,6 +1257,7 @@ function Editor({
               labelDetails={confidences}
               references={references}
               highlightReference={highlightReference}
+              heatmapLayer={activeHeatmapLayer}
               pendingBox={picker?.mode === "new" ? picker.box : null}
               adjustments={view}
               initialViewport={initialViewport}

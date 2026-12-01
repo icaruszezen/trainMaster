@@ -5,9 +5,13 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Download,
   Ellipsis,
+  EyeOff,
+  Flame,
   Hand,
   Keyboard,
+  Layers,
   MousePointer2,
   PanelLeft,
   PanelRight,
@@ -29,6 +33,12 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover"
+import { Slider } from "@/components/ui/slider"
 import { Spinner } from "@/components/ui/spinner"
 import { Toggle } from "@/components/ui/toggle"
 import { ToggleGroup } from "@/components/ui/toggle-group"
@@ -50,6 +60,12 @@ import {
   ViewSwitch,
   ZoomControls,
 } from "@/features/annotation/toolbar-parts"
+import {
+  HeatmapLegendBar,
+} from "@/features/prelabel/components/heatmap-controls"
+import { cn } from "@/lib/utils"
+
+export type ReviewHeatmapMode = "off" | "overlay" | "heatmap"
 
 type ReviewToolbarProps = {
   backTo: string
@@ -83,6 +99,14 @@ type ReviewToolbarProps = {
   /** 用虚线显示审图标注中已经没有的模型识别框。 */
   showPredictions: boolean
   onShowPredictionsChange: (value: boolean) => void
+  /** 当前图片携带智能预标注异常热力图时的画布叠加控制。 */
+  heatmapUrl?: string | null
+  heatmapMode?: ReviewHeatmapMode
+  onHeatmapModeChange?: (mode: ReviewHeatmapMode) => void
+  heatmapOpacity?: number
+  onHeatmapOpacityChange?: (opacity: number) => void
+  heatmapMaxScore?: number | null
+  heatmapModel?: string
   autoAdvance: boolean
   onAutoAdvanceChange: (value: boolean) => void
   saveState: SaverState
@@ -231,7 +255,31 @@ export function ReviewToolbar(props: ReviewToolbarProps) {
             checked={props.showPredictions}
             onCheckedChange={props.onShowPredictionsChange}
           />
+          {props.heatmapUrl && props.onHeatmapModeChange && (
+            <ViewSwitch
+              id="view-heatmap"
+              label="画布叠加异常热力图"
+              checked={props.heatmapMode !== "off"}
+              onCheckedChange={(checked) =>
+                props.onHeatmapModeChange?.(checked ? "overlay" : "off")
+              }
+            />
+          )}
         </ViewPopover>
+        {props.heatmapUrl &&
+          props.onHeatmapModeChange &&
+          props.onHeatmapOpacityChange && (
+            <ReviewHeatmapPopover
+              url={props.heatmapUrl}
+              fileName={fileName}
+              mode={props.heatmapMode ?? "overlay"}
+              onModeChange={props.onHeatmapModeChange}
+              opacity={props.heatmapOpacity ?? 0.55}
+              onOpacityChange={props.onHeatmapOpacityChange}
+              maxScore={props.heatmapMaxScore}
+              model={props.heatmapModel}
+            />
+          )}
         <div className="ml-auto flex items-center gap-1 md:hidden">
           <MoreMenu {...props} />
           <ToolButton label="审核状态与目标" onClick={props.onOpenPanel}>
@@ -330,3 +378,124 @@ function MoreMenu(props: ReviewToolbarProps) {
     </DropdownMenu>
   )
 }
+
+function ReviewHeatmapPopover({
+  url,
+  fileName,
+  mode,
+  onModeChange,
+  opacity,
+  onOpacityChange,
+  maxScore,
+  model,
+}: {
+  url: string
+  fileName: string
+  mode: ReviewHeatmapMode
+  onModeChange: (mode: ReviewHeatmapMode) => void
+  opacity: number
+  onOpacityChange: (opacity: number) => void
+  maxScore?: number | null
+  model?: string
+}) {
+  const active = mode !== "off"
+  return (
+    <Popover>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <PopoverTrigger asChild>
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label="异常热力图显示设置"
+              className={cn(
+                "h-7 gap-1 px-2 text-xs",
+                active &&
+                  "bg-orange-500/15 text-orange-600 hover:bg-orange-500/20 hover:text-orange-700 dark:text-orange-400"
+              )}
+            >
+              <Flame className="size-3.5" />
+              <span className="hidden sm:inline">
+                {mode === "off"
+                  ? "热图"
+                  : mode === "heatmap"
+                    ? "纯热图"
+                    : `热图 ${Math.round(opacity * 100)}%`}
+              </span>
+            </Button>
+          </PopoverTrigger>
+        </TooltipTrigger>
+        <TooltipContent>异常热力图叠层与透明度设置</TooltipContent>
+      </Tooltip>
+      <PopoverContent align="start" className="grid w-72 gap-3 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <Flame className="size-3.5 text-orange-500" />
+            画布异常热力图
+          </span>
+          <a
+            href={url}
+            download={`${fileName}-heatmap.png`}
+            className="inline-flex items-center gap-1 text-[11px] text-primary underline-offset-4 hover:underline"
+          >
+            <Download className="size-3" />
+            下载
+          </a>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1 rounded-md border bg-muted/30 p-0.5 text-[11px]">
+          {(
+            [
+              { key: "off", label: "隐藏", icon: EyeOff },
+              { key: "overlay", label: "叠加", icon: Layers },
+              { key: "heatmap", label: "纯热图", icon: Flame },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon
+            const selected = mode === item.key
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => onModeChange(item.key)}
+                className={cn(
+                  "inline-flex items-center justify-center gap-1 rounded px-2 py-1 font-medium transition",
+                  selected
+                    ? item.key === "off"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "bg-orange-600 text-white shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <Icon className="size-3" />
+                {item.label}
+              </button>
+            )
+          })}
+        </div>
+
+        {mode === "overlay" && (
+          <div className="grid gap-1.5">
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+              <span>叠加透明度</span>
+              <span className="font-mono tabular-nums">
+                {Math.round(opacity * 100)}%
+              </span>
+            </div>
+            <Slider
+              aria-label="异常热力图透明度"
+              min={0}
+              max={100}
+              step={5}
+              value={[Math.round(opacity * 100)]}
+              onValueChange={([v]) => onOpacityChange((v ?? 55) / 100)}
+            />
+          </div>
+        )}
+
+        <HeatmapLegendBar maxScore={maxScore} model={model} compact />
+      </PopoverContent>
+    </Popover>
+  )
+}
+

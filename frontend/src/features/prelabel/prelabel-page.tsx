@@ -8,6 +8,7 @@ import {
   Clock,
   Cpu,
   ExternalLink,
+  Flame,
   HardDrive,
   Play,
   Plus,
@@ -15,6 +16,7 @@ import {
   RotateCcw,
   ScanEye,
   Search,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
@@ -363,6 +365,24 @@ export function PrelabelHubPage() {
                               )}
                               {st.label}
                             </Badge>
+                            {!job.pipeline.some((step) => step.model === "vlm") && (
+                              <Badge
+                                variant="outline"
+                                className="gap-1 border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-700 dark:text-emerald-300"
+                              >
+                                <ShieldCheck className="size-3" />
+                                纯本地
+                              </Badge>
+                            )}
+                            {(job.counts.heatmap_count ?? 0) > 0 && (
+                              <Badge
+                                variant="outline"
+                                className="gap-1 border-orange-500/40 bg-orange-500/10 text-[11px] text-orange-700 dark:text-orange-300"
+                              >
+                                <Flame className="size-3" />
+                                热力图 {formatNumber(job.counts.heatmap_count ?? 0)}
+                              </Badge>
+                            )}
                             {job.project && (
                               <Badge variant="secondary" className="text-[11px]">
                                 项目：{job.project.name}

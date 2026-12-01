@@ -36,14 +36,46 @@ func TestCatalogAndPresets(t *testing.T) {
 		t.Fatalf("ModelCatalog has %d entries, want 6", len(ModelCatalog))
 	}
 	for _, key := range []string{ModelDINOv2, ModelGroundingDINO, ModelSAM3, ModelVLM, ModelLocateAnything, ModelAnomalib} {
-		if _, ok := FindModelSpec(key); !ok {
+		spec, ok := FindModelSpec(key)
+		if !ok {
 			t.Errorf("missing model %q in catalog", key)
+			continue
+		}
+		wantHeatmap := key == ModelDINOv2 || key == ModelAnomalib
+		if spec.ProducesHeatmaps != wantHeatmap {
+			t.Errorf("model %q ProducesHeatmaps=%v want %v", key, spec.ProducesHeatmaps, wantHeatmap)
 		}
 	}
+	var localCount, vlmCount, localHeatmapCount int
 	for _, preset := range RecommendedPresets {
+		if preset.Category != "local" && preset.Category != "vlm" {
+			t.Errorf("preset %q has invalid category %q", preset.Key, preset.Category)
+		}
+		hasVLM := false
+		hasHeatmap := false
 		steps := make([]PipelineStep, len(preset.Steps))
 		for i, ps := range preset.Steps {
+			if ps.Model == ModelVLM {
+				hasVLM = true
+			}
+			if spec, ok := FindModelSpec(ps.Model); ok && spec.ProducesHeatmaps {
+				hasHeatmap = true
+			}
 			steps[i] = PipelineStep{Model: ps.Model, Params: ps.Params}
+		}
+		if preset.UsesVLM != hasVLM {
+			t.Errorf("preset %q UsesVLM=%v does not match steps hasVLM=%v", preset.Key, preset.UsesVLM, hasVLM)
+		}
+		if preset.ProducesHeatmaps != hasHeatmap {
+			t.Errorf("preset %q ProducesHeatmaps=%v does not match steps hasHeatmap=%v", preset.Key, preset.ProducesHeatmaps, hasHeatmap)
+		}
+		if preset.UsesVLM {
+			vlmCount++
+		} else {
+			localCount++
+			if preset.ProducesHeatmaps {
+				localHeatmapCount++
+			}
 		}
 		norm, err := normalizePipeline(steps)
 		if err != nil {
@@ -52,6 +84,30 @@ func TestCatalogAndPresets(t *testing.T) {
 		if len(norm) != len(preset.Steps) {
 			t.Errorf("preset %q normalized len=%d want %d", preset.Key, len(norm), len(preset.Steps))
 		}
+	}
+	if localCount < 4 {
+		t.Errorf("expected at least 4 pure-local (non-VLM) presets, got %d", localCount)
+	}
+	if localHeatmapCount < 2 {
+		t.Errorf("expected at least 2 pure-local heatmap presets (DINOv2 + Anomalib), got %d", localHeatmapCount)
+	}
+	if vlmCount < 3 {
+		t.Errorf("expected at least 3 VLM presets, got %d", vlmCount)
+	}
+}
+
+func TestExtractStepAnomalyMeta(t *testing.T) {
+	if score, model := extractStepAnomalyMeta(nil); score != nil || model != "" {
+		t.Fatalf("expected nil score for empty stepOutputs, got %v %q", score, model)
+	}
+	outputs := map[string]json.RawMessage{
+		"0": json.RawMessage(`{"model":"dinov2","max_score":0.73,"boxes":[]}`),
+		"1": json.RawMessage(`{"model":"vlm","boxes":[]}`),
+		"2": json.RawMessage(`{"model":"anomalib","max_score":0.89,"boxes":[]}`),
+	}
+	score, model := extractStepAnomalyMeta(outputs)
+	if score == nil || *score != 0.89 || model != "anomalib" {
+		t.Fatalf("extractStepAnomalyMeta got (%v, %q), want (0.89, anomalib)", score, model)
 	}
 }
 

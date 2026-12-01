@@ -531,6 +531,7 @@ func (s *server) listPrelabelJobImages(w http.ResponseWriter, r *http.Request) {
 		Limit:  limit,
 		Role:   strings.TrimSpace(r.URL.Query().Get("role")),
 		Filter: strings.TrimSpace(r.URL.Query().Get("filter")),
+		Sort:   strings.TrimSpace(r.URL.Query().Get("sort")),
 		Search: strings.TrimSpace(r.URL.Query().Get("q")),
 	})
 	if err != nil {

@@ -49,6 +49,12 @@ import {
   type PrelabelModelKey,
   type VLMPreset,
 } from "@/features/prelabel/api"
+import {
+  AnomalyScoreBadge,
+  DEFAULT_HEATMAP_OPACITY,
+  HeatmapControlBar,
+  type HeatmapViewMode,
+} from "@/features/prelabel/components/heatmap-controls"
 import { ModelParamsEditor } from "@/features/prelabel/components/model-params-editor"
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
 import { formatBytes } from "@/lib/format"
@@ -80,7 +86,8 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
   const [manualBoxes, setManualBoxes] = useState<PrelabelBox[]>([])
   const [running, setRunning] = useState(false)
   const [invocation, setInvocation] = useState<Invocation | null>(null)
-  const [showHeatmap, setShowHeatmap] = useState(true)
+  const [heatmapMode, setHeatmapMode] = useState<HeatmapViewMode>("overlay")
+  const [heatmapOpacity, setHeatmapOpacity] = useState(DEFAULT_HEATMAP_OPACITY)
   const [showMask, setShowMask] = useState(true)
   const [showRejected, setShowRejected] = useState(true)
 
@@ -492,10 +499,21 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
       <Card className="lg:col-span-7">
         <CardHeader className="pb-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle className="text-base">
-              实时画布与调用结果
+            <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+              <span>实时画布与调用结果</span>
+              {(currentSpec?.produces_heatmaps ||
+                selectedModel === "dinov2" ||
+                selectedModel === "anomalib") && (
+                <Badge
+                  variant="outline"
+                  className="gap-1 border-orange-500/40 bg-orange-500/10 text-[11px] font-normal text-orange-700 dark:text-orange-300"
+                >
+                  <Flame className="size-3" />
+                  支持异常热力图
+                </Badge>
+              )}
               {selectedModel === "sam3" || selectedModel === "vlm" ? (
-                <span className="ml-2 text-xs font-normal text-muted-foreground">
+                <span className="text-xs font-normal text-muted-foreground">
                   （可直接在图上拖拽画候选框）
                 </span>
               ) : null}
@@ -514,13 +532,6 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                   清空手动框 ({manualBoxes.length})
                 </Button>
               )}
-              {heatmapUrl && (
-                <label className="flex items-center gap-1.5">
-                  <Switch size="sm" checked={showHeatmap} onCheckedChange={setShowHeatmap} />
-                  <Flame className="size-3.5 text-orange-500" />
-                  热图
-                </label>
-              )}
               {maskUrl && (
                 <label className="flex items-center gap-1.5">
                   <Switch size="sm" checked={showMask} onCheckedChange={setShowMask} />
@@ -536,6 +547,20 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
           </div>
         </CardHeader>
         <CardContent className="grid gap-4">
+          {heatmapUrl && (
+            <HeatmapControlBar
+              mode={heatmapMode}
+              onModeChange={setHeatmapMode}
+              opacity={heatmapOpacity}
+              onOpacityChange={setHeatmapOpacity}
+              maxScore={invocation?.result?.max_score}
+              model={selectedModel}
+              heatmapUrl={heatmapUrl}
+              downloadName={`${activeImage?.file_name ?? selectedModel}-heatmap.png`}
+              allowSplit
+            />
+          )}
+
           {activeImage ? (
             <div className="flex justify-center rounded-lg bg-zinc-950/90 p-2">
               <PrelabelCanvas
@@ -546,7 +571,11 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                 points={invocation?.result?.points}
                 showRejected={showRejected}
                 heatmapUrl={heatmapUrl}
-                showHeatmap={showHeatmap}
+                heatmapMode={heatmapUrl ? heatmapMode : "original"}
+                heatmapOpacity={heatmapOpacity}
+                maxScore={invocation?.result?.max_score}
+                heatmapModel={selectedModel}
+                showHeatmapLegend={Boolean(heatmapUrl)}
                 maskOverlayUrl={maskUrl}
                 showMaskOverlay={showMask}
                 drawable={selectedModel === "sam3" || selectedModel === "vlm"}
@@ -579,6 +608,12 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                         ? "调用失败"
                         : "等待训练节点执行…"}
                   </Badge>
+                  {typeof invocation.result?.max_score === "number" && (
+                    <AnomalyScoreBadge
+                      score={invocation.result.max_score}
+                      model={selectedModel}
+                    />
+                  )}
                   {invocation.service_id ? (
                     <Badge
                       variant="outline"

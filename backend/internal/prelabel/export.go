@@ -38,8 +38,8 @@ func (s *Service) CreateExport(ctx context.Context, jobID int64) (ExportTicket, 
 	}, nil
 }
 
-// StreamExport writes coco.json (with bbox + RLE segmentation + VLM fields), masks/*.png,
-// and summary.json as a streaming ZIP archive to w.
+// StreamExport writes coco.json (with bbox + RLE segmentation + VLM fields + heatmap metadata),
+// masks/*.png, heatmaps/*.png, and summary.json as a streaming ZIP archive to w.
 func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w io.Writer) (string, error) {
 	s.expMu.Lock()
 	entry, ok := s.exports[token]
@@ -51,7 +51,7 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 	if err != nil {
 		return "", err
 	}
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, rel_path, file_name, width, height, boxes, image_verdict
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, rel_path, file_name, width, height, boxes, image_verdict, heatmap_path, step_outputs
 		FROM prelabel_job_images WHERE job_id = $1 AND role = 'target' ORDER BY position`, jobID)
 	if err != nil {
 		return "", err
@@ -64,6 +64,8 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 		Width        int           `json:"width"`
 		Height       int           `json:"height"`
 		ImageVerdict *ImageVerdict `json:"image_verdict,omitempty"`
+		HeatmapFile  string        `json:"heatmap_file,omitempty"`
+		MaxScore     *float64      `json:"max_score,omitempty"`
 	}
 	type cocoAnn struct {
 		ID           int        `json:"id"`
@@ -104,20 +106,23 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 	images := []cocoImage{}
 	anns := []cocoAnn{}
 	maskFiles := []string{}
+	heatmapFiles := []string{}
 	annSeq := 1
 	imgSeq := 1
 
 	for rows.Next() {
 		var (
-			id, did int64
-			rel     string
-			fname   string
-			wPtr    *int
-			hPtr    *int
-			boxes   []Box
-			verdict *ImageVerdict
+			id, did     int64
+			rel         string
+			fname       string
+			wPtr        *int
+			hPtr        *int
+			boxes       []Box
+			verdict     *ImageVerdict
+			heatmapPath string
+			stepOutputs map[string]json.RawMessage
 		)
-		if err := rows.Scan(&id, &did, &rel, &fname, &wPtr, &hPtr, &boxes, &verdict); err != nil {
+		if err := rows.Scan(&id, &did, &rel, &fname, &wPtr, &hPtr, &boxes, &verdict, &heatmapPath, &stepOutputs); err != nil {
 			return "", err
 		}
 		iw, ih := 0, 0
@@ -127,12 +132,23 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 		if hPtr != nil {
 			ih = *hPtr
 		}
+		maxScore, _ := extractStepAnomalyMeta(stepOutputs)
+		heatmapFile := ""
+		if heatmapPath != "" {
+			base := path.Base(heatmapPath)
+			heatmapFile = "heatmaps/" + base
+			if !slices.Contains(heatmapFiles, base) {
+				heatmapFiles = append(heatmapFiles, base)
+			}
+		}
 		images = append(images, cocoImage{
 			ID:           imgSeq,
 			FileName:     rel,
 			Width:        iw,
 			Height:       ih,
 			ImageVerdict: verdict,
+			HeatmapFile:  heatmapFile,
+			MaxScore:     maxScore,
 		})
 		for _, b := range boxes {
 			if b.Rejected {
@@ -219,6 +235,19 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 			continue
 		}
 		if fw, err := zw.Create("masks/" + mf); err == nil {
+			_, _ = fw.Write(data)
+		}
+	}
+
+	// 4. heatmaps/*.png
+	heatmapsDir := filepath.Join(s.jobDir(jobID), "heatmaps")
+	for _, hf := range heatmapFiles {
+		full := filepath.Join(heatmapsDir, hf)
+		data, rerr := os.ReadFile(full)
+		if rerr != nil {
+			continue
+		}
+		if fw, err := zw.Create("heatmaps/" + hf); err == nil {
 			_, _ = fw.Write(data)
 		}
 	}

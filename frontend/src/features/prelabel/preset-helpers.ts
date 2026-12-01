@@ -1,0 +1,89 @@
+import type {
+  PrelabelModelKey,
+  PresetStep,
+  WorkflowPreset,
+} from "@/features/prelabel/api"
+
+export function presetUsesVLM(preset: WorkflowPreset): boolean {
+  if (typeof preset.uses_vlm === "boolean") {
+    return preset.uses_vlm
+  }
+  return preset.steps.some((s) => s.model === "vlm")
+}
+
+export function presetProducesHeatmaps(preset: WorkflowPreset): boolean {
+  if (typeof preset.produces_heatmaps === "boolean") {
+    return preset.produces_heatmaps
+  }
+  return preset.steps.some((s) => s.model === "dinov2" || s.model === "anomalib")
+}
+
+export function groupWorkflowPresets(presets: WorkflowPreset[]): {
+  local: WorkflowPreset[]
+  vlm: WorkflowPreset[]
+} {
+  const local: WorkflowPreset[] = []
+  const vlm: WorkflowPreset[] = []
+  for (const p of presets) {
+    if (p.category === "vlm" || (p.category !== "local" && presetUsesVLM(p))) {
+      vlm.push(p)
+    } else {
+      local.push(p)
+    }
+  }
+  return { local, vlm }
+}
+
+/**
+ * 为新建预标注向导挑选默认预设：
+ * - 未配置任何 VLM 预设时默认使用无需 VLM 的纯本地预设（优先 dinov2_local），避免开箱报错；
+ * - 已配置 VLM 预设时默认选用含 VLM 复核的推荐预设（优先 defect_recommended）。
+ */
+export function pickDefaultPresetKey(
+  presets: WorkflowPreset[],
+  vlmPresetsCount: number
+): string {
+  const { local, vlm } = groupWorkflowPresets(presets)
+  if (vlmPresetsCount <= 0) {
+    return (
+      local.find((p) => p.key === "dinov2_local")?.key ??
+      local[0]?.key ??
+      presets[0]?.key ??
+      "dinov2_local"
+    )
+  }
+  return (
+    vlm.find((p) => p.key === "defect_recommended")?.key ??
+    vlm[0]?.key ??
+    local[0]?.key ??
+    "defect_recommended"
+  )
+}
+
+/**
+ * 按预设生成步骤列表：
+ * - 核心步骤（optional !== true）始终包含；
+ * - 可选步骤（optional === true，如 SAM 3）默认关闭，仅当出现在 enabledOptionalModels 时加入。
+ */
+export function resolvePresetSteps(
+  preset: WorkflowPreset,
+  enabledOptionalModels: readonly PrelabelModelKey[] = [],
+  projectClasses: readonly string[] = []
+): PresetStep[] {
+  const enabled = new Set(enabledOptionalModels)
+  return preset.steps
+    .filter((st) => !st.optional || enabled.has(st.model))
+    .map((st) => ({
+      ...st,
+      params: {
+        ...st.params,
+        ...(st.model === "groundingdino" && projectClasses.length > 0
+          ? { caption: projectClasses.join(" . ") }
+          : {}),
+      },
+    }))
+}
+
+export function modelProducesHeatmaps(model: PrelabelModelKey): boolean {
+  return model === "dinov2" || model === "anomalib"
+}

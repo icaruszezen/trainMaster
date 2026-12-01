@@ -10,15 +10,16 @@ import (
 // ModelCatalog lists all 6 supported pre-annotation models from 预标注.md.
 var ModelCatalog = []ModelSpec{
 	{
-		Key:            ModelDINOv2,
-		Name:           "DINOv2 特征记忆库",
-		Category:       "anomaly",
-		Description:    "基于正常产品图（OK 正样本）构建 DINOv2 ViT-S/14 patch 特征记忆库，对异常图计算差异热图并提取候选缺陷框。",
-		Execution:      "trainer",
-		Venv:           "prelabel-core",
-		License:        "Apache-2.0",
-		NeedsOKSamples: true,
-		ProducesBoxes:  true,
+		Key:              ModelDINOv2,
+		Name:             "DINOv2 特征记忆库",
+		Category:         "anomaly",
+		Description:      "基于正常产品图（OK 正样本）构建 DINOv2 ViT-S/14 patch 特征记忆库，对异常图计算差异热图并提取候选缺陷框。",
+		Execution:        "trainer",
+		Venv:             "prelabel-core",
+		License:          "Apache-2.0",
+		NeedsOKSamples:   true,
+		ProducesBoxes:    true,
+		ProducesHeatmaps: true,
 		Weights: []WeightFileSpec{
 			{
 				Path:        "dinov2_vits14_pretrain.pth",
@@ -149,15 +150,16 @@ var ModelCatalog = []ModelSpec{
 		},
 	},
 	{
-		Key:            ModelAnomalib,
-		Name:           "Anomalib 工业异常检测",
-		Category:       "anomaly",
-		Description:    "工业级异常检测套件（PatchCore / CFA / AnomalyDINO），使用 OK 正样本训练模板并评分出框，可替代 DINOv2 特征记忆库，在训练节点独立虚拟环境中运行。",
-		Execution:      "trainer",
-		Venv:           "prelabel-anomalib",
-		License:        "Apache-2.0",
-		NeedsOKSamples: true,
-		ProducesBoxes:  true,
+		Key:              ModelAnomalib,
+		Name:             "Anomalib 工业异常检测",
+		Category:         "anomaly",
+		Description:      "工业级异常检测套件（PatchCore / CFA / AnomalyDINO），使用 OK 正样本训练模板并输出异常热力图与候选缺陷框，可替代 DINOv2 特征记忆库，在训练节点独立虚拟环境中运行。",
+		Execution:        "trainer",
+		Venv:             "prelabel-anomalib",
+		License:          "Apache-2.0",
+		NeedsOKSamples:   true,
+		ProducesBoxes:    true,
+		ProducesHeatmaps: true,
 		Weights: []WeightFileSpec{
 			{
 				Path:        "dinov2_vitb14_timm",
@@ -178,15 +180,111 @@ var ModelCatalog = []ModelSpec{
 	},
 }
 
-// RecommendedPresets defines built-in recommended workflows from 预标注.md.
-// Users may pick one as a starting point, customize steps, or run any single model alone.
+// RecommendedPresets defines built-in recommended workflows grouped into
+// pure-local (no VLM required) and VLM-reviewed pipelines.
+// Users may pick one as a starting point, toggle optional steps, customize steps, or run any single model alone.
 var RecommendedPresets = []WorkflowPreset{
 	{
-		Key:            "defect_recommended",
-		Name:           "推荐流程：工业缺陷自动标注（DINOv2 → VLM → SAM 3）",
-		Badge:          "推荐",
-		Description:    "先用 OK 正样本建立 DINOv2 正常特征记忆库提取异常候选框，再由 VLM 结合正常参考图三栏对比与双次投票过滤误报并归类，最后用 SAM 3 生成像素级 mask 并收紧外接框。",
-		NeedsOKSamples: true,
+		Key:              "dinov2_local",
+		Name:             "DINOv2 纯本地异常检测与热力图",
+		Badge:            "纯本地推荐",
+		Category:         "local",
+		Description:      "无需配置 VLM。仅用 OK 正常品图构建 DINOv2 特征记忆库，快速生成像素级异常热力图与候选缺陷框，并可按需勾选 SAM 3 抠图收紧边界框。",
+		NeedsOKSamples:   true,
+		UsesVLM:          false,
+		ProducesHeatmaps: true,
+		Steps: []PresetStep{
+			{
+				Model:  ModelDINOv2,
+				Title:  "DINOv2 正常记忆库异常检测",
+				Params: map[string]any{"max_boxes": 3, "score_threshold": 0.45, "min_area": 120, "default_label": "defect"},
+			},
+			{
+				Model:    ModelSAM3,
+				Optional: true,
+				Title:    "SAM 3 抠图与外接框收紧",
+				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+			},
+		},
+	},
+	{
+		Key:              "anomalib_local",
+		Name:             "Anomalib 纯本地工业异常检测与热力图",
+		Badge:            "工业异常",
+		Category:         "local",
+		Description:      "无需配置 VLM。基于 Anomalib（PatchCore / AnomalyDINO / CFA）用 OK 样本建立异常模板，输出高精度异常热力图与缺陷框，可选串联 SAM 3。",
+		NeedsOKSamples:   true,
+		UsesVLM:          false,
+		ProducesHeatmaps: true,
+		Steps: []PresetStep{
+			{
+				Model:  ModelAnomalib,
+				Title:  "Anomalib 异常检测模板评分",
+				Params: map[string]any{"algorithm": "patchcore", "max_boxes": 3, "score_threshold": 0.50, "min_area": 120, "default_label": "defect"},
+			},
+			{
+				Model:    ModelSAM3,
+				Optional: true,
+				Title:    "SAM 3 像素级 mask",
+				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+			},
+		},
+	},
+	{
+		Key:              "groundingdino_local",
+		Name:             "GroundingDINO 纯本地开放词表检测",
+		Badge:            "无需 OK 图",
+		Category:         "local",
+		Description:      "无需 OK 正常图与 VLM。直接根据英文/项目类别文本提示零样本定位零部件或已知缺陷，可选串联 SAM 3 生成像素级 mask。",
+		NeedsOKSamples:   false,
+		UsesVLM:          false,
+		ProducesHeatmaps: false,
+		Steps: []PresetStep{
+			{
+				Model:  ModelGroundingDINO,
+				Title:  "GroundingDINO 文本提示定位",
+				Params: map[string]any{"caption": "defect . scratch . dent . stain", "box_threshold": 0.30, "text_threshold": 0.25, "max_boxes": 20},
+			},
+			{
+				Model:    ModelSAM3,
+				Optional: true,
+				Title:    "SAM 3 抠图与外接框收紧",
+				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+			},
+		},
+	},
+	{
+		Key:              "locate_recommended",
+		Name:             "LocateAnything-3B 密集 / 长尾目标定位",
+		Badge:            "长尾定位",
+		Category:         "local",
+		Description:      "无需 VLM 与 OK 图。使用 NVIDIA LocateAnything-3B 定位密集或长尾目标（非商用许可），可选串联 SAM 3 生成像素级 mask 与紧致边界框。",
+		NeedsOKSamples:   false,
+		UsesVLM:          false,
+		ProducesHeatmaps: false,
+		Steps: []PresetStep{
+			{
+				Model:  ModelLocateAnything,
+				Title:  "LocateAnything-3B 定位",
+				Params: map[string]any{"mode": "detect", "categories": []string{"part", "defect"}, "threshold": 0.30, "max_boxes": 30},
+			},
+			{
+				Model:    ModelSAM3,
+				Optional: true,
+				Title:    "SAM 3 像素级分割",
+				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+			},
+		},
+	},
+	{
+		Key:              "defect_recommended",
+		Name:             "工业缺陷自动标注（DINOv2 → VLM）",
+		Badge:            "VLM 复核",
+		Category:         "vlm",
+		Description:      "先用 OK 正样本建立 DINOv2 特征记忆库产出异常热力图与候选框，再由 VLM 结合正常参考图三栏对比与双次投票过滤误报并归类，可选串联 SAM 3。",
+		NeedsOKSamples:   true,
+		UsesVLM:          true,
+		ProducesHeatmaps: true,
 		Steps: []PresetStep{
 			{
 				Model:  ModelDINOv2,
@@ -207,11 +305,14 @@ var RecommendedPresets = []WorkflowPreset{
 		},
 	},
 	{
-		Key:            "anomalib_defect_recommended",
-		Name:           "工业异常检测进阶（Anomalib → VLM → SAM 3）",
-		Badge:          "工业异常",
-		Description:    "使用 Anomalib（PatchCore / CFA / AnomalyDINO）替代手搓记忆库建立 OK 模板并出框，经 VLM 复核后由 SAM 3 生成像素级 mask。",
-		NeedsOKSamples: true,
+		Key:              "anomalib_defect_recommended",
+		Name:             "工业异常检测进阶（Anomalib → VLM）",
+		Badge:            "工业异常 · VLM",
+		Category:         "vlm",
+		Description:      "使用 Anomalib（PatchCore / CFA / AnomalyDINO）建立 OK 模板并产出热力图与候选框，经 VLM 对比复核归类，可选串联 SAM 3 生成像素级 mask。",
+		NeedsOKSamples:   true,
+		UsesVLM:          true,
+		ProducesHeatmaps: true,
 		Steps: []PresetStep{
 			{
 				Model:  ModelAnomalib,
@@ -232,11 +333,14 @@ var RecommendedPresets = []WorkflowPreset{
 		},
 	},
 	{
-		Key:            "open_vocab_recommended",
-		Name:           "推荐流程：零部件 / 开放词表定位（GroundingDINO → VLM → SAM 3）",
-		Badge:          "无需 OK 图",
-		Description:    "无需正常图，使用 GroundingDINO 根据英文/项目类别提示定位目标，可选经 VLM 复核去误报并用 SAM 3 产出精细 mask。",
-		NeedsOKSamples: false,
+		Key:              "open_vocab_recommended",
+		Name:             "零部件 / 开放词表复核（GroundingDINO → VLM）",
+		Badge:            "无需 OK 图 · VLM",
+		Category:         "vlm",
+		Description:      "无需正常图，使用 GroundingDINO 根据英文/项目类别提示定位目标，再经 VLM 复核滤除误报并归类，可选串联 SAM 3 产出精细 mask。",
+		NeedsOKSamples:   false,
+		UsesVLM:          true,
+		ProducesHeatmaps: false,
 		Steps: []PresetStep{
 			{
 				Model:  ModelGroundingDINO,
@@ -244,35 +348,14 @@ var RecommendedPresets = []WorkflowPreset{
 				Params: map[string]any{"caption": "defect . scratch . dent . stain", "box_threshold": 0.30, "text_threshold": 0.25, "max_boxes": 20},
 			},
 			{
-				Model:    ModelVLM,
-				Optional: true,
-				Title:    "VLM 审核确认与归类",
-				Params:   map[string]any{"votes": 2, "workers": 4, "drop_rejected": true, "hint": "确认检测框内是否为真实目标/缺陷并给出准确类别。"},
+				Model:  ModelVLM,
+				Title:  "VLM 审核确认与归类",
+				Params: map[string]any{"votes": 2, "workers": 4, "drop_rejected": true, "hint": "确认检测框内是否为真实目标/缺陷并给出准确类别。"},
 			},
 			{
 				Model:    ModelSAM3,
 				Optional: true,
 				Title:    "SAM 3 抠图与外接框收紧",
-				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
-			},
-		},
-	},
-	{
-		Key:            "locate_recommended",
-		Name:           "密集 / 长尾目标定位（LocateAnything-3B → SAM 3）",
-		Badge:          "长尾定位",
-		Description:    "使用 NVIDIA LocateAnything-3B 定位密集或长尾目标，再由 SAM 3 生成像素级 mask 与紧致边界框。",
-		NeedsOKSamples: false,
-		Steps: []PresetStep{
-			{
-				Model:  ModelLocateAnything,
-				Title:  "LocateAnything-3B 定位",
-				Params: map[string]any{"mode": "detect", "categories": []string{"part", "defect"}, "threshold": 0.30, "max_boxes": 30},
-			},
-			{
-				Model:    ModelSAM3,
-				Optional: true,
-				Title:    "SAM 3 像素级分割",
 				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
 			},
 		},

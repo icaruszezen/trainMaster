@@ -94,6 +94,7 @@ type ModelSpec struct {
 	SupportsWholeImage   bool             `json:"supports_whole_image"`
 	ProducesBoxes        bool             `json:"produces_boxes"`
 	ProducesMasks        bool             `json:"produces_masks"`
+	ProducesHeatmaps     bool             `json:"produces_heatmaps"`
 	ProducesVerdicts     bool             `json:"produces_verdicts"`
 	Weights              []WeightFileSpec `json:"weights"`
 	DownloadHint         string           `json:"download_hint,omitempty"`
@@ -134,12 +135,15 @@ type PresetStep struct {
 
 // WorkflowPreset describes one recommended flow template (users can customize or run any single model).
 type WorkflowPreset struct {
-	Key            string       `json:"key"`
-	Name           string       `json:"name"`
-	Badge          string       `json:"badge"`
-	Description    string       `json:"description"`
-	NeedsOKSamples bool         `json:"needs_ok_samples"`
-	Steps          []PresetStep `json:"steps"`
+	Key              string       `json:"key"`
+	Name             string       `json:"name"`
+	Badge            string       `json:"badge"`
+	Category         string       `json:"category"` // "local" or "vlm"
+	Description      string       `json:"description"`
+	NeedsOKSamples   bool         `json:"needs_ok_samples"`
+	UsesVLM          bool         `json:"uses_vlm"`
+	ProducesHeatmaps bool         `json:"produces_heatmaps"`
+	Steps            []PresetStep `json:"steps"`
 }
 
 // ---- VLM presets ----
@@ -317,6 +321,7 @@ type JobCounts struct {
 	AcceptedBoxes   int `json:"accepted_boxes"`
 	RejectedBoxes   int `json:"rejected_boxes"`
 	MaskCount       int `json:"mask_count"`
+	HeatmapCount    int `json:"heatmap_count"`
 }
 
 // StepSummary tracks stats recorded when each step completes.
@@ -394,6 +399,7 @@ type JobImage struct {
 	StepOutputs   map[string]json.RawMessage `json:"step_outputs,omitempty"`
 	ImageVerdict  *ImageVerdict              `json:"image_verdict,omitempty"`
 	HeatmapPath   string                     `json:"heatmap_path,omitempty"`
+	MaxScore      *float64                   `json:"max_score,omitempty"`
 	UpdatedAt     time.Time                  `json:"updated_at"`
 }
 
@@ -441,7 +447,8 @@ type JobImagesQuery struct {
 	Offset int
 	Limit  int
 	Role   string // target, ok_sample, ok_reference, all
-	Filter string // all, with_boxes, without_boxes, rejected, failed, with_masks
+	Filter string // all, with_boxes, without_boxes, rejected, failed, with_masks, with_heatmaps
+	Sort   string // position (default), score_desc
 	Search string
 }
 

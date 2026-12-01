@@ -226,6 +226,8 @@ export type ReviewImageAIMetadata = {
   boxes?: ReviewImageAIBox[]
   image_verdict?: ReviewImageVerdict | null
   heatmap_url?: string
+  max_score?: number | null
+  heatmap_model?: string
 }
 
 export type Review = {
