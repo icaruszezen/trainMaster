@@ -202,12 +202,22 @@ def report_capabilities(
     node_key: str,
     models_dir: Path,
     capabilities: dict[str, dict[str, Any]],
+    *,
+    serve_host: str | None = None,
+    serve_port_min: int | None = None,
+    serve_port_max: int | None = None,
 ) -> bool:
     """将预标注能力上报给平台。旧平台返回 404/405 时静默忽略。"""
+    payload: dict[str, Any] = {"models_dir": str(models_dir), "capabilities": capabilities}
+    if serve_host:
+        payload["serve_host"] = serve_host
+    if serve_port_min is not None and serve_port_max is not None:
+        payload["serve_port_min"] = serve_port_min
+        payload["serve_port_max"] = serve_port_max
     try:
         client.post(
             CAPABILITIES_PATH,
-            {"models_dir": str(models_dir), "capabilities": capabilities},
+            payload,
             headers={"X-Node-Key": node_key},
             timeout=15.0,
         )

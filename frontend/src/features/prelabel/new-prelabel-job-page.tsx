@@ -9,14 +9,17 @@ import {
   ArrowUp,
   Check,
   CheckCircle2,
+  Cpu,
   Database,
   Layers,
   Maximize2,
   Plus,
+  Radio,
   Search,
   Sparkles,
   Star,
   Trash2,
+  Zap,
 } from "lucide-react"
 import { toast } from "sonner"
 
@@ -34,6 +37,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
+import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import {
   datasetsQuery,
@@ -47,6 +51,8 @@ import {
   MODEL_LABELS,
   prelabelModelsQuery,
   prelabelPresetsQuery,
+  prelabelServeNodesQuery,
+  prelabelServicesQuery,
   prelabelVLMPresetsQuery,
   type PrelabelBoxSourceKind,
   type PrelabelModelKey,
@@ -57,12 +63,13 @@ import { PrelabelImagePickerGrid } from "@/features/prelabel/components/prelabel
 import { projectClassesQuery, projectsQuery } from "@/features/projects/api"
 import { reviewsQuery } from "@/features/reviews/api"
 import { useDebouncedValue } from "@/hooks/use-debounced-value"
-import { formatNumber } from "@/lib/format"
+import { formatBytes, formatNumber } from "@/lib/format"
 
 type DraftStep = {
   uid: string
   model: PrelabelModelKey
   params: Record<string, unknown>
+  service_id?: number | null
 }
 
 let stepUidSeq = 1
@@ -140,6 +147,9 @@ export function NewPrelabelJobPage() {
   const [boxSourceKind, setBoxSourceKind] = useState<PrelabelBoxSourceKind>("none")
   const [boxSourceReviewId, setBoxSourceReviewId] = useState<number | null>(null)
   const [boxSourceVersionIds, setBoxSourceVersionIds] = useState<Record<number, number>>({})
+  const [preferService, setPreferService] = useState(true)
+  const [targetNodeId, setTargetNodeId] = useState<number | null>(null)
+  const [targetDevice, setTargetDevice] = useState<string>("")
   const [submitting, setSubmitting] = useState(false)
 
   const datasetsQ = useQuery(datasetsQuery())
@@ -148,6 +158,8 @@ export function NewPrelabelJobPage() {
   const presetsQ = useQuery(prelabelPresetsQuery())
   const vlmPresetsQ = useQuery(prelabelVLMPresetsQuery())
   const reviewsQ = useQuery(reviewsQuery())
+  const servicesQ = useQuery(prelabelServicesQuery())
+  const serveNodesQ = useQuery(prelabelServeNodesQuery())
 
   const classesQ = useQuery({
     ...projectClassesQuery(projectId ?? 0),
@@ -160,6 +172,18 @@ export function NewPrelabelJobPage() {
   const presets = presetsQ.data?.items ?? []
   const vlmPresets = vlmPresetsQ.data?.items ?? []
   const reviews = reviewsQ.data?.items ?? []
+  const runningServices = useMemo(
+    () => (servicesQ.data?.items ?? []).filter((s) => s.status === "running"),
+    [servicesQ.data]
+  )
+  const onlineNodes = useMemo(
+    () => (serveNodesQ.data?.items ?? []).filter((n) => n.online),
+    [serveNodesQ.data]
+  )
+  const selectedTargetNode = useMemo(
+    () => onlineNodes.find((n) => n.id === targetNodeId) ?? null,
+    [onlineNodes, targetNodeId]
+  )
   const projectClasses = useMemo(
     () => (classesQ.data?.items ?? []).map((c) => c.name),
     [classesQ.data]
@@ -209,9 +233,14 @@ export function NewPrelabelJobPage() {
 
   const firstModel = pipeline[0]?.model
   const firstNeedsBoxes = firstModel === "sam3" || firstModel === "vlm"
-  const pipelineNeedsOK = pipeline.some(
-    (s) => s.model === "dinov2" || s.model === "anomalib"
-  )
+  const pipelineNeedsOK = pipeline.some((s) => {
+    if (s.model !== "dinov2" && s.model !== "anomalib") return false
+    if (s.service_id) {
+      const svc = runningServices.find((x) => x.id === s.service_id)
+      if (svc && svc.memory_bank_size > 0) return false
+    }
+    return true
+  })
 
   const toggleDataset = (id: number) => {
     setSelectedDatasetIds((prev) => {
@@ -356,7 +385,14 @@ export function NewPrelabelJobPage() {
                 : {}),
             }
           : { kind: "none" },
-        pipeline: pipeline.map((s) => ({ model: s.model, params: s.params })),
+        prefer_service: preferService,
+        ...(targetNodeId ? { target_node_id: targetNodeId } : {}),
+        ...(targetDevice ? { target_device: targetDevice } : {}),
+        pipeline: pipeline.map((s) => ({
+          model: s.model,
+          params: s.params,
+          ...(s.service_id ? { service_id: s.service_id } : {}),
+        })),
       })
       toast.success("预标注任务已创建并开始执行")
       navigate(`/annotation/prelabel/${job.id}`)
@@ -946,10 +982,14 @@ export function NewPrelabelJobPage() {
             <CardContent className="grid gap-3">
               {pipeline.map((st, idx) => {
                 const spec = models.find((m) => m.key === st.model)
+                const matchingServices = runningServices.filter((s) => s.model === st.model)
+                const boundSvc = st.service_id
+                  ? matchingServices.find((s) => s.id === st.service_id) ?? null
+                  : null
                 return (
                   <div key={st.uid} className="grid gap-3 rounded-lg border bg-card p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <Badge>{idx + 1}</Badge>
                         <span className="font-medium text-sm">
                           {spec?.name ?? MODEL_LABELS[st.model]}
@@ -962,8 +1002,57 @@ export function NewPrelabelJobPage() {
                             {spec.execution === "server" ? "待配 VLM 预设" : "权重未就绪"}
                           </Badge>
                         )}
+                        {boundSvc && (
+                          <Badge
+                            variant="outline"
+                            className="border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-700 dark:text-emerald-300"
+                          >
+                            <Zap className="mr-1 size-3" />
+                            常驻：{boundSvc.name}（:{boundSvc.port}）
+                          </Badge>
+                        )}
                       </div>
-                      <div className="flex items-center gap-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {spec?.execution !== "server" && matchingServices.length > 0 && (
+                          <Select
+                            value={st.service_id ? String(st.service_id) : "auto"}
+                            onValueChange={(v) =>
+                              setPipeline((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx
+                                    ? {
+                                        ...item,
+                                        service_id: v === "auto" ? null : Number(v),
+                                      }
+                                    : item
+                                )
+                              )
+                            }
+                          >
+                            <SelectTrigger className="h-7 w-56 text-xs">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="auto">
+                                {preferService &&
+                                st.model !== "dinov2" &&
+                                st.model !== "anomalib"
+                                  ? "跟随全局（自动优先复用常驻）"
+                                  : "跟随全局调度"}
+                              </SelectItem>
+                              {matchingServices.map((svc) => (
+                                <SelectItem key={svc.id} value={String(svc.id)}>
+                                  ⚡ {svc.name}（{svc.node_name} · {svc.actual_device || svc.device} · :
+                                  {svc.port}
+                                  {svc.memory_bank_size > 0
+                                    ? ` · ${svc.memory_bank_size} 张记忆库`
+                                    : ""}
+                                  ）
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
                         <Button
                           type="button"
                           size="xs"
@@ -1010,6 +1099,108 @@ export function NewPrelabelJobPage() {
                   </div>
                 )
               })}
+            </CardContent>
+          </Card>
+
+          {/* 计算节点与常驻服务调度 */}
+          <Card>
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <Cpu className="size-4 text-primary" />
+                  计算节点与常驻服务调度（可选）
+                </CardTitle>
+                {runningServices.length > 0 && (
+                  <Badge
+                    variant="outline"
+                    className="border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-700 dark:text-emerald-300"
+                  >
+                    <Radio className="mr-1 size-3" />
+                    当前 {runningServices.length} 个常驻服务在线
+                  </Badge>
+                )}
+              </div>
+            </CardHeader>
+            <CardContent className="grid gap-4">
+              <div className="flex items-center justify-between gap-3 rounded-lg border bg-muted/20 px-3.5 py-2.5">
+                <div className="grid gap-0.5">
+                  <Label htmlFor="prefer-service" className="text-xs font-medium">
+                    优先复用运行中的常驻模型服务
+                  </Label>
+                  <p className="text-[11px] text-muted-foreground">
+                    开启后，无状态本地模型步骤（GroundingDINO / SAM 3 / LocateAnything）会自动复用已部署的常驻服务免冷启动；需要按需执行时自动避开常驻占卡 GPU。
+                  </p>
+                </div>
+                <Switch
+                  id="prefer-service"
+                  checked={preferService}
+                  onCheckedChange={setPreferService}
+                />
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="grid gap-1.5">
+                  <Label className="text-xs">按需执行指定训练节点</Label>
+                  <Select
+                    value={targetNodeId ? String(targetNodeId) : "auto"}
+                    onValueChange={(v) => {
+                      if (v === "auto") {
+                        setTargetNodeId(null)
+                        setTargetDevice("")
+                      } else {
+                        setTargetNodeId(Number(v))
+                        setTargetDevice("")
+                      }
+                    }}
+                  >
+                    <SelectTrigger className="h-8 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">自动调度任意在线节点</SelectItem>
+                      {onlineNodes.map((n) => (
+                        <SelectItem key={n.id} value={String(n.id)}>
+                          {n.name}（{n.gpus.length > 0 ? `${n.gpus.length} 块 GPU` : "CPU"}）
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="grid gap-1.5">
+                  <Label className="text-xs">按需执行指定显卡 / 设备</Label>
+                  <Select
+                    disabled={!selectedTargetNode}
+                    value={targetDevice || "auto"}
+                    onValueChange={(v) => setTargetDevice(v === "auto" ? "" : v)}
+                  >
+                    <SelectTrigger className="h-8 text-xs">
+                      <SelectValue
+                        placeholder={
+                          selectedTargetNode ? "自动选最空闲显卡" : "请先选择训练节点"
+                        }
+                      />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">
+                        自动选卡（优先避开常驻服务占用卡）
+                      </SelectItem>
+                      {selectedTargetNode?.gpus.map((g) => (
+                        <SelectItem key={g.index} value={`cuda:${g.index}`}>
+                          GPU #{g.index} · {g.name}
+                          {g.memory_free_bytes != null
+                            ? `（空闲 ${formatBytes(g.memory_free_bytes)}）`
+                            : ""}
+                          {g.services.length > 0 ? ` · 已有 ${g.services.length} 服务` : ""}
+                        </SelectItem>
+                      ))}
+                      {selectedTargetNode && (
+                        <SelectItem value="cpu">CPU</SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
             </CardContent>
           </Card>
 
@@ -1071,16 +1262,36 @@ export function NewPrelabelJobPage() {
                     </span>
                   )}
                 </div>
+                <div className="flex flex-wrap gap-x-6 gap-y-1.5">
+                  <span>
+                    常驻服务复用：
+                    <strong>{preferService ? "优先复用运行中常驻服务" : "仅使用显式绑定或按需执行"}</strong>
+                  </span>
+                  <span>
+                    按需调度节点：
+                    <strong>
+                      {selectedTargetNode
+                        ? `${selectedTargetNode.name}${targetDevice ? ` · ${targetDevice}` : " · 自动选空闲卡"}`
+                        : "自动分配在线节点"}
+                    </strong>
+                  </span>
+                </div>
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
                   <span className="text-muted-foreground">执行链路：</span>
-                  {pipeline.map((st, idx) => (
-                    <span key={st.uid} className="inline-flex items-center gap-1">
-                      {idx > 0 && <ArrowRight className="size-3 text-muted-foreground" />}
-                      <Badge variant="secondary">
-                        {idx + 1}. {MODEL_LABELS[st.model]}
-                      </Badge>
-                    </span>
-                  ))}
+                  {pipeline.map((st, idx) => {
+                    const boundSvc = st.service_id
+                      ? runningServices.find((s) => s.id === st.service_id)
+                      : null
+                    return (
+                      <span key={st.uid} className="inline-flex items-center gap-1">
+                        {idx > 0 && <ArrowRight className="size-3 text-muted-foreground" />}
+                        <Badge variant="secondary">
+                          {idx + 1}. {MODEL_LABELS[st.model]}
+                          {boundSvc ? ` ⚡:${boundSvc.port}` : ""}
+                        </Badge>
+                      </span>
+                    )
+                  })}
                   <ArrowRight className="size-3 text-muted-foreground" />
                   <Badge className="bg-emerald-600 hover:bg-emerald-600">
                     自动生成「模型审图」任务
@@ -1094,7 +1305,7 @@ export function NewPrelabelJobPage() {
                   <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                   <span>
                     流程包含需要 OK 正样本的异常检测模型（DINOv2 / Anomalib），请返回第 1
-                    步勾选至少 1 张正常图或整数据集作为 OK 正样本。
+                    步勾选至少 1 张正常图或整数据集作为 OK 正样本，或在第 2 步绑定已加载记忆库的常驻服务。
                   </span>
                 </div>
               )}

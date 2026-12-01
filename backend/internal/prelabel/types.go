@@ -103,15 +103,16 @@ type ModelSpec struct {
 // ModelStatus extends ModelSpec with live readiness across platform storage & training nodes.
 type ModelStatus struct {
 	ModelSpec
-	WeightsReady      bool                 `json:"weights_ready"`
-	WeightFiles       []WeightFileStatus   `json:"weight_files"`
-	ModelsDir         string               `json:"models_dir"`
-	RuntimeReadyNodes int                  `json:"runtime_ready_nodes"`
-	FullReadyNodes    int                  `json:"full_ready_nodes"`
-	WorkersOnline     int                  `json:"workers_online"`
-	ActiveDownload    *WeightDownload      `json:"active_download,omitempty"`
-	VLMPresetsCount   int                  `json:"vlm_presets_count,omitempty"`
-	NodeDetails       []NodeModelReadiness `json:"node_details"`
+	WeightsReady         bool                 `json:"weights_ready"`
+	WeightFiles          []WeightFileStatus   `json:"weight_files"`
+	ModelsDir            string               `json:"models_dir"`
+	RuntimeReadyNodes    int                  `json:"runtime_ready_nodes"`
+	FullReadyNodes       int                  `json:"full_ready_nodes"`
+	WorkersOnline        int                  `json:"workers_online"`
+	RunningServicesCount int                  `json:"running_services_count"`
+	ActiveDownload       *WeightDownload      `json:"active_download,omitempty"`
+	VLMPresetsCount      int                  `json:"vlm_presets_count,omitempty"`
+	NodeDetails          []NodeModelReadiness `json:"node_details"`
 }
 
 // NodeModelReadiness summarizes one online node's readiness for a model.
@@ -274,6 +275,9 @@ type PipelineStep struct {
 	StepIndex int            `json:"step_index"`
 	Model     string         `json:"model"`
 	Params    map[string]any `json:"params"`
+	ServiceID *int64         `json:"service_id,omitempty"` // optional pinned resident model service
+	NodeID    *int64         `json:"node_id,omitempty"`    // optional pinned compute node (on-demand)
+	Device    string         `json:"device,omitempty"`     // optional GPU device ("cuda:0", "cpu", etc.)
 }
 
 // ProjectRef names a project associated with a pre-annotation job.
@@ -325,6 +329,8 @@ type StepSummary struct {
 	RejectedBoxes  int     `json:"rejected_boxes,omitempty"`
 	MasksGenerated int     `json:"masks_generated,omitempty"`
 	ElapsedSeconds float64 `json:"elapsed_seconds,omitempty"`
+	ServiceID      *int64  `json:"service_id,omitempty"`
+	Device         string  `json:"device,omitempty"`
 }
 
 // JobSummary holds structured summary stats for a pre-annotation job.
@@ -336,33 +342,36 @@ type JobSummary struct {
 
 // Job is a batch pre-annotation job.
 type Job struct {
-	ID                 int64          `json:"id"`
-	Name               string         `json:"name"`
-	Description        string         `json:"description"`
-	Project            *ProjectRef    `json:"project"`
-	PresetKey          string         `json:"preset_key"`
-	InputBoxSource     InputBoxSource `json:"input_box_source"`
-	Pipeline           []PipelineStep `json:"pipeline"`
-	ReferenceDatasetID *int64         `json:"reference_dataset_id"`
-	ReferenceImageID   *int64         `json:"reference_image_id"`
-	Status             string         `json:"status"`
-	CurrentStepIndex   int            `json:"current_step_index"`
-	Stage              string         `json:"stage"`
-	ProgressDone       int            `json:"progress_done"`
-	ProgressTotal      int            `json:"progress_total"`
-	Node               *NodeRef       `json:"node"`
-	Attempts           int            `json:"attempts"`
-	Error              string         `json:"error"`
-	ErrorDetail        string         `json:"error_detail"`
-	Summary            JobSummary     `json:"summary"`
-	GeneratedReview    *ReviewRef     `json:"generated_review"`
-	Counts             JobCounts      `json:"counts"`
-	Datasets           []JobDataset   `json:"datasets"`
-	WorkersOnline      int            `json:"workers_online"`
-	CreatedAt          time.Time      `json:"created_at"`
-	UpdatedAt          time.Time      `json:"updated_at"`
-	StartedAt          *time.Time     `json:"started_at"`
-	FinishedAt         *time.Time     `json:"finished_at"`
+	ID                 int64            `json:"id"`
+	Name               string           `json:"name"`
+	Description        string           `json:"description"`
+	Project            *ProjectRef      `json:"project"`
+	PresetKey          string           `json:"preset_key"`
+	InputBoxSource     InputBoxSource   `json:"input_box_source"`
+	Pipeline           []PipelineStep   `json:"pipeline"`
+	ReferenceDatasetID *int64           `json:"reference_dataset_id"`
+	ReferenceImageID   *int64           `json:"reference_image_id"`
+	TargetNodeID       *int64           `json:"target_node_id,omitempty"`
+	TargetDevice       string           `json:"target_device,omitempty"`
+	ServiceBindings    map[string]int64 `json:"service_bindings,omitempty"`
+	Status             string           `json:"status"`
+	CurrentStepIndex   int              `json:"current_step_index"`
+	Stage              string           `json:"stage"`
+	ProgressDone       int              `json:"progress_done"`
+	ProgressTotal      int              `json:"progress_total"`
+	Node               *NodeRef         `json:"node"`
+	Attempts           int              `json:"attempts"`
+	Error              string           `json:"error"`
+	ErrorDetail        string           `json:"error_detail"`
+	Summary            JobSummary       `json:"summary"`
+	GeneratedReview    *ReviewRef       `json:"generated_review"`
+	Counts             JobCounts        `json:"counts"`
+	Datasets           []JobDataset     `json:"datasets"`
+	WorkersOnline      int              `json:"workers_online"`
+	CreatedAt          time.Time        `json:"created_at"`
+	UpdatedAt          time.Time        `json:"updated_at"`
+	StartedAt          *time.Time       `json:"started_at"`
+	FinishedAt         *time.Time       `json:"finished_at"`
 }
 
 // JobImage represents one image inside a pre-annotation job.
@@ -390,17 +399,21 @@ type JobImage struct {
 
 // CreateJobInput creates a new batch pre-annotation job.
 type CreateJobInput struct {
-	Name             string         `json:"name"`
-	Description      string         `json:"description"`
-	ProjectID        *int64         `json:"project_id"`
-	PresetKey        string         `json:"preset_key"`
-	DatasetIDs       []int64        `json:"dataset_ids"`
-	OKDatasetIDs     []int64        `json:"ok_dataset_ids"`     // entire datasets marked as OK positive samples
-	OKPrefixes       []OKPrefixSpec `json:"ok_prefixes"`        // subfolder prefixes marked as OK positive samples
-	OKImageIDs       []int64        `json:"ok_image_ids"`       // individually picked OK positive sample image IDs
-	ReferenceImageID *int64         `json:"reference_image_id"` // optional specific OK reference image for VLM
-	InputBoxSource   InputBoxSource `json:"input_box_source"`
-	Pipeline         []PipelineStep `json:"pipeline"`
+	Name             string           `json:"name"`
+	Description      string           `json:"description"`
+	ProjectID        *int64           `json:"project_id"`
+	PresetKey        string           `json:"preset_key"`
+	DatasetIDs       []int64          `json:"dataset_ids"`
+	OKDatasetIDs     []int64          `json:"ok_dataset_ids"`     // entire datasets marked as OK positive samples
+	OKPrefixes       []OKPrefixSpec   `json:"ok_prefixes"`        // subfolder prefixes marked as OK positive samples
+	OKImageIDs       []int64          `json:"ok_image_ids"`       // individually picked OK positive sample image IDs
+	ReferenceImageID *int64           `json:"reference_image_id"` // optional specific OK reference image for VLM
+	InputBoxSource   InputBoxSource   `json:"input_box_source"`
+	Pipeline         []PipelineStep   `json:"pipeline"`
+	TargetNodeID     *int64           `json:"target_node_id,omitempty"`
+	TargetDevice     string           `json:"target_device,omitempty"`
+	ServiceBindings  map[string]int64 `json:"service_bindings,omitempty"` // step_index -> service_id
+	PreferService    *bool            `json:"prefer_service,omitempty"`   // nil/true: auto-reuse running service when compatible
 }
 
 // OKPrefixSpec marks all images inside dataset_id whose rel_path starts with prefix as OK samples.
@@ -446,7 +459,11 @@ type InvokeInput struct {
 	ReferenceB64     string         `json:"reference_b64,omitempty"`
 	Boxes            []Box          `json:"boxes,omitempty"`
 	Params           map[string]any `json:"params,omitempty"`
-	WaitSeconds      int            `json:"wait_seconds,omitempty"` // 0..120; synchronous wait for trainer result
+	WaitSeconds      int            `json:"wait_seconds,omitempty"`   // 0..120; synchronous wait for trainer result
+	ServiceID        *int64         `json:"service_id,omitempty"`     // explicitly route to this running resident service
+	PreferService    *bool          `json:"prefer_service,omitempty"` // nil/true: reuse running service when available
+	NodeID           *int64         `json:"node_id,omitempty"`        // optional target compute node for on-demand run
+	Device           string         `json:"device,omitempty"`         // optional target device ("cuda:0", "cpu", etc.)
 }
 
 // InvokeResult holds the structured output of a single-model invocation.
@@ -467,17 +484,20 @@ type InvokeResult struct {
 
 // Invocation records one standalone single-model call.
 type Invocation struct {
-	ID          int64           `json:"id"`
-	Model       string          `json:"model"`
-	Status      string          `json:"status"`
-	Request     json.RawMessage `json:"request"`
-	Result      *InvokeResult   `json:"result,omitempty"`
-	Error       string          `json:"error"`
-	ErrorDetail string          `json:"error_detail"`
-	Node        *NodeRef        `json:"node,omitempty"`
-	CreatedAt   time.Time       `json:"created_at"`
-	StartedAt   *time.Time      `json:"started_at,omitempty"`
-	FinishedAt  *time.Time      `json:"finished_at,omitempty"`
+	ID           int64           `json:"id"`
+	Model        string          `json:"model"`
+	Status       string          `json:"status"`
+	Request      json.RawMessage `json:"request"`
+	Result       *InvokeResult   `json:"result,omitempty"`
+	Error        string          `json:"error"`
+	ErrorDetail  string          `json:"error_detail"`
+	Node         *NodeRef        `json:"node,omitempty"`
+	TargetNodeID *int64          `json:"target_node_id,omitempty"`
+	TargetDevice string          `json:"target_device,omitempty"`
+	ServiceID    *int64          `json:"service_id,omitempty"`
+	CreatedAt    time.Time       `json:"created_at"`
+	StartedAt    *time.Time      `json:"started_at,omitempty"`
+	FinishedAt   *time.Time      `json:"finished_at,omitempty"`
 }
 
 // ---- Weight uploads & online downloads ----
@@ -539,6 +559,9 @@ type NodeModelCapability struct {
 type NodeCapabilitiesInput struct {
 	ModelsDir    string                         `json:"models_dir"`
 	Capabilities map[string]NodeModelCapability `json:"capabilities"`
+	ServeHost    string                         `json:"serve_host,omitempty"`
+	ServePortMin int                            `json:"serve_port_min,omitempty"`
+	ServePortMax int                            `json:"serve_port_max,omitempty"`
 }
 
 // StepTaskImage describes an image sent to the training node during a prelabel_step.
@@ -561,6 +584,7 @@ type StepTask struct {
 	ID           int64           `json:"id"`   // job ID
 	StepIndex    int             `json:"step_index"`
 	Model        string          `json:"model"`
+	Device       string          `json:"device,omitempty"`
 	Params       map[string]any  `json:"params"`
 	LeaseSeconds int             `json:"lease_seconds"`
 	OKImages     []StepTaskImage `json:"ok_images"`
@@ -605,6 +629,7 @@ type InvokeTask struct {
 	Kind         string          `json:"kind"` // TaskKindInvoke
 	ID           int64           `json:"id"`   // invocation ID
 	Model        string          `json:"model"`
+	Device       string          `json:"device,omitempty"`
 	Params       map[string]any  `json:"params"`
 	ImageURL     string          `json:"image_url,omitempty"`
 	ImageB64     string          `json:"image_b64,omitempty"`
@@ -634,4 +659,194 @@ type ExportTicket struct {
 	URL       string    `json:"url"`
 	FileName  string    `json:"file_name"`
 	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// ---- Persistent model serving deployments ----
+
+// Model service desired states.
+const (
+	ServiceDesiredRunning = "running"
+	ServiceDesiredStopped = "stopped"
+)
+
+// Model service runtime statuses.
+const (
+	ServiceStatusStopped        = "stopped"
+	ServiceStatusStarting       = "starting"
+	ServiceStatusSyncingWeights = "syncing_weights"
+	ServiceStatusLoading        = "loading"
+	ServiceStatusRunning        = "running"
+	ServiceStatusStopping       = "stopping"
+	ServiceStatusFailed         = "failed"
+)
+
+// ModelService represents a persistent pre-annotation model HTTP API service
+// deployed on a chosen compute node and GPU (or CPU) with an open port.
+type ModelService struct {
+	ID                 int64          `json:"id"`
+	Name               string         `json:"name"`
+	Model              string         `json:"model"`
+	NodeID             int64          `json:"node_id"`
+	NodeName           string         `json:"node_name"`
+	NodeAddress        string         `json:"node_address"`
+	NodeOnline         bool           `json:"node_online"`
+	NodeInContainer    bool           `json:"node_in_container"`
+	Device             string         `json:"device"`
+	ActualDevice       string         `json:"actual_device"`
+	GPUName            string         `json:"gpu_name,omitempty"`
+	Port               int            `json:"port"`
+	DesiredState       string         `json:"desired_state"`
+	Status             string         `json:"status"`
+	AutoStart          bool           `json:"auto_start"`
+	IdleTimeoutMinutes int            `json:"idle_timeout_minutes"`
+	DefaultParams      map[string]any `json:"default_params"`
+	OKDatasetID        *int64         `json:"ok_dataset_id,omitempty"`
+	OKDatasetName      string         `json:"ok_dataset_name,omitempty"`
+	OKImageIDs         []int64        `json:"ok_image_ids,omitempty"`
+	AuthEnabled        bool           `json:"auth_enabled"`
+	APIKeyMasked       string         `json:"api_key_masked,omitempty"`
+	APIKey             string         `json:"api_key,omitempty"` // populated only on create / rotate / explicit reveal
+	HasAPIKey          bool           `json:"has_api_key"`
+	AdvertisedHost     string         `json:"advertised_host,omitempty"`
+	DirectURL          string         `json:"direct_url"`
+	ProxyPath          string         `json:"proxy_path"`
+	SameHostDocker     bool           `json:"same_host_docker"`
+	MemoryBankSize     int            `json:"memory_bank_size"`
+	RequestsTotal      int64          `json:"requests_total"`
+	AvgLatencyMS       float64        `json:"avg_latency_ms"`
+	LastRequestAt      *time.Time     `json:"last_request_at,omitempty"`
+	RestartCount       int            `json:"restart_count"`
+	Error              string         `json:"error"`
+	ErrorDetail        string         `json:"error_detail"`
+	LogTail            string         `json:"log_tail,omitempty"`
+	ConfigVersion      int64          `json:"config_version"`
+	StartedAt          *time.Time     `json:"started_at,omitempty"`
+	StoppedAt          *time.Time     `json:"stopped_at,omitempty"`
+	LastHeartbeatAt    *time.Time     `json:"last_heartbeat_at,omitempty"`
+	CreatedAt          time.Time      `json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
+}
+
+// CreateServiceInput deploys a new persistent prelabel model service.
+type CreateServiceInput struct {
+	Name               string         `json:"name"`
+	Model              string         `json:"model"`
+	NodeID             int64          `json:"node_id"`
+	Device             string         `json:"device"` // e.g. "cuda:0", "cuda:1", "cpu"
+	Port               int            `json:"port"`   // 0 = auto-assign within node's serve port range
+	AutoStart          *bool          `json:"auto_start,omitempty"`
+	StartImmediately   *bool          `json:"start_immediately,omitempty"` // nil/true => desired_state=running
+	IdleTimeoutMinutes int            `json:"idle_timeout_minutes,omitempty"`
+	DefaultParams      map[string]any `json:"default_params,omitempty"`
+	OKDatasetID        *int64         `json:"ok_dataset_id,omitempty"`
+	OKImageIDs         []int64        `json:"ok_image_ids,omitempty"`
+	AuthEnabled        bool           `json:"auth_enabled"`
+	APIKey             string         `json:"api_key,omitempty"` // empty when auth_enabled=true auto-generates
+}
+
+// UpdateServiceInput modifies a service's configuration (increments config_version).
+type UpdateServiceInput struct {
+	Name               *string         `json:"name,omitempty"`
+	Device             *string         `json:"device,omitempty"`
+	Port               *int            `json:"port,omitempty"`
+	AutoStart          *bool           `json:"auto_start,omitempty"`
+	IdleTimeoutMinutes *int            `json:"idle_timeout_minutes,omitempty"`
+	DefaultParams      *map[string]any `json:"default_params,omitempty"`
+	OKDatasetID        *int64          `json:"ok_dataset_id,omitempty"` // 0 clears
+	OKImageIDs         *[]int64        `json:"ok_image_ids,omitempty"`
+	AuthEnabled        *bool           `json:"auth_enabled,omitempty"`
+	APIKey             *string         `json:"api_key,omitempty"`
+}
+
+// ListServicesQuery filters persistent model services.
+type ListServicesQuery struct {
+	Model  string
+	NodeID int64
+	Status string
+}
+
+// ServiceBadge is a compact summary of a service deployed on a GPU or node.
+type ServiceBadge struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Model  string `json:"model"`
+	Device string `json:"device"`
+	Port   int    `json:"port"`
+	Status string `json:"status"`
+}
+
+// ServeNodeGPU describes one GPU card on a training node with live VRAM usage and deployed services.
+type ServeNodeGPU struct {
+	Index              int64          `json:"index"`
+	Name               string         `json:"name"`
+	MemoryTotalBytes   *int64         `json:"memory_total_bytes,omitempty"`
+	MemoryUsedBytes    *int64         `json:"memory_used_bytes,omitempty"`
+	MemoryFreeBytes    *int64         `json:"memory_free_bytes,omitempty"`
+	UtilizationPercent *float64       `json:"utilization_percent,omitempty"`
+	TemperatureC       *float64       `json:"temperature_c,omitempty"`
+	ProcessCount       *int64         `json:"process_count,omitempty"`
+	Services           []ServiceBadge `json:"services"`
+}
+
+// ServeNodeSummary describes a compute node for the deployment node/GPU picker.
+type ServeNodeSummary struct {
+	ID            int64                          `json:"id"`
+	Name          string                         `json:"name"`
+	Hostname      string                         `json:"hostname"`
+	Address       string                         `json:"address"`
+	Online        bool                           `json:"online"`
+	InContainer   bool                           `json:"in_container"`
+	Accelerator   string                         `json:"accelerator"`
+	ServeHost     string                         `json:"serve_host"`
+	ServePortMin  int                            `json:"serve_port_min"`
+	ServePortMax  int                            `json:"serve_port_max"`
+	SuggestedPort int                            `json:"suggested_port"`
+	UsedPorts     []int                          `json:"used_ports"`
+	GPUs          []ServeNodeGPU                 `json:"gpus"`
+	CPUServices   []ServiceBadge                 `json:"cpu_services"`
+	Capabilities  map[string]NodeModelCapability `json:"capabilities"`
+}
+
+// DesiredServiceSpec is handed to a training node via GET /api/v1/compute/agent/prelabel/services/desired.
+type DesiredServiceSpec struct {
+	ID                 int64           `json:"id"`
+	Name               string          `json:"name"`
+	Model              string          `json:"model"`
+	Device             string          `json:"device"`
+	Port               int             `json:"port"`
+	DesiredState       string          `json:"desired_state"`
+	AutoStart          bool            `json:"auto_start"`
+	IdleTimeoutMinutes int             `json:"idle_timeout_minutes"`
+	DefaultParams      map[string]any  `json:"default_params"`
+	AuthEnabled        bool            `json:"auth_enabled"`
+	APIKey             string          `json:"api_key,omitempty"`
+	ConfigVersion      int64           `json:"config_version"`
+	WeightsURL         string          `json:"weights_url"`
+	OKImages           []StepTaskImage `json:"ok_images,omitempty"`
+}
+
+// AgentServiceStatusReport is posted by a training node for one deployed service.
+type AgentServiceStatusReport struct {
+	ID             int64      `json:"id"`
+	ConfigVersion  int64      `json:"config_version"`
+	Status         string     `json:"status"`
+	ActualDevice   string     `json:"actual_device,omitempty"`
+	AdvertisedHost string     `json:"advertised_host,omitempty"`
+	MemoryBankSize int        `json:"memory_bank_size"`
+	RequestsTotal  int64      `json:"requests_total"`
+	AvgLatencyMS   float64    `json:"avg_latency_ms"`
+	LastRequestAt  *time.Time `json:"last_request_at,omitempty"`
+	RestartCount   int        `json:"restart_count"`
+	IdleStopped    bool       `json:"idle_stopped,omitempty"`
+	Error          string     `json:"error,omitempty"`
+	ErrorDetail    string     `json:"error_detail,omitempty"`
+	LogTail        string     `json:"log_tail,omitempty"`
+}
+
+// AgentServiceStatusBatch wraps reports sent by a training node.
+type AgentServiceStatusBatch struct {
+	ServeHost    string                     `json:"serve_host,omitempty"`
+	ServePortMin int                        `json:"serve_port_min,omitempty"`
+	ServePortMax int                        `json:"serve_port_max,omitempty"`
+	Services     []AgentServiceStatusReport `json:"services"`
 }

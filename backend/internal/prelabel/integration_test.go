@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -515,5 +516,256 @@ func TestIntegrationPrelabelStandaloneInvoke(t *testing.T) {
 	}
 	if done.Status != StatusSucceeded || done.Result == nil || len(done.Result.Boxes) != 1 || done.Result.Boxes[0].Label != "scratch" {
 		t.Fatalf("unexpected completed invocation: %+v", done)
+	}
+}
+
+func TestIntegrationPrelabelModelServicesLifecycleAndRouting(t *testing.T) {
+	// Start a mock resident model HTTP server on a free loopback port.
+	var predictCalls atomic.Int32
+	mockServe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "ready": true})
+		case "/predict":
+			predictCalls.Add(1)
+			if r.Header.Get("Authorization") == "" {
+				http.Error(w, `{"ok":false,"error":"unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(servedPredictResponse{
+				OK:             true,
+				Model:          ModelGroundingDINO,
+				Device:         "cuda:1",
+				Width:          64,
+				Height:         64,
+				ElapsedSeconds: 0.08,
+				Boxes: []Box{{
+					X1: 8, Y1: 12, X2: 52, Y2: 48, Label: "dent", Score: 0.91, SourceModel: ModelGroundingDINO,
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockServe.Close()
+
+	// Extract ephemeral port of mockServe.
+	addr := mockServe.Listener.Addr().String()
+	colonIdx := strings.LastIndex(addr, ":")
+	mockHost := addr[:colonIdx]
+	mockPort := 0
+	for _, c := range addr[colonIdx+1:] {
+		mockPort = mockPort*10 + int(c-'0')
+	}
+
+	env := newIntegrationEnv(t, mockServe.Client())
+	ctx := context.Background()
+
+	// Insert two online compute nodes: node1 with 2 GPUs, node2 with 1 GPU.
+	hw2GPU := `{"in_container":false,"gpus":[{"index":0,"name":"NVIDIA GeForce RTX 4090","memory_total_bytes":25769803776},{"index":1,"name":"NVIDIA GeForce RTX 4090","memory_total_bytes":25769803776}]}`
+	met2GPU := `{"gpus":[{"index":0,"memory_used_bytes":10737418240,"memory_total_bytes":25769803776,"utilization_percent":42,"temperature_c":61,"process_count":1},{"index":1,"memory_used_bytes":1073741824,"memory_total_bytes":25769803776,"utilization_percent":5,"temperature_c":40,"process_count":0}]}`
+	var node1, node2 int64
+	if err := env.db.QueryRow(ctx, `INSERT INTO compute_nodes (node_key, name, hostname, address, last_seen_at, hardware, metrics)
+		VALUES ('gpu-a', 'GPU-Server-A', 'gpu-a', $1, now(), $2::jsonb, $3::jsonb) RETURNING id`,
+		mockHost, hw2GPU, met2GPU).Scan(&node1); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.db.QueryRow(ctx, `INSERT INTO compute_nodes (node_key, name, hostname, address, last_seen_at, hardware)
+		VALUES ('gpu-b', 'GPU-Server-B', 'gpu-b', '10.0.0.22', now(), '{"in_container":false,"gpus":[{"index":0,"name":"RTX 3090"}]}'::jsonb) RETURNING id`).Scan(&node2); err != nil {
+		t.Fatal(err)
+	}
+	for _, nid := range []int64{node1, node2} {
+		if err := env.svc.ReportCapabilities(ctx, nid, NodeCapabilitiesInput{
+			ModelsDir:    "/data/prelabel/models",
+			ServePortMin: 18100,
+			ServePortMax: 18120,
+			Capabilities: map[string]NodeModelCapability{
+				ModelGroundingDINO: {RuntimeReady: true, WeightsReady: true},
+				ModelDINOv2:        {RuntimeReady: true, WeightsReady: true},
+				ModelSAM3:          {RuntimeReady: true, WeightsReady: true},
+			},
+		}); err != nil {
+			t.Fatalf("ReportCapabilities(%d): %v", nid, err)
+		}
+	}
+
+	// 1. ListServeNodes reports GPUs, free VRAM, and suggested port 18100.
+	nodes, err := env.svc.ListServeNodes(ctx)
+	if err != nil {
+		t.Fatalf("ListServeNodes: %v", err)
+	}
+	if len(nodes) != 2 || nodes[0].SuggestedPort != 18100 || len(nodes[0].GPUs) != 2 {
+		t.Fatalf("unexpected serve nodes: %+v", nodes)
+	}
+	if nodes[0].GPUs[1].MemoryFreeBytes == nil || *nodes[0].GPUs[1].MemoryFreeBytes <= 20<<30 {
+		t.Fatalf("expected GPU 1 free VRAM > 20GiB, got %+v", nodes[0].GPUs[1])
+	}
+
+	// 2. Create service pinned to node1 cuda:1 on mockPort with API key auth.
+	autoTrue := true
+	autoFalse := false
+	svc1, err := env.svc.CreateService(ctx, CreateServiceInput{
+		Name:        "GroundingDINO 主力卡",
+		Model:       ModelGroundingDINO,
+		NodeID:      node1,
+		Device:      "cuda:1",
+		Port:        mockPort,
+		AutoStart:   &autoTrue,
+		AuthEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateService svc1: %v", err)
+	}
+	if svc1.APIKey == "" || !svc1.HasAPIKey || svc1.Port != mockPort || svc1.Device != "cuda:1" {
+		t.Fatalf("unexpected created service: %+v", svc1)
+	}
+
+	// Port conflict on same node must return ErrConflict.
+	_, conflictErr := env.svc.CreateService(ctx, CreateServiceInput{
+		Model:  ModelSAM3,
+		NodeID: node1,
+		Device: "cuda:0",
+		Port:   mockPort,
+	})
+	var pe *Error
+	if !errors.As(conflictErr, &pe) || pe.Kind != ErrConflict {
+		t.Fatalf("expected ErrConflict on duplicate (node, port), got %v", conflictErr)
+	}
+
+	// Reveal & rotate key.
+	revealed, err := env.svc.RevealServiceAPIKey(ctx, svc1.ID)
+	if err != nil || revealed.APIKey != svc1.APIKey {
+		t.Fatalf("RevealServiceAPIKey: got %q want %q err=%v", revealed.APIKey, svc1.APIKey, err)
+	}
+	rotated, err := env.svc.RotateServiceAPIKey(ctx, svc1.ID)
+	if err != nil || rotated.APIKey == "" || rotated.APIKey == svc1.APIKey {
+		t.Fatalf("RotateServiceAPIKey failed: %+v err=%v", rotated, err)
+	}
+
+	// Second service on node1 with auto_start=false and auto-selected port 18100.
+	svc2, err := env.svc.CreateService(ctx, CreateServiceInput{
+		Model:     ModelSAM3,
+		NodeID:    node1,
+		Device:    "cuda:0",
+		AutoStart: &autoFalse,
+	})
+	if err != nil {
+		t.Fatalf("CreateService svc2: %v", err)
+	}
+	if svc2.Port != 18100 {
+		t.Fatalf("expected auto-assigned port 18100, got %d", svc2.Port)
+	}
+
+	// 3. Trainer boot=1 desired list stops auto_start=false services and leaves auto_start=true running.
+	desiredBoot, err := env.svc.GetNodeDesiredServices(ctx, node1, true)
+	if err != nil {
+		t.Fatalf("GetNodeDesiredServices(boot=true): %v", err)
+	}
+	if len(desiredBoot) != 2 {
+		t.Fatalf("expected 2 desired entries for node1, got %+v", desiredBoot)
+	}
+	byID := map[int64]DesiredServiceSpec{}
+	for _, d := range desiredBoot {
+		byID[d.ID] = d
+	}
+	if byID[svc1.ID].DesiredState != ServiceDesiredRunning || byID[svc2.ID].DesiredState != ServiceDesiredStopped {
+		t.Fatalf("expected svc1=running and svc2=stopped on boot, got %+v", desiredBoot)
+	}
+	svc2AfterBoot, err := env.svc.GetService(ctx, svc2.ID)
+	if err != nil || svc2AfterBoot.DesiredState != ServiceDesiredStopped || svc2AfterBoot.Status != ServiceStatusStopped {
+		t.Fatalf("expected svc2 stopped after boot, got %+v err=%v", svc2AfterBoot, err)
+	}
+
+	// 4. Report svc1 as running, verify ListModels running_services_count & direct InvokeModel routing.
+	if err := env.svc.ReportNodeServicesStatus(ctx, node1, AgentServiceStatusBatch{
+		Services: []AgentServiceStatusReport{{
+			ID:            svc1.ID,
+			ConfigVersion: byID[svc1.ID].ConfigVersion,
+			Status:        ServiceStatusRunning,
+			ActualDevice:  "cuda:1",
+			RequestsTotal: 5,
+			AvgLatencyMS:  82.5,
+		}},
+	}); err != nil {
+		t.Fatalf("ReportNodeServicesStatus: %v", err)
+	}
+
+	models, err := env.svc.ListModels(ctx)
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	gdRunning := 0
+	for _, m := range models {
+		if m.Key == ModelGroundingDINO {
+			gdRunning = m.RunningServicesCount
+		}
+	}
+	if gdRunning != 1 {
+		t.Fatalf("expected GroundingDINO running_services_count=1, got %d", gdRunning)
+	}
+
+	// Invoke with prefer_service=true -> routes straight to mockServe without queuing!
+	imgB64 := base64.StdEncoding.EncodeToString(makeColoredPNG(t, 64, 64, color.RGBA{90, 90, 90, 255}))
+	preferTrue := true
+	invDirect, err := env.svc.InvokeModel(ctx, ModelGroundingDINO, InvokeInput{
+		ImageB64:      imgB64,
+		Params:        map[string]any{"caption": "dent"},
+		PreferService: &preferTrue,
+	})
+	if err != nil {
+		t.Fatalf("InvokeModel via resident service: %v", err)
+	}
+	if invDirect.Status != StatusSucceeded || invDirect.ServiceID == nil || *invDirect.ServiceID != svc1.ID || predictCalls.Load() != 1 {
+		t.Fatalf("expected direct resident invocation, got %+v calls=%d", invDirect, predictCalls.Load())
+	}
+
+	// ProxyServiceRequest forwards /health cleanly.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/prelabel/services/1/health", nil)
+	if err := env.svc.ProxyServiceRequest(ctx, rec, req, svc1.ID, "/health"); err != nil {
+		t.Fatalf("ProxyServiceRequest: %v", err)
+	}
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ready":true`) {
+		t.Fatalf("unexpected proxied response: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Invoke with prefer_service=false pinned to node2 + cuda:0 -> node1 must NOT claim it, node2 DOES claim it.
+	preferFalse := false
+	invPinned, err := env.svc.InvokeModel(ctx, ModelGroundingDINO, InvokeInput{
+		ImageB64:      imgB64,
+		PreferService: &preferFalse,
+		NodeID:        &node2,
+		Device:        "cuda:0",
+		WaitSeconds:   0,
+	})
+	if err != nil {
+		t.Fatalf("InvokeModel pinned: %v", err)
+	}
+	if claimedByWrongNode, err := env.models.ClaimTask(ctx, node1, []string{TaskKindInvoke}, 0); err != nil || claimedByWrongNode != nil {
+		t.Fatalf("node1 should not claim task pinned to node2: task=%#v err=%v", claimedByWrongNode, err)
+	}
+	claimedByTarget, err := env.models.ClaimTask(ctx, node2, []string{TaskKindInvoke}, 0)
+	if err != nil || claimedByTarget == nil {
+		t.Fatalf("node2 should claim its pinned invoke task: task=%#v err=%v", claimedByTarget, err)
+	}
+	if task, ok := claimedByTarget.(*InvokeTask); !ok || task.ID != invPinned.ID || task.Device != "cuda:0" {
+		t.Fatalf("unexpected claimed InvokeTask: %#v", claimedByTarget)
+	}
+
+	// 5. Idle timeout report flips desired_state & status to stopped.
+	if err := env.svc.ReportNodeServicesStatus(ctx, node1, AgentServiceStatusBatch{
+		Services: []AgentServiceStatusReport{{
+			ID:            svc1.ID,
+			ConfigVersion: byID[svc1.ID].ConfigVersion,
+			Status:        ServiceStatusStopped,
+			IdleStopped:   true,
+		}},
+	}); err != nil {
+		t.Fatalf("ReportNodeServicesStatus idle_stopped: %v", err)
+	}
+	svc1Idle, err := env.svc.GetService(ctx, svc1.ID)
+	if err != nil || svc1Idle.DesiredState != ServiceDesiredStopped || svc1Idle.Status != ServiceStatusStopped {
+		t.Fatalf("expected svc1 idle-stopped, got %+v err=%v", svc1Idle, err)
 	}
 }

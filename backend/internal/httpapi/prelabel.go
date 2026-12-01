@@ -74,6 +74,30 @@ func (s *server) prelabelRoutes(r chi.Router) {
 			r.Get("/exports/{token}", s.downloadPrelabelJobExport)
 		})
 	})
+
+	r.Route("/services", func(r chi.Router) {
+		r.Get("/", s.listPrelabelServices)
+		r.Post("/", s.createPrelabelService)
+		r.Get("/nodes", s.listPrelabelServeNodes)
+		r.Route("/{serviceID}", func(r chi.Router) {
+			r.Get("/", s.getPrelabelService)
+			r.Patch("/", s.updatePrelabelService)
+			r.Delete("/", s.deletePrelabelService)
+			r.Post("/start", s.startPrelabelService)
+			r.Post("/stop", s.stopPrelabelService)
+			r.Post("/restart", s.restartPrelabelService)
+			r.Post("/rotate-key", s.rotatePrelabelServiceKey)
+			r.Post("/reveal-key", s.revealPrelabelServiceKey)
+			// Reverse-proxy endpoints forwarding directly to the trainer node's open HTTP port.
+			r.Get("/health", s.proxyPrelabelService("health"))
+			r.Get("/info", s.proxyPrelabelService("info"))
+			r.Get("/docs", s.proxyPrelabelService("docs"))
+			r.Post("/predict", s.proxyPrelabelService("predict"))
+			r.Post("/v1/predict", s.proxyPrelabelService("v1/predict"))
+			r.Post("/memory-bank", s.proxyPrelabelService("memory-bank"))
+			r.Delete("/memory-bank", s.proxyPrelabelService("memory-bank"))
+		})
+	})
 }
 
 func (s *server) prelabelError(w http.ResponseWriter, r *http.Request, err error) {
@@ -559,6 +583,170 @@ func (s *server) downloadPrelabelJobExport(w http.ResponseWriter, r *http.Reques
 		// Note: headers may already be sent if error happens mid-stream.
 		var pe *prelabel.Error
 		if errors.As(err, &pe) && pe.Kind == prelabel.ErrNotFound {
+			s.prelabelError(w, r, err)
+		}
+	}
+}
+
+// ---- Persistent model services ----
+
+func (s *server) listPrelabelServices(w http.ResponseWriter, r *http.Request) {
+	q := prelabel.ListServicesQuery{
+		Model:  strings.TrimSpace(r.URL.Query().Get("model")),
+		Status: strings.TrimSpace(r.URL.Query().Get("status")),
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("node_id")); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			badRequest(w, "node_id 参数无效")
+			return
+		}
+		q.NodeID = id
+	}
+	items, err := s.prelabel.ListServices(r.Context(), q)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+func (s *server) listPrelabelServeNodes(w http.ResponseWriter, r *http.Request) {
+	items, err := s.prelabel.ListServeNodes(r.Context())
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+func (s *server) createPrelabelService(w http.ResponseWriter, r *http.Request) {
+	var req prelabel.CreateServiceInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	svc, err := s.prelabel.CreateService(r.Context(), req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, svc)
+}
+
+func (s *server) getPrelabelService(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "serviceID", "预标注模型服务不存在")
+	if !ok {
+		return
+	}
+	svc, err := s.prelabel.GetService(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, svc)
+}
+
+func (s *server) updatePrelabelService(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "serviceID", "预标注模型服务不存在")
+	if !ok {
+		return
+	}
+	var req prelabel.UpdateServiceInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	svc, err := s.prelabel.UpdateService(r.Context(), id, req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, svc)
+}
+
+func (s *server) deletePrelabelService(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "serviceID", "预标注模型服务不存在")
+	if !ok {
+		return
+	}
+	if err := s.prelabel.DeleteService(r.Context(), id); err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *server) startPrelabelService(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "serviceID", "预标注模型服务不存在")
+	if !ok {
+		return
+	}
+	svc, err := s.prelabel.StartService(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, svc)
+}
+
+func (s *server) stopPrelabelService(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "serviceID", "预标注模型服务不存在")
+	if !ok {
+		return
+	}
+	svc, err := s.prelabel.StopService(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, svc)
+}
+
+func (s *server) restartPrelabelService(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "serviceID", "预标注模型服务不存在")
+	if !ok {
+		return
+	}
+	svc, err := s.prelabel.RestartService(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, svc)
+}
+
+func (s *server) rotatePrelabelServiceKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "serviceID", "预标注模型服务不存在")
+	if !ok {
+		return
+	}
+	svc, err := s.prelabel.RotateServiceAPIKey(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, svc)
+}
+
+func (s *server) revealPrelabelServiceKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathIDOr404(w, r, "serviceID", "预标注模型服务不存在")
+	if !ok {
+		return
+	}
+	svc, err := s.prelabel.RevealServiceAPIKey(r.Context(), id)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, svc)
+}
+
+func (s *server) proxyPrelabelService(subPath string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := pathIDOr404(w, r, "serviceID", "预标注模型服务不存在")
+		if !ok {
+			return
+		}
+		if err := s.prelabel.ProxyServiceRequest(r.Context(), w, r, id, subPath); err != nil {
 			s.prelabelError(w, r, err)
 		}
 	}
