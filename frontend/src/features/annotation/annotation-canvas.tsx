@@ -147,6 +147,12 @@ type Drag =
       box: Box
     }
 
+export type CanvasHeatmapLayer = {
+  url: string
+  mode: "overlay" | "heatmap"
+  opacity: number
+}
+
 type AnnotationCanvasProps = {
   ref?: Ref<CanvasHandle>
   image: CanvasImage
@@ -172,6 +178,8 @@ type AnnotationCanvasProps = {
   references?: readonly ReferenceBox[]
   /** 突出显示的对照框（`key`），显示它的 `label`。 */
   highlightReference?: string | null
+  /** 异常检测模型生成的像素级热力图叠层，与原图保持同一视口缩放与平移。 */
+  heatmapLayer?: CanvasHeatmapLayer | null
   /**
    * 刚画好、正在选择类别的框（选好后才加入，见类别选择框）：与正在画的框一样
    * 用虚线显示，选择时看得到框住了什么。
@@ -218,6 +226,7 @@ export function AnnotationCanvas({
   labelDetails,
   references,
   highlightReference = null,
+  heatmapLayer = null,
   pendingBox,
   adjustments,
   initialViewport,
@@ -995,6 +1004,26 @@ export function AnnotationCanvas({
                 original !== "ok" && "invisible"
               )}
               style={imageStyle(imageSize, viewport)}
+            />
+          )}
+          {heatmapLayer && loaded && (
+            <img
+              src={heatmapLayer.url}
+              alt="异常热力图"
+              draggable={false}
+              decoding="async"
+              className="pointer-events-none absolute top-0 left-0 max-w-none"
+              style={{
+                imageOrientation: "none",
+                width: imageSize.width,
+                height: imageSize.height,
+                transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`,
+                transformOrigin: "0 0",
+                opacity:
+                  heatmapLayer.mode === "heatmap"
+                    ? 1
+                    : Math.min(1, Math.max(0, heatmapLayer.opacity)),
+              }}
             />
           )}
         </>

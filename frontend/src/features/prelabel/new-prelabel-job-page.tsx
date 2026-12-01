@@ -7,15 +7,18 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Bot,
   Check,
   CheckCircle2,
   Cpu,
   Database,
+  Flame,
   Layers,
   Maximize2,
   Plus,
   Radio,
   Search,
+  ShieldCheck,
   Sparkles,
   Star,
   Trash2,
@@ -56,14 +59,24 @@ import {
   prelabelVLMPresetsQuery,
   type PrelabelBoxSourceKind,
   type PrelabelModelKey,
+  type WorkflowPreset,
 } from "@/features/prelabel/api"
 import { ModelParamsEditor } from "@/features/prelabel/components/model-params-editor"
 import { PrelabelImageLightbox } from "@/features/prelabel/components/prelabel-image-lightbox"
 import { PrelabelImagePickerGrid } from "@/features/prelabel/components/prelabel-image-picker-grid"
+import {
+  groupWorkflowPresets,
+  modelProducesHeatmaps,
+  pickDefaultPresetKey,
+  presetProducesHeatmaps,
+  presetUsesVLM,
+  resolvePresetSteps,
+} from "@/features/prelabel/preset-helpers"
 import { projectClassesQuery, projectsQuery } from "@/features/projects/api"
 import { reviewsQuery } from "@/features/reviews/api"
 import { useDebouncedValue } from "@/hooks/use-debounced-value"
 import { formatBytes, formatNumber } from "@/lib/format"
+import { cn } from "@/lib/utils"
 
 type DraftStep = {
   uid: string
@@ -108,8 +121,14 @@ export function NewPrelabelJobPage() {
     [debouncedBrowseSearch]
   )
 
+  const [userTouchedPreset, setUserTouchedPreset] = useState<boolean>(
+    Boolean(prefill?.prefillModel)
+  )
+  const [defaultSynced, setDefaultSynced] = useState<boolean>(
+    Boolean(prefill?.prefillModel)
+  )
   const [presetKey, setPresetKey] = useState<string>(
-    prefill?.prefillModel ? "single_model" : "defect_recommended"
+    prefill?.prefillModel ? "single_model" : "dinov2_local"
   )
   const [pipeline, setPipeline] = useState<DraftStep[]>(() => {
     if (prefill?.prefillModel) {
@@ -125,26 +144,20 @@ export function NewPrelabelJobPage() {
       {
         uid: nextUid(),
         model: "dinov2",
-        params: { max_boxes: 3, score_threshold: 0.45, min_area: 120, default_label: "defect" },
-      },
-      {
-        uid: nextUid(),
-        model: "vlm",
         params: {
-          votes: 2,
-          workers: 4,
-          drop_rejected: true,
-          hint: "正常边缘完整光滑；边缘缺口、裂纹、划痕、凹坑、深色污渍算缺陷，反光和均匀纹理不算。",
+          max_boxes: 3,
+          score_threshold: 0.45,
+          min_area: 120,
+          default_label: "defect",
         },
-      },
-      {
-        uid: nextUid(),
-        model: "sam3",
-        params: { mask_mode: "largest", confidence_threshold: 0.5, tighten_boxes: true },
       },
     ]
   })
-  const [boxSourceKind, setBoxSourceKind] = useState<PrelabelBoxSourceKind>("none")
+  const [boxSourceKind, setBoxSourceKind] = useState<PrelabelBoxSourceKind>(
+    prefill?.prefillModel === "sam3" || prefill?.prefillModel === "vlm"
+      ? "dataset_base"
+      : "none"
+  )
   const [boxSourceReviewId, setBoxSourceReviewId] = useState<number | null>(null)
   const [boxSourceVersionIds, setBoxSourceVersionIds] = useState<Record<number, number>>({})
   const [preferService, setPreferService] = useState(true)
@@ -169,8 +182,8 @@ export function NewPrelabelJobPage() {
   const datasets = useMemo(() => datasetsQ.data?.items ?? [], [datasetsQ.data])
   const projects = projectsQ.data?.items ?? []
   const models = modelsQ.data?.items ?? []
-  const presets = presetsQ.data?.items ?? []
-  const vlmPresets = vlmPresetsQ.data?.items ?? []
+  const presets = useMemo(() => presetsQ.data?.items ?? [], [presetsQ.data])
+  const vlmPresets = useMemo(() => vlmPresetsQ.data?.items ?? [], [vlmPresetsQ.data])
   const reviews = reviewsQ.data?.items ?? []
   const runningServices = useMemo(
     () => (servicesQ.data?.items ?? []).filter((s) => s.status === "running"),
@@ -187,6 +200,40 @@ export function NewPrelabelJobPage() {
   const projectClasses = useMemo(
     () => (classesQ.data?.items ?? []).map((c) => c.name),
     [classesQ.data]
+  )
+
+  // 当预设与 VLM 预设加载完毕且用户尚未主动切换时，自动选用最合适的默认预设
+  // （无 VLM 预设时默认纯本地流程 dinov2_local；有 VLM 预设时默认 defect_recommended，可选步骤默认关闭）。
+  if (
+    !defaultSynced &&
+    !userTouchedPreset &&
+    presetsQ.isSuccess &&
+    vlmPresetsQ.isSuccess &&
+    presets.length > 0
+  ) {
+    setDefaultSynced(true)
+    const defaultKey = pickDefaultPresetKey(presets, vlmPresets.length)
+    const found = presets.find((p) => p.key === defaultKey)
+    if (found) {
+      setPresetKey(found.key)
+      setPipeline(
+        resolvePresetSteps(found, [], projectClasses).map((st) => ({
+          uid: nextUid(),
+          model: st.model,
+          params: { ...st.params },
+        }))
+      )
+    }
+  }
+
+  const groupedPresets = useMemo(() => groupWorkflowPresets(presets), [presets])
+  const activePreset = useMemo(
+    () => presets.find((p) => p.key === presetKey) ?? null,
+    [presets, presetKey]
+  )
+  const activeOptionalSteps = useMemo(
+    () => (activePreset ? activePreset.steps.filter((s) => s.optional) : []),
+    [activePreset]
   )
 
   const activeBrowseId =
@@ -233,6 +280,13 @@ export function NewPrelabelJobPage() {
 
   const firstModel = pipeline[0]?.model
   const firstNeedsBoxes = firstModel === "sam3" || firstModel === "vlm"
+  const pipelineUsesVLM = pipeline.some((s) => s.model === "vlm")
+  const pipelineProducesHeatmaps = pipeline.some((s) =>
+    modelProducesHeatmaps(s.model)
+  )
+  const pipelineHasAnomalyModel = pipeline.some(
+    (s) => s.model === "dinov2" || s.model === "anomalib"
+  )
   const pipelineNeedsOK = pipeline.some((s) => {
     if (s.model !== "dinov2" && s.model !== "anomalib") return false
     if (s.service_id) {
@@ -241,6 +295,7 @@ export function NewPrelabelJobPage() {
     }
     return true
   })
+  const showOKSection = pipelineHasAnomalyModel || pipelineUsesVLM
 
   const toggleDataset = (id: number) => {
     setSelectedDatasetIds((prev) => {
@@ -279,24 +334,45 @@ export function NewPrelabelJobPage() {
   const applyPreset = (key: string) => {
     const found = presets.find((p) => p.key === key)
     if (!found) return
+    setUserTouchedPreset(true)
     setPresetKey(found.key)
     setPipeline(
-      found.steps.map((st) => ({
+      resolvePresetSteps(found, [], projectClasses).map((st) => ({
         uid: nextUid(),
         model: st.model,
-        params: {
-          ...st.params,
-          ...(st.model === "groundingdino" && projectClasses.length > 0
-            ? { caption: projectClasses.join(" . ") }
-            : {}),
-        },
+        params: { ...st.params },
       }))
     )
     setBoxSourceKind("none")
   }
 
+  const toggleOptionalPresetStep = (optModel: PrelabelModelKey, enabled: boolean) => {
+    if (!activePreset) return
+    setUserTouchedPreset(true)
+    if (enabled) {
+      const optSpec = activePreset.steps.find(
+        (s) => s.optional && s.model === optModel
+      )
+      if (!optSpec) return
+      setPipeline((prev) => {
+        if (prev.some((s) => s.model === optModel)) return prev
+        return [
+          ...prev,
+          {
+            uid: nextUid(),
+            model: optSpec.model,
+            params: { ...optSpec.params },
+          },
+        ]
+      })
+    } else {
+      setPipeline((prev) => prev.filter((s) => s.model !== optModel))
+    }
+  }
+
   const applySingleModel = (modelKey: PrelabelModelKey) => {
     const spec = models.find((m) => m.key === modelKey)
+    setUserTouchedPreset(true)
     setPresetKey("single_model")
     setPipeline([
       {
@@ -310,9 +386,7 @@ export function NewPrelabelJobPage() {
         },
       },
     ])
-    if (modelKey === "sam3") {
-      setBoxSourceKind("dataset_base")
-    } else if (modelKey === "vlm") {
+    if (modelKey === "sam3" || modelKey === "vlm") {
       setBoxSourceKind("dataset_base")
     } else {
       setBoxSourceKind("none")
@@ -321,6 +395,7 @@ export function NewPrelabelJobPage() {
 
   const addStep = (modelKey: PrelabelModelKey) => {
     const spec = models.find((m) => m.key === modelKey)
+    setUserTouchedPreset(true)
     setPresetKey("custom")
     setPipeline((prev) => [
       ...prev,
@@ -331,6 +406,7 @@ export function NewPrelabelJobPage() {
   const moveStep = (idx: number, dir: -1 | 1) => {
     const next = idx + dir
     if (next < 0 || next >= pipeline.length) return
+    setUserTouchedPreset(true)
     setPresetKey("custom")
     setPipeline((prev) => {
       const copy = [...prev]
@@ -341,6 +417,7 @@ export function NewPrelabelJobPage() {
   }
 
   const removeStep = (idx: number) => {
+    setUserTouchedPreset(true)
     setPresetKey("custom")
     setPipeline((prev) => prev.filter((_, i) => i !== idx))
   }
@@ -356,13 +433,15 @@ export function NewPrelabelJobPage() {
     }
     setSubmitting(true)
     try {
-      const okPrefixes = okPrefixText
-        .split(/[\n,]/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .flatMap((prefix) =>
-          selectedDatasetIds.map((dataset_id) => ({ dataset_id, prefix }))
-        )
+      const okPrefixes = showOKSection
+        ? okPrefixText
+            .split(/[\n,]/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .flatMap((prefix) =>
+              selectedDatasetIds.map((dataset_id) => ({ dataset_id, prefix }))
+            )
+        : []
 
       const job = await createPrelabelJob({
         name: name.trim() || undefined,
@@ -370,10 +449,10 @@ export function NewPrelabelJobPage() {
         project_id: projectId,
         preset_key: presetKey,
         dataset_ids: selectedDatasetIds,
-        ok_dataset_ids: okDatasetIds,
+        ok_dataset_ids: showOKSection ? okDatasetIds : [],
         ok_prefixes: okPrefixes,
-        ok_image_ids: okImageIds,
-        reference_image_id: referenceImageId,
+        ok_image_ids: showOKSection ? okImageIds : [],
+        reference_image_id: pipelineUsesVLM ? referenceImageId : null,
         input_box_source: firstNeedsBoxes
           ? {
               kind: boxSourceKind,
@@ -403,6 +482,108 @@ export function NewPrelabelJobPage() {
     }
   }
 
+  const renderPresetCard = (p: WorkflowPreset) => {
+    const selected = presetKey === p.key
+    const usesVLM = presetUsesVLM(p)
+    const makesHeatmap = presetProducesHeatmaps(p)
+    const coreSteps = p.steps.filter((s) => !s.optional)
+    const optSteps = p.steps.filter((s) => s.optional)
+    const hasRestrictedCore = coreSteps.some(
+      (s) => models.find((m) => m.key === s.model)?.commercial_restricted
+    )
+
+    return (
+      <button
+        key={p.key}
+        type="button"
+        onClick={() => applyPreset(p.key)}
+        className={cn(
+          "grid content-start gap-2 rounded-lg border p-3.5 text-left transition",
+          selected
+            ? "border-primary bg-primary/5 ring-1 ring-primary"
+            : "bg-card hover:border-primary/40"
+        )}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <span className="text-sm font-medium leading-snug">{p.name}</span>
+          <Badge
+            variant={selected ? "default" : "secondary"}
+            className="shrink-0 text-[10px]"
+          >
+            {p.badge}
+          </Badge>
+        </div>
+
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          {p.description}
+        </p>
+
+        {/* 步骤链路预览 */}
+        <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[11px]">
+          {coreSteps.map((st, idx) => (
+            <span key={`${p.key}-core-${idx}`} className="inline-flex items-center gap-1">
+              {idx > 0 && <ArrowRight className="size-3 text-muted-foreground/70" />}
+              <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
+                {MODEL_LABELS[st.model]}
+              </span>
+            </span>
+          ))}
+          {optSteps.map((st, idx) => (
+            <span
+              key={`${p.key}-opt-${idx}`}
+              className="inline-flex items-center gap-1 text-muted-foreground"
+            >
+              <span className="rounded border border-dashed px-1.5 py-0.5 text-[10px]">
+                + {MODEL_LABELS[st.model]}（可选）
+              </span>
+            </span>
+          ))}
+        </div>
+
+        {/* 能力徽标 */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          {!usesVLM ? (
+            <Badge
+              variant="outline"
+              className="gap-1 border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-300"
+            >
+              <ShieldCheck className="size-2.5" />
+              无需 VLM
+            </Badge>
+          ) : (
+            <Badge
+              variant="outline"
+              className="gap-1 border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
+            >
+              <Bot className="size-2.5" />
+              需 VLM 预设
+            </Badge>
+          )}
+          {makesHeatmap && (
+            <Badge
+              variant="outline"
+              className="gap-1 border-orange-500/40 bg-orange-500/10 px-1.5 py-0 text-[10px] text-orange-700 dark:text-orange-300"
+            >
+              <Flame className="size-2.5" />
+              输出热力图
+            </Badge>
+          )}
+          <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+            {p.needs_ok_samples ? "需 OK 正样本" : "无需 OK 图"}
+          </Badge>
+          {hasRestrictedCore && (
+            <Badge
+              variant="outline"
+              className="border-amber-500/40 px-1.5 py-0 text-[10px] text-amber-700 dark:text-amber-300"
+            >
+              非商用许可
+            </Badge>
+          )}
+        </div>
+      </button>
+    )
+  }
+
   return (
     <div className="mx-auto grid w-full max-w-6xl gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -416,16 +597,16 @@ export function NewPrelabelJobPage() {
           <div>
             <h1 className="text-xl font-semibold">新建预标注任务</h1>
             <p className="text-xs text-muted-foreground">
-              选择数据集与 OK 正样本 → 选用推荐流程、单模型或自定义步骤 → 完成后自动生成待复核审图任务
+              先选流程与模型（支持纯本地无 VLM 与异常热力图流程）→ 按需配置数据集与正样本 → 完成后自动生成待复核审图任务
             </p>
           </div>
         </div>
 
-        {/* 步骤条 */}
+        {/* 步骤条：1. 流程与模型 → 2. 数据与样本 → 3. 确认并启动 */}
         <div className="flex items-center gap-2 text-xs">
           {[
-            { num: 1 as const, label: "1. 数据与正样本" },
-            { num: 2 as const, label: "2. 流程与模型" },
+            { num: 1 as const, label: "1. 流程与模型" },
+            { num: 2 as const, label: "2. 数据与样本" },
             { num: 3 as const, label: "3. 确认并启动" },
           ].map((item) => (
             <button
@@ -446,405 +627,73 @@ export function NewPrelabelJobPage() {
         </div>
       </div>
 
-      {/* 步骤 1: 数据集、项目与 OK 正样本选择 */}
+      {/* 步骤 1: 流程预设 / 单模型 / 自定义步骤编排 */}
       {step === 1 && (
         <div className="grid gap-5">
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="flex items-center gap-2 text-base">
-                <Database className="size-4 text-primary" />
-                选择数据集与可选关联项目
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="grid gap-4">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="grid gap-1.5">
-                  <Label className="text-xs">关联项目（可选，用于类别对齐与审图配色）</Label>
-                  <Select
-                    value={projectId ? String(projectId) : "none"}
-                    onValueChange={(v) => setProjectId(v === "none" ? null : Number(v))}
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="不关联项目" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="none">不关联项目</SelectItem>
-                      {projects.map((p) => (
-                        <SelectItem key={p.id} value={String(p.id)}>
-                          {p.name}（{p.dataset_count} 个数据集）
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  {projectClasses.length > 0 && (
-                    <div className="flex flex-wrap gap-1 pt-1">
-                      {projectClasses.map((c) => (
-                        <Badge key={c} variant="secondary" className="text-[11px]">
-                          {c}
-                        </Badge>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <div className="grid gap-1.5">
-                  <Label className="text-xs">任务名称（留空自动命名）</Label>
-                  <Input
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="例如：产线A 边缘缺损自动预标注"
-                  />
-                </div>
-              </div>
-
-              <div className="grid gap-2">
-                <div className="flex items-center justify-between text-xs">
-                  <Label className="text-xs">勾选参与本次预标注的一个或多个数据集</Label>
-                  <span className="text-muted-foreground">
-                    已选 {selectedDatasetIds.length} 个数据集，共 {formatNumber(totalImages)} 张图片
-                  </span>
-                </div>
-                <div className="max-h-56 overflow-y-auto rounded-lg border p-2.5">
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    {datasets.map((d) => {
-                      const checked = selectedDatasetIds.includes(d.id)
-                      const okAll = okDatasetIds.includes(d.id)
-                      return (
-                        <div
-                          key={d.id}
-                          className={`flex items-center justify-between gap-2 rounded-md border p-2.5 text-xs transition ${
-                            checked ? "border-primary bg-primary/5" : "bg-card"
-                          }`}
-                        >
-                          <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
-                            <Checkbox
-                              checked={checked}
-                              onCheckedChange={() => toggleDataset(d.id)}
-                            />
-                            <div className="min-w-0">
-                              <div className="truncate font-medium">{d.name}</div>
-                              <div className="text-[11px] text-muted-foreground">
-                                {formatNumber(d.image_count)} 张图片 · 已标 {formatNumber(d.annotated_count)}
-                              </div>
-                            </div>
-                          </label>
-                          {checked && (
-                            <Button
-                              type="button"
-                              size="xs"
-                              variant={okAll ? "default" : "outline"}
-                              className={okAll ? "bg-emerald-600 hover:bg-emerald-700" : ""}
-                              onClick={() => toggleOKDataset(d.id)}
-                              title="将该数据集全部图片作为 OK 正常品正样本（不进入待测审图）"
-                            >
-                              {okAll ? "整库 OK 正样本" : "设为整库 OK"}
-                            </Button>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-
-          {/* OK 正样本细粒度选图器 */}
-          {selectedDatasetIds.length > 0 && (
-            <Card>
-              <CardHeader className="pb-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <CardTitle className="text-base">
-                      挑选 OK 正样本（正常参考图）与 VLM 对照图
-                    </CardTitle>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      单击缩略图勾选为 OK 正样本（用于 DINOv2 / Anomalib 建立正常记忆库，建议 20–50
-                      张），双击缩略图可全屏查看大图，点击左上角星标指定 1 张作为 VLM 三栏对比参考图；未选中的图片将作为待预标注图片生成审图任务。
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Badge variant="outline" className="border-emerald-500/40 text-emerald-600">
-                      OK 正样本约 {formatNumber(okImagesApprox)} 张
-                    </Badge>
-                    <Badge variant="secondary">
-                      待预标注约 {formatNumber(Math.max(0, totalImages - okImagesApprox))} 张
-                    </Badge>
-                  </div>
-                </div>
-              </CardHeader>
-              <CardContent className="grid gap-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="flex flex-wrap gap-1.5">
-                    {selectedDatasets.map((d) => (
-                      <Button
-                        key={d.id}
-                        type="button"
-                        size="xs"
-                        variant={activeBrowseId === d.id ? "default" : "outline"}
-                        onClick={() => {
-                          setBrowseDatasetId(d.id)
-                          setLightboxIndex(null)
-                        }}
-                      >
-                        {d.name}
-                        {okDatasetIds.includes(d.id) ? " (整库OK)" : ""}
-                      </Button>
-                    ))}
-                  </div>
-                  <div className="ml-auto flex flex-wrap items-center gap-2">
-                    <div className="relative w-48 max-w-full">
-                      <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                      <Input
-                        className="h-7 pl-7 text-xs"
-                        value={browseSearch}
-                        onChange={(e) => {
-                          setBrowseSearch(e.target.value)
-                          setLightboxIndex(null)
-                        }}
-                        placeholder="搜索文件名或路径"
-                        aria-label="搜索候选图片"
-                      />
-                    </div>
-                    <Input
-                      className="h-7 w-72 max-w-full text-xs"
-                      value={okPrefixText}
-                      onChange={(e) => setOkPrefixText(e.target.value)}
-                      placeholder="按子目录前缀标记 OK（如 ok, normal）"
-                    />
-                  </div>
-                </div>
-
-                {browseImagesQ.isPending ? (
-                  <div className="flex items-center justify-center gap-2 rounded-lg border py-10 text-xs text-muted-foreground">
-                    <Spinner className="size-4" />
-                    正在加载图片…
-                  </div>
-                ) : browseImages.length === 0 ? (
-                  <div className="rounded-md border border-dashed py-8 text-center text-xs text-muted-foreground">
-                    {browseSearch.trim() ? "没有匹配该关键词的图片" : "该数据集暂无图片"}
-                  </div>
-                ) : (
-                  <PrelabelImagePickerGrid
-                    images={browseImages}
-                    maxHeightClassName="max-h-96"
-                    gridClassName="grid-cols-4 gap-2 sm:grid-cols-6 md:grid-cols-8"
-                    onSelect={(img) => {
-                      if (!okDatasetIds.includes(img.dataset_id)) {
-                        toggleOKImage(img.id)
-                      }
-                    }}
-                    onPreview={(_, index) => setLightboxIndex(index)}
-                    getSelectLabel={(img) =>
-                      `勾选或取消 OK 正样本 ${img.file_name}（双击全屏查看）`
-                    }
-                    tileClassName={(img) => {
-                      const isOK =
-                        okDatasetIds.includes(img.dataset_id) || okImageIds.includes(img.id)
-                      const isRef = referenceImageId === img.id
-                      return isRef
-                        ? "border-amber-500 ring-2 ring-amber-500/40"
-                        : isOK
-                          ? "border-emerald-500"
-                          : "border-transparent hover:border-muted-foreground/40"
-                    }}
-                    renderOverlay={(img, _, openPreview) => {
-                      const isOK =
-                        okDatasetIds.includes(img.dataset_id) || okImageIds.includes(img.id)
-                      const isRef = referenceImageId === img.id
-                      return (
-                        <>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              starReference(img.id)
-                            }}
-                            onDoubleClick={(e) => e.stopPropagation()}
-                            title="设为 VLM 正常对照参考图"
-                            aria-label={`设为 VLM 参考图 ${img.file_name}`}
-                            className={`absolute top-1 left-1 z-10 rounded-full p-1 transition ${
-                              isRef
-                                ? "bg-amber-500 text-white"
-                                : "bg-black/55 text-white/80 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                            }`}
-                          >
-                            <Star className="size-3" fill={isRef ? "currentColor" : "none"} />
-                          </button>
-                          {isOK && (
-                            <span className="pointer-events-none absolute top-1 right-1 z-10 rounded bg-emerald-600 px-1 text-[10px] font-semibold text-white shadow-xs">
-                              OK
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              openPreview()
-                            }}
-                            onDoubleClick={(e) => e.stopPropagation()}
-                            title="全屏查看大图（也可双击缩略图）"
-                            aria-label={`全屏查看 ${img.file_name}`}
-                            className="absolute right-1 bottom-6 z-10 rounded bg-black/60 p-1 text-white/85 opacity-0 transition hover:bg-black/80 hover:text-white group-hover:opacity-100 focus-visible:opacity-100"
-                          >
-                            <Maximize2 className="size-3" />
-                          </button>
-                          <span className="pointer-events-none absolute inset-x-0 bottom-0 z-10 truncate bg-black/65 px-1 py-0.5 text-[10px] text-white">
-                            {img.file_name}
-                          </span>
-                        </>
-                      )
-                    }}
-                    footer={
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                        <span className="tabular-nums">
-                          已显示 {formatNumber(browseImages.length)} / 共 {formatNumber(browseTotal)} 张 · 双击任意缩略图可全屏查看
-                        </span>
-                        {browseImagesQ.hasNextPage && (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="outline"
-                            disabled={browseImagesQ.isFetchingNextPage}
-                            onClick={() => void browseImagesQ.fetchNextPage()}
-                          >
-                            {browseImagesQ.isFetchingNextPage && <Spinner className="size-3" />}
-                            {browseImagesQ.isFetchingNextPage ? "加载中…" : "加载更多图片"}
-                          </Button>
-                        )}
-                      </div>
-                    }
-                  />
-                )}
-
-                {activeBrowseId && (
-                  <PrelabelImageLightbox
-                    datasetId={activeBrowseId}
-                    images={browseImages}
-                    index={effectiveLightboxIndex}
-                    onIndexChange={setLightboxIndex}
-                    total={browseTotal}
-                    hasMore={browseImagesQ.hasNextPage}
-                    onLoadMore={() => loadMoreImages(() => browseImagesQ.fetchNextPage())}
-                    renderBadges={(img) => {
-                      const isWholeOK = okDatasetIds.includes(img.dataset_id)
-                      const isOK = isWholeOK || okImageIds.includes(img.id)
-                      const isRef = referenceImageId === img.id
-                      return (
-                        <>
-                          {isOK && (
-                            <Badge className="bg-emerald-600 text-[11px] text-white hover:bg-emerald-600">
-                              {isWholeOK ? "整库 OK" : "OK 正样本"}
-                            </Badge>
-                          )}
-                          {isRef && (
-                            <Badge className="bg-amber-500 text-[11px] text-white hover:bg-amber-500">
-                              VLM 参考图
-                            </Badge>
-                          )}
-                        </>
-                      )
-                    }}
-                    renderActions={(img) => {
-                      const isWholeOK = okDatasetIds.includes(img.dataset_id)
-                      const isOK = isWholeOK || okImageIds.includes(img.id)
-                      const isRef = referenceImageId === img.id
-                      return (
-                        <>
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            disabled={isWholeOK}
-                            onClick={() => toggleOKImage(img.id)}
-                            title={
-                              isWholeOK
-                                ? "该数据集已设为整库 OK 正样本"
-                                : "勾选或取消当前图片为 OK 正样本"
-                            }
-                            className={
-                              isOK
-                                ? "border border-emerald-500/60 bg-emerald-600/90 text-xs text-white hover:bg-emerald-600"
-                                : "border border-white/15 bg-white/5 text-xs text-zinc-100 hover:bg-white/15 hover:text-white"
-                            }
-                          >
-                            <Check className="size-3.5" />
-                            {isWholeOK ? "整库 OK" : isOK ? "已选 OK 正样本" : "勾选为 OK 正样本"}
-                          </Button>
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => starReference(img.id)}
-                            className={
-                              isRef
-                                ? "border border-amber-500/60 bg-amber-500/90 text-xs text-white hover:bg-amber-500"
-                                : "border border-white/15 bg-white/5 text-xs text-zinc-100 hover:bg-white/15 hover:text-white"
-                            }
-                          >
-                            <Star className="size-3.5" fill={isRef ? "currentColor" : "none"} />
-                            {isRef ? "已设为 VLM 参考图" : "设为 VLM 参考图"}
-                          </Button>
-                        </>
-                      )
-                    }}
-                  />
-                )}
-              </CardContent>
-            </Card>
-          )}
-
-          <div className="flex justify-end">
-            <Button
-              disabled={selectedDatasetIds.length === 0}
-              onClick={() => setStep(2)}
-            >
-              下一步：配置流程与模型
-              <ArrowRight className="size-4" />
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {/* 步骤 2: 推荐流程 / 单模型 / 自定义步骤编排 */}
-      {step === 2 && (
-        <div className="grid gap-5">
-          {/* 推荐流程预设 */}
+          {/* 预设流程卡片（分组展示：纯本地无 VLM vs 含 VLM 复核） */}
           <Card>
             <CardHeader className="pb-3">
               <CardTitle className="flex items-center gap-2 text-base">
                 <Sparkles className="size-4 text-primary" />
-                快捷入口：推荐流程预设 或 单模型独立运行
+                快捷入口：按场景选择预设流程 或 单独运行一个模型
               </CardTitle>
             </CardHeader>
-            <CardContent className="grid gap-4">
-              <div className="grid gap-2.5 md:grid-cols-2">
-                {presets.map((p) => {
-                  const selected = presetKey === p.key
-                  return (
-                    <button
-                      key={p.key}
-                      type="button"
-                      onClick={() => applyPreset(p.key)}
-                      className={`grid gap-1.5 rounded-lg border p-3 text-left transition ${
-                        selected
-                          ? "border-primary bg-primary/5 ring-1 ring-primary"
-                          : "hover:border-primary/40"
-                      }`}
+            <CardContent className="grid gap-5">
+              {/* 纯本地（无需 VLM） */}
+              <div className="grid gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="size-4 text-emerald-600" />
+                    <span className="text-sm font-semibold">
+                      纯本地流程（无需配置 VLM）
+                    </span>
+                    <Badge
+                      variant="outline"
+                      className="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-medium">{p.name}</span>
-                        <Badge variant={selected ? "default" : "secondary"} className="text-[11px]">
-                          {p.badge}
-                        </Badge>
-                      </div>
-                      <p className="text-xs leading-relaxed text-muted-foreground">
-                        {p.description}
-                      </p>
-                    </button>
-                  )
-                })}
+                      开箱即用 · 零大模型依赖
+                    </Badge>
+                  </div>
+                  <span className="text-xs text-muted-foreground">
+                    全流程在本地训练节点运行，异常检测模型自动生成热力图
+                  </span>
+                </div>
+                <div className="grid gap-2.5 md:grid-cols-2">
+                  {groupedPresets.local.map(renderPresetCard)}
+                </div>
               </div>
 
+              {/* 含 VLM 复核 */}
+              <div className="grid gap-2.5 border-t pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Bot className="size-4 text-violet-600" />
+                    <span className="text-sm font-semibold">
+                      VLM 智能复核流程（串联视觉大模型）
+                    </span>
+                    {vlmPresets.length === 0 ? (
+                      <Link
+                        to="/annotation/prelabel?tab=vlm"
+                        className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                      >
+                        尚未配置 VLM 预设 · 去配置
+                      </Link>
+                    ) : (
+                      <Badge variant="secondary" className="text-[10px]">
+                        已配 {vlmPresets.length} 个 VLM 预设
+                      </Badge>
+                    )}
+                  </div>
+                  <span className="text-xs text-muted-foreground">
+                    借助视觉大模型三栏对比投票过滤误报、归类并输出文字依据
+                  </span>
+                </div>
+                <div className="grid gap-2.5 md:grid-cols-3">
+                  {groupedPresets.vlm.map(renderPresetCard)}
+                </div>
+              </div>
+
+              {/* 单模型快捷入口 */}
               <div className="flex flex-wrap items-center gap-2 border-t pt-3">
                 <span className="text-xs font-medium text-muted-foreground">
                   或仅单独调用一个模型：
@@ -861,107 +710,37 @@ export function NewPrelabelJobPage() {
                         ? "default"
                         : "outline"
                     }
+                    className="gap-1"
                     onClick={() => applySingleModel(m.key)}
                   >
-                    单跑 {MODEL_LABELS[m.key]}
+                    <span>单跑 {MODEL_LABELS[m.key]}</span>
+                    {(m.produces_heatmaps || modelProducesHeatmaps(m.key)) && (
+                      <Flame className="size-3 text-orange-500" />
+                    )}
                   </Button>
                 ))}
               </div>
             </CardContent>
           </Card>
 
-          {/* 当首步为 VLM / SAM 3 时选择已有框来源 */}
-          {firstNeedsBoxes && (
-            <Card className="border-primary/30 bg-primary/5">
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm">
-                  首步为 {MODEL_LABELS[firstModel]} —— 选择已有候选框来源
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="grid gap-3 sm:grid-cols-2">
-                <div className="grid gap-1.5">
-                  <Label className="text-xs">已有框来源</Label>
-                  <Select
-                    value={boxSourceKind}
-                    onValueChange={(v) => setBoxSourceKind(v as PrelabelBoxSourceKind)}
-                  >
-                    <SelectTrigger className="bg-background">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {firstModel === "vlm" && (
-                        <SelectItem value="none">无框模式（整图 OK/NG 判定）</SelectItem>
-                      )}
-                      <SelectItem value="dataset_base">数据集基础标注（VOC）</SelectItem>
-                      <SelectItem value="dataset_version">数据集已有审图版本</SelectItem>
-                      <SelectItem value="review">已有模型审图任务</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                {boxSourceKind === "review" && (
-                  <div className="grid gap-1.5">
-                    <Label className="text-xs">选择来源审图任务</Label>
-                    <Select
-                      value={boxSourceReviewId ? String(boxSourceReviewId) : ""}
-                      onValueChange={(v) => setBoxSourceReviewId(Number(v))}
-                    >
-                      <SelectTrigger className="bg-background">
-                        <SelectValue placeholder="请选择审图任务" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {reviews.map((r) => (
-                          <SelectItem key={r.id} value={String(r.id)}>
-                            #{r.id} {r.name} ({r.counts.total} 张)
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
-
-                {boxSourceKind === "dataset_version" && selectedDatasetIds.length > 0 && (
-                  <div className="grid gap-1.5">
-                    <Label className="text-xs">
-                      选择 {selectedDatasets[0]?.name} 的审图版本
-                    </Label>
-                    <Select
-                      value={
-                        boxSourceVersionIds[selectedDatasetIds[0]]
-                          ? String(boxSourceVersionIds[selectedDatasetIds[0]])
-                          : ""
-                      }
-                      onValueChange={(v) =>
-                        setBoxSourceVersionIds((prev) => ({
-                          ...prev,
-                          [selectedDatasetIds[0]]: Number(v),
-                        }))
-                      }
-                    >
-                      <SelectTrigger className="bg-background">
-                        <SelectValue placeholder="请选择审图版本" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {firstDatasetVersions.map((ver) => (
-                          <SelectItem key={ver.id} value={String(ver.id)}>
-                            {ver.name} · {ver.note}（{ver.image_count} 张）
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
-              </CardContent>
-            </Card>
-          )}
-
-          {/* 自定义编排步骤列表 */}
+          {/* 当前执行流水线与参数配置 */}
           <Card>
             <CardHeader className="pb-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <CardTitle className="flex items-center gap-2 text-base">
+                <CardTitle className="flex flex-wrap items-center gap-2 text-base">
                   <Layers className="size-4 text-primary" />
-                  当前执行流水线（共 {pipeline.length} 步，可自由增删与排序）
+                  <span>
+                    当前执行流水线（共 {pipeline.length} 步，可自由增删与调参）
+                  </span>
+                  {pipelineProducesHeatmaps && (
+                    <Badge
+                      variant="outline"
+                      className="gap-1 border-orange-500/40 bg-orange-500/10 text-[11px] font-normal text-orange-700 dark:text-orange-300"
+                    >
+                      <Flame className="size-3" />
+                      将生成异常热力图
+                    </Badge>
+                  )}
                 </CardTitle>
                 <div className="flex flex-wrap gap-1.5">
                   {models.map((m) => (
@@ -980,6 +759,44 @@ export function NewPrelabelJobPage() {
               </div>
             </CardHeader>
             <CardContent className="grid gap-3">
+              {/* 预设可选步骤一键开关（默认关闭） */}
+              {activeOptionalSteps.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-primary/40 bg-primary/5 px-3.5 py-2.5 text-xs">
+                  <div className="grid gap-0.5">
+                    <span className="font-medium text-foreground">
+                      预设可选增强步骤（默认关闭，按需一键开启）
+                    </span>
+                    <span className="text-[11px] text-muted-foreground">
+                      开启后将在当前流程末尾自动追加对应步骤并可单独调参
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4">
+                    {activeOptionalSteps.map((opt) => {
+                      const enabled = pipeline.some((s) => s.model === opt.model)
+                      const optSpec = models.find((m) => m.key === opt.model)
+                      return (
+                        <label
+                          key={opt.model}
+                          className="flex cursor-pointer items-center gap-2 font-medium"
+                        >
+                          <Switch
+                            size="sm"
+                            checked={enabled}
+                            onCheckedChange={(checked) =>
+                              toggleOptionalPresetStep(opt.model, checked)
+                            }
+                          />
+                          <span>
+                            串联 {MODEL_LABELS[opt.model]}
+                            {optSpec?.commercial_restricted ? "（商用受限）" : ""}
+                          </span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
               {pipeline.map((st, idx) => {
                 const spec = models.find((m) => m.key === st.model)
                 const matchingServices = runningServices.filter((s) => s.model === st.model)
@@ -991,9 +808,18 @@ export function NewPrelabelJobPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <Badge>{idx + 1}</Badge>
-                        <span className="font-medium text-sm">
+                        <span className="text-sm font-medium">
                           {spec?.name ?? MODEL_LABELS[st.model]}
                         </span>
+                        {(spec?.produces_heatmaps || modelProducesHeatmaps(st.model)) && (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 border-orange-500/40 bg-orange-500/10 text-[10px] text-orange-700 dark:text-orange-300"
+                          >
+                            <Flame className="size-2.5" />
+                            输出热力图
+                          </Badge>
+                        )}
                         {spec && !spec.weights_ready && (
                           <Badge
                             variant="outline"
@@ -1204,12 +1030,524 @@ export function NewPrelabelJobPage() {
             </CardContent>
           </Card>
 
+          <div className="flex justify-end">
+            <Button disabled={pipeline.length === 0} onClick={() => setStep(2)}>
+              下一步：选择数据与样本
+              <ArrowRight className="size-4" />
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* 步骤 2: 数据集、项目与按需自适应的 OK 正样本 / 已有框来源 */}
+      {step === 2 && (
+        <div className="grid gap-5">
+          {/* 当前所选流程摘要栏 */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/25 px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-muted-foreground">当前流程：</span>
+              {pipeline.map((st, idx) => (
+                <span key={st.uid} className="inline-flex items-center gap-1">
+                  {idx > 0 && <ArrowRight className="size-3 text-muted-foreground" />}
+                  <Badge variant="secondary" className="text-[11px]">
+                    {idx + 1}. {MODEL_LABELS[st.model]}
+                  </Badge>
+                </span>
+              ))}
+              {!pipelineUsesVLM && (
+                <Badge
+                  variant="outline"
+                  className="gap-1 border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300"
+                >
+                  <ShieldCheck className="size-2.5" />
+                  纯本地 · 无需 VLM
+                </Badge>
+              )}
+              {pipelineProducesHeatmaps && (
+                <Badge
+                  variant="outline"
+                  className="gap-1 border-orange-500/40 bg-orange-500/10 text-[10px] text-orange-700 dark:text-orange-300"
+                >
+                  <Flame className="size-2.5" />
+                  生成异常热力图
+                </Badge>
+              )}
+            </div>
+            <Button type="button" size="xs" variant="ghost" onClick={() => setStep(1)}>
+              调整流程
+            </Button>
+          </div>
+
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Database className="size-4 text-primary" />
+                选择数据集与可选关联项目
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="grid gap-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="grid gap-1.5">
+                  <Label className="text-xs">关联项目（可选，用于类别对齐与审图配色）</Label>
+                  <Select
+                    value={projectId ? String(projectId) : "none"}
+                    onValueChange={(v) => setProjectId(v === "none" ? null : Number(v))}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="不关联项目" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">不关联项目</SelectItem>
+                      {projects.map((p) => (
+                        <SelectItem key={p.id} value={String(p.id)}>
+                          {p.name}（{p.dataset_count} 个数据集）
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  {projectClasses.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {projectClasses.map((c) => (
+                        <Badge key={c} variant="secondary" className="text-[11px]">
+                          {c}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="grid gap-1.5">
+                  <Label className="text-xs">任务名称（留空自动命名）</Label>
+                  <Input
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="例如：产线A 边缘缺损纯本地异常预标注"
+                  />
+                </div>
+              </div>
+
+              <div className="grid gap-2">
+                <div className="flex items-center justify-between text-xs">
+                  <Label className="text-xs">勾选参与本次预标注的一个或多个数据集</Label>
+                  <span className="text-muted-foreground">
+                    已选 {selectedDatasetIds.length} 个数据集，共 {formatNumber(totalImages)} 张图片
+                  </span>
+                </div>
+                <div className="grid max-h-56 gap-2 overflow-y-auto rounded-lg border p-2.5 sm:grid-cols-2">
+                  {datasets.map((d) => {
+                    const checked = selectedDatasetIds.includes(d.id)
+                    const okAll = okDatasetIds.includes(d.id)
+                    return (
+                      <div
+                        key={d.id}
+                        className={`flex items-center justify-between gap-2 rounded-md border p-2.5 text-xs transition ${
+                          checked ? "border-primary bg-primary/5" : "bg-card"
+                        }`}
+                      >
+                        <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={() => toggleDataset(d.id)}
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate font-medium">{d.name}</div>
+                            <div className="text-[11px] text-muted-foreground">
+                              {formatNumber(d.image_count)} 张图片 · 已标{" "}
+                              {formatNumber(d.annotated_count)}
+                            </div>
+                          </div>
+                        </label>
+                        {checked && showOKSection && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant={okAll ? "default" : "outline"}
+                            className={okAll ? "bg-emerald-600 hover:bg-emerald-700" : ""}
+                            onClick={() => toggleOKDataset(d.id)}
+                            title="将该数据集全部图片作为 OK 正常品正样本（不进入待测审图）"
+                          >
+                            {okAll ? "整库 OK 正样本" : "设为整库 OK"}
+                          </Button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* 当首步为 VLM / SAM 3 时选择已有框来源 */}
+          {firstNeedsBoxes && (
+            <Card className="border-primary/30 bg-primary/5">
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm">
+                  首步为 {MODEL_LABELS[firstModel]} —— 选择已有候选框来源
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="grid gap-3 sm:grid-cols-2">
+                <div className="grid gap-1.5">
+                  <Label className="text-xs">已有框来源</Label>
+                  <Select
+                    value={boxSourceKind}
+                    onValueChange={(v) => setBoxSourceKind(v as PrelabelBoxSourceKind)}
+                  >
+                    <SelectTrigger className="bg-background">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {firstModel === "vlm" && (
+                        <SelectItem value="none">无框模式（整图 OK/NG 判定）</SelectItem>
+                      )}
+                      <SelectItem value="dataset_base">数据集基础标注（VOC）</SelectItem>
+                      <SelectItem value="dataset_version">数据集已有审图版本</SelectItem>
+                      <SelectItem value="review">已有模型审图任务</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                {boxSourceKind === "review" && (
+                  <div className="grid gap-1.5">
+                    <Label className="text-xs">选择来源审图任务</Label>
+                    <Select
+                      value={boxSourceReviewId ? String(boxSourceReviewId) : ""}
+                      onValueChange={(v) => setBoxSourceReviewId(Number(v))}
+                    >
+                      <SelectTrigger className="bg-background">
+                        <SelectValue placeholder="请选择审图任务" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {reviews.map((r) => (
+                          <SelectItem key={r.id} value={String(r.id)}>
+                            #{r.id} {r.name} ({r.counts.total} 张)
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+
+                {boxSourceKind === "dataset_version" && selectedDatasetIds.length > 0 && (
+                  <div className="grid gap-1.5">
+                    <Label className="text-xs">
+                      选择 {selectedDatasets[0]?.name} 的审图版本
+                    </Label>
+                    <Select
+                      value={
+                        boxSourceVersionIds[selectedDatasetIds[0]]
+                          ? String(boxSourceVersionIds[selectedDatasetIds[0]])
+                          : ""
+                      }
+                      onValueChange={(v) =>
+                        setBoxSourceVersionIds((prev) => ({
+                          ...prev,
+                          [selectedDatasetIds[0]]: Number(v),
+                        }))
+                      }
+                    >
+                      <SelectTrigger className="bg-background">
+                        <SelectValue placeholder="请选择审图版本" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {firstDatasetVersions.map((ver) => (
+                          <SelectItem key={ver.id} value={String(ver.id)}>
+                            {ver.name} · {ver.note}（{ver.image_count} 张）
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
+
+          {/* 自适应 OK 正样本 / VLM 对照参考图选图器 */}
+          {selectedDatasetIds.length > 0 && showOKSection ? (
+            <Card>
+              <CardHeader className="pb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="text-base">
+                      {pipelineHasAnomalyModel && pipelineUsesVLM
+                        ? "挑选 OK 正样本（正常参考图）与 VLM 对照图"
+                        : pipelineHasAnomalyModel
+                          ? "挑选 OK 正样本（用于异常检测构建正常特征记忆库）"
+                          : "挑选 VLM 正常对照参考图（可选）"}
+                    </CardTitle>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {pipelineHasAnomalyModel && pipelineUsesVLM
+                        ? "单击缩略图勾选为 OK 正样本（建议 20–50 张），双击缩略图可全屏查看大图，点击左上角星标指定 1 张作为 VLM 三栏对比参考图；未选中的图片将作为待预标注图片。"
+                        : pipelineHasAnomalyModel
+                          ? "单击缩略图勾选为 OK 正常品正样本（建议 20–50 张，或上方一键设为整库 OK），双击缩略图可全屏查看大图；未选中的图片将生成异常热力图与候选框。"
+                          : "单击或点击左上角星标可选指定 1 张正常品图作为 VLM 三栏对比参考图，双击缩略图可全屏查看大图；不选也可直接进行 VLM 审核。"}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Badge variant="outline" className="border-emerald-500/40 text-emerald-600">
+                      OK 正样本约 {formatNumber(okImagesApprox)} 张
+                    </Badge>
+                    <Badge variant="secondary">
+                      待预标注约 {formatNumber(Math.max(0, totalImages - okImagesApprox))} 张
+                    </Badge>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="grid gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    {selectedDatasets.map((d) => (
+                      <Button
+                        key={d.id}
+                        type="button"
+                        size="xs"
+                        variant={activeBrowseId === d.id ? "default" : "outline"}
+                        onClick={() => {
+                          setBrowseDatasetId(d.id)
+                          setLightboxIndex(null)
+                        }}
+                      >
+                        {d.name}
+                        {okDatasetIds.includes(d.id) ? " (整库OK)" : ""}
+                      </Button>
+                    ))}
+                  </div>
+                  <div className="ml-auto flex flex-wrap items-center gap-2">
+                    <div className="relative w-48 max-w-full">
+                      <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                      <Input
+                        className="h-7 pl-7 text-xs"
+                        value={browseSearch}
+                        onChange={(e) => {
+                          setBrowseSearch(e.target.value)
+                          setLightboxIndex(null)
+                        }}
+                        placeholder="搜索文件名或路径"
+                        aria-label="搜索候选图片"
+                      />
+                    </div>
+                    {pipelineHasAnomalyModel && (
+                      <Input
+                        className="h-7 w-72 max-w-full text-xs"
+                        value={okPrefixText}
+                        onChange={(e) => setOkPrefixText(e.target.value)}
+                        placeholder="按子目录前缀标记 OK（如 ok, normal）"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {browseImagesQ.isPending ? (
+                  <div className="flex items-center justify-center gap-2 rounded-lg border py-10 text-xs text-muted-foreground">
+                    <Spinner className="size-4" />
+                    正在加载图片…
+                  </div>
+                ) : browseImages.length === 0 ? (
+                  <div className="rounded-md border border-dashed py-8 text-center text-xs text-muted-foreground">
+                    {browseSearch.trim() ? "没有匹配该关键词的图片" : "该数据集暂无图片"}
+                  </div>
+                ) : (
+                  <PrelabelImagePickerGrid
+                    images={browseImages}
+                    maxHeightClassName="max-h-96"
+                    gridClassName="grid-cols-4 gap-2 sm:grid-cols-6 md:grid-cols-8"
+                    onSelect={(img) => {
+                      if (pipelineHasAnomalyModel) {
+                        if (!okDatasetIds.includes(img.dataset_id)) {
+                          toggleOKImage(img.id)
+                        }
+                      } else {
+                        starReference(img.id)
+                      }
+                    }}
+                    onPreview={(_, index) => setLightboxIndex(index)}
+                    getSelectLabel={(img) =>
+                      pipelineHasAnomalyModel
+                        ? `勾选或取消 OK 正样本 ${img.file_name}（双击全屏查看）`
+                        : `设为 VLM 参考图 ${img.file_name}（双击全屏查看）`
+                    }
+                    tileClassName={(img) => {
+                      const isOK =
+                        pipelineHasAnomalyModel &&
+                        (okDatasetIds.includes(img.dataset_id) || okImageIds.includes(img.id))
+                      const isRef = pipelineUsesVLM && referenceImageId === img.id
+                      return isRef
+                        ? "border-amber-500 ring-2 ring-amber-500/40"
+                        : isOK
+                          ? "border-emerald-500"
+                          : "border-transparent hover:border-muted-foreground/40"
+                    }}
+                    renderOverlay={(img, _, openPreview) => {
+                      const isOK =
+                        pipelineHasAnomalyModel &&
+                        (okDatasetIds.includes(img.dataset_id) || okImageIds.includes(img.id))
+                      const isRef = pipelineUsesVLM && referenceImageId === img.id
+                      return (
+                        <>
+                          {pipelineUsesVLM && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                starReference(img.id)
+                              }}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              title="设为 VLM 正常对照参考图"
+                              aria-label={`设为 VLM 参考图 ${img.file_name}`}
+                              className={`absolute top-1 left-1 z-10 rounded-full p-1 transition ${
+                                isRef
+                                  ? "bg-amber-500 text-white"
+                                  : "bg-black/55 text-white/80 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                              }`}
+                            >
+                              <Star className="size-3" fill={isRef ? "currentColor" : "none"} />
+                            </button>
+                          )}
+                          {isOK && (
+                            <span className="pointer-events-none absolute top-1 right-1 z-10 rounded bg-emerald-600 px-1 text-[10px] font-semibold text-white shadow-xs">
+                              OK
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              openPreview()
+                            }}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            title="全屏查看大图（也可双击缩略图）"
+                            aria-label={`全屏查看 ${img.file_name}`}
+                            className="absolute right-1 bottom-6 z-10 rounded bg-black/60 p-1 text-white/85 opacity-0 transition hover:bg-black/80 hover:text-white group-hover:opacity-100 focus-visible:opacity-100"
+                          >
+                            <Maximize2 className="size-3" />
+                          </button>
+                          <span className="pointer-events-none absolute inset-x-0 bottom-0 z-10 truncate bg-black/65 px-1 py-0.5 text-[10px] text-white">
+                            {img.file_name}
+                          </span>
+                        </>
+                      )
+                    }}
+                    footer={
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <span className="tabular-nums">
+                          已显示 {formatNumber(browseImages.length)} / 共 {formatNumber(browseTotal)} 张 · 双击任意缩略图可全屏查看
+                        </span>
+                        {browseImagesQ.hasNextPage && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={browseImagesQ.isFetchingNextPage}
+                            onClick={() => void browseImagesQ.fetchNextPage()}
+                          >
+                            {browseImagesQ.isFetchingNextPage && <Spinner className="size-3" />}
+                            {browseImagesQ.isFetchingNextPage ? "加载中…" : "加载更多图片"}
+                          </Button>
+                        )}
+                      </div>
+                    }
+                  />
+                )}
+
+                {activeBrowseId && (
+                  <PrelabelImageLightbox
+                    datasetId={activeBrowseId}
+                    images={browseImages}
+                    index={effectiveLightboxIndex}
+                    onIndexChange={setLightboxIndex}
+                    total={browseTotal}
+                    hasMore={browseImagesQ.hasNextPage}
+                    onLoadMore={() => loadMoreImages(() => browseImagesQ.fetchNextPage())}
+                    renderBadges={(img) => {
+                      const isWholeOK = okDatasetIds.includes(img.dataset_id)
+                      const isOK =
+                        pipelineHasAnomalyModel &&
+                        (isWholeOK || okImageIds.includes(img.id))
+                      const isRef = pipelineUsesVLM && referenceImageId === img.id
+                      return (
+                        <>
+                          {isOK && (
+                            <Badge className="bg-emerald-600 text-[11px] text-white hover:bg-emerald-600">
+                              {isWholeOK ? "整库 OK" : "OK 正样本"}
+                            </Badge>
+                          )}
+                          {isRef && (
+                            <Badge className="bg-amber-500 text-[11px] text-white hover:bg-amber-500">
+                              VLM 参考图
+                            </Badge>
+                          )}
+                        </>
+                      )
+                    }}
+                    renderActions={(img) => {
+                      const isWholeOK = okDatasetIds.includes(img.dataset_id)
+                      const isOK = isWholeOK || okImageIds.includes(img.id)
+                      const isRef = referenceImageId === img.id
+                      return (
+                        <>
+                          {pipelineHasAnomalyModel && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              disabled={isWholeOK}
+                              onClick={() => toggleOKImage(img.id)}
+                              title={
+                                isWholeOK
+                                  ? "该数据集已设为整库 OK 正样本"
+                                  : "勾选或取消当前图片为 OK 正样本"
+                              }
+                              className={
+                                isOK
+                                  ? "border border-emerald-500/60 bg-emerald-600/90 text-xs text-white hover:bg-emerald-600"
+                                  : "border border-white/15 bg-white/5 text-xs text-zinc-100 hover:bg-white/15 hover:text-white"
+                              }
+                            >
+                              <Check className="size-3.5" />
+                              {isWholeOK ? "整库 OK" : isOK ? "已选 OK 正样本" : "勾选为 OK 正样本"}
+                            </Button>
+                          )}
+                          {pipelineUsesVLM && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => starReference(img.id)}
+                              className={
+                                isRef
+                                  ? "border border-amber-500/60 bg-amber-500/90 text-xs text-white hover:bg-amber-500"
+                                  : "border border-white/15 bg-white/5 text-xs text-zinc-100 hover:bg-white/15 hover:text-white"
+                              }
+                            >
+                              <Star className="size-3.5" fill={isRef ? "currentColor" : "none"} />
+                              {isRef ? "已设为 VLM 参考图" : "设为 VLM 参考图"}
+                            </Button>
+                          )}
+                        </>
+                      )
+                    }}
+                  />
+                )}
+              </CardContent>
+            </Card>
+          ) : selectedDatasetIds.length > 0 ? (
+            <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="size-4 shrink-0" />
+              <span>
+                当前所选流程无需挑选 OK 正样本或 VLM 参考图，已选中的 {formatNumber(totalImages)}{" "}
+                张图片将全部进入预标注推理。
+              </span>
+            </div>
+          ) : null}
+
           <div className="flex justify-between">
             <Button variant="outline" onClick={() => setStep(1)}>
               <ArrowLeft className="size-4" />
-              上一步
+              上一步：调整流程
             </Button>
-            <Button disabled={pipeline.length === 0} onClick={() => setStep(3)}>
+            <Button
+              disabled={selectedDatasetIds.length === 0}
+              onClick={() => setStep(3)}
+            >
               下一步：确认并启动
               <ArrowRight className="size-4" />
             </Button>
@@ -1240,7 +1578,7 @@ export function NewPrelabelJobPage() {
                     rows={1}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
-                    placeholder="记录产线、批次或本次提示词调整要点…"
+                    placeholder="记录产线、批次或本次阈值/提示词调整要点…"
                   />
                 </div>
               </div>
@@ -1248,15 +1586,24 @@ export function NewPrelabelJobPage() {
               <div className="grid gap-2 rounded-lg border bg-muted/20 p-3.5 text-xs">
                 <div className="flex flex-wrap gap-x-6 gap-y-1.5">
                   <span>
-                    数据集：<strong>{selectedDatasets.map((d) => d.name).join("、")}</strong>
+                    数据集：<strong>{selectedDatasets.map((d) => d.name).join("、") || "未选择"}</strong>
                   </span>
+                  {showOKSection && (
+                    <span>
+                      OK 正样本：<strong>约 {formatNumber(okImagesApprox)} 张</strong>
+                    </span>
+                  )}
                   <span>
-                    OK 正样本：<strong>约 {formatNumber(okImagesApprox)} 张</strong>
+                    待预标注：
+                    <strong>
+                      约{" "}
+                      {formatNumber(
+                        Math.max(0, totalImages - (showOKSection ? okImagesApprox : 0))
+                      )}{" "}
+                      张
+                    </strong>
                   </span>
-                  <span>
-                    待预标注：<strong>约 {formatNumber(Math.max(0, totalImages - okImagesApprox))} 张</strong>
-                  </span>
-                  {referenceImageId && (
+                  {pipelineUsesVLM && referenceImageId && (
                     <span>
                       VLM 参考图：<strong>图片 #{referenceImageId}</strong>
                     </span>
@@ -1265,7 +1612,9 @@ export function NewPrelabelJobPage() {
                 <div className="flex flex-wrap gap-x-6 gap-y-1.5">
                   <span>
                     常驻服务复用：
-                    <strong>{preferService ? "优先复用运行中常驻服务" : "仅使用显式绑定或按需执行"}</strong>
+                    <strong>
+                      {preferService ? "优先复用运行中常驻服务" : "仅使用显式绑定或按需执行"}
+                    </strong>
                   </span>
                   <span>
                     按需调度节点：
@@ -1296,28 +1645,69 @@ export function NewPrelabelJobPage() {
                   <Badge className="bg-emerald-600 hover:bg-emerald-600">
                     自动生成「模型审图」任务
                   </Badge>
+                  {!pipelineUsesVLM && (
+                    <Badge
+                      variant="outline"
+                      className="gap-1 border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300"
+                    >
+                      <ShieldCheck className="size-2.5" />
+                      纯本地 · 无 VLM
+                    </Badge>
+                  )}
+                  {pipelineProducesHeatmaps && (
+                    <Badge
+                      variant="outline"
+                      className="gap-1 border-orange-500/40 bg-orange-500/10 text-[10px] text-orange-700 dark:text-orange-300"
+                    >
+                      <Flame className="size-2.5" />
+                      输出异常热力图
+                    </Badge>
+                  )}
                 </div>
               </div>
 
               {/* 预检警告 */}
+              {selectedDatasetIds.length === 0 && (
+                <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                  <span>尚未选择数据集，请返回第 2 步勾选至少 1 个数据集。</span>
+                </div>
+              )}
+
               {pipelineNeedsOK && okImagesApprox === 0 && !okPrefixText.trim() && (
                 <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
                   <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                   <span>
-                    流程包含需要 OK 正样本的异常检测模型（DINOv2 / Anomalib），请返回第 1
-                    步勾选至少 1 张正常图或整数据集作为 OK 正样本，或在第 2 步绑定已加载记忆库的常驻服务。
+                    流程包含需要 OK 正样本的异常检测模型（DINOv2 / Anomalib），请返回第 2
+                    步勾选至少 1 张正常图或整数据集作为 OK 正样本，或在第 1 步绑定已加载记忆库的常驻服务。
+                  </span>
+                </div>
+              )}
+
+              {pipelineUsesVLM && vlmPresets.length === 0 && (
+                <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                  <span>
+                    当前流程包含 VLM 审核步骤，但平台尚未配置任何 VLM 预设。请前往{" "}
+                    <Link
+                      to="/annotation/prelabel?tab=vlm"
+                      className="font-medium underline underline-offset-4"
+                    >
+                      VLM 预设页面
+                    </Link>{" "}
+                    配置，或返回第 1 步改选「纯本地（无需 VLM）」预设流程。
                   </span>
                 </div>
               )}
 
               {pipeline.some((st) => {
                 const spec = models.find((m) => m.key === st.model)
-                return spec && !spec.weights_ready
+                return spec && spec.execution !== "server" && !spec.weights_ready
               }) && (
                 <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
                   <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                   <span>
-                    部分所选模型在平台目录中尚未检测到完整权重（或 VLM 尚未配置预设）。若权重放置在远程训练节点本地目录则可正常执行；否则建议先前往「模型与权重 / VLM 预设」页面完成配置。
+                    部分本地视觉模型在平台目录中尚未检测到完整权重。若权重放置在远程训练节点本地目录则可正常执行；否则建议先前往「模型与权重」页面上传或在线拉取。
                   </span>
                 </div>
               )}
@@ -1325,7 +1715,10 @@ export function NewPrelabelJobPage() {
               <div className="flex items-start gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300">
                 <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
                 <span>
-                  任务全部步骤完成后，平台会自动创建对应的「模型审图」任务（仅含待预标注图片，初始状态均为待审核，附带 VLM 判定依据），方便您复核改框后再手动合并为数据集审图版本。
+                  任务全部步骤完成后，平台会自动创建对应的「模型审图」任务（仅含待预标注图片，初始状态均为待审核
+                  {pipelineProducesHeatmaps ? "，支持在任务详情与审图画布直接叠加查看异常热力图" : ""}
+                  {pipelineUsesVLM ? "，附带 VLM 判定依据" : ""}
+                  ），方便您复核改框后再手动合并为数据集审图版本。
                 </span>
               </div>
             </CardContent>
@@ -1334,10 +1727,10 @@ export function NewPrelabelJobPage() {
           <div className="flex justify-between">
             <Button variant="outline" onClick={() => setStep(2)}>
               <ArrowLeft className="size-4" />
-              上一步
+              上一步：数据与样本
             </Button>
             <Button
-              disabled={submitting}
+              disabled={submitting || selectedDatasetIds.length === 0}
               onClick={() => void handleSubmit()}
             >
               {submitting ? <Spinner /> : <Check className="size-4" />}

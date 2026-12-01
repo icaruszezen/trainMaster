@@ -10,7 +10,22 @@ import {
   resolveServiceDirectUrl,
   resolveServiceProxyUrl,
   type ModelService,
+  type WorkflowPreset,
 } from "@/features/prelabel/api"
+import {
+  DEFAULT_HEATMAP_OPACITY,
+  anomalyScoreToneClass,
+  formatAnomalyScore,
+  heatmapModelDisplayName,
+  parseHeatmapOpacity,
+} from "@/features/prelabel/components/heatmap-controls"
+import {
+  groupWorkflowPresets,
+  pickDefaultPresetKey,
+  presetProducesHeatmaps,
+  presetUsesVLM,
+  resolvePresetSteps,
+} from "@/features/prelabel/preset-helpers"
 import {
   reviewModelText,
   reviewModelTitle,
@@ -35,7 +50,7 @@ describe("prelabel api helpers", () => {
     )
   })
 
-  it("constructs jobs and job images query options with filters", () => {
+  it("constructs jobs and job images query options with filters and anomaly score sorting", () => {
     const jobsQ = prelabelJobsQuery({ status: "succeeded", q: "铝壳" })
     expect(jobsQ.queryKey).toEqual([
       "prelabel",
@@ -45,7 +60,8 @@ describe("prelabel api helpers", () => {
 
     const imgsQ = prelabelJobImagesQuery(9, {
       role: "target",
-      filter: "with_boxes",
+      filter: "with_heatmaps",
+      sort: "score_desc",
       offset: 20,
       limit: 20,
     })
@@ -53,7 +69,13 @@ describe("prelabel api helpers", () => {
       "prelabel",
       "job-images",
       9,
-      { role: "target", filter: "with_boxes", offset: 20, limit: 20 },
+      {
+        role: "target",
+        filter: "with_heatmaps",
+        sort: "score_desc",
+        offset: 20,
+        limit: 20,
+      },
     ])
   })
 
@@ -128,6 +150,102 @@ describe("prelabel api helpers", () => {
     expect(py).toContain("http://192.168.10.20:18100/predict")
     expect(py).toContain("Authorization")
     expect(py).toContain("tm_pl_demo")
+  })
+})
+
+describe("prelabel preset helpers and heatmap formatting", () => {
+  const samplePresets: WorkflowPreset[] = [
+    {
+      key: "dinov2_local",
+      name: "DINOv2 纯本地异常检测与热力图",
+      badge: "纯本地推荐",
+      category: "local",
+      description: "",
+      needs_ok_samples: true,
+      uses_vlm: false,
+      produces_heatmaps: true,
+      steps: [
+        { model: "dinov2", title: "DINOv2", params: { max_boxes: 3 } },
+        { model: "sam3", optional: true, title: "SAM 3", params: { tighten_boxes: true } },
+      ],
+    },
+    {
+      key: "groundingdino_local",
+      name: "GroundingDINO 纯本地开放词表检测",
+      badge: "无需 OK 图",
+      category: "local",
+      description: "",
+      needs_ok_samples: false,
+      uses_vlm: false,
+      produces_heatmaps: false,
+      steps: [
+        { model: "groundingdino", title: "GroundingDINO", params: { caption: "defect" } },
+        { model: "sam3", optional: true, title: "SAM 3", params: { tighten_boxes: true } },
+      ],
+    },
+    {
+      key: "defect_recommended",
+      name: "工业缺陷自动标注（DINOv2 → VLM）",
+      badge: "VLM 复核",
+      category: "vlm",
+      description: "",
+      needs_ok_samples: true,
+      uses_vlm: true,
+      produces_heatmaps: true,
+      steps: [
+        { model: "dinov2", title: "DINOv2", params: { max_boxes: 3 } },
+        { model: "vlm", title: "VLM", params: { votes: 2 } },
+        { model: "sam3", optional: true, title: "SAM 3", params: { tighten_boxes: true } },
+      ],
+    },
+  ]
+
+  it("groups pure-local and VLM presets cleanly and picks smart defaults", () => {
+    const grouped = groupWorkflowPresets(samplePresets)
+    expect(grouped.local.map((p) => p.key)).toEqual([
+      "dinov2_local",
+      "groundingdino_local",
+    ])
+    expect(grouped.vlm.map((p) => p.key)).toEqual(["defect_recommended"])
+    expect(presetUsesVLM(samplePresets[0])).toBe(false)
+    expect(presetProducesHeatmaps(samplePresets[0])).toBe(true)
+    expect(presetUsesVLM(samplePresets[2])).toBe(true)
+
+    expect(pickDefaultPresetKey(samplePresets, 0)).toBe("dinov2_local")
+    expect(pickDefaultPresetKey(samplePresets, 1)).toBe("defect_recommended")
+  })
+
+  it("omits optional steps by default and includes them when toggled on", () => {
+    const coreOnly = resolvePresetSteps(samplePresets[0])
+    expect(coreOnly.map((s) => s.model)).toEqual(["dinov2"])
+
+    const withSam3 = resolvePresetSteps(samplePresets[0], ["sam3"])
+    expect(withSam3.map((s) => s.model)).toEqual(["dinov2", "sam3"])
+
+    const gdWithClasses = resolvePresetSteps(samplePresets[1], [], ["scratch", "dent"])
+    expect(gdWithClasses[0].params.caption).toBe("scratch . dent")
+  })
+
+  it("formats anomaly scores and resolves heatmap model display names", () => {
+    expect(formatAnomalyScore(0.914)).toBe("0.91")
+    expect(anomalyScoreToneClass(0.85)).toContain("rose")
+    expect(anomalyScoreToneClass(0.85, "dark")).toContain("text-rose-200")
+    expect(anomalyScoreToneClass(0.2)).toContain("emerald")
+    expect(heatmapModelDisplayName("dinov2")).toBe("DINOv2")
+    expect(heatmapModelDisplayName("anomalib")).toBe("Anomalib")
+  })
+
+  it("parses persisted heatmap opacity safely without treating null as 0", () => {
+    expect(parseHeatmapOpacity(null)).toBe(DEFAULT_HEATMAP_OPACITY)
+    expect(parseHeatmapOpacity(undefined)).toBe(DEFAULT_HEATMAP_OPACITY)
+    expect(parseHeatmapOpacity("")).toBe(DEFAULT_HEATMAP_OPACITY)
+    expect(parseHeatmapOpacity("   ")).toBe(DEFAULT_HEATMAP_OPACITY)
+    expect(parseHeatmapOpacity("NaN")).toBe(DEFAULT_HEATMAP_OPACITY)
+    expect(parseHeatmapOpacity("-0.1")).toBe(DEFAULT_HEATMAP_OPACITY)
+    expect(parseHeatmapOpacity("1.5")).toBe(DEFAULT_HEATMAP_OPACITY)
+    expect(parseHeatmapOpacity("0")).toBe(0)
+    expect(parseHeatmapOpacity("0.75")).toBe(0.75)
+    expect(parseHeatmapOpacity("1")).toBe(1)
   })
 })
 

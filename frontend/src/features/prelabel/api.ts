@@ -81,6 +81,7 @@ export type ModelStatus = {
   supports_whole_image: boolean
   produces_boxes: boolean
   produces_masks: boolean
+  produces_heatmaps?: boolean
   produces_verdicts: boolean
   weights: WeightFileSpec[]
   download_hint?: string
@@ -108,8 +109,11 @@ export type WorkflowPreset = {
   key: string
   name: string
   badge: string
+  category?: "local" | "vlm"
   description: string
   needs_ok_samples: boolean
+  uses_vlm?: boolean
+  produces_heatmaps?: boolean
   steps: PresetStep[]
 }
 
@@ -234,6 +238,7 @@ export type JobCounts = {
   accepted_boxes: number
   rejected_boxes: number
   mask_count: number
+  heatmap_count?: number
 }
 
 export type JobDataset = {
@@ -296,6 +301,7 @@ export type PrelabelJobImage = {
   step_outputs?: Record<string, unknown>
   image_verdict?: ImageVerdict | null
   heatmap_path?: string
+  max_score?: number | null
   updated_at: string
 }
 
@@ -597,13 +603,21 @@ export const prelabelJobQuery = (id: number) =>
 
 export const prelabelJobImagesQuery = (
   id: number,
-  params: { offset?: number; limit?: number; role?: string; filter?: string; q?: string }
+  params: {
+    offset?: number
+    limit?: number
+    role?: string
+    filter?: string
+    sort?: "position" | "score_desc"
+    q?: string
+  }
 ) => {
   const sp = new URLSearchParams()
   if (params.offset) sp.set("offset", String(params.offset))
   if (params.limit) sp.set("limit", String(params.limit))
   if (params.role) sp.set("role", params.role)
   if (params.filter && params.filter !== "all") sp.set("filter", params.filter)
+  if (params.sort && params.sort !== "position") sp.set("sort", params.sort)
   if (params.q) sp.set("q", params.q)
   const qs = sp.toString()
   return queryOptions({

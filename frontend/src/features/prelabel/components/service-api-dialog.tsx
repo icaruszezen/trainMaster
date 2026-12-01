@@ -41,6 +41,11 @@ import {
   type ModelService,
   type ServicePredictResponse,
 } from "@/features/prelabel/api"
+import {
+  DEFAULT_HEATMAP_OPACITY,
+  HeatmapControlBar,
+  type HeatmapViewMode,
+} from "@/features/prelabel/components/heatmap-controls"
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
 import { copyText } from "@/lib/clipboard"
 
@@ -64,6 +69,8 @@ export function ServiceApiDialog({ service, onOpenChange }: Props) {
   const [testing, setTesting] = useState(false)
   const [testStatus, setTestStatus] = useState<number | null>(null)
   const [testResp, setTestResp] = useState<ServicePredictResponse | null>(null)
+  const [heatmapMode, setHeatmapMode] = useState<HeatmapViewMode>("overlay")
+  const [heatmapOpacity, setHeatmapOpacity] = useState(DEFAULT_HEATMAP_OPACITY)
 
   const serviceKey = service
     ? `${service.id}:${service.config_version}:${service.api_key ?? ""}`
@@ -84,6 +91,8 @@ export function ServiceApiDialog({ service, onOpenChange }: Props) {
       setPreviewUrl(null)
       setTestStatus(null)
       setTestResp(null)
+      setHeatmapMode("overlay")
+      setHeatmapOpacity(DEFAULT_HEATMAP_OPACITY)
     }
   }
 
@@ -409,21 +418,46 @@ export function ServiceApiDialog({ service, onOpenChange }: Props) {
                 </div>
 
                 {previewUrl ? (
-                  <div className="overflow-hidden rounded-lg border bg-muted/20">
-                    <PrelabelCanvas
-                      imageUrl={previewUrl}
-                      boxes={testResp?.boxes ?? []}
-                      heatmapUrl={
-                        testResp?.heatmap_b64
-                          ? `data:image/png;base64,${testResp.heatmap_b64}`
-                          : undefined
-                      }
-                      maskOverlayUrl={
-                        testResp?.mask_overlay_b64
-                          ? `data:image/png;base64,${testResp.mask_overlay_b64}`
-                          : undefined
-                      }
-                    />
+                  <div className="grid gap-2">
+                    {testResp?.heatmap_b64 && (
+                      <HeatmapControlBar
+                        mode={heatmapMode}
+                        onModeChange={setHeatmapMode}
+                        opacity={heatmapOpacity}
+                        onOpacityChange={setHeatmapOpacity}
+                        maxScore={testResp.max_score}
+                        model={service.model}
+                        heatmapUrl={`data:image/png;base64,${testResp.heatmap_b64}`}
+                        downloadName={`${service.model}-heatmap.png`}
+                        allowSplit={false}
+                        compact
+                      />
+                    )}
+                    <div className="flex justify-center overflow-hidden rounded-lg border bg-zinc-950/90 p-2">
+                      <PrelabelCanvas
+                        imageUrl={previewUrl}
+                        width={testResp?.width}
+                        height={testResp?.height}
+                        boxes={testResp?.boxes ?? []}
+                        points={testResp?.points}
+                        heatmapUrl={
+                          testResp?.heatmap_b64
+                            ? `data:image/png;base64,${testResp.heatmap_b64}`
+                            : undefined
+                        }
+                        heatmapMode={testResp?.heatmap_b64 ? heatmapMode : "original"}
+                        heatmapOpacity={heatmapOpacity}
+                        maxScore={testResp?.max_score}
+                        heatmapModel={service.model}
+                        showHeatmapLegend={Boolean(testResp?.heatmap_b64)}
+                        maskOverlayUrl={
+                          testResp?.mask_overlay_b64
+                            ? `data:image/png;base64,${testResp.mask_overlay_b64}`
+                            : undefined
+                        }
+                        showMaskOverlay={Boolean(testResp?.mask_overlay_b64)}
+                      />
+                    </div>
                   </div>
                 ) : (
                   <div className="flex min-h-[200px] items-center justify-center rounded-lg border border-dashed text-xs text-muted-foreground">
