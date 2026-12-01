@@ -212,3 +212,142 @@ func TestWeightArchiveExtractAndProbe(t *testing.T) {
 		t.Fatalf("expected GroundingDINO ready, got ready=%v files=%+v", ready, files)
 	}
 }
+
+func TestServeDeviceAndPortHelpers(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"", "cuda:0", false},
+		{"cpu", "cpu", false},
+		{"CPU", "cpu", false},
+		{"0", "cuda:0", false},
+		{"2", "cuda:2", false},
+		{"cuda:1", "cuda:1", false},
+		{"CUDA:3", "cuda:3", false},
+		{"mps", "", true},
+		{"cuda:-1", "", true},
+		{"cuda:99", "", true},
+	}
+	for _, tc := range cases {
+		got, err := normalizeServeDevice(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("normalizeServeDevice(%q) expected error, got %q", tc.in, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("normalizeServeDevice(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	if idx, ok := parseCUDAIndex("cuda:2"); !ok || idx != 2 {
+		t.Errorf("parseCUDAIndex(cuda:2) = (%d, %v), want (2, true)", idx, ok)
+	}
+	if _, ok := parseCUDAIndex("cpu"); ok {
+		t.Errorf("parseCUDAIndex(cpu) expected false")
+	}
+
+	if got := pickFreePort(18100, 18102, []int{18100, 18101}); got != 18102 {
+		t.Errorf("pickFreePort = %d, want 18102", got)
+	}
+	if got := pickFreePort(18100, 18101, []int{18100, 18101}); got != 18102 {
+		t.Errorf("pickFreePort overflow = %d, want 18102", got)
+	}
+
+	if !isLikelyDockerInternalIP("172.18.0.4") || !isLikelyDockerInternalIP("172.31.255.1") {
+		t.Error("expected 172.16.0.0/12 to be detected as likely Docker internal IP")
+	}
+	if isLikelyDockerInternalIP("192.168.1.50") || isLikelyDockerInternalIP("10.0.0.5") || isLikelyDockerInternalIP("172.32.0.1") {
+		t.Error("non-Docker-bridge IP misclassified as Docker internal IP")
+	}
+
+	key := generateServiceAPIKey()
+	if len(key) < 24 || key[:6] != "tm_pl_" {
+		t.Errorf("unexpected generated API key format: %q", key)
+	}
+}
+
+func TestCallServicePredictAndMemoryBank(t *testing.T) {
+	var sawAuth string
+	var sawPath string
+	var sawOKCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth = r.Header.Get("Authorization")
+		sawPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/predict":
+			var req servedPredictPayload
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			sawOKCount = len(req.OKImagesB64)
+			_ = json.NewEncoder(w).Encode(servedPredictResponse{
+				OK:             true,
+				Model:          ModelGroundingDINO,
+				Device:         "cuda:1",
+				Width:          64,
+				Height:         64,
+				ElapsedSeconds: 0.12,
+				Boxes: []Box{{
+					X1: 5, Y1: 6, X2: 40, Y2: 42, Label: "scratch", Score: 0.92, SourceModel: ModelGroundingDINO,
+				}},
+			})
+		case "/memory-bank":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ok_count": 3})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Parse host & port from httptest.Server URL ("http://127.0.0.1:<port>").
+	var host string
+	var port int
+	if u := srv.Listener.Addr().String(); u != "" {
+		var portStr string
+		for i := len(u) - 1; i >= 0; i-- {
+			if u[i] == ':' {
+				host = u[:i]
+				portStr = u[i+1:]
+				break
+			}
+		}
+		for _, c := range portStr {
+			port = port*10 + int(c-'0')
+		}
+	}
+
+	svc := &Service{httpClient: srv.Client()}
+	ms := ModelService{
+		ID:          7,
+		Model:       ModelGroundingDINO,
+		NodeAddress: host,
+		Port:        port,
+		AuthEnabled: true,
+		Status:      ServiceStatusRunning,
+	}
+
+	pngBytes := makeTestPNG(t, 64, 64, color.RGBA{R: 120, G: 120, B: 120, A: 255})
+	resp, err := svc.callServicePredict(context.Background(), ms, "tm_pl_secret", pngBytes, nil, map[string]any{"caption": "scratch"}, [][]byte{pngBytes})
+	if err != nil {
+		t.Fatalf("callServicePredict: %v", err)
+	}
+	if sawAuth != "Bearer tm_pl_secret" || sawPath != "/predict" || sawOKCount != 1 {
+		t.Fatalf("unexpected request metadata: auth=%q path=%q ok=%d", sawAuth, sawPath, sawOKCount)
+	}
+	if !resp.OK || len(resp.Boxes) != 1 || resp.Boxes[0].Label != "scratch" || resp.Device != "cuda:1" {
+		t.Fatalf("unexpected predict response: %+v", resp)
+	}
+
+	if err := svc.callServiceMemoryBank(context.Background(), ms, "tm_pl_secret", [][]byte{pngBytes, pngBytes, pngBytes}); err != nil {
+		t.Fatalf("callServiceMemoryBank: %v", err)
+	}
+	if sawPath != "/memory-bank" {
+		t.Fatalf("unexpected memory bank path=%q", sawPath)
+	}
+}

@@ -74,9 +74,11 @@ type Service struct {
 	loops   sync.WaitGroup
 	jobs    sync.WaitGroup
 	vlmMu   sync.Mutex
-	vlmRun  map[int64]context.CancelFunc // active Go VLM step runners by job ID
+	vlmRun  map[int64]context.CancelFunc // active Go VLM or served-step runners by job ID
 	invMu   sync.Mutex
 	invWait map[int64][]chan struct{} // waiters for synchronous single-model invocations
+	srvMu   sync.Mutex
+	srvWait map[int64][]chan struct{} // waiters for trainer desired-service long-poll by node ID
 	expMu   sync.Mutex
 	exports map[string]exportEntry
 }
@@ -109,6 +111,7 @@ func NewService(o Options) *Service {
 		base:       context.Background(),
 		vlmRun:     map[int64]context.CancelFunc{},
 		invWait:    map[int64][]chan struct{}{},
+		srvWait:    map[int64][]chan struct{}{},
 		exports:    map[string]exportEntry{},
 	}
 	if s.clock == nil {
@@ -213,10 +216,23 @@ func (s *Service) ReportCapabilities(ctx context.Context, nodeID int64, in NodeC
 			clean[k] = v
 		}
 	}
-	_, err := s.db.Exec(ctx, `INSERT INTO prelabel_node_capabilities (node_id, models_dir, capabilities, reported_at)
-		VALUES ($1, $2, $3, now())
-		ON CONFLICT (node_id) DO UPDATE SET models_dir = EXCLUDED.models_dir, capabilities = EXCLUDED.capabilities, reported_at = now()`,
-		nodeID, strings.TrimSpace(in.ModelsDir), clean)
+	pMin, pMax := in.ServePortMin, in.ServePortMax
+	if pMin < 1024 || pMin > 65535 {
+		pMin = defaultServePortMin
+	}
+	if pMax < pMin || pMax > 65535 {
+		pMax = defaultServePortMax
+	}
+	_, err := s.db.Exec(ctx, `INSERT INTO prelabel_node_capabilities (node_id, models_dir, capabilities, serve_host, serve_port_min, serve_port_max, reported_at)
+		VALUES ($1, $2, $3, $4, $5, $6, now())
+		ON CONFLICT (node_id) DO UPDATE
+		SET models_dir = EXCLUDED.models_dir,
+			capabilities = EXCLUDED.capabilities,
+			serve_host = CASE WHEN EXCLUDED.serve_host <> '' THEN EXCLUDED.serve_host ELSE prelabel_node_capabilities.serve_host END,
+			serve_port_min = EXCLUDED.serve_port_min,
+			serve_port_max = EXCLUDED.serve_port_max,
+			reported_at = now()`,
+		nodeID, strings.TrimSpace(in.ModelsDir), clean, strings.TrimSpace(in.ServeHost), pMin, pMax)
 	return err
 }
 
@@ -224,7 +240,7 @@ func (s *Service) ReportCapabilities(ctx context.Context, nodeID int64, in NodeC
 func (s *Service) ListModels(ctx context.Context) ([]ModelStatus, error) {
 	mdir := s.modelsDir()
 
-	// Load online/recent node capability reports (within last 10 minutes).
+	// Load online/recent node capability reports (within last 2 minutes).
 	type nodeCapRow struct {
 		nodeID   int64
 		nodeName string
@@ -241,6 +257,24 @@ func (s *Service) ListModels(ctx context.Context) ([]ModelStatus, error) {
 			var r nodeCapRow
 			if scanErr := rows.Scan(&r.nodeID, &r.nodeName, &r.caps); scanErr == nil {
 				nodeRows = append(nodeRows, r)
+			}
+		}
+	}
+
+	// Load running persistent services count by model (only online nodes).
+	runningServices := map[string]int{}
+	if rows, err := s.db.Query(ctx, `SELECT s.model, count(*)
+		FROM prelabel_services s
+		JOIN compute_nodes n ON n.id = s.node_id
+		WHERE s.status = 'running' AND s.desired_state = 'running'
+			AND n.last_seen_at >= now() - interval '2 minutes'
+		GROUP BY s.model`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var mk string
+			var cnt int
+			if rows.Scan(&mk, &cnt) == nil {
+				runningServices[mk] = cnt
 			}
 		}
 	}
@@ -288,12 +322,13 @@ func (s *Service) ListModels(ctx context.Context) ([]ModelStatus, error) {
 	for _, spec := range ModelCatalog {
 		weightsReady, weightFiles := probeWeights(mdir, spec)
 		st := ModelStatus{
-			ModelSpec:     spec,
-			WeightsReady:  weightsReady,
-			WeightFiles:   weightFiles,
-			ModelsDir:     mdir,
-			WorkersOnline: stepWorkers,
-			NodeDetails:   []NodeModelReadiness{},
+			ModelSpec:            spec,
+			WeightsReady:         weightsReady,
+			WeightFiles:          weightFiles,
+			ModelsDir:            mdir,
+			WorkersOnline:        stepWorkers,
+			RunningServicesCount: runningServices[spec.Key],
+			NodeDetails:          []NodeModelReadiness{},
 		}
 		if spec.Key == ModelVLM {
 			st.WeightsReady = vlmPresetsCount > 0

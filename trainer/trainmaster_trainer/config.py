@@ -56,6 +56,10 @@ TRAINER_MODES = ("auto", "gpu", "cpu", "off")
 _SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
+DEFAULT_PRELABEL_SERVE_PORT_MIN = 18100
+DEFAULT_PRELABEL_SERVE_PORT_MAX = 18199
+
+
 class ConfigError(ValueError):
     """环境变量不合法。消息（中文）列出所有问题，直接展示给用户。"""
 
@@ -84,6 +88,10 @@ class Config:
     trainer_service: str | None = None
     trainer_mode: str | None = None
     trainer_variant: str | None = None
+    # 预标注常驻模型服务对外通告主机（可选）与推荐端口段（Docker 默认 18100-18120，裸机 18100-18199）。
+    prelabel_serve_host: str | None = None
+    prelabel_serve_port_min: int = DEFAULT_PRELABEL_SERVE_PORT_MIN
+    prelabel_serve_port_max: int = DEFAULT_PRELABEL_SERVE_PORT_MAX
     # 状态目录不可写、退回到其它目录时的说明（启动时记录 WARNING）。
     state_dir_warning: str | None = field(default=None, compare=False)
 
@@ -330,6 +338,16 @@ def load(
     log_file = Path(_clean(env, "TM_LOG_FILE")) if _clean(env, "TM_LOG_FILE") else None
     env_file = Path(_clean(env, "TM_ENV_FILE")) if _clean(env, "TM_ENV_FILE") else None
 
+    serve_host = _clean(env, "TM_PRELABEL_SERVE_HOST") or None
+    serve_port_min = DEFAULT_PRELABEL_SERVE_PORT_MIN
+    serve_port_max = DEFAULT_PRELABEL_SERVE_PORT_MAX
+    raw_port_range = _clean(env, "TM_PRELABEL_SERVE_PORT_RANGE")
+    if raw_port_range:
+        try:
+            serve_port_min, serve_port_max = parse_port_range(raw_port_range)
+        except ValueError as exc:
+            fail("TM_PRELABEL_SERVE_PORT_RANGE", exc)
+
     if problems:
         raise ConfigError("；".join(problems))
 
@@ -360,5 +378,21 @@ def load(
         trainer_service=service,
         trainer_mode=mode,
         trainer_variant=pinned if pinned and pinned != "auto" else None,
+        prelabel_serve_host=serve_host,
+        prelabel_serve_port_min=serve_port_min,
+        prelabel_serve_port_max=serve_port_max,
         state_dir_warning=warning,
     )
+
+
+def parse_port_range(raw: str) -> tuple[int, int]:
+    """解析端口段（如 18100-18120 或单端口 18100），范围 1024–65535。"""
+    text = raw.strip()
+    if "-" in text:
+        lo_s, hi_s = text.split("-", 1)
+        lo, hi = int(lo_s.strip()), int(hi_s.strip())
+    else:
+        lo = hi = int(text)
+    if not (1024 <= lo <= hi <= 65535):
+        raise ValueError(f"{raw!r} 端口段超出合法范围（1024–65535，且起始端口不大于结束端口）")
+    return lo, hi

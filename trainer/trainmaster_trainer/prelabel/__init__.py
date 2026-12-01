@@ -16,6 +16,12 @@ from .registry import (
     resolve_models_dir,
     resolve_python_for_model,
 )
+from .serve import (
+    SERVE_WORK_PREFIX,
+    PrelabelServeManager,
+    ServedModelInstance,
+    parse_multipart_form_data,
+)
 from .tasks import (
     KIND_INVOKE,
     KIND_STEP,
@@ -24,6 +30,7 @@ from .tasks import (
     PrelabelInvokeTask,
     PrelabelStepTask,
     PrelabelWeightDownloadTask,
+    resolve_cuda_visible_devices,
 )
 
 __all__ = [
@@ -32,12 +39,17 @@ __all__ = [
     "KIND_WEIGHT_DOWNLOAD",
     "LOCAL_MODELS",
     "MODEL_SPECS",
+    "SERVE_WORK_PREFIX",
     "WORK_DIR_PREFIX",
     "PrelabelInvokeTask",
+    "PrelabelServeManager",
     "PrelabelStepTask",
     "PrelabelWeightDownloadTask",
+    "ServedModelInstance",
+    "parse_multipart_form_data",
     "probe_capabilities",
     "report_capabilities",
+    "resolve_cuda_visible_devices",
     "resolve_models_dir",
     "resolve_python_for_model",
 ]

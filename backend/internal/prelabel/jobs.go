@@ -2,6 +2,7 @@ package prelabel
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,10 +51,31 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 		for k, v := range st.Params {
 			params[k] = v
 		}
+		dev := strings.TrimSpace(st.Device)
+		if dev != "" {
+			norm, err := normalizeServeDevice(dev)
+			if err != nil {
+				return nil, err
+			}
+			dev = norm
+		}
+		var svcID *int64
+		if st.ServiceID != nil && *st.ServiceID > 0 {
+			v := *st.ServiceID
+			svcID = &v
+		}
+		var nodeID *int64
+		if st.NodeID != nil && *st.NodeID > 0 {
+			v := *st.NodeID
+			nodeID = &v
+		}
 		out[i] = PipelineStep{
 			StepIndex: i,
 			Model:     st.Model,
 			Params:    params,
+			ServiceID: svcID,
+			NodeID:    nodeID,
+			Device:    dev,
 		}
 	}
 	return out, nil
@@ -188,9 +210,75 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 		}
 	}
 
+	var targetNodeID *int64
+	if in.TargetNodeID != nil && *in.TargetNodeID > 0 {
+		id := *in.TargetNodeID
+		targetNodeID = &id
+	}
+	targetDevice := ""
+	if strings.TrimSpace(in.TargetDevice) != "" {
+		norm, derr := normalizeServeDevice(in.TargetDevice)
+		if derr != nil {
+			return Job{}, derr
+		}
+		targetDevice = norm
+	}
+
+	serviceBindings := map[string]int64{}
+	for k, sid := range in.ServiceBindings {
+		if sid > 0 {
+			serviceBindings[k] = sid
+		}
+	}
+	preferSvc := in.PreferService == nil || *in.PreferService
+	for i := range steps {
+		st := &steps[i]
+		if !IsLocalModel(st.Model) {
+			continue
+		}
+		key := strconv.Itoa(i)
+		var sid int64
+		if st.ServiceID != nil && *st.ServiceID > 0 {
+			sid = *st.ServiceID
+		} else if bsid := serviceBindings[key]; bsid > 0 {
+			sid = bsid
+		}
+		if sid > 0 {
+			svc, err := s.GetService(ctx, sid)
+			if err != nil {
+				return Job{}, err
+			}
+			if svc.Model != st.Model {
+				return Job{}, newError(ErrInvalid, "步骤 %d 所选常驻服务运行的是 %s，与步骤模型 %s 不匹配", i+1, svc.Model, st.Model)
+			}
+			if svc.Status != ServiceStatusRunning {
+				return Job{}, newError(ErrConflict, "步骤 %d 所选常驻模型服务（%s）当前未处于运行态", i+1, svc.Name)
+			}
+			v := svc.ID
+			st.ServiceID = &v
+			serviceBindings[key] = svc.ID
+		} else if preferSvc && st.NodeID == nil && st.Device == "" && targetNodeID == nil && targetDevice == "" {
+			spec, _ := FindModelSpec(st.Model)
+			// Auto-reuse running services for stateless local models to eliminate cold-start latency.
+			if !spec.NeedsOKSamples {
+				if svc, _, err := s.findMatchingRunningService(ctx, st.Model, 0); err == nil && svc != nil {
+					v := svc.ID
+					st.ServiceID = &v
+					serviceBindings[key] = svc.ID
+				}
+			}
+		}
+	}
+
 	needsOK := false
 	for _, st := range steps {
 		if spec, ok := FindModelSpec(st.Model); ok && spec.NeedsOKSamples {
+			// If explicitly bound to a running anomaly service that already has a memory bank loaded, OK samples are optional.
+			if st.ServiceID != nil && *st.ServiceID > 0 {
+				if svc, err := s.GetService(ctx, *st.ServiceID); err == nil && svc.MemoryBankSize > 0 {
+					continue
+				}
+			}
 			needsOK = true
 			break
 		}
@@ -320,11 +408,12 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 
 		if err := tx.QueryRow(ctx, `INSERT INTO prelabel_jobs (
 				name, description, project_id, preset_key, input_box_source, pipeline,
-				reference_dataset_id, reference_image_id, status, current_step_index,
-				stage, progress_done, progress_total, summary
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', 0, '', 0, $9, $10) RETURNING id`,
+				reference_dataset_id, reference_image_id, target_node_id, target_device, service_bindings,
+				status, current_step_index, stage, progress_done, progress_total, summary
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'queued', 0, '', 0, $12, $13) RETURNING id`,
 			name, desc, projectID, presetKey, boxSrc, steps,
-			resolvedRefDatasetID, resolvedRefImageID, targetCount, initSummary).Scan(&jobID); err != nil {
+			resolvedRefDatasetID, resolvedRefImageID, targetNodeID, targetDevice, serviceBindings,
+			targetCount, initSummary).Scan(&jobID); err != nil {
 			return err
 		}
 
@@ -365,12 +454,7 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 		return Job{}, err
 	}
 
-	// Start step 0: if VLM, launch Go runner immediately; otherwise notify GPU trainers.
-	if steps[0].Model == ModelVLM {
-		s.launchVLMStep(jobID, 0)
-	} else if s.models != nil {
-		s.models.NotifyTasks()
-	}
+	s.dispatchStep(jobID, 0, steps, serviceBindings)
 
 	return s.GetJob(ctx, jobID)
 }
@@ -469,6 +553,7 @@ func (s *Service) loadInitialBoxes(ctx context.Context, datasetIDs []int64, src 
 
 const jobSelectSQL = `SELECT j.id, j.name, j.description, j.project_id, p.name, j.preset_key,
 		j.input_box_source, j.pipeline, j.reference_dataset_id, j.reference_image_id,
+		j.target_node_id, j.target_device, j.service_bindings,
 		j.status, j.current_step_index, j.stage, j.progress_done, j.progress_total,
 		j.node_id, n.name, j.attempts, j.error, j.error_detail, j.summary,
 		j.generated_review_id, r.name, j.created_at, j.updated_at, j.started_at, j.finished_at
@@ -487,6 +572,7 @@ func scanJob(row pgx.Row) (Job, error) {
 	var revName *string
 	err := row.Scan(&j.ID, &j.Name, &j.Description, &projID, &projName, &j.PresetKey,
 		&j.InputBoxSource, &j.Pipeline, &j.ReferenceDatasetID, &j.ReferenceImageID,
+		&j.TargetNodeID, &j.TargetDevice, &j.ServiceBindings,
 		&j.Status, &j.CurrentStepIndex, &j.Stage, &j.ProgressDone, &j.ProgressTotal,
 		&nodeID, &nodeName, &j.Attempts, &j.Error, &j.ErrorDetail, &j.Summary,
 		&revID, &revName, &j.CreatedAt, &j.UpdatedAt, &j.StartedAt, &j.FinishedAt)
@@ -744,11 +830,7 @@ func (s *Service) RetryJob(ctx context.Context, id int64) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
-	if j.Pipeline[stepIdx].Model == ModelVLM {
-		s.launchVLMStep(id, stepIdx)
-	} else if s.models != nil {
-		s.models.NotifyTasks()
-	}
+	s.dispatchStep(id, stepIdx, j.Pipeline, j.ServiceBindings)
 	return s.GetJob(ctx, id)
 }
 
@@ -879,10 +961,43 @@ func (s *Service) OpenJobArtifact(jobID int64, kind, file string) (*os.File, os.
 	return f, fi, nil
 }
 
-// ---- Go-side VLM batch runner & step advancement ----
+// ---- Go-side VLM & resident-service batch runners & step advancement ----
+
+func stepBoundServiceID(steps []PipelineStep, bindings map[string]int64, stepIdx int) int64 {
+	if stepIdx < 0 || stepIdx >= len(steps) {
+		return 0
+	}
+	if steps[stepIdx].ServiceID != nil && *steps[stepIdx].ServiceID > 0 {
+		return *steps[stepIdx].ServiceID
+	}
+	if bindings != nil {
+		if sid := bindings[strconv.Itoa(stepIdx)]; sid > 0 {
+			return sid
+		}
+	}
+	return 0
+}
+
+func (s *Service) dispatchStep(jobID int64, stepIdx int, steps []PipelineStep, bindings map[string]int64) {
+	if stepIdx < 0 || stepIdx >= len(steps) {
+		return
+	}
+	st := steps[stepIdx]
+	if st.Model == ModelVLM {
+		s.launchVLMStep(jobID, stepIdx)
+		return
+	}
+	if sid := stepBoundServiceID(steps, bindings, stepIdx); sid > 0 {
+		s.launchServedStep(jobID, stepIdx, sid)
+		return
+	}
+	if s.models != nil {
+		s.models.NotifyTasks()
+	}
+}
 
 func (s *Service) resumeServerVLMJobs(ctx context.Context) {
-	rows, err := s.db.Query(ctx, `SELECT id, current_step_index, pipeline FROM prelabel_jobs WHERE status IN ('queued', 'running')`)
+	rows, err := s.db.Query(ctx, `SELECT id, current_step_index, pipeline, service_bindings FROM prelabel_jobs WHERE status IN ('queued', 'running')`)
 	if err != nil {
 		return
 	}
@@ -891,19 +1006,33 @@ func (s *Service) resumeServerVLMJobs(ctx context.Context) {
 		var id int64
 		var idx int
 		var steps []PipelineStep
-		if rows.Scan(&id, &idx, &steps) == nil && idx >= 0 && idx < len(steps) && steps[idx].Model == ModelVLM {
-			s.launchVLMStep(id, idx)
+		var bindings map[string]int64
+		if rows.Scan(&id, &idx, &steps, &bindings) == nil && idx >= 0 && idx < len(steps) {
+			if steps[idx].Model == ModelVLM {
+				s.launchVLMStep(id, idx)
+			} else if sid := stepBoundServiceID(steps, bindings, idx); sid > 0 {
+				s.launchServedStep(id, idx, sid)
+			}
 		}
 	}
 }
 
-func (s *Service) launchVLMStep(jobID int64, stepIdx int) {
+func (s *Service) launchJobRunner(jobID int64, run func(ctx context.Context, release func())) {
 	s.vlmMu.Lock()
 	if _, already := s.vlmRun[jobID]; already {
 		s.vlmMu.Unlock()
 		return
 	}
 	ctx, cancel := context.WithCancel(s.base)
+	var released bool
+	release := func() {
+		s.vlmMu.Lock()
+		if !released {
+			released = true
+			delete(s.vlmRun, jobID)
+		}
+		s.vlmMu.Unlock()
+	}
 	s.vlmRun[jobID] = cancel
 	s.vlmMu.Unlock()
 
@@ -911,16 +1040,229 @@ func (s *Service) launchVLMStep(jobID int64, stepIdx int) {
 	go func() {
 		defer s.jobs.Done()
 		defer func() {
-			s.vlmMu.Lock()
-			delete(s.vlmRun, jobID)
-			s.vlmMu.Unlock()
+			release()
 			cancel()
 		}()
-		s.runVLMStep(ctx, jobID, stepIdx)
+		run(ctx, release)
 	}()
 }
 
-func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int) {
+func (s *Service) launchVLMStep(jobID int64, stepIdx int) {
+	s.launchJobRunner(jobID, func(ctx context.Context, release func()) {
+		s.runVLMStep(ctx, jobID, stepIdx, release)
+	})
+}
+
+func (s *Service) launchServedStep(jobID int64, stepIdx int, serviceID int64) {
+	s.launchJobRunner(jobID, func(ctx context.Context, release func()) {
+		s.runServedStep(ctx, jobID, stepIdx, serviceID, release)
+	})
+}
+
+func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, serviceID int64, release func()) {
+	started := time.Now()
+	j, err := s.GetJob(ctx, jobID)
+	if err != nil || j.Status == StatusCanceled || stepIdx >= len(j.Pipeline) {
+		return
+	}
+	step := j.Pipeline[stepIdx]
+	svc, apiKey, err := s.getServiceWithSecret(ctx, serviceID)
+	if err != nil {
+		s.failJob(jobID, "绑定的常驻模型服务不存在："+err.Error(), "")
+		return
+	}
+	if svc.Status != ServiceStatusRunning {
+		s.failJob(jobID, fmt.Sprintf("绑定的常驻模型服务（%s）当前状态为 %s，无法执行步骤", svc.Name, svc.Status), "")
+		return
+	}
+
+	_, _ = s.db.Exec(ctx, `UPDATE prelabel_jobs SET status = 'running', current_step_index = $2,
+			stage = 'inferring', node_id = $3, started_at = coalesce(started_at, now()), updated_at = now()
+		WHERE id = $1 AND status IN ('queued', 'running')`, jobID, stepIdx, svc.NodeID)
+
+	// If anomaly model and job provides OK images while the bound service has an empty bank, seed its memory bank.
+	spec, _ := FindModelSpec(step.Model)
+	var perReqOKBytes [][]byte
+	if spec.NeedsOKSamples {
+		okRows, okErr := s.db.Query(ctx, `SELECT dataset_id, image_id FROM prelabel_job_images
+			WHERE job_id = $1 AND role <> 'target' ORDER BY position LIMIT 200`, jobID)
+		if okErr == nil {
+			type okRef struct{ did, iid int64 }
+			var refs []okRef
+			for okRows.Next() {
+				var r okRef
+				if okRows.Scan(&r.did, &r.iid) == nil {
+					refs = append(refs, r)
+				}
+			}
+			okRows.Close()
+			if len(refs) > 0 && svc.MemoryBankSize == 0 {
+				var okBytes [][]byte
+				for _, r := range refs {
+					if raw, rerr := s.readDatasetImageBytes(ctx, r.did, r.iid); rerr == nil {
+						okBytes = append(okBytes, raw)
+					}
+				}
+				if len(okBytes) > 0 {
+					if mbErr := s.callServiceMemoryBank(ctx, svc, apiKey, okBytes); mbErr != nil {
+						// Fallback: pass up to 40 OK images per request.
+						if len(okBytes) > 40 {
+							perReqOKBytes = okBytes[:40]
+						} else {
+							perReqOKBytes = okBytes
+						}
+					}
+				}
+			}
+		}
+	}
+
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, boxes
+		FROM prelabel_job_images
+		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2
+		ORDER BY position`, jobID, stepIdx)
+	if err != nil {
+		s.failJob(jobID, "读取待预标注图片失败："+err.Error(), "")
+		return
+	}
+	type workItem struct {
+		id, datasetID, imageID int64
+		boxes                  []Box
+	}
+	items := []workItem{}
+	for rows.Next() {
+		var w workItem
+		if rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.boxes) == nil {
+			items = append(items, w)
+		}
+	}
+	rows.Close()
+
+	masksDir := filepath.Join(s.jobDir(jobID), "masks")
+	heatmapsDir := filepath.Join(s.jobDir(jobID), "heatmaps")
+	doneCount := 0
+	inputBoxesTotal := 0
+	outputBoxesTotal := 0
+	masksTotal := 0
+
+	for _, it := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		imgBytes, rerr := s.readDatasetImageBytes(ctx, it.datasetID, it.imageID)
+		if rerr != nil {
+			_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET status = 'failed', last_step_index = $2, error = $3, updated_at = now() WHERE id = $1`,
+				it.id, stepIdx, "读取图片失败："+rerr.Error())
+			doneCount++
+			s.updateJobProgress(jobID, doneCount)
+			continue
+		}
+
+		activeIn := make([]Box, 0, len(it.boxes))
+		for _, b := range it.boxes {
+			if !b.Rejected {
+				activeIn = append(activeIn, b)
+			}
+		}
+		inputBoxesTotal += len(activeIn)
+
+		resp, cerr := s.callServicePredict(ctx, svc, apiKey, imgBytes, activeIn, step.Params, perReqOKBytes)
+		if cerr != nil {
+			_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET status = 'failed', last_step_index = $2, error = $3, updated_at = now() WHERE id = $1`,
+				it.id, stepIdx, truncateString(cerr.Error(), maxErrorRunes))
+			doneCount++
+			s.updateJobProgress(jobID, doneCount)
+			continue
+		}
+
+		heatmapRel := ""
+		if resp.HeatmapB64 != "" {
+			if raw, derr := base64.StdEncoding.DecodeString(resp.HeatmapB64); derr == nil && len(raw) > 0 {
+				if os.MkdirAll(heatmapsDir, 0o755) == nil {
+					fname := fmt.Sprintf("img_%d_step_%d.png", it.id, stepIdx)
+					if os.WriteFile(filepath.Join(heatmapsDir, fname), raw, 0o644) == nil {
+						heatmapRel = fname
+					}
+				}
+			}
+		}
+
+		boxes := resp.Boxes
+		if boxes == nil {
+			boxes = []Box{}
+		}
+		for bi := range boxes {
+			if boxes[bi].SourceModel == "" {
+				boxes[bi].SourceModel = step.Model
+			}
+			if bi < len(resp.MasksB64) && resp.MasksB64[bi] != "" {
+				if raw, derr := base64.StdEncoding.DecodeString(resp.MasksB64[bi]); derr == nil && len(raw) > 0 {
+					if os.MkdirAll(masksDir, 0o755) == nil {
+						fname := fmt.Sprintf("img_%d_box_%d.png", it.id, bi)
+						if os.WriteFile(filepath.Join(masksDir, fname), raw, 0o644) == nil {
+							boxes[bi].MaskPath = fname
+							masksTotal++
+						}
+					}
+				}
+			}
+		}
+		outputBoxesTotal += len(boxes)
+
+		finalBoxes := boxes
+		if step.Model == ModelSAM3 {
+			for _, pb := range it.boxes {
+				if pb.Rejected {
+					finalBoxes = append(finalBoxes, pb)
+				}
+			}
+		}
+
+		stepSnap, _ := json.Marshal(map[string]any{
+			"model":      step.Model,
+			"service_id": svc.ID,
+			"boxes":      boxes,
+			"max_score":  resp.MaxScore,
+		})
+		_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images
+			SET status = 'done', last_step_index = $2, error = '', boxes = $3,
+				step_outputs = jsonb_set(coalesce(step_outputs, '{}'::jsonb), ARRAY[$4], $5::jsonb, true),
+				heatmap_path = CASE WHEN $6 <> '' THEN $6 ELSE heatmap_path END,
+				width = coalesce(width, nullif($7, 0)),
+				height = coalesce(height, nullif($8, 0)),
+				updated_at = now()
+			WHERE id = $1 AND job_id = $9`,
+			it.id, stepIdx, finalBoxes, strconv.Itoa(stepIdx), stepSnap, heatmapRel, resp.Width, resp.Height, jobID)
+
+		doneCount++
+		s.updateJobProgress(jobID, doneCount)
+	}
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	dev := svc.ActualDevice
+	if dev == "" {
+		dev = svc.Device
+	}
+	sid := svc.ID
+	summary := StepSummary{
+		StepIndex:      stepIdx,
+		Model:          step.Model,
+		Status:         StatusSucceeded,
+		InputBoxes:     inputBoxesTotal,
+		OutputBoxes:    outputBoxesTotal,
+		MasksGenerated: masksTotal,
+		ElapsedSeconds: time.Since(started).Seconds(),
+		ServiceID:      &sid,
+		Device:         dev,
+	}
+	release()
+	s.advanceStep(context.Background(), jobID, stepIdx, summary)
+}
+
+func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, release func()) {
 	started := time.Now()
 	j, err := s.GetJob(ctx, jobID)
 	if err != nil || j.Status == StatusCanceled || stepIdx >= len(j.Pipeline) {
@@ -1133,6 +1475,7 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int) {
 		RejectedBoxes:  rejectedBoxes,
 		ElapsedSeconds: time.Since(started).Seconds(),
 	}
+	release()
 	s.advanceStep(context.Background(), jobID, stepIdx, summary)
 }
 
@@ -1178,11 +1521,7 @@ func (s *Service) advanceStep(ctx context.Context, jobID int64, stepIdx int, ste
 			s.failJob(jobID, "推进下一步骤失败："+err.Error(), "")
 			return
 		}
-		if j.Pipeline[nextIdx].Model == ModelVLM {
-			s.launchVLMStep(jobID, nextIdx)
-		} else if s.models != nil {
-			s.models.NotifyTasks()
-		}
+		s.dispatchStep(jobID, nextIdx, j.Pipeline, j.ServiceBindings)
 		return
 	}
 

@@ -3,11 +3,14 @@ import { useNavigate } from "react-router"
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import {
   ArrowRight,
+  Cpu,
   Flame,
   Layers,
   Play,
+  Radio,
   Sparkles,
   Trash2,
+  Zap,
 } from "lucide-react"
 import { toast } from "sonner"
 
@@ -18,7 +21,9 @@ import { Label } from "@/components/ui/label"
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
@@ -35,7 +40,10 @@ import {
   getPrelabelInvocation,
   invokePrelabelModel,
   MODEL_LABELS,
+  prelabelServeNodesQuery,
+  prelabelServicesQuery,
   type Invocation,
+  type InvokeInput,
   type ModelStatus,
   type PrelabelBox,
   type PrelabelModelKey,
@@ -43,6 +51,7 @@ import {
 } from "@/features/prelabel/api"
 import { ModelParamsEditor } from "@/features/prelabel/components/model-params-editor"
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
+import { formatBytes } from "@/lib/format"
 
 const ALL_IMAGES: ImageFilters = { status: "all", label: "", q: "" }
 
@@ -54,6 +63,7 @@ type Props = {
 
 export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdino" }: Props) {
   const navigate = useNavigate()
+  const [prevInitialModel, setPrevInitialModel] = useState(initialModel)
   const [selectedModel, setSelectedModel] = useState<PrelabelModelKey>(initialModel)
   const currentSpec = useMemo(
     () => models.find((m) => m.key === selectedModel) ?? models[0],
@@ -62,6 +72,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
   const [params, setParams] = useState<Record<string, unknown>>(
     () => ({ ...(currentSpec?.default_params ?? {}) })
   )
+  const [executionTarget, setExecutionTarget] = useState<string>("auto")
   const [datasetId, setDatasetId] = useState<number | null>(null)
   const [imageId, setImageId] = useState<number | null>(null)
   const [okDatasetId, setOkDatasetId] = useState<number | null>(null)
@@ -73,9 +84,57 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
   const [showMask, setShowMask] = useState(true)
   const [showRejected, setShowRejected] = useState(true)
 
+  if (prevInitialModel !== initialModel) {
+    setPrevInitialModel(initialModel)
+    setSelectedModel(initialModel)
+    const spec = models.find((m) => m.key === initialModel)
+    setParams({ ...(spec?.default_params ?? {}) })
+    setExecutionTarget("auto")
+    setInvocation(null)
+  }
+
   const dsQuery = useQuery(datasetsQuery())
+  const servicesQ = useQuery(prelabelServicesQuery())
+  const serveNodesQ = useQuery(prelabelServeNodesQuery())
+
   const datasets = dsQuery.data?.items ?? []
+  const services = useMemo(() => servicesQ.data?.items ?? [], [servicesQ.data])
+  const serveNodes = useMemo(() => serveNodesQ.data?.items ?? [], [serveNodesQ.data])
   const activeDatasetId = datasetId ?? datasets[0]?.id ?? null
+
+  const matchingRunningServices = useMemo(
+    () => services.filter((s) => s.model === selectedModel && s.status === "running"),
+    [services, selectedModel]
+  )
+  const onlineNodes = useMemo(
+    () => serveNodes.filter((n) => n.online),
+    [serveNodes]
+  )
+
+  const effectiveService = useMemo(() => {
+    if (currentSpec?.execution === "server") return null
+    if (executionTarget.startsWith("service:")) {
+      const id = Number(executionTarget.slice("service:".length))
+      return matchingRunningServices.find((s) => s.id === id) ?? null
+    }
+    if (executionTarget === "auto") {
+      if (currentSpec?.needs_ok_samples && !okDatasetId) {
+        return matchingRunningServices.find((s) => s.memory_bank_size > 0) ?? null
+      }
+      return matchingRunningServices[0] ?? null
+    }
+    return null
+  }, [
+    currentSpec?.execution,
+    currentSpec?.needs_ok_samples,
+    executionTarget,
+    matchingRunningServices,
+    okDatasetId,
+  ])
+
+  const serviceHasMemoryBank = Boolean(
+    effectiveService && effectiveService.memory_bank_size > 0
+  )
 
   const imgsQuery = useInfiniteQuery({
     ...imagesQuery(activeDatasetId ?? 0, ALL_IMAGES),
@@ -92,6 +151,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     setSelectedModel(next)
     const spec = models.find((m) => m.key === next)
     setParams({ ...(spec?.default_params ?? {}) })
+    setExecutionTarget("auto")
     setInvocation(null)
   }
 
@@ -100,8 +160,8 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
       toast.error("请先选择测试数据集与图片")
       return
     }
-    if (currentSpec?.needs_ok_samples && !okDatasetId) {
-      toast.error("异常检测模型需要选择一个 OK 正样本数据集")
+    if (currentSpec?.needs_ok_samples && !okDatasetId && !serviceHasMemoryBank) {
+      toast.error("异常检测模型需要选择一个 OK 正样本数据集，或选择已预置记忆库的常驻服务")
       return
     }
     if (currentSpec?.needs_input_boxes && manualBoxes.length === 0) {
@@ -111,6 +171,21 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     setRunning(true)
     setInvocation(null)
     try {
+      let routing: Pick<InvokeInput, "service_id" | "prefer_service" | "node_id" | "device"> = {}
+      if (currentSpec?.execution !== "server") {
+        if (executionTarget.startsWith("service:")) {
+          routing = { service_id: Number(executionTarget.slice("service:".length)) }
+        } else if (executionTarget.startsWith("node:")) {
+          const rest = executionTarget.slice("node:".length)
+          const sep = rest.indexOf(":")
+          const nodeId = Number(rest.slice(0, sep))
+          const device = rest.slice(sep + 1)
+          routing = { prefer_service: false, node_id: nodeId, device }
+        } else {
+          routing = { prefer_service: true }
+        }
+      }
+
       let inv = await invokePrelabelModel(selectedModel, {
         dataset_id: activeDatasetId,
         image_id: activeImage.id,
@@ -119,6 +194,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
         ...(manualBoxes.length > 0 ? { boxes: manualBoxes } : {}),
         params,
         wait_seconds: 30,
+        ...routing,
       })
       setInvocation(inv)
       // Poll briefly if queued/running on GPU trainer node.
@@ -149,6 +225,9 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
   const maskUrl = invocation?.result?.mask_overlay_b64
     ? `data:image/png;base64,${invocation.result.mask_overlay_b64}`
     : null
+  const invokedService = invocation?.service_id
+    ? services.find((s) => s.id === invocation.service_id) ?? null
+    : null
 
   return (
     <div className="grid gap-4 lg:grid-cols-12">
@@ -170,14 +249,97 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                   type="button"
                   size="xs"
                   variant={selectedModel === m.key ? "default" : "outline"}
-                  className="justify-start truncate"
+                  className="justify-between gap-1 truncate"
                   onClick={() => handleModelChange(m.key)}
                 >
-                  {MODEL_LABELS[m.key]}
+                  <span className="truncate">{MODEL_LABELS[m.key]}</span>
+                  {(m.running_services_count ?? 0) > 0 && (
+                    <span
+                      className="size-1.5 shrink-0 rounded-full bg-emerald-400"
+                      title={`${m.running_services_count} 个常驻服务运行中`}
+                    />
+                  )}
                 </Button>
               ))}
             </div>
           </div>
+
+          {currentSpec?.execution !== "server" && (
+            <div className="grid gap-1.5 rounded-md border bg-muted/20 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <Label className="flex items-center gap-1.5 text-xs">
+                  <Cpu className="size-3.5 text-primary" />
+                  执行目标（常驻服务 / 指定节点与显卡）
+                </Label>
+                {matchingRunningServices.length > 0 && (
+                  <Badge
+                    variant="outline"
+                    className="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300"
+                  >
+                    <Radio className="mr-1 size-2.5" />
+                    {matchingRunningServices.length} 个常驻可用
+                  </Badge>
+                )}
+              </div>
+              <Select value={executionTarget} onValueChange={setExecutionTarget}>
+                <SelectTrigger className="h-8 bg-background text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">
+                    自动（优先复用常驻服务，否则自动选空闲卡）
+                  </SelectItem>
+                  {matchingRunningServices.length > 0 && (
+                    <SelectGroup>
+                      <SelectLabel>运行中的常驻服务（毫秒级直连）</SelectLabel>
+                      {matchingRunningServices.map((svc) => (
+                        <SelectItem key={svc.id} value={`service:${svc.id}`}>
+                          ⚡ {svc.name}（{svc.node_name} · {svc.actual_device || svc.device} · :
+                          {svc.port}
+                          {svc.memory_bank_size > 0 ? ` · 记忆库 ${svc.memory_bank_size} 张` : ""}）
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  )}
+                  {onlineNodes.map((node) => (
+                    <SelectGroup key={node.id}>
+                      <SelectLabel>按需执行 · {node.name}</SelectLabel>
+                      {node.gpus.map((g) => (
+                        <SelectItem
+                          key={`${node.id}-cuda-${g.index}`}
+                          value={`node:${node.id}:cuda:${g.index}`}
+                        >
+                          {node.name} · GPU #{g.index} {g.name}
+                          {g.memory_free_bytes != null
+                            ? `（空闲 ${formatBytes(g.memory_free_bytes)}）`
+                            : ""}
+                        </SelectItem>
+                      ))}
+                      <SelectItem value={`node:${node.id}:cpu`}>
+                        {node.name} · CPU
+                      </SelectItem>
+                    </SelectGroup>
+                  ))}
+                </SelectContent>
+              </Select>
+              {effectiveService ? (
+                <p className="flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-300">
+                  <Zap className="size-3 shrink-0" />
+                  将直连常驻服务「{effectiveService.name}」（{effectiveService.node_name} ·{" "}
+                  {effectiveService.actual_device || effectiveService.device} · :
+                  {effectiveService.port}），免冷启动加载权重。
+                </p>
+              ) : executionTarget.startsWith("node:") ? (
+                <p className="text-[11px] text-muted-foreground">
+                  将跳过常驻服务，按需调度至指定节点与计算设备执行。
+                </p>
+              ) : (
+                <p className="text-[11px] text-muted-foreground">
+                  当前无运行中的同模型常驻服务，将自动派发至空闲 GPU 节点按需执行。
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="grid gap-1.5">
@@ -207,7 +369,11 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
             {(currentSpec?.needs_ok_samples || selectedModel === "vlm") && (
               <div className="grid gap-1.5">
                 <Label className="text-xs">
-                  {selectedModel === "vlm" ? "OK 对照参考数据集（可选）" : "OK 正样本数据集（必填）"}
+                  {selectedModel === "vlm"
+                    ? "OK 对照参考数据集（可选）"
+                    : serviceHasMemoryBank
+                      ? `OK 正样本（可选，常驻服务已载 ${effectiveService?.memory_bank_size} 张）`
+                      : "OK 正样本数据集（必填）"}
                 </Label>
                 <Select
                   value={okDatasetId ? String(okDatasetId) : "none"}
@@ -217,7 +383,9 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                     <SelectValue placeholder="选择 OK 数据集" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="none">不指定</SelectItem>
+                    <SelectItem value="none">
+                      {serviceHasMemoryBank ? "复用常驻服务记忆库" : "不指定"}
+                    </SelectItem>
                     {datasets.map((d) => (
                       <SelectItem key={d.id} value={String(d.id)}>
                         {d.name} ({d.image_count} 张)
@@ -394,7 +562,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
           {invocation && (
             <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Badge
                     variant={invocation.status === "succeeded" ? "default" : "outline"}
                     className={
@@ -411,8 +579,23 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                         ? "调用失败"
                         : "等待训练节点执行…"}
                   </Badge>
-                  {invocation.result?.device && (
-                    <span className="text-muted-foreground">设备：{invocation.result.device}</span>
+                  {invocation.service_id ? (
+                    <Badge
+                      variant="outline"
+                      className="border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-700 dark:text-emerald-300"
+                    >
+                      <Zap className="mr-1 size-3" />
+                      常驻服务：{invokedService?.name ?? `#${invocation.service_id}`}
+                    </Badge>
+                  ) : invocation.node ? (
+                    <Badge variant="secondary" className="text-[11px]">
+                      节点：{invocation.node.name}
+                    </Badge>
+                  ) : null}
+                  {(invocation.result?.device || invocation.target_device) && (
+                    <span className="text-muted-foreground">
+                      设备：{invocation.result?.device || invocation.target_device}
+                    </span>
                   )}
                   {invocation.result?.elapsed_seconds !== undefined && (
                     <span className="text-muted-foreground">

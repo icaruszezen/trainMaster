@@ -29,6 +29,7 @@ from .backoff import BACKOFF_BASE, BACKOFF_CAP, Backoff
 from .client import ApiError, Client, TransportError
 from .config import Config
 from .environment import EnvironmentDetector, deployment_from, failure_raw, utc_now
+from .prelabel import PrelabelServeManager
 from .tasks import TaskWorker
 from .training import DatasetCacheManager, DatasetCachePolicy
 
@@ -63,6 +64,30 @@ def _interval(resp: dict[str, Any], current: float) -> float:
     return float(min(MAX_INTERVAL, max(MIN_INTERVAL, value)))
 
 
+def default_prelabel_serve_manager(agent: Agent) -> PrelabelServeManager:
+    """常驻预标注模型服务管理器使用独立 HTTP 客户端与同步线程，不阻塞心跳或 TaskWorker。"""
+    cfg = agent.config
+    assert cfg.server_url is not None
+
+    def _sample_gpus() -> list[dict[str, Any]]:
+        metrics = agent._collect_metrics()
+        if isinstance(metrics, dict) and isinstance(metrics.get("gpus"), list):
+            return metrics["gpus"]
+        return []
+
+    return PrelabelServeManager(
+        client=Client(cfg.server_url, cfg.node_token),
+        node_key=agent.node_key,
+        registration=agent,
+        state_dir=cfg.state_dir,
+        data_dir=cfg.data_dir,
+        serve_host=cfg.prelabel_serve_host,
+        serve_port_min=cfg.prelabel_serve_port_min,
+        serve_port_max=cfg.prelabel_serve_port_max,
+        gpu_metrics_provider=_sample_gpus,
+    )
+
+
 def default_task_worker(agent: Agent) -> TaskWorker:
     """任务线程使用自己的客户端（长轮询不占用心跳的连接，停止时互不影响）。"""
     cfg = agent.config
@@ -76,6 +101,14 @@ def default_task_worker(agent: Agent) -> TaskWorker:
         data_dir=cfg.data_dir,
         export_timeout=cfg.export_timeout,
         inference_image_timeout=cfg.inference_image_timeout,
+        prelabel_device_selector=lambda: (
+            agent.prelabel_serve.pick_preferred_device()
+            if agent.prelabel_serve is not None
+            else None
+        ),
+        prelabel_serve_host=cfg.prelabel_serve_host,
+        prelabel_serve_port_min=cfg.prelabel_serve_port_min,
+        prelabel_serve_port_max=cfg.prelabel_serve_port_max,
         dataset_cache=agent.dataset_cache,
     )
 
@@ -99,6 +132,7 @@ class Agent:
         node_key: str | None = None,
         hostname: str | None = None,
         task_worker: Callable[[Agent], TaskWorker | None] | None = None,
+        prelabel_serve_manager: Callable[[Agent], PrelabelServeManager | None] | None = None,
         wait_slice: float | None = WAIT_SLICE if sys.platform == "win32" else None,
     ) -> None:
         if not config.server_url:
@@ -133,6 +167,15 @@ class Agent:
         self._last_environment: dict[str, Any] | None = None
         self._task_worker_factory = task_worker or default_task_worker
         self.tasks: TaskWorker | None = None
+        # When caller passes a custom task_worker (e.g. unit test disabling tasks with lambda a: None),
+        # disable default serve manager unless explicitly supplied to avoid background network traffic in tests.
+        if prelabel_serve_manager is not None:
+            self._prelabel_serve_factory = prelabel_serve_manager
+        elif task_worker is not None:
+            self._prelabel_serve_factory = lambda _agent: None
+        else:
+            self._prelabel_serve_factory = default_prelabel_serve_manager
+        self.prelabel_serve: PrelabelServeManager | None = None
 
         # registered 与 epoch（每次注册成功加一）由 _registration 保护：任务线程据此等待注册，
         # 收到 unknown_node 时请主循环重新注册（registration_lost）。
@@ -159,6 +202,9 @@ class Agent:
         tasks = self.tasks
         if tasks is not None:
             tasks.stop()
+        serve = self.prelabel_serve
+        if serve is not None:
+            serve.stop()
         with self._registration:
             self._registration.notify_all()  # 唤醒等待注册的任务线程
 
@@ -226,6 +272,10 @@ class Agent:
         if tasks is not None:
             tasks.stop()
             tasks.join()
+        serve = self.prelabel_serve
+        if serve is not None:
+            serve.stop()
+            serve.join()
         thread = self._detect_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=10)
@@ -260,7 +310,18 @@ class Agent:
                 self.registered = False
 
     def _start_tasks(self) -> None:
-        if self.tasks is not None or self._stop.is_set():
+        if self._stop.is_set():
+            return
+        if self.prelabel_serve is None:
+            try:
+                self.prelabel_serve = self._prelabel_serve_factory(self)
+            except Exception:
+                log.exception("cannot create the prelabel serve manager")
+                self._prelabel_serve_factory = lambda agent: None
+            else:
+                if self.prelabel_serve is not None:
+                    self.prelabel_serve.start()
+        if self.tasks is not None:
             return
         try:
             self.tasks = self._task_worker_factory(self)

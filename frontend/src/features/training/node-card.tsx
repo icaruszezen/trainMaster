@@ -1,4 +1,5 @@
 import { useId, type ReactNode } from "react"
+import { Link } from "react-router"
 import {
   CircleAlert,
   CircleCheck,
@@ -8,6 +9,7 @@ import {
   Cpu,
   Gpu,
   Info,
+  Radio,
   Server,
   TriangleAlert,
 } from "lucide-react"
@@ -16,6 +18,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
+import { MODEL_LABELS, type ModelService } from "@/features/prelabel/api"
 import type {
   ComputeNode,
   EnvironmentIssue,
@@ -69,6 +72,8 @@ type NodeCardProps = {
   node: ComputeNode
   /** 当前时间，用于“3 分钟前”这类相对时间。 */
   now: number
+  /** 该节点上部署的常驻预标注模型服务列表（可选）。 */
+  prelabelServices?: ModelService[]
   /** 参数为打开对话框的按钮，对话框关闭后焦点回到它上面。 */
   onShowDetails: (trigger: HTMLElement | null) => void
   onDelete: (trigger: HTMLElement | null) => void
@@ -77,11 +82,17 @@ type NodeCardProps = {
 export function NodeCard({
   node,
   now,
+  prelabelServices = [],
   onShowDetails,
   onDelete,
 }: NodeCardProps) {
   const titleId = useId()
   const online = isOnline(node)
+  const activeServices = prelabelServices.filter((s) => s.status !== "stopped")
+  const runningServices = activeServices.filter((s) => s.status === "running")
+  const cpuServices = activeServices.filter(
+    (s) => (s.actual_device || s.device).toLowerCase() === "cpu"
+  )
 
   return (
     <article
@@ -113,6 +124,16 @@ export function NodeCard({
               {acceleratorLabel(node)}
             </Badge>
             <EnvironmentStatusBadge badge={environmentBadge(node)} />
+            {runningServices.length > 0 && (
+              <Link
+                to="/annotation/prelabel?tab=services"
+                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
+                title="查看该节点上的常驻预标注模型服务"
+              >
+                <Radio className="size-3" />
+                预标注服务 ×{runningServices.length}
+              </Link>
+            )}
           </div>
           <NodeIdentity node={node} />
         </div>
@@ -130,7 +151,15 @@ export function NodeCard({
           previous={isRedetecting(node)}
         />
         <ResourceSection node={node} />
-        {node.hardware.gpus.length > 0 && <GpuSection node={node} />}
+        {node.hardware.gpus.length > 0 && (
+          <GpuSection node={node} services={activeServices} />
+        )}
+        {cpuServices.length > 0 && (
+          <NodePrelabelServicesStrip
+            title="CPU 常驻预标注模型服务"
+            services={cpuServices}
+          />
+        )}
         {node.environment && (
           <SelfTestLine node={node} now={now} onShowDetails={onShowDetails} />
         )}
@@ -495,7 +524,13 @@ function SystemCell({ os }: { os: string | null }) {
   )
 }
 
-function GpuSection({ node }: { node: ComputeNode }) {
+function GpuSection({
+  node,
+  services,
+}: {
+  node: ComputeNode
+  services: ModelService[]
+}) {
   const offline = !isOnline(node)
   const span = historySpanSeconds(node.history)
 
@@ -505,10 +540,63 @@ function GpuSection({ node }: { node: ComputeNode }) {
         GPU（{node.hardware.gpus.length} 块）
       </SectionTitle>
       <ul className="grid gap-2">
-        {node.hardware.gpus.map((gpu) => (
-          <GpuRow key={gpu.index} node={node} gpu={gpu} spanSeconds={span} />
-        ))}
+        {node.hardware.gpus.map((gpu) => {
+          const devKey = `cuda:${gpu.index}`
+          const gpuServices = services.filter(
+            (s) => (s.actual_device || s.device).toLowerCase() === devKey
+          )
+          return (
+            <GpuRow
+              key={gpu.index}
+              node={node}
+              gpu={gpu}
+              spanSeconds={span}
+              services={gpuServices}
+            />
+          )
+        })}
       </ul>
+    </section>
+  )
+}
+
+function ServiceStatusDot({ status }: { status: ModelService["status"] }) {
+  if (status === "running") {
+    return <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden />
+  }
+  if (status === "failed") {
+    return <span className="size-1.5 shrink-0 rounded-full bg-destructive" aria-hidden />
+  }
+  return <span className="size-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden />
+}
+
+function NodePrelabelServicesStrip({
+  title,
+  services,
+}: {
+  title: string
+  services: ModelService[]
+}) {
+  return (
+    <section className="grid gap-2">
+      <h4 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+        <Radio className="size-3.5 text-primary" />
+        {title}（{services.length}）
+      </h4>
+      <div className="flex flex-wrap gap-1.5">
+        {services.map((svc) => (
+          <Link
+            key={svc.id}
+            to="/annotation/prelabel?tab=services"
+            className="inline-flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-1 text-xs transition hover:border-primary/40 hover:bg-muted/60"
+            title={`${svc.name} (${svc.status}) · 端口 ${svc.port}`}
+          >
+            <ServiceStatusDot status={svc.status} />
+            <span className="font-medium">{MODEL_LABELS[svc.model] ?? svc.model}</span>
+            <span className="font-mono text-[11px] text-muted-foreground">:{svc.port}</span>
+          </Link>
+        ))}
+      </div>
     </section>
   )
 }
@@ -517,10 +605,12 @@ function GpuRow({
   node,
   gpu,
   spanSeconds,
+  services,
 }: {
   node: ComputeNode
   gpu: NodeGpu
   spanSeconds: number
+  services: ModelService[]
 }) {
   const metrics = gpuMetricsOf(node, gpu.index)
   const shortName = shortenGpuName(gpu.name)
@@ -562,6 +652,24 @@ function GpuRow({
             .filter(Boolean)
             .join(" · ")}
         </p>
+        {services.length > 0 && (
+          <div className="mt-1 flex flex-wrap gap-1">
+            {services.map((svc) => (
+              <Link
+                key={svc.id}
+                to="/annotation/prelabel?tab=services"
+                className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
+                title={`常驻预标注服务：${svc.name}（端口 :${svc.port}）`}
+              >
+                <ServiceStatusDot status={svc.status} />
+                <span className="truncate max-w-[110px]">
+                  {MODEL_LABELS[svc.model] ?? svc.model}
+                </span>
+                <span className="font-mono text-[10px] opacity-80">:{svc.port}</span>
+              </Link>
+            ))}
+          </div>
+        )}
       </div>
       <UsageBar
         label="显存"

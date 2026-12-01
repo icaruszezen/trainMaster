@@ -38,13 +38,36 @@ from typing import IO, Any
 log = logging.getLogger(__name__)
 
 
-def _pick_device() -> str:
+def _pick_device(requested: str | None = None) -> str:
+    req = (requested or "").strip().lower()
+    if req == "cpu":
+        return "cpu"
     try:
         import torch
 
-        return "cuda:0" if torch.cuda.is_available() else "cpu"
+        if not torch.cuda.is_available():
+            return "cpu"
+        count = torch.cuda.device_count()
+        if req.startswith("cuda:"):
+            try:
+                idx = int(req.split(":", 1)[1])
+                if 0 <= idx < count:
+                    return f"cuda:{idx}"
+                if count == 1:
+                    return "cuda:0"
+            except ValueError:
+                pass
+        return "cuda:0"
     except Exception:
         return "cpu"
+
+
+def _merge_params(base: dict[str, Any], override: dict[str, Any] | None) -> dict[str, Any]:
+    if not override:
+        return base
+    merged = dict(base)
+    merged.update(override)
+    return merged
 
 
 def _read_bgr(path: str) -> Any:
@@ -175,11 +198,18 @@ def _heatmap_to_boxes_and_png(
 
 
 class DINOv2Runner:
-    def __init__(self, models_dir: Path, params: dict[str, Any], ok_paths: list[str]) -> None:
+    def __init__(
+        self,
+        models_dir: Path,
+        params: dict[str, Any],
+        ok_paths: list[str],
+        *,
+        device: str | None = None,
+    ) -> None:
         import timm
         import torch
 
-        self.device = _pick_device()
+        self.device = _pick_device(device)
         self.params = params
         ckpt = models_dir / "dinov2_vits14_pretrain.pth"
         if not ckpt.is_file():
@@ -200,8 +230,9 @@ class DINOv2Runner:
         self.model.load_state_dict(state, strict=False)
         self.model.eval().to(self.device)
         self.memory_bank: Any = None
+        self.ok_sample_count: int = 0
         if ok_paths:
-            self._fit_ok(ok_paths)
+            self.fit_ok(ok_paths)
 
     def _extract_tokens(self, bgr: Any) -> tuple[Any, int]:
         import cv2
@@ -225,15 +256,17 @@ class DINOv2Runner:
             patches = F.normalize(patches.float(), dim=-1)
         return patches, grid
 
-    def _fit_ok(self, ok_paths: list[str]) -> None:
+    def _build_bank(self, ok_paths: list[str]) -> tuple[Any, int]:
         import torch
 
         banks = []
+        ok_used = 0
         for p in ok_paths:
             try:
                 bgr = _read_bgr(p)
                 patches, _ = self._extract_tokens(bgr)
                 banks.append(patches.cpu())
+                ok_used += 1
             except Exception as exc:
                 log.warning("DINOv2 skipping unreadable OK sample %s: %s", p, exc)
         if not banks:
@@ -244,19 +277,41 @@ class DINOv2Runner:
         if bank.shape[0] > max_bank:
             idx = torch.linspace(0, bank.shape[0] - 1, max_bank).long()
             bank = bank[idx]
-        self.memory_bank = bank.to(self.device)
+        return bank.to(self.device), ok_used
 
-    def infer(self, path: str, _input_boxes: list[dict[str, Any]]) -> dict[str, Any]:
+    def fit_ok(self, ok_paths: list[str]) -> int:
+        bank, ok_used = self._build_bank(ok_paths)
+        self.memory_bank = bank
+        self.ok_sample_count = ok_used
+        return ok_used
+
+    def clear_ok(self) -> None:
+        self.memory_bank = None
+        self.ok_sample_count = 0
+
+    def infer(
+        self,
+        path: str,
+        _input_boxes: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        ok_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
         import torch
 
+        eff = _merge_params(self.params, params)
         bgr = _read_bgr(path)
         h, w = int(bgr.shape[0]), int(bgr.shape[1])
         patches, grid = self._extract_tokens(bgr)
-        if self.memory_bank is None:
-            raise RuntimeError("DINOv2 尚未构建 OK 正常特征记忆库，请提供 OK 正样本")
+        bank = self.memory_bank
+        if ok_paths:
+            bank, _ = self._build_bank(ok_paths)
+        if bank is None:
+            raise RuntimeError(
+                "DINOv2 尚未构建 OK 正常特征记忆库，请先通过 /memory-bank 上传 OK 正样本或在请求中附带 ok_images_b64"
+            )
         with torch.no_grad():
             # Cosine distance to nearest normal patch in memory bank.
-            sim = torch.matmul(patches, self.memory_bank.T)
+            sim = torch.matmul(patches, bank.T)
             max_sim, _ = sim.max(dim=-1)
             dist = (1.0 - max_sim).clamp(0.0, 1.0).reshape(grid, grid).cpu().numpy()
 
@@ -264,10 +319,10 @@ class DINOv2Runner:
             dist,
             w,
             h,
-            score_threshold=float(self.params.get("score_threshold", 0.45)),
-            min_area=int(self.params.get("min_area", 120)),
-            max_boxes=int(self.params.get("max_boxes", 3)),
-            default_label=str(self.params.get("default_label", "defect")),
+            score_threshold=float(eff.get("score_threshold", 0.45)),
+            min_area=int(eff.get("min_area", 120)),
+            max_boxes=int(eff.get("max_boxes", 3)),
+            default_label=str(eff.get("default_label", "defect")),
             source_model="dinov2",
         )
         return {
@@ -285,8 +340,14 @@ class DINOv2Runner:
 
 
 class GroundingDINORunner:
-    def __init__(self, models_dir: Path, params: dict[str, Any]) -> None:
-        self.device = _pick_device()
+    def __init__(
+        self,
+        models_dir: Path,
+        params: dict[str, Any],
+        *,
+        device: str | None = None,
+    ) -> None:
+        self.device = _pick_device(device)
         self.params = params
         self.mode = ""
         self.model: Any = None
@@ -350,21 +411,29 @@ class GroundingDINORunner:
                 "请确认训练节点已安装 groundingdino 或放置 HuggingFace 格式权重目录 groundingdino-hf/"
             ) from exc
 
-    def infer(self, path: str, _input_boxes: list[dict[str, Any]]) -> dict[str, Any]:
+    def infer(
+        self,
+        path: str,
+        _input_boxes: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        ok_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        del ok_paths
         import cv2
         import torch
         from PIL import Image
 
+        eff = _merge_params(self.params, params)
         bgr = _read_bgr(path)
         h, w = int(bgr.shape[0]), int(bgr.shape[1])
         pil = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
-        caption = str(self.params.get("caption") or "defect").strip().lower()
+        caption = str(eff.get("caption") or "defect").strip().lower()
         if not caption.endswith("."):
             caption += "."
-        box_thresh = float(self.params.get("box_threshold", 0.30))
-        text_thresh = float(self.params.get("text_threshold", 0.25))
-        max_boxes = int(self.params.get("max_boxes", 20))
+        box_thresh = float(eff.get("box_threshold", 0.30))
+        text_thresh = float(eff.get("text_threshold", 0.25))
+        max_boxes = int(eff.get("max_boxes", 20))
 
         boxes: list[dict[str, Any]] = []
         if self.mode == "hf":
@@ -442,8 +511,14 @@ class GroundingDINORunner:
 
 
 class SAM3Runner:
-    def __init__(self, models_dir: Path, params: dict[str, Any]) -> None:
-        self.device = _pick_device()
+    def __init__(
+        self,
+        models_dir: Path,
+        params: dict[str, Any],
+        *,
+        device: str | None = None,
+    ) -> None:
+        self.device = _pick_device(device)
         self.params = params
         ckpt = models_dir / "sam3" / "sam3.pt"
         if not ckpt.is_file():
@@ -478,20 +553,28 @@ class SAM3Runner:
         except Exception as exc:
             raise RuntimeError(f"加载 SAM 3 失败：{exc}") from exc
 
-    def infer(self, path: str, input_boxes: list[dict[str, Any]]) -> dict[str, Any]:
+    def infer(
+        self,
+        path: str,
+        input_boxes: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        ok_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        del ok_paths
         import cv2
         import numpy as np
         import torch
         from PIL import Image
 
+        eff = _merge_params(self.params, params)
         bgr = _read_bgr(path)
         h, w = int(bgr.shape[0]), int(bgr.shape[1])
         if not input_boxes:
             return {"ok": True, "width": w, "height": h, "boxes": [], "masks_b64": []}
 
-        tighten = bool(self.params.get("tighten_boxes", True))
-        mask_mode = str(self.params.get("mask_mode", "largest"))
-        conf_thresh = float(self.params.get("confidence_threshold", 0.50))
+        tighten = bool(eff.get("tighten_boxes", True))
+        mask_mode = str(eff.get("mask_mode", "largest"))
+        conf_thresh = float(eff.get("confidence_threshold", 0.50))
 
         out_boxes: list[dict[str, Any]] = []
         masks_b64: list[str] = []
@@ -603,11 +686,17 @@ class SAM3Runner:
 
 
 class LocateAnythingRunner:
-    def __init__(self, models_dir: Path, params: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        models_dir: Path,
+        params: dict[str, Any],
+        *,
+        device: str | None = None,
+    ) -> None:
         import torch
         from transformers import AutoModelForVision2Seq, AutoProcessor
 
-        self.device = _pick_device()
+        self.device = _pick_device(device)
         self.params = params
         model_dir = models_dir / "locateanything"
         if not model_dir.is_dir():
@@ -624,21 +713,29 @@ class LocateAnythingRunner:
         ).to(self.device)
         self.model.eval()
 
-    def infer(self, path: str, _input_boxes: list[dict[str, Any]]) -> dict[str, Any]:
+    def infer(
+        self,
+        path: str,
+        _input_boxes: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        ok_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        del ok_paths
         import cv2
         import torch
         from PIL import Image
 
+        eff = _merge_params(self.params, params)
         bgr = _read_bgr(path)
         h, w = int(bgr.shape[0]), int(bgr.shape[1])
         pil = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
-        mode = str(self.params.get("mode", "detect"))
-        categories = self.params.get("categories") or []
+        mode = str(eff.get("mode", "detect"))
+        categories = eff.get("categories") or []
         if isinstance(categories, str):
             categories = [c.strip() for c in categories.split(",") if c.strip()]
-        phrase = str(self.params.get("phrase", "")).strip()
-        max_boxes = int(self.params.get("max_boxes", 30))
+        phrase = str(eff.get("phrase", "")).strip()
+        max_boxes = int(eff.get("max_boxes", 30))
 
         if mode == "ground":
             prompt = (
@@ -727,11 +824,18 @@ def _parse_locate_output(
 
 
 class AnomalibRunner:
-    def __init__(self, models_dir: Path, params: dict[str, Any], ok_paths: list[str]) -> None:
+    def __init__(
+        self,
+        models_dir: Path,
+        params: dict[str, Any],
+        ok_paths: list[str],
+        *,
+        device: str | None = None,
+    ) -> None:
         import timm
         import torch
 
-        self.device = _pick_device()
+        self.device = _pick_device(device)
         self.params = params
         self.algorithm = str(params.get("algorithm", "patchcore")).lower()
         backbone_dir = models_dir / "dinov2_vitb14_timm"
@@ -765,8 +869,9 @@ class AnomalibRunner:
         self.model.load_state_dict(state, strict=False)
         self.model.eval().to(self.device)
         self.memory_bank: Any = None
+        self.ok_sample_count: int = 0
         if ok_paths:
-            self._fit_ok(ok_paths)
+            self.fit_ok(ok_paths)
 
     def _extract_tokens(self, bgr: Any) -> tuple[Any, int]:
         import cv2
@@ -787,14 +892,16 @@ class AnomalibRunner:
             patches = F.normalize(patches.float(), dim=-1)
         return patches, grid
 
-    def _fit_ok(self, ok_paths: list[str]) -> None:
+    def _build_bank(self, ok_paths: list[str]) -> tuple[Any, int]:
         import torch
 
         banks = []
+        ok_used = 0
         for p in ok_paths:
             try:
                 patches, _ = self._extract_tokens(_read_bgr(p))
                 banks.append(patches.cpu())
+                ok_used += 1
             except Exception as exc:
                 log.warning("Anomalib skipping unreadable OK sample %s: %s", p, exc)
         if not banks:
@@ -805,20 +912,42 @@ class AnomalibRunner:
         if bank.shape[0] > max_bank:
             idx = torch.linspace(0, bank.shape[0] - 1, max_bank).long()
             bank = bank[idx]
-        self.memory_bank = bank.to(self.device)
+        return bank.to(self.device), ok_used
 
-    def infer(self, path: str, _input_boxes: list[dict[str, Any]]) -> dict[str, Any]:
+    def fit_ok(self, ok_paths: list[str]) -> int:
+        bank, ok_used = self._build_bank(ok_paths)
+        self.memory_bank = bank
+        self.ok_sample_count = ok_used
+        return ok_used
+
+    def clear_ok(self) -> None:
+        self.memory_bank = None
+        self.ok_sample_count = 0
+
+    def infer(
+        self,
+        path: str,
+        _input_boxes: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        ok_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
         import torch
 
+        eff = _merge_params(self.params, params)
         bgr = _read_bgr(path)
         h, w = int(bgr.shape[0]), int(bgr.shape[1])
         patches, grid = self._extract_tokens(bgr)
-        if self.memory_bank is None:
-            raise RuntimeError("Anomalib 模板尚未初始化，请提供 OK 正样本")
+        bank = self.memory_bank
+        if ok_paths:
+            bank, _ = self._build_bank(ok_paths)
+        if bank is None:
+            raise RuntimeError(
+                "Anomalib 模板尚未初始化，请先通过 /memory-bank 上传 OK 正样本或在请求中附带 ok_images_b64"
+            )
         with torch.no_grad():
             # k-NN (k=3) PatchCore anomaly score map.
-            sim = torch.matmul(patches, self.memory_bank.T)
-            k = min(3, int(self.memory_bank.shape[0]))
+            sim = torch.matmul(patches, bank.T)
+            k = min(3, int(bank.shape[0]))
             topk_sim, _ = torch.topk(sim, k=k, dim=-1)
             dist = (1.0 - topk_sim.mean(dim=-1)).clamp(0.0, 1.0).reshape(grid, grid).cpu().numpy()
 
@@ -826,10 +955,10 @@ class AnomalibRunner:
             dist,
             w,
             h,
-            score_threshold=float(self.params.get("score_threshold", 0.50)),
-            min_area=int(self.params.get("min_area", 120)),
-            max_boxes=int(self.params.get("max_boxes", 3)),
-            default_label=str(self.params.get("default_label", "defect")),
+            score_threshold=float(eff.get("score_threshold", 0.50)),
+            min_area=int(eff.get("min_area", 120)),
+            max_boxes=int(eff.get("max_boxes", 3)),
+            default_label=str(eff.get("default_label", "defect")),
             source_model="anomalib",
         )
         return {
@@ -847,16 +976,17 @@ def build_runner(spec: dict[str, Any]) -> Any:
     models_dir = Path(str(spec.get("models_dir", "/data/prelabel/models")))
     params = spec.get("params") or {}
     ok_paths = list(spec.get("ok_paths") or [])
+    device = spec.get("device")
     if model_key == "dinov2":
-        return DINOv2Runner(models_dir, params, ok_paths)
+        return DINOv2Runner(models_dir, params, ok_paths, device=device)
     if model_key == "groundingdino":
-        return GroundingDINORunner(models_dir, params)
+        return GroundingDINORunner(models_dir, params, device=device)
     if model_key == "sam3":
-        return SAM3Runner(models_dir, params)
+        return SAM3Runner(models_dir, params, device=device)
     if model_key == "locateanything":
-        return LocateAnythingRunner(models_dir, params)
+        return LocateAnythingRunner(models_dir, params, device=device)
     if model_key == "anomalib":
-        return AnomalibRunner(models_dir, params, ok_paths)
+        return AnomalibRunner(models_dir, params, ok_paths, device=device)
     raise ValueError(f"不支持的本地预标注模型：{model_key}")
 
 
@@ -881,6 +1011,7 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
             "ready": True,
             "model": spec.get("model"),
             "device": getattr(runner, "device", "cpu"),
+            "memory_bank_size": int(getattr(runner, "ok_sample_count", 0)),
             "fit_ms": int((time.monotonic() - started) * 1000),
         }
     )
@@ -891,13 +1022,43 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
             return 0
         try:
             req = json.loads(line)
-            item_id = req["id"]
+            item_id = req.get("id")
+        except Exception as exc:
+            return fail(f"推理请求格式无效：{exc}")
+
+        cmd = req.get("cmd")
+        if cmd == "fit_ok":
+            try:
+                if not hasattr(runner, "fit_ok"):
+                    raise RuntimeError("当前模型不支持 OK 特征记忆库操作")
+                count = int(runner.fit_ok(list(req.get("ok_paths") or [])))
+                emit({"id": item_id, "ok": True, "memory_bank_size": count})
+            except Exception as exc:
+                emit({"id": item_id, "ok": False, "error": f"构建 OK 记忆库失败：{exc}"})
+            continue
+        if cmd == "clear_ok":
+            try:
+                if hasattr(runner, "clear_ok"):
+                    runner.clear_ok()
+                emit({"id": item_id, "ok": True, "memory_bank_size": 0})
+            except Exception as exc:
+                emit({"id": item_id, "ok": False, "error": f"清空 OK 记忆库失败：{exc}"})
+            continue
+
+        try:
             img_path = req["path"]
             input_boxes = req.get("boxes") or []
+            req_params = req.get("params")
+            req_ok_paths = req.get("ok_paths")
         except Exception as exc:
             return fail(f"推理请求格式无效：{exc}")
         try:
-            res = runner.infer(img_path, input_boxes)
+            res = runner.infer(
+                img_path,
+                input_boxes,
+                params=req_params if isinstance(req_params, dict) else None,
+                ok_paths=req_ok_paths if isinstance(req_ok_paths, list) else None,
+            )
             res["id"] = item_id
             emit(res)
         except Exception as exc:

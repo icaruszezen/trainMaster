@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -35,6 +36,11 @@ func (s *server) agentPrelabelRoutes(r chi.Router) {
 			r.Post("/progress", s.agentPrelabelWeightDownloadProgress)
 			r.Post("/complete", s.agentPrelabelWeightDownloadComplete)
 			r.Post("/fail", s.agentPrelabelWeightDownloadFail)
+		})
+
+		r.Route("/services", func(r chi.Router) {
+			r.Get("/desired", s.agentPrelabelServicesDesired)
+			r.Post("/status", s.agentPrelabelServicesStatus)
 		})
 	})
 }
@@ -341,6 +347,45 @@ func (s *server) agentPrelabelWeightDownloadFail(w http.ResponseWriter, r *http.
 		return
 	}
 	if err := s.prelabel.FailWeightDownload(r.Context(), dlID, nodeID, req.Error, req.Detail, req.Retryable); err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *server) agentPrelabelServicesDesired(w http.ResponseWriter, r *http.Request) {
+	nodeID, ok := s.agentPrelabelNode(w, r)
+	if !ok {
+		return
+	}
+	boot := r.URL.Query().Get("boot") == "1" || r.URL.Query().Get("boot") == "true"
+	if !boot {
+		waitSec, ok := intParam(w, r, "wait_seconds", 0, 0, 25)
+		if !ok {
+			return
+		}
+		if waitSec > 0 {
+			s.prelabel.WaitNodeServiceChange(r.Context(), nodeID, time.Duration(waitSec)*time.Second)
+		}
+	}
+	items, err := s.prelabel.GetNodeDesiredServices(r.Context(), nodeID, boot)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+func (s *server) agentPrelabelServicesStatus(w http.ResponseWriter, r *http.Request) {
+	nodeID, ok := s.agentPrelabelNode(w, r)
+	if !ok {
+		return
+	}
+	var req prelabel.AgentServiceStatusBatch
+	if !decodeJSONWithLimit(w, r, &req, maxPrelabelPayloadBytes) {
+		return
+	}
+	if err := s.prelabel.ReportNodeServicesStatus(r.Context(), nodeID, req); err != nil {
 		s.prelabelError(w, r, err)
 		return
 	}
