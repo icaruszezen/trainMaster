@@ -125,6 +125,10 @@ class TaskWorker:
         training_command: Sequence[str] | None = None,
         evaluation_command: Sequence[str] | None = None,
         prelabel_command: Sequence[str] | None = None,
+        prelabel_device_selector: Callable[[], str | None] | None = None,
+        prelabel_serve_host: str | None = None,
+        prelabel_serve_port_min: int | None = None,
+        prelabel_serve_port_max: int | None = None,
         dataset_cache: training_mod.DatasetCacheManager | None = None,
     ) -> None:
         self.client = client
@@ -141,6 +145,10 @@ class TaskWorker:
         self.training_command = list(training_command) if training_command else None
         self.evaluation_command = list(evaluation_command) if evaluation_command else None
         self.prelabel_command = list(prelabel_command) if prelabel_command else None
+        self.prelabel_device_selector = prelabel_device_selector
+        self.prelabel_serve_host = prelabel_serve_host
+        self.prelabel_serve_port_min = prelabel_serve_port_min
+        self.prelabel_serve_port_max = prelabel_serve_port_max
         self.dataset_cache = dataset_cache or training_mod.DatasetCacheManager(state_dir)
         self._find_spec = find_spec
         self._wait_fn = wait
@@ -262,7 +270,15 @@ class TaskWorker:
         try:
             models_dir = prelabel_mod.resolve_models_dir(self.data_dir, self.state_dir)
             caps = prelabel_mod.probe_capabilities(models_dir)
-            prelabel_mod.report_capabilities(self.client, self.node_key, models_dir, caps)
+            prelabel_mod.report_capabilities(
+                self.client,
+                self.node_key,
+                models_dir,
+                caps,
+                serve_host=self.prelabel_serve_host,
+                serve_port_min=self.prelabel_serve_port_min,
+                serve_port_max=self.prelabel_serve_port_max,
+            )
         except Exception:
             log.debug("failed to probe/report prelabel capabilities", exc_info=True)
 
@@ -403,6 +419,7 @@ class TaskWorker:
                 data_dir=self.data_dir,
                 command=self.prelabel_command,
                 progress_interval=self.progress_interval,
+                device_selector=self.prelabel_device_selector,
             )
         if kind == prelabel_mod.KIND_INVOKE:
             return prelabel_mod.PrelabelInvokeTask(
@@ -412,6 +429,7 @@ class TaskWorker:
                 state_dir=self.state_dir,
                 data_dir=self.data_dir,
                 command=self.prelabel_command,
+                device_selector=self.prelabel_device_selector,
             )
         if kind == prelabel_mod.KIND_WEIGHT_DOWNLOAD:
             return prelabel_mod.PrelabelWeightDownloadTask(

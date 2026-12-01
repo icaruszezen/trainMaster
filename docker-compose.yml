@@ -72,11 +72,16 @@ x-trainer: &trainer
     TM_DATA_DIR: /data
     # 预标注模型权重目录（默认复用共享挂载的 /data/prelabel/models，远程节点可指定本地挂载目录）
     TM_PRELABEL_MODELS_DIR: ${TM_PRELABEL_MODELS_DIR:-/data/prelabel/models}
+    # 预标注常驻模型服务对外开放的端口段与可选通告宿主机地址（留空自动推导）
+    TM_PRELABEL_SERVE_PORT_RANGE: ${TM_PRELABEL_SERVE_PORT_RANGE:-18100-18120}
+    TM_PRELABEL_SERVE_HOST: ${TM_PRELABEL_SERVE_HOST:-}
     TM_LOG_LEVEL: ${TM_LOG_LEVEL:-info}
     # 容器以 root 启动，修正状态目录属主后以 PUID:PGID 运行（与 app 相同，才能读写 /data 中的文件）
     PUID: ${PUID:-1000}
     PGID: ${PGID:-1000}
     TZ: ${TZ:-Asia/Shanghai}
+  ports:
+    - "${TM_PRELABEL_SERVE_PORT_RANGE:-18100-18120}:${TM_PRELABEL_SERVE_PORT_RANGE:-18100-18120}"
   volumes:
     # 与 app 共用存储目录：读取数据集、写入运行产物与模型权重
     - ${TM_HOST_STORAGE_DIR:-./data/storage}:/data

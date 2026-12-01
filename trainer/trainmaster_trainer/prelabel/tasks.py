@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,27 @@ DEFAULT_STARTUP_TIMEOUT = 300.0
 DEFAULT_IMAGE_TIMEOUT = 300.0
 FLUSH_COUNT = 8
 FLUSH_INTERVAL = 5.0
+
+
+def resolve_cuda_visible_devices(
+    requested_device: str | None,
+    existing_visible: str | None = None,
+) -> tuple[str | None, str | None]:
+    """根据用户请求的逻辑设备（cpu / cuda:N）计算子进程所需的 (CUDA_VISIBLE_DEVICES, spec_device)。"""
+    req = (requested_device or "").strip().lower()
+    if not req:
+        return None, None
+    if req == "cpu":
+        return "", "cpu"
+    idx_str = req.split(":", 1)[1] if req.startswith("cuda:") else req
+    if not idx_str.isdigit():
+        return None, req
+    idx = int(idx_str)
+    if existing_visible:
+        entries = [e.strip() for e in existing_visible.split(",") if e.strip()]
+        if 0 <= idx < len(entries):
+            return entries[idx], "cuda:0"
+    return str(idx), "cuda:0"
 
 
 def _download_file(
@@ -125,19 +146,21 @@ def _sync_weights_if_needed(
 
 
 class PrelabelWorkerProcess:
-    """管理单个预标注模型子进程（按模型自动选择隔离 venv 的 Python 解释器）。"""
+    """管理单个预标注模型子进程（按模型自动选择隔离 venv 的 Python 解释器，并按指定显卡隔离）。"""
 
     def __init__(
         self,
         *,
         model_key: str,
         state_dir: Path,
+        device: str | None = None,
         command: Sequence[str] | None = None,
         startup_timeout: float = DEFAULT_STARTUP_TIMEOUT,
         image_timeout: float = DEFAULT_IMAGE_TIMEOUT,
     ) -> None:
         self.model_key = model_key
         self.state_dir = state_dir
+        self.device = device
         self.command = (
             list(command)
             if command is not None
@@ -147,9 +170,16 @@ class PrelabelWorkerProcess:
         self.image_timeout = image_timeout
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._cancelled = False
         self._messages: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._stderr_chunks: list[bytes] = []
+
+    @property
+    def alive(self) -> bool:
+        with self._lock:
+            proc = self._proc
+        return proc is not None and proc.poll() is None
 
     def cancel(self) -> None:
         with self._lock:
@@ -167,12 +197,21 @@ class PrelabelWorkerProcess:
             if self._cancelled:
                 raise RuntimeError("任务已取消")
             env = inference_env(self.state_dir)
+            # Apply explicit GPU / CPU isolation via CUDA_VISIBLE_DEVICES.
+            cuda_vis, child_dev = resolve_cuda_visible_devices(
+                self.device, env.get("CUDA_VISIBLE_DEVICES")
+            )
+            if cuda_vis is not None:
+                env["CUDA_VISIBLE_DEVICES"] = cuda_vis
+            run_spec = dict(spec)
+            if child_dev is not None:
+                run_spec["device"] = child_dev
             # Ensure trainmaster_trainer package is importable even from an isolated venv.
             pkg_root = str(Path(__file__).resolve().parents[2])
             existing_pp = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else pkg_root
             self._proc = subprocess.Popen(
-                [*self.command, "--spec", json.dumps(spec, ensure_ascii=False)],
+                [*self.command, "--spec", json.dumps(run_spec, ensure_ascii=False)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -201,26 +240,53 @@ class PrelabelWorkerProcess:
             raise RuntimeError(f"{err}" + (f"\n{detail}" if detail else ""))
         return payload
 
+    def _roundtrip(self, req: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        with self._io_lock:
+            proc = self._proc
+            if proc is None or proc.stdin is None or proc.poll() is not None:
+                raise RuntimeError(f"预标注子进程未运行：{self.stderr_tail() or '进程已退出'}")
+            line = json.dumps(req, ensure_ascii=False) + "\n"
+            try:
+                proc.stdin.write(line.encode("utf-8"))
+                proc.stdin.flush()
+            except OSError as exc:
+                raise RuntimeError(f"写入预标注子进程失败：{exc}") from exc
+            try:
+                kind, payload = self._messages.get(timeout=timeout)
+            except queue.Empty:
+                self.cancel()
+                raise RuntimeError(f"预标注子进程响应超时（{int(timeout)} 秒）") from None
+            if kind != "msg":
+                raise RuntimeError(f"预标注子进程崩溃：{self.stderr_tail() or '进程意外退出'}")
+            return payload
+
     def infer(
-        self, item_id: Any, path: str, boxes: list[dict[str, Any]] | None = None
+        self,
+        item_id: Any,
+        path: str,
+        boxes: list[dict[str, Any]] | None = None,
+        *,
+        params: dict[str, Any] | None = None,
+        ok_paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        proc = self._proc
-        assert proc is not None and proc.stdin is not None
-        req = {"id": item_id, "path": path, "boxes": boxes or []}
-        line = json.dumps(req, ensure_ascii=False) + "\n"
-        try:
-            proc.stdin.write(line.encode("utf-8"))
-            proc.stdin.flush()
-        except OSError as exc:
-            raise RuntimeError(f"写入预标注子进程失败：{exc}") from exc
-        try:
-            kind, payload = self._messages.get(timeout=self.image_timeout)
-        except queue.Empty:
-            self.cancel()
-            raise RuntimeError(f"单张图片推理超时（{int(self.image_timeout)} 秒）") from None
-        if kind != "msg":
-            raise RuntimeError(f"预标注子进程崩溃：{self.stderr_tail() or '进程意外退出'}")
-        return payload
+        req: dict[str, Any] = {"id": item_id, "path": path, "boxes": boxes or []}
+        if params:
+            req["params"] = params
+        if ok_paths:
+            req["ok_paths"] = ok_paths
+        return self._roundtrip(req, timeout=self.image_timeout)
+
+    def fit_ok(self, ok_paths: list[str], *, item_id: Any = "fit_ok") -> dict[str, Any]:
+        return self._roundtrip(
+            {"cmd": "fit_ok", "id": item_id, "ok_paths": list(ok_paths)},
+            timeout=self.startup_timeout,
+        )
+
+    def clear_ok(self, *, item_id: Any = "clear_ok") -> dict[str, Any]:
+        return self._roundtrip(
+            {"cmd": "clear_ok", "id": item_id},
+            timeout=30.0,
+        )
 
     def close(self) -> None:
         proc = self._proc
@@ -269,6 +335,7 @@ class PrelabelStepTask:
         data_dir: Path | None = None,
         command: Sequence[str] | None = None,
         progress_interval: float = PROGRESS_INTERVAL,
+        device_selector: Callable[[], str | None] | None = None,
     ) -> None:
         self.task = dict(task)
         self.client = client
@@ -277,6 +344,7 @@ class PrelabelStepTask:
         self.data_dir = data_dir
         self.command = list(command) if command is not None else None
         self.progress_interval = progress_interval
+        self.device_selector = device_selector
         self._cancel = threading.Event()
         self._worker: PrelabelWorkerProcess | None = None
 
@@ -326,13 +394,17 @@ class PrelabelStepTask:
                 ok_paths.append(str(dst))
 
             self._heartbeat("loading_model")
+            requested_device = str(self.task.get("device") or "").strip() or None
+            if requested_device is None and self.device_selector is not None:
+                requested_device = self.device_selector()
             worker = PrelabelWorkerProcess(
                 model_key=model_key,
                 state_dir=self.state_dir,
+                device=requested_device,
                 command=self.command,
             )
             self._worker = worker
-            worker.start(
+            ready = worker.start(
                 {
                     "model": model_key,
                     "models_dir": str(models_dir),
@@ -415,6 +487,7 @@ class PrelabelStepTask:
             summary = {
                 "step_index": step_index,
                 "model": model_key,
+                "device": requested_device or str(ready.get("device") or "cpu"),
                 "input_boxes": input_boxes_total,
                 "output_boxes": output_boxes_total,
                 "masks_generated": masks_total,
@@ -477,6 +550,7 @@ class PrelabelInvokeTask:
         state_dir: Path,
         data_dir: Path | None = None,
         command: Sequence[str] | None = None,
+        device_selector: Callable[[], str | None] | None = None,
     ) -> None:
         self.task = dict(task)
         self.client = client
@@ -484,6 +558,7 @@ class PrelabelInvokeTask:
         self.state_dir = state_dir
         self.data_dir = data_dir
         self.command = list(command) if command is not None else None
+        self.device_selector = device_selector
         self._worker: PrelabelWorkerProcess | None = None
 
     def cancel(self) -> None:
@@ -522,9 +597,13 @@ class PrelabelInvokeTask:
                 _download_file(self.client, self.node_key, str(ok_item["url"]), dst)
                 ok_paths.append(str(dst))
 
+            requested_device = str(self.task.get("device") or "").strip() or None
+            if requested_device is None and self.device_selector is not None:
+                requested_device = self.device_selector()
             worker = PrelabelWorkerProcess(
                 model_key=model_key,
                 state_dir=self.state_dir,
+                device=requested_device,
                 command=self.command,
             )
             self._worker = worker
@@ -555,7 +634,7 @@ class PrelabelInvokeTask:
                 "heatmap_b64": out.get("heatmap_b64") or "",
                 "mask_overlay_b64": out.get("mask_overlay_b64") or "",
                 "elapsed_seconds": round(time.monotonic() - started, 3),
-                "device": str(ready.get("device") or "cpu"),
+                "device": requested_device or str(ready.get("device") or "cpu"),
             }
             self.client.post(
                 str(self.task["complete_url"]),

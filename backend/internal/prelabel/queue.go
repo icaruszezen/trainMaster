@@ -27,22 +27,24 @@ func decodeOptional(data []byte) (image.Image, error) {
 func (s *Service) claimInvoke(ctx context.Context, nodeID int64) (any, error) {
 	var task *InvokeTask
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id, model, request
+		rows, err := tx.Query(ctx, `SELECT id, model, request, target_node_id, target_device
 			FROM prelabel_invocations
-			WHERE status = 'queued'
-			ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 20`)
+			WHERE status = 'queued' AND (target_node_id IS NULL OR target_node_id = $1)
+			ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 20`, nodeID)
 		if err != nil {
 			return err
 		}
 		type cand struct {
-			id      int64
-			model   string
-			request []byte
+			id           int64
+			model        string
+			request      []byte
+			targetNodeID *int64
+			targetDevice string
 		}
 		var list []cand
 		for rows.Next() {
 			var c cand
-			if scanErr := rows.Scan(&c.id, &c.model, &c.request); scanErr == nil {
+			if scanErr := rows.Scan(&c.id, &c.model, &c.request, &c.targetNodeID, &c.targetDevice); scanErr == nil {
 				list = append(list, c)
 			}
 		}
@@ -62,10 +64,15 @@ func (s *Service) claimInvoke(ctx context.Context, nodeID int64) (any, error) {
 			}
 			var req InvokeInput
 			_ = json.Unmarshal(c.request, &req)
+			dev := strings.TrimSpace(c.targetDevice)
+			if dev == "" {
+				dev = strings.TrimSpace(req.Device)
+			}
 			t := &InvokeTask{
 				Kind:         TaskKindInvoke,
 				ID:           c.id,
 				Model:        c.model,
+				Device:       dev,
 				Params:       req.Params,
 				ImageB64:     req.ImageB64,
 				Boxes:        req.Boxes,
@@ -143,7 +150,7 @@ func (s *Service) buildInvokeOKDatasetImages(ctx context.Context, tx pgx.Tx, dat
 func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 	var task *StepTask
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id, current_step_index, pipeline
+		rows, err := tx.Query(ctx, `SELECT id, current_step_index, pipeline, target_node_id, target_device, service_bindings
 			FROM prelabel_jobs
 			WHERE status = 'queued'
 			ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 20`)
@@ -151,14 +158,17 @@ func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 			return err
 		}
 		type cand struct {
-			id    int64
-			idx   int
-			steps []PipelineStep
+			id              int64
+			idx             int
+			steps           []PipelineStep
+			targetNodeID    *int64
+			targetDevice    string
+			serviceBindings map[string]int64
 		}
 		var list []cand
 		for rows.Next() {
 			var c cand
-			if scanErr := rows.Scan(&c.id, &c.idx, &c.steps); scanErr == nil {
+			if scanErr := rows.Scan(&c.id, &c.idx, &c.steps, &c.targetNodeID, &c.targetDevice, &c.serviceBindings); scanErr == nil {
 				list = append(list, c)
 			}
 		}
@@ -170,6 +180,21 @@ func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 			}
 			st := c.steps[c.idx]
 			if !IsLocalModel(st.Model) {
+				continue
+			}
+			// If this step is bound to a resident service, it is driven by the Go server runner, not the trainer task queue.
+			if st.ServiceID != nil && *st.ServiceID > 0 {
+				continue
+			}
+			if c.serviceBindings != nil && c.serviceBindings[strconv.Itoa(c.idx)] > 0 {
+				continue
+			}
+			// Check node pinning (step-level overrides job-level).
+			pinnedNode := st.NodeID
+			if pinnedNode == nil {
+				pinnedNode = c.targetNodeID
+			}
+			if pinnedNode != nil && *pinnedNode > 0 && *pinnedNode != nodeID {
 				continue
 			}
 			if !s.nodeCanRunModel(ctx, nodeID, st.Model) {
@@ -207,11 +232,17 @@ func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 				return err
 			}
 
+			dev := strings.TrimSpace(st.Device)
+			if dev == "" {
+				dev = strings.TrimSpace(c.targetDevice)
+			}
+
 			task = &StepTask{
 				Kind:         TaskKindStep,
 				ID:           c.id,
 				StepIndex:    c.idx,
 				Model:        st.Model,
+				Device:       dev,
 				Params:       st.Params,
 				LeaseSeconds: leaseSec(),
 				OKImages:     okImgs,

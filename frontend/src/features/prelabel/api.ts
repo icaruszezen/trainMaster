@@ -91,6 +91,7 @@ export type ModelStatus = {
   runtime_ready_nodes: number
   full_ready_nodes: number
   workers_online: number
+  running_services_count?: number
   active_download?: WeightDownload | null
   vlm_presets_count?: number
   node_details: NodeModelReadiness[]
@@ -200,6 +201,9 @@ export type PipelineStep = {
   step_index: number
   model: PrelabelModelKey
   params: Record<string, unknown>
+  service_id?: number | null
+  node_id?: number | null
+  device?: string
 }
 
 export type StepSummary = {
@@ -211,6 +215,8 @@ export type StepSummary = {
   rejected_boxes?: number
   masks_generated?: number
   elapsed_seconds?: number
+  service_id?: number | null
+  device?: string
 }
 
 export type JobSummary = {
@@ -248,6 +254,9 @@ export type PrelabelJob = {
   pipeline: PipelineStep[]
   reference_dataset_id: number | null
   reference_image_id: number | null
+  target_node_id?: number | null
+  target_device?: string
+  service_bindings?: Record<string, number>
   status: PrelabelJobStatus
   current_step_index: number
   stage: string
@@ -301,7 +310,17 @@ export type CreateJobInput = {
   ok_image_ids?: number[]
   reference_image_id?: number | null
   input_box_source?: InputBoxSource
-  pipeline: { model: PrelabelModelKey; params: Record<string, unknown> }[]
+  pipeline: {
+    model: PrelabelModelKey
+    params: Record<string, unknown>
+    service_id?: number | null
+    node_id?: number | null
+    device?: string
+  }[]
+  target_node_id?: number | null
+  target_device?: string
+  service_bindings?: Record<string, number>
+  prefer_service?: boolean
 }
 
 export type InvokeInput = {
@@ -315,6 +334,10 @@ export type InvokeInput = {
   boxes?: PrelabelBox[]
   params?: Record<string, unknown>
   wait_seconds?: number
+  service_id?: number
+  prefer_service?: boolean
+  node_id?: number
+  device?: string
 }
 
 export type InvokeResult = {
@@ -341,6 +364,9 @@ export type Invocation = {
   error: string
   error_detail: string
   node?: { id: number; name: string } | null
+  target_node_id?: number | null
+  target_device?: string
+  service_id?: number | null
   created_at: string
   started_at?: string | null
   finished_at?: string | null
@@ -366,6 +392,137 @@ export type ExportTicket = {
   expires_at: string
 }
 
+export type ModelServiceStatus =
+  | "stopped"
+  | "starting"
+  | "syncing_weights"
+  | "loading"
+  | "running"
+  | "stopping"
+  | "failed"
+
+export type ModelService = {
+  id: number
+  name: string
+  model: PrelabelModelKey
+  node_id: number
+  node_name: string
+  node_address: string
+  node_online: boolean
+  node_in_container: boolean
+  device: string
+  actual_device: string
+  gpu_name?: string
+  port: number
+  desired_state: "running" | "stopped"
+  status: ModelServiceStatus
+  auto_start: boolean
+  idle_timeout_minutes: number
+  default_params: Record<string, unknown>
+  ok_dataset_id?: number | null
+  ok_dataset_name?: string
+  ok_image_ids?: number[]
+  auth_enabled: boolean
+  api_key_masked?: string
+  api_key?: string
+  has_api_key: boolean
+  advertised_host?: string
+  direct_url: string
+  proxy_path: string
+  same_host_docker: boolean
+  memory_bank_size: number
+  requests_total: number
+  avg_latency_ms: number
+  last_request_at?: string | null
+  restart_count: number
+  error: string
+  error_detail: string
+  log_tail?: string
+  config_version: number
+  started_at?: string | null
+  stopped_at?: string | null
+  last_heartbeat_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type CreateModelServiceInput = {
+  name?: string
+  model: PrelabelModelKey
+  node_id: number
+  device: string
+  port?: number
+  auto_start?: boolean
+  start_immediately?: boolean
+  idle_timeout_minutes?: number
+  default_params?: Record<string, unknown>
+  ok_dataset_id?: number | null
+  ok_image_ids?: number[]
+  auth_enabled?: boolean
+  api_key?: string
+}
+
+export type UpdateModelServiceInput = {
+  name?: string
+  device?: string
+  port?: number
+  auto_start?: boolean
+  idle_timeout_minutes?: number
+  default_params?: Record<string, unknown>
+  ok_dataset_id?: number
+  ok_image_ids?: number[]
+  auth_enabled?: boolean
+  api_key?: string
+}
+
+export type ServiceBadge = {
+  id: number
+  name: string
+  model: PrelabelModelKey
+  device: string
+  port: number
+  status: ModelServiceStatus
+}
+
+export type ServeNodeGPU = {
+  index: number
+  name: string
+  memory_total_bytes?: number | null
+  memory_used_bytes?: number | null
+  memory_free_bytes?: number | null
+  utilization_percent?: number | null
+  temperature_c?: number | null
+  process_count?: number | null
+  services: ServiceBadge[]
+}
+
+export type ServeNodeSummary = {
+  id: number
+  name: string
+  hostname: string
+  address: string
+  online: boolean
+  in_container: boolean
+  accelerator: string
+  serve_host: string
+  serve_port_min: number
+  serve_port_max: number
+  suggested_port: number
+  used_ports: number[]
+  gpus: ServeNodeGPU[]
+  cpu_services: ServiceBadge[]
+  capabilities: Record<
+    string,
+    {
+      runtime_ready: boolean
+      weights_ready: boolean
+      venv_path?: string
+      missing?: string[]
+      reason?: string
+    }
+  >
+}
+
 export const MODEL_LABELS: Record<PrelabelModelKey, string> = {
   dinov2: "DINOv2",
   groundingdino: "GroundingDINO",
@@ -380,6 +537,9 @@ export const prelabelKeys = {
   models: () => [...prelabelKeys.all, "models"] as const,
   presets: () => [...prelabelKeys.all, "presets"] as const,
   vlmPresets: () => [...prelabelKeys.all, "vlm-presets"] as const,
+  services: (filters?: { model?: string; node_id?: number; status?: string }) =>
+    [...prelabelKeys.all, "services", filters ?? {}] as const,
+  serveNodes: () => [...prelabelKeys.all, "serve-nodes"] as const,
   jobs: (filters?: { q?: string; status?: string }) =>
     [...prelabelKeys.all, "jobs", filters ?? {}] as const,
   job: (id: number) => [...prelabelKeys.all, "job", id] as const,
@@ -595,3 +755,195 @@ export function prelabelArtifactUrl(
 ) {
   return `/api/v1/prelabel/jobs/${jobId}/artifacts/${kind}/${encodeURIComponent(fileName)}`
 }
+
+// ---- Persistent model services ----
+
+export const prelabelServicesQuery = (filters?: {
+  model?: string
+  node_id?: number
+  status?: string
+}) => {
+  const sp = new URLSearchParams()
+  if (filters?.model) sp.set("model", filters.model)
+  if (filters?.node_id) sp.set("node_id", String(filters.node_id))
+  if (filters?.status && filters.status !== "all") sp.set("status", filters.status)
+  const qs = sp.toString()
+  return queryOptions({
+    queryKey: prelabelKeys.services(filters),
+    queryFn: () =>
+      apiGet<ListResponse<ModelService>>(
+        `/api/v1/prelabel/services${qs ? `?${qs}` : ""}`
+      ),
+    refetchInterval: 4_000,
+  })
+}
+
+export const prelabelServeNodesQuery = () =>
+  queryOptions({
+    queryKey: prelabelKeys.serveNodes(),
+    queryFn: () => apiGet<ListResponse<ServeNodeSummary>>("/api/v1/prelabel/services/nodes"),
+    refetchInterval: 5_000,
+  })
+
+export function createModelService(input: CreateModelServiceInput) {
+  return apiSend<ModelService>("POST", "/api/v1/prelabel/services", input)
+}
+
+export function updateModelService(id: number, input: UpdateModelServiceInput) {
+  return apiSend<ModelService>("PATCH", `/api/v1/prelabel/services/${id}`, input)
+}
+
+export function deleteModelService(id: number) {
+  return apiSend("DELETE", `/api/v1/prelabel/services/${id}`)
+}
+
+export function startModelService(id: number) {
+  return apiSend<ModelService>("POST", `/api/v1/prelabel/services/${id}/start`)
+}
+
+export function stopModelService(id: number) {
+  return apiSend<ModelService>("POST", `/api/v1/prelabel/services/${id}/stop`)
+}
+
+export function restartModelService(id: number) {
+  return apiSend<ModelService>("POST", `/api/v1/prelabel/services/${id}/restart`)
+}
+
+export function rotateModelServiceKey(id: number) {
+  return apiSend<ModelService>("POST", `/api/v1/prelabel/services/${id}/rotate-key`)
+}
+
+export function revealModelServiceKey(id: number) {
+  return apiSend<ModelService>("POST", `/api/v1/prelabel/services/${id}/reveal-key`)
+}
+
+export type ServicePredictResponse = {
+  ok: boolean
+  error?: string
+  model?: PrelabelModelKey
+  device?: string
+  width?: number
+  height?: number
+  boxes?: PrelabelBox[]
+  points?: [number, number][]
+  max_score?: number | null
+  heatmap_b64?: string
+  mask_overlay_b64?: string
+  elapsed_seconds?: number
+}
+
+export async function testModelServicePredict(
+  serviceId: number,
+  body: FormData | Record<string, unknown>,
+  apiKey?: string
+): Promise<{ status: number; data: ServicePredictResponse }> {
+  const headers: Record<string, string> = {}
+  if (apiKey) {
+    headers["Authorization"] = `Bearer ${apiKey}`
+  }
+  const isForm = typeof FormData !== "undefined" && body instanceof FormData
+  if (!isForm) {
+    headers["Content-Type"] = "application/json"
+  }
+  const resp = await fetch(`/api/v1/prelabel/services/${serviceId}/predict`, {
+    method: "POST",
+    headers,
+    body: isForm ? body : JSON.stringify(body),
+  })
+  const text = await resp.text()
+  let parsed: ServicePredictResponse
+  try {
+    parsed = JSON.parse(text) as ServicePredictResponse
+  } catch {
+    parsed = { ok: false, error: text || `HTTP ${resp.status}` }
+  }
+  return { status: resp.status, data: parsed }
+}
+
+/** 根据当前浏览器访问域名与服务信息解析对外直连 URL（兼容同机 Docker 与远端裸机节点）。 */
+export function resolveServiceDirectUrl(
+  svc: Pick<ModelService, "direct_url" | "same_host_docker" | "port" | "node_address">,
+  currentHostname?: string
+): string {
+  if (svc.direct_url) return svc.direct_url
+  const host =
+    currentHostname ??
+    (typeof window !== "undefined" && window.location.hostname
+      ? window.location.hostname
+      : "127.0.0.1")
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
+  return `http://${formattedHost}:${svc.port}`
+}
+
+/** 解析平台反向代理完整 URL。 */
+export function resolveServiceProxyUrl(
+  svc: Pick<ModelService, "proxy_path">,
+  currentOrigin?: string
+): string {
+  const origin =
+    currentOrigin ??
+    (typeof window !== "undefined" && window.location.origin ? window.location.origin : "")
+  return `${origin}${svc.proxy_path}`
+}
+
+export function buildServiceCurlSnippet(
+  svc: ModelService,
+  opts: { mode: "multipart" | "json"; channel: "direct" | "proxy"; apiKey?: string }
+): string {
+  const base =
+    opts.channel === "direct" ? resolveServiceDirectUrl(svc) : resolveServiceProxyUrl(svc)
+  const keyVal = opts.apiKey || "<YOUR_API_KEY>"
+  const authLine = svc.auth_enabled ? ` \\\n  -H "Authorization: Bearer ${keyVal}"` : ""
+  const paramsJson = JSON.stringify(svc.default_params ?? {})
+
+  if (opts.mode === "multipart") {
+    const extraBoxes =
+      svc.model === "sam3"
+        ? ` \\\n  -F 'boxes=[{"x1":120,"y1":80,"x2":360,"y2":290,"label":"defect"}]'`
+        : ""
+    return `curl -X POST "${base}/predict"${authLine} \\\n  -F "file=@test.jpg" \\\n  -F 'params=${paramsJson}'${extraBoxes}`
+  }
+
+  const bodyObj: Record<string, unknown> = {
+    image_b64: "<BASE64_ENCODED_IMAGE>",
+    params: svc.default_params ?? {},
+  }
+  if (svc.model === "sam3") {
+    bodyObj.boxes = [{ x1: 120, y1: 80, x2: 360, y2: 290, label: "defect" }]
+  }
+  return `curl -X POST "${base}/predict"${authLine} \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(bodyObj)}'`
+}
+
+export function buildServicePythonSnippet(
+  svc: ModelService,
+  opts: { channel: "direct" | "proxy"; apiKey?: string }
+): string {
+  const base =
+    opts.channel === "direct" ? resolveServiceDirectUrl(svc) : resolveServiceProxyUrl(svc)
+  const keyVal = opts.apiKey || "<YOUR_API_KEY>"
+  const headersLine = svc.auth_enabled
+    ? `headers = {"Authorization": "Bearer ${keyVal}"}\n`
+    : "headers = {}\n"
+  const dataDict: Record<string, string> = {
+    params: JSON.stringify(svc.default_params ?? {}),
+  }
+  if (svc.model === "sam3") {
+    dataDict.boxes = JSON.stringify([
+      { x1: 120, y1: 80, x2: 360, y2: 290, label: "defect" },
+    ])
+  }
+  return `import requests
+
+url = "${base}/predict"
+${headersLine}with open("test.jpg", "rb") as f:
+    resp = requests.post(
+        url,
+        headers=headers,
+        files={"file": ("test.jpg", f, "image/jpeg")},
+        data=${JSON.stringify(dataDict, null, 8)},
+        timeout=60,
+    )
+resp.raise_for_status()
+print(resp.json())`
+}
+

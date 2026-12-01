@@ -678,13 +678,18 @@ export const annotationAndReviewChapters: GuideChapter[] = [
     title: "智能预标注与自动审图闭环",
     shortTitle: "智能预标注",
     summary:
-      "集成 DINOv2、Anomalib、GroundingDINO、LocateAnything-3B、SAM 3 与多模态 VLM 审核 6 大模型：既支持任意单模型独立试跑与 API 调用，也支持勾选 OK 正样本并编排推荐流程，完成后自动生成待复核的模型审图任务。",
+      "集成 DINOv2、Anomalib、GroundingDINO、LocateAnything-3B、SAM 3 与多模态 VLM 审核 6 大模型：支持将已下载的本地模型指定训练节点与显卡常驻部署并开放 HTTP API 端口，也支持单模型独立试跑或编排推荐流程并自动生成待复核的模型审图任务。",
     moduleId: "prelabel",
     targetPath: "/annotation/prelabel",
     targetLabel: "智能预标注",
     keywords: [
       "智能预标注",
       "预标注",
+      "在线模型服务",
+      "常驻服务",
+      "开放端口",
+      "API",
+      "指定显卡",
       "DINOv2",
       "GroundingDINO",
       "SAM 3",
@@ -702,14 +707,14 @@ export const annotationAndReviewChapters: GuideChapter[] = [
         id: "prelabel-hub",
         title: "智能预标注主工作区",
         summary:
-          "在一个工作台内集中管理批量预标注任务、单模型单图试跑调参、6 大模型权重就绪状态与多模态 VLM 接口预设。",
+          "在一个工作台内集中管理批量预标注任务、常驻在线模型服务、单模型单图试跑调参、6 大模型权重就绪状态与多模态 VLM 接口预设。",
         figures: [
           {
             id: "fig-prelabel-hub",
             src: prelabelHubImg,
-            alt: "智能预标注主页面截图，展示任务统计、四个功能标签页与直达人工审图入口",
+            alt: "智能预标注主页面截图，展示任务统计、功能标签页与直达人工审图入口",
             caption:
-              "智能预标注工作区：KPI 概览、单图试跑/权重/VLM 预设切换与自动生成审图入口",
+              "智能预标注工作区：KPI 概览、在线模型服务/单图试跑/权重/VLM 预设切换与自动生成审图入口",
             width: 1600,
             height: 1044,
             callouts: [
@@ -717,25 +722,25 @@ export const annotationAndReviewChapters: GuideChapter[] = [
                 index: 1,
                 label: "单图试跑与新建批量任务",
                 description:
-                  "可先在「单图试跑」中对单个模型交互式调参验证，满意后再一键带入「新建预标注任务」发起批量运行。",
+                  "可先在「单图试跑」中对单个模型交互式调参验证（支持直接复用已部署的常驻服务或指定节点/显卡），满意后再一键带入「新建预标注任务」发起批量运行。",
                 x: 28.0,
                 y: 17.5,
                 box: { x: 19.3, y: 15.2, width: 18.0, height: 4.5 },
               },
               {
                 index: 2,
-                label: "模型就绪度与在线算力概览",
+                label: "在线服务与算力就绪概览",
                 description:
-                  "实时汇总已就绪模型数、在线训练节点数与 VLM 预设数；本地视觉模型直接复用现有训练节点 Docker 镜像，无需额外容器。",
+                  "实时汇总运行中的常驻模型服务数、已就绪模型数与在线训练节点数；本地视觉模型直接复用现有训练节点 Docker 镜像，无需额外容器。",
                 x: 68.0,
                 y: 28.5,
                 box: { x: 59.0, y: 22.0, width: 39.0, height: 13.5 },
               },
               {
                 index: 3,
-                label: "四大功能页签",
+                label: "五大功能页签",
                 description:
-                  "在「预标注任务」「单图试跑与调参」「模型与权重」「VLM 预设」之间快速切换，分别完成批量调度、独立调用、权重上传/拉取与 VLM 配置。",
+                  "在「预标注任务」「在线模型服务」「单图试跑与调参」「模型与权重」「VLM 预设」之间快速切换，分别完成批量调度、常驻 API 部署、独立调用、权重上传/拉取与 VLM 配置。",
                 x: 37.5,
                 y: 39.5,
                 box: { x: 19.3, y: 37.2, width: 37.0, height: 4.6 },
@@ -766,7 +771,31 @@ export const annotationAndReviewChapters: GuideChapter[] = [
           {
             title: "套用推荐流程或单模型/自定义链路",
             description:
-              "直接选用「DINOv2 → VLM → SAM 3」「Anomalib → VLM → SAM 3」「GroundingDINO → VLM → SAM 3」等推荐流程，或仅选择单个模型独立执行。",
+              "直接选用「DINOv2 → VLM → SAM 3」「Anomalib → VLM → SAM 3」「GroundingDINO → VLM → SAM 3」等推荐流程，或仅选择单个模型独立执行；支持优先复用运行中的常驻模型服务或指定执行节点与显卡。",
+          },
+        ],
+      },
+      {
+        id: "prelabel-online-services",
+        title: "在线模型服务：指定训练节点、显卡与开放 API 端口",
+        summary:
+          "可将已就绪的 5 大本地视觉模型（DINOv2、GroundingDINO、SAM 3、LocateAnything-3B、Anomalib）部署到任意在线训练节点的指定 GPU 卡（或 CPU）常驻运行，自动开放 HTTP 端口供产线视觉程序或外部系统直接调用。",
+        steps: [
+          {
+            title: "选择模型、训练节点、物理显卡与端口",
+            description:
+              "在「在线模型服务」页签点击「部署模型服务」（或在「模型与权重」卡片点击「部署服务」）。向导会实时展示每台训练节点上每块 GPU 的型号、已用/剩余显存、温度以及已部署的服务徽标；支持同节点多实例与同卡多实例部署，并自动推荐端口区间内（Docker 默认 18100–18120）的空闲端口。",
+          },
+          {
+            title: "按需预置 OK 记忆库、API Key 与生命周期策略",
+            description:
+              "部署 DINOv2 / Anomalib 时可预先绑定一个 OK 正常样本数据集，启动时自动提取特征常驻显存，后续调用无需重复传 OK 图（也可在运行时通过 POST/DELETE /memory-bank 热更新）。默认无鉴权方便内网快速接入，一键开启 API Key 后自动校验 Authorization: Bearer 或 X-API-Key；可按实例配置节点重启自动恢复与空闲自动停止时长。",
+          },
+          {
+            title: "直接通过开放端口调用或网页端在线联调",
+            description:
+              "服务就绪后可直接访问 http://<节点IP>:<端口>/predict（同时支持 application/json Base64 与 multipart/form-data 图片上传）以及 /health、/info、/docs；点击卡片上的「API 与联调」即可复制带鉴权头的 cURL / Python 调用代码，或通过平台反代上传本地图片进行可视化叠加框测试。单图试跑与批量任务也可直接复用运行中的常驻服务，实现毫秒级免冷启动响应。",
+            tip: "在「计算资源」页面中，每台训练节点的各张 GPU 卡也会同步显示其上正在运行的常驻预标注模型服务与端口号，方便统一规划显存。",
           },
         ],
       },

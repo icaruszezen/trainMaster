@@ -8,6 +8,7 @@ import {
   Cpu,
   FolderOpen,
   HardDrive,
+  Radio,
   Server,
   Trash2,
   Upload,
@@ -33,6 +34,8 @@ type Props = {
   models: ModelStatus[]
   onGoVLMTab: () => void
   onTryModel: (model: ModelStatus) => void
+  onDeployModel?: (model: ModelStatus) => void
+  onGoServicesTab?: () => void
 }
 
 const CATEGORY_LABELS: Record<ModelStatus["category"], string> = {
@@ -42,7 +45,13 @@ const CATEGORY_LABELS: Record<ModelStatus["category"], string> = {
   segmentation: "像素分割",
 }
 
-export function ModelsAndWeightsTab({ models, onGoVLMTab, onTryModel }: Props) {
+export function ModelsAndWeightsTab({
+  models,
+  onGoVLMTab,
+  onTryModel,
+  onDeployModel,
+  onGoServicesTab,
+}: Props) {
   const qc = useQueryClient()
   const [uploadTarget, setUploadTarget] = useState<ModelStatus | null>(null)
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null)
@@ -84,7 +93,7 @@ export function ModelsAndWeightsTab({ models, onGoVLMTab, onTryModel }: Props) {
             <code className="rounded bg-background px-1.5 py-0.5 font-mono text-foreground">
               {models[0]?.models_dir || "/data/prelabel/models"}
             </code>{" "}
-            ，不打进镜像。
+            ，不打进镜像。已就绪模型可一键部署到指定节点与显卡常驻并开放 HTTP API 端口。
           </span>
         </div>
         <Badge variant="outline">兼容 预标注.md 目录结构</Badge>
@@ -94,6 +103,7 @@ export function ModelsAndWeightsTab({ models, onGoVLMTab, onTryModel }: Props) {
         {models.map((m) => {
           const isServer = m.execution === "server"
           const dl = m.active_download
+          const runningServices = m.running_services_count ?? 0
           const dlPct =
             dl && dl.total_bytes > 0
               ? Math.min(100, Math.round((dl.progress_bytes / dl.total_bytes) * 100))
@@ -125,6 +135,16 @@ export function ModelsAndWeightsTab({ models, onGoVLMTab, onTryModel }: Props) {
                             ? "权重已就绪"
                             : "缺少权重"}
                       </Badge>
+                      {!isServer && runningServices > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onGoServicesTab?.()}
+                          className="inline-flex items-center gap-1 rounded-full border border-blue-500/40 bg-blue-500/10 px-2 py-0.5 text-[11px] font-medium text-blue-700 transition hover:bg-blue-500/20 dark:text-blue-300"
+                        >
+                          <Radio className="size-3" />
+                          {runningServices} 个在线服务
+                        </button>
+                      )}
                     </div>
                     <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
                       {m.description}
@@ -246,9 +266,21 @@ export function ModelsAndWeightsTab({ models, onGoVLMTab, onTryModel }: Props) {
                       </>
                     )}
                   </div>
-                  <Button size="xs" onClick={() => onTryModel(m)}>
-                    单图试跑
-                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    {!isServer && onDeployModel && (
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => onDeployModel(m)}
+                      >
+                        <Radio className="size-3.5" />
+                        部署服务
+                      </Button>
+                    )}
+                    <Button size="xs" onClick={() => onTryModel(m)}>
+                      单图试跑
+                    </Button>
+                  </div>
                 </div>
               </CardContent>
             </Card>

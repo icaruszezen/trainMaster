@@ -16,6 +16,7 @@ import {
 import { Progress } from "@/components/ui/progress"
 import { Skeleton } from "@/components/ui/skeleton"
 import { LoadError } from "@/features/datasets/load-error"
+import { prelabelServicesQuery } from "@/features/prelabel/api"
 import { computeNodesQuery } from "@/features/training/compute-api"
 import {
   formatGpuModels,
@@ -38,6 +39,7 @@ import { formatNumber, formatPercent } from "@/lib/format"
 
 export function ComputePage() {
   const nodes = useQuery(computeNodesQuery)
+  const prelabelServicesQ = useQuery(prelabelServicesQuery())
   const now = useNow()
   const [connectOpen, setConnectOpen] = useState(false)
   // 对话框只记住节点 id，内容取列表中的最新数据（每 5 秒刷新）。
@@ -56,6 +58,7 @@ export function ComputePage() {
   }
 
   const items = nodes.data?.items
+  const prelabelServices = prelabelServicesQ.data?.items ?? []
   const summary = useMemo(() => (items ? summarizeNodes(items) : null), [items])
   const findNode = (id: number | null) =>
     (id !== null && items?.find((node) => node.id === id)) || null
@@ -118,6 +121,9 @@ export function ComputePage() {
                 key={node.id}
                 node={node}
                 now={now}
+                prelabelServices={prelabelServices.filter(
+                  (svc) => svc.node_id === node.id
+                )}
                 onShowDetails={(trigger) => {
                   opener.current = trigger
                   setDetailsId(node.id)
