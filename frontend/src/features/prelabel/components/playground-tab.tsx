@@ -3,10 +3,13 @@ import { useNavigate } from "react-router"
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import {
   ArrowRight,
+  Check,
   Flame,
   Layers,
+  Maximize2,
   Play,
   Sparkles,
+  Star,
   Trash2,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -28,9 +31,9 @@ import {
   datasetsQuery,
   fileUrl,
   imagesQuery,
-  thumbnailUrl,
   type ImageFilters,
 } from "@/features/datasets/api"
+import { flattenImagePages, loadMoreImages } from "@/features/datasets/images"
 import {
   getPrelabelInvocation,
   invokePrelabelModel,
@@ -43,6 +46,9 @@ import {
 } from "@/features/prelabel/api"
 import { ModelParamsEditor } from "@/features/prelabel/components/model-params-editor"
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
+import { PrelabelImageLightbox } from "@/features/prelabel/components/prelabel-image-lightbox"
+import { PrelabelImagePickerGrid } from "@/features/prelabel/components/prelabel-image-picker-grid"
+import { formatNumber } from "@/lib/format"
 
 const ALL_IMAGES: ImageFilters = { status: "all", label: "", q: "" }
 
@@ -72,6 +78,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
   const [showHeatmap, setShowHeatmap] = useState(true)
   const [showMask, setShowMask] = useState(true)
   const [showRejected, setShowRejected] = useState(true)
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
 
   const dsQuery = useQuery(datasetsQuery())
   const datasets = dsQuery.data?.items ?? []
@@ -82,11 +89,19 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     enabled: Boolean(activeDatasetId),
   })
   const images = useMemo(
-    () => imgsQuery.data?.pages.flatMap((page) => page.items) ?? [],
+    () => flattenImagePages(imgsQuery.data?.pages),
     [imgsQuery.data]
   )
+  const imagesTotal = imgsQuery.data?.pages[0]?.total ?? images.length
   const activeImage =
     images.find((i) => i.id === imageId) ?? images[0] ?? null
+  const activeImageIndex = activeImage
+    ? images.findIndex((i) => i.id === activeImage.id)
+    : -1
+  const effectiveLightboxIndex =
+    lightboxIndex !== null && lightboxIndex < images.length
+      ? lightboxIndex
+      : null
 
   const handleModelChange = (next: PrelabelModelKey) => {
     setSelectedModel(next)
@@ -187,6 +202,8 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                 onValueChange={(v) => {
                   setDatasetId(Number(v))
                   setImageId(null)
+                  setRefImageId(null)
+                  setLightboxIndex(null)
                   setManualBoxes([])
                   setInvocation(null)
                 }}
@@ -231,33 +248,81 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
 
           {images.length > 0 && (
             <div className="grid gap-1.5">
-              <Label className="text-xs">选择测试图片（点击缩略图切换）</Label>
-              <div className="grid max-h-36 grid-cols-5 gap-1.5 overflow-y-auto rounded-md border p-1.5">
-                {images.slice(0, 20).map((img) => {
-                  const selected = activeImage?.id === img.id
-                  return (
-                    <button
-                      key={img.id}
-                      type="button"
-                      onClick={() => {
-                        setImageId(img.id)
-                        setInvocation(null)
-                      }}
-                      className={`relative aspect-square overflow-hidden rounded border transition ${
-                        selected
-                          ? "ring-2 ring-primary border-primary"
-                          : "border-transparent opacity-80 hover:opacity-100"
-                      }`}
-                    >
-                      <img
-                        src={thumbnailUrl(img.dataset_id, img, "sm")}
-                        alt={img.file_name}
-                        className="h-full w-full object-cover"
-                      />
-                    </button>
-                  )
-                })}
+              <div className="flex items-center justify-between gap-2">
+                <Label className="text-xs">选择测试图片（单击切换，双击全屏查看）</Label>
+                <span className="text-[11px] text-muted-foreground tabular-nums">
+                  {formatNumber(images.length)} / {formatNumber(imagesTotal)} 张
+                </span>
               </div>
+              <PrelabelImagePickerGrid
+                images={images}
+                maxHeightClassName="max-h-48"
+                scrollClassName="rounded-md p-2"
+                gridClassName="grid-cols-5 gap-1.5"
+                onSelect={(img) => {
+                  if (activeImage?.id !== img.id) {
+                    setImageId(img.id)
+                    setInvocation(null)
+                  }
+                }}
+                onPreview={(_, index) => setLightboxIndex(index)}
+                getSelectLabel={(img) =>
+                  `切换测试图片 ${img.file_name}（双击全屏查看）`
+                }
+                tileClassName={(img) => {
+                  const selected = activeImage?.id === img.id
+                  const isRef = selectedModel === "vlm" && refImageId === img.id
+                  return selected
+                    ? "rounded border-primary ring-2 ring-primary/40"
+                    : isRef
+                      ? "rounded border-amber-500"
+                      : "rounded border-transparent opacity-85 hover:opacity-100 hover:border-muted-foreground/40"
+                }}
+                renderOverlay={(img, _, openPreview) => {
+                  const isRef = selectedModel === "vlm" && refImageId === img.id
+                  return (
+                    <>
+                      {isRef && (
+                        <span className="pointer-events-none absolute top-1 left-1 z-10 rounded bg-amber-500 px-1 text-[9px] font-semibold text-white shadow-xs">
+                          对照
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          openPreview()
+                        }}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        title="全屏查看大图（也可双击缩略图）"
+                        aria-label={`全屏查看 ${img.file_name}`}
+                        className="absolute top-1 right-1 z-10 rounded bg-black/60 p-1 text-white/85 opacity-0 transition hover:bg-black/80 hover:text-white group-hover:opacity-100 focus-visible:opacity-100"
+                      >
+                        <Maximize2 className="size-2.5" />
+                      </button>
+                      <span className="pointer-events-none absolute inset-x-0 bottom-0 z-10 truncate bg-black/65 px-1 py-0.5 text-[9px] text-white opacity-0 transition group-hover:opacity-100">
+                        {img.file_name}
+                      </span>
+                    </>
+                  )
+                }}
+                footer={
+                  imgsQuery.hasNextPage ? (
+                    <div className="flex justify-center">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={imgsQuery.isFetchingNextPage}
+                        onClick={() => void imgsQuery.fetchNextPage()}
+                      >
+                        {imgsQuery.isFetchingNextPage && <Spinner className="size-3" />}
+                        {imgsQuery.isFetchingNextPage ? "加载中…" : "加载更多图片"}
+                      </Button>
+                    </div>
+                  ) : undefined
+                }
+              />
               {selectedModel === "vlm" && images.length > 1 && (
                 <div className="flex items-center gap-2 pt-1 text-xs">
                   <Label className="shrink-0 text-xs">正常对照图：</Label>
@@ -270,7 +335,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="none">不使用参考图</SelectItem>
-                      {images.slice(0, 20).map((img) => (
+                      {images.map((img) => (
                         <SelectItem key={img.id} value={String(img.id)}>
                           {img.file_name}
                         </SelectItem>
@@ -333,6 +398,17 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
               ) : null}
             </CardTitle>
             <div className="flex flex-wrap items-center gap-3 text-xs">
+              {activeImage && activeImageIndex >= 0 && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => setLightboxIndex(activeImageIndex)}
+                >
+                  <Maximize2 className="size-3.5" />
+                  全屏看图
+                </Button>
+              )}
               {manualBoxes.length > 0 && (
                 <Button
                   size="xs"
@@ -489,6 +565,75 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
           )}
         </CardContent>
       </Card>
+
+      {activeDatasetId && (
+        <PrelabelImageLightbox
+          datasetId={activeDatasetId}
+          images={images}
+          index={effectiveLightboxIndex}
+          onIndexChange={setLightboxIndex}
+          total={imagesTotal}
+          hasMore={imgsQuery.hasNextPage}
+          onLoadMore={() => loadMoreImages(() => imgsQuery.fetchNextPage())}
+          renderBadges={(img) => (
+            <>
+              {activeImage?.id === img.id && (
+                <Badge className="bg-primary text-[11px] text-primary-foreground">
+                  当前测试图
+                </Badge>
+              )}
+              {selectedModel === "vlm" && refImageId === img.id && (
+                <Badge className="bg-amber-500 text-[11px] text-white hover:bg-amber-500">
+                  正常对照图
+                </Badge>
+              )}
+            </>
+          )}
+          renderActions={(img) => {
+            const isCurrent = activeImage?.id === img.id
+            const isRef = refImageId === img.id
+            return (
+              <>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    if (!isCurrent) {
+                      setImageId(img.id)
+                      setInvocation(null)
+                    }
+                  }}
+                  className={
+                    isCurrent
+                      ? "border border-emerald-500/60 bg-emerald-600/90 text-xs text-white hover:bg-emerald-600"
+                      : "border border-white/15 bg-white/5 text-xs text-zinc-100 hover:bg-white/15 hover:text-white"
+                  }
+                >
+                  <Check className="size-3.5" />
+                  {isCurrent ? "当前测试图" : "选为测试图片"}
+                </Button>
+                {selectedModel === "vlm" && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => setRefImageId(isRef ? null : img.id)}
+                    className={
+                      isRef
+                        ? "border border-amber-500/60 bg-amber-500/90 text-xs text-white hover:bg-amber-500"
+                        : "border border-white/15 bg-white/5 text-xs text-zinc-100 hover:bg-white/15 hover:text-white"
+                    }
+                  >
+                    <Star className="size-3.5" fill={isRef ? "currentColor" : "none"} />
+                    {isRef ? "已设为对照图" : "设为对照图"}
+                  </Button>
+                )}
+              </>
+            )
+          }}
+        />
+      )}
     </div>
   )
 }
