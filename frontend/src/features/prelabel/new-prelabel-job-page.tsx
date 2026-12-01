@@ -14,8 +14,10 @@ import {
   Database,
   Flame,
   Layers,
+  Maximize2,
   Plus,
   Radio,
+  Search,
   ShieldCheck,
   Sparkles,
   Star,
@@ -44,9 +46,9 @@ import {
   datasetsQuery,
   datasetVersionsQuery,
   imagesQuery,
-  thumbnailUrl,
   type ImageFilters,
 } from "@/features/datasets/api"
+import { flattenImagePages, loadMoreImages } from "@/features/datasets/images"
 import {
   createPrelabelJob,
   MODEL_LABELS,
@@ -60,6 +62,8 @@ import {
   type WorkflowPreset,
 } from "@/features/prelabel/api"
 import { ModelParamsEditor } from "@/features/prelabel/components/model-params-editor"
+import { PrelabelImageLightbox } from "@/features/prelabel/components/prelabel-image-lightbox"
+import { PrelabelImagePickerGrid } from "@/features/prelabel/components/prelabel-image-picker-grid"
 import {
   groupWorkflowPresets,
   modelProducesHeatmaps,
@@ -70,10 +74,9 @@ import {
 } from "@/features/prelabel/preset-helpers"
 import { projectClassesQuery, projectsQuery } from "@/features/projects/api"
 import { reviewsQuery } from "@/features/reviews/api"
+import { useDebouncedValue } from "@/hooks/use-debounced-value"
 import { formatBytes, formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
-
-const ALL_IMAGES: ImageFilters = { status: "all", label: "", q: "" }
 
 type DraftStep = {
   uid: string
@@ -109,6 +112,13 @@ export function NewPrelabelJobPage() {
   const [referenceImageId, setReferenceImageId] = useState<number | null>(null)
   const [browseDatasetId, setBrowseDatasetId] = useState<number | null>(
     prefill?.prefillDatasetId ?? null
+  )
+  const [browseSearch, setBrowseSearch] = useState("")
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
+  const debouncedBrowseSearch = useDebouncedValue(browseSearch, 250)
+  const browseFilters = useMemo<ImageFilters>(
+    () => ({ status: "all", label: "", q: debouncedBrowseSearch.trim() }),
+    [debouncedBrowseSearch]
   )
 
   const [userTouchedPreset, setUserTouchedPreset] = useState<boolean>(
@@ -232,13 +242,18 @@ export function NewPrelabelJobPage() {
       : selectedDatasetIds[0] ?? null
 
   const browseImagesQ = useInfiniteQuery({
-    ...imagesQuery(activeBrowseId ?? 0, ALL_IMAGES),
+    ...imagesQuery(activeBrowseId ?? 0, browseFilters),
     enabled: Boolean(activeBrowseId),
   })
   const browseImages = useMemo(
-    () => browseImagesQ.data?.pages.flatMap((page) => page.items) ?? [],
+    () => flattenImagePages(browseImagesQ.data?.pages),
     [browseImagesQ.data]
   )
+  const browseTotal = browseImagesQ.data?.pages[0]?.total ?? browseImages.length
+  const effectiveLightboxIndex =
+    lightboxIndex !== null && lightboxIndex < browseImages.length
+      ? lightboxIndex
+      : null
 
   const firstDatasetVersionsQ = useQuery({
     ...datasetVersionsQuery(selectedDatasetIds[0] ?? 0),
@@ -1261,10 +1276,10 @@ export function NewPrelabelJobPage() {
                     </CardTitle>
                     <p className="mt-0.5 text-xs text-muted-foreground">
                       {pipelineHasAnomalyModel && pipelineUsesVLM
-                        ? "点击缩略图勾选为 OK 正样本（建议 20–50 张），点击左上角星标指定 1 张作为 VLM 三栏对比参考图；未选中的图片将作为待预标注图片。"
+                        ? "单击缩略图勾选为 OK 正样本（建议 20–50 张），双击缩略图可全屏查看大图，点击左上角星标指定 1 张作为 VLM 三栏对比参考图；未选中的图片将作为待预标注图片。"
                         : pipelineHasAnomalyModel
-                          ? "点击缩略图勾选为 OK 正常品正样本（建议 20–50 张，或上方一键设为整库 OK）；未选中的图片将生成异常热力图与候选框。"
-                          : "点击左上角星标可选指定 1 张正常品图作为 VLM 三栏对比参考图；不选也可直接进行 VLM 审核。"}
+                          ? "单击缩略图勾选为 OK 正常品正样本（建议 20–50 张，或上方一键设为整库 OK），双击缩略图可全屏查看大图；未选中的图片将生成异常热力图与候选框。"
+                          : "单击或点击左上角星标可选指定 1 张正常品图作为 VLM 三栏对比参考图，双击缩略图可全屏查看大图；不选也可直接进行 VLM 审核。"}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1286,61 +1301,88 @@ export function NewPrelabelJobPage() {
                         type="button"
                         size="xs"
                         variant={activeBrowseId === d.id ? "default" : "outline"}
-                        onClick={() => setBrowseDatasetId(d.id)}
+                        onClick={() => {
+                          setBrowseDatasetId(d.id)
+                          setLightboxIndex(null)
+                        }}
                       >
                         {d.name}
                         {okDatasetIds.includes(d.id) ? " (整库OK)" : ""}
                       </Button>
                     ))}
                   </div>
-                  {pipelineHasAnomalyModel && (
-                    <div className="ml-auto flex items-center gap-2">
+                  <div className="ml-auto flex flex-wrap items-center gap-2">
+                    <div className="relative w-48 max-w-full">
+                      <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                       <Input
-                        className="h-7 w-72 text-xs"
+                        className="h-7 pl-7 text-xs"
+                        value={browseSearch}
+                        onChange={(e) => {
+                          setBrowseSearch(e.target.value)
+                          setLightboxIndex(null)
+                        }}
+                        placeholder="搜索文件名或路径"
+                        aria-label="搜索候选图片"
+                      />
+                    </div>
+                    {pipelineHasAnomalyModel && (
+                      <Input
+                        className="h-7 w-72 max-w-full text-xs"
                         value={okPrefixText}
                         onChange={(e) => setOkPrefixText(e.target.value)}
                         placeholder="按子目录前缀标记 OK（如 ok, normal）"
                       />
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
 
-                {browseImages.length === 0 ? (
+                {browseImagesQ.isPending ? (
+                  <div className="flex items-center justify-center gap-2 rounded-lg border py-10 text-xs text-muted-foreground">
+                    <Spinner className="size-4" />
+                    正在加载图片…
+                  </div>
+                ) : browseImages.length === 0 ? (
                   <div className="rounded-md border border-dashed py-8 text-center text-xs text-muted-foreground">
-                    该数据集暂无图片
+                    {browseSearch.trim() ? "没有匹配该关键词的图片" : "该数据集暂无图片"}
                   </div>
                 ) : (
-                  <div className="grid max-h-80 grid-cols-4 gap-2 overflow-y-auto rounded-lg border p-2 sm:grid-cols-6 md:grid-cols-8">
-                    {browseImages.map((img) => {
+                  <PrelabelImagePickerGrid
+                    images={browseImages}
+                    maxHeightClassName="max-h-96"
+                    gridClassName="grid-cols-4 gap-2 sm:grid-cols-6 md:grid-cols-8"
+                    onSelect={(img) => {
+                      if (pipelineHasAnomalyModel) {
+                        if (!okDatasetIds.includes(img.dataset_id)) {
+                          toggleOKImage(img.id)
+                        }
+                      } else {
+                        starReference(img.id)
+                      }
+                    }}
+                    onPreview={(_, index) => setLightboxIndex(index)}
+                    getSelectLabel={(img) =>
+                      pipelineHasAnomalyModel
+                        ? `勾选或取消 OK 正样本 ${img.file_name}（双击全屏查看）`
+                        : `设为 VLM 参考图 ${img.file_name}（双击全屏查看）`
+                    }
+                    tileClassName={(img) => {
                       const isOK =
-                        okDatasetIds.includes(img.dataset_id) || okImageIds.includes(img.id)
+                        pipelineHasAnomalyModel &&
+                        (okDatasetIds.includes(img.dataset_id) || okImageIds.includes(img.id))
+                      const isRef = pipelineUsesVLM && referenceImageId === img.id
+                      return isRef
+                        ? "border-amber-500 ring-2 ring-amber-500/40"
+                        : isOK
+                          ? "border-emerald-500"
+                          : "border-transparent hover:border-muted-foreground/40"
+                    }}
+                    renderOverlay={(img, _, openPreview) => {
+                      const isOK =
+                        pipelineHasAnomalyModel &&
+                        (okDatasetIds.includes(img.dataset_id) || okImageIds.includes(img.id))
                       const isRef = pipelineUsesVLM && referenceImageId === img.id
                       return (
-                        <div
-                          key={img.id}
-                          className={`group relative aspect-square overflow-hidden rounded-md border-2 transition ${
-                            isRef
-                              ? "border-amber-500 ring-2 ring-amber-500/40"
-                              : isOK
-                                ? "border-emerald-500"
-                                : "border-transparent hover:border-muted-foreground/40"
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            className="h-full w-full"
-                            onClick={() =>
-                              pipelineHasAnomalyModel
-                                ? toggleOKImage(img.id)
-                                : starReference(img.id)
-                            }
-                          >
-                            <img
-                              src={thumbnailUrl(img.dataset_id, img, "sm")}
-                              alt={img.file_name}
-                              className="h-full w-full object-cover"
-                            />
-                          </button>
+                        <>
                           {pipelineUsesVLM && (
                             <button
                               type="button"
@@ -1348,28 +1390,142 @@ export function NewPrelabelJobPage() {
                                 e.stopPropagation()
                                 starReference(img.id)
                               }}
+                              onDoubleClick={(e) => e.stopPropagation()}
                               title="设为 VLM 正常对照参考图"
-                              className={`absolute top-1 left-1 rounded-full p-1 transition ${
+                              aria-label={`设为 VLM 参考图 ${img.file_name}`}
+                              className={`absolute top-1 left-1 z-10 rounded-full p-1 transition ${
                                 isRef
                                   ? "bg-amber-500 text-white"
-                                  : "bg-black/55 text-white/75 opacity-0 group-hover:opacity-100"
+                                  : "bg-black/55 text-white/80 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                               }`}
                             >
                               <Star className="size-3" fill={isRef ? "currentColor" : "none"} />
                             </button>
                           )}
                           {isOK && (
-                            <span className="pointer-events-none absolute top-1 right-1 rounded bg-emerald-600 px-1 text-[10px] font-semibold text-white">
+                            <span className="pointer-events-none absolute top-1 right-1 z-10 rounded bg-emerald-600 px-1 text-[10px] font-semibold text-white shadow-xs">
                               OK
                             </span>
                           )}
-                          <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-black/60 px-1 py-0.5 text-[10px] text-white">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              openPreview()
+                            }}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            title="全屏查看大图（也可双击缩略图）"
+                            aria-label={`全屏查看 ${img.file_name}`}
+                            className="absolute right-1 bottom-6 z-10 rounded bg-black/60 p-1 text-white/85 opacity-0 transition hover:bg-black/80 hover:text-white group-hover:opacity-100 focus-visible:opacity-100"
+                          >
+                            <Maximize2 className="size-3" />
+                          </button>
+                          <span className="pointer-events-none absolute inset-x-0 bottom-0 z-10 truncate bg-black/65 px-1 py-0.5 text-[10px] text-white">
                             {img.file_name}
                           </span>
-                        </div>
+                        </>
                       )
-                    })}
-                  </div>
+                    }}
+                    footer={
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <span className="tabular-nums">
+                          已显示 {formatNumber(browseImages.length)} / 共 {formatNumber(browseTotal)} 张 · 双击任意缩略图可全屏查看
+                        </span>
+                        {browseImagesQ.hasNextPage && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={browseImagesQ.isFetchingNextPage}
+                            onClick={() => void browseImagesQ.fetchNextPage()}
+                          >
+                            {browseImagesQ.isFetchingNextPage && <Spinner className="size-3" />}
+                            {browseImagesQ.isFetchingNextPage ? "加载中…" : "加载更多图片"}
+                          </Button>
+                        )}
+                      </div>
+                    }
+                  />
+                )}
+
+                {activeBrowseId && (
+                  <PrelabelImageLightbox
+                    datasetId={activeBrowseId}
+                    images={browseImages}
+                    index={effectiveLightboxIndex}
+                    onIndexChange={setLightboxIndex}
+                    total={browseTotal}
+                    hasMore={browseImagesQ.hasNextPage}
+                    onLoadMore={() => loadMoreImages(() => browseImagesQ.fetchNextPage())}
+                    renderBadges={(img) => {
+                      const isWholeOK = okDatasetIds.includes(img.dataset_id)
+                      const isOK =
+                        pipelineHasAnomalyModel &&
+                        (isWholeOK || okImageIds.includes(img.id))
+                      const isRef = pipelineUsesVLM && referenceImageId === img.id
+                      return (
+                        <>
+                          {isOK && (
+                            <Badge className="bg-emerald-600 text-[11px] text-white hover:bg-emerald-600">
+                              {isWholeOK ? "整库 OK" : "OK 正样本"}
+                            </Badge>
+                          )}
+                          {isRef && (
+                            <Badge className="bg-amber-500 text-[11px] text-white hover:bg-amber-500">
+                              VLM 参考图
+                            </Badge>
+                          )}
+                        </>
+                      )
+                    }}
+                    renderActions={(img) => {
+                      const isWholeOK = okDatasetIds.includes(img.dataset_id)
+                      const isOK = isWholeOK || okImageIds.includes(img.id)
+                      const isRef = referenceImageId === img.id
+                      return (
+                        <>
+                          {pipelineHasAnomalyModel && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              disabled={isWholeOK}
+                              onClick={() => toggleOKImage(img.id)}
+                              title={
+                                isWholeOK
+                                  ? "该数据集已设为整库 OK 正样本"
+                                  : "勾选或取消当前图片为 OK 正样本"
+                              }
+                              className={
+                                isOK
+                                  ? "border border-emerald-500/60 bg-emerald-600/90 text-xs text-white hover:bg-emerald-600"
+                                  : "border border-white/15 bg-white/5 text-xs text-zinc-100 hover:bg-white/15 hover:text-white"
+                              }
+                            >
+                              <Check className="size-3.5" />
+                              {isWholeOK ? "整库 OK" : isOK ? "已选 OK 正样本" : "勾选为 OK 正样本"}
+                            </Button>
+                          )}
+                          {pipelineUsesVLM && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => starReference(img.id)}
+                              className={
+                                isRef
+                                  ? "border border-amber-500/60 bg-amber-500/90 text-xs text-white hover:bg-amber-500"
+                                  : "border border-white/15 bg-white/5 text-xs text-zinc-100 hover:bg-white/15 hover:text-white"
+                              }
+                            >
+                              <Star className="size-3.5" fill={isRef ? "currentColor" : "none"} />
+                              {isRef ? "已设为 VLM 参考图" : "设为 VLM 参考图"}
+                            </Button>
+                          )}
+                        </>
+                      )
+                    }}
+                  />
                 )}
               </CardContent>
             </Card>

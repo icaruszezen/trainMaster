@@ -605,7 +605,7 @@ export function PrelabelJobDetailPage() {
                     onClick={() => setSelectedImage(item)}
                     className="group grid overflow-hidden rounded-lg border bg-card text-left transition hover:border-primary"
                   >
-                    <div className="relative aspect-[4/3] overflow-hidden bg-zinc-950">
+                    <div className="relative aspect-[4/3] w-full overflow-hidden bg-zinc-950">
                       <img
                         src={
                           pureHeatmapThumb && itemHeatmapUrl
@@ -617,7 +617,9 @@ export function PrelabelJobDetailPage() {
                               )
                         }
                         alt={item.file_name}
-                        className="h-full w-full object-cover transition group-hover:scale-105"
+                        loading="lazy"
+                        decoding="async"
+                        className="absolute inset-0 size-full object-cover transition group-hover:scale-105"
                       />
                       {overlayHeatmapThumb && itemHeatmapUrl && (
                         <img
