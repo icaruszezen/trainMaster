@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -54,7 +54,7 @@ SERVE_WORK_PREFIX = "prelabel-serve-"
 
 
 def _utc_iso(ts: float | None = None) -> str:
-    dt = datetime.fromtimestamp(time.time() if ts is None else ts, tz=UTC)
+    dt = datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc)
     return dt.isoformat().replace("+00:00", "Z")
 
 
