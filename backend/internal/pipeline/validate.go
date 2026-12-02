@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
@@ -36,10 +38,16 @@ func NormalizeGraph(g Graph) Graph {
 		}
 
 		inputs := make(map[string]InputBinding, len(n.Inputs))
-		for k, b := range n.Inputs {
+		for rawKey, b := range n.Inputs {
+			k := strings.TrimSpace(rawKey)
+			if k == "" {
+				continue
+			}
+			srcNode := strings.TrimSpace(b.SourceNodeID)
+			srcOut := strings.TrimSpace(b.SourceOutput)
 			mode := strings.TrimSpace(b.Mode)
 			if mode == "" {
-				if b.SourceNodeID != "" && b.SourceOutput != "" {
+				if srcNode != "" && srcOut != "" {
 					mode = BindRef
 				} else if b.StaticValue != nil {
 					mode = BindStatic
@@ -49,8 +57,8 @@ func NormalizeGraph(g Graph) Graph {
 			}
 			inputs[k] = InputBinding{
 				Mode:         mode,
-				SourceNodeID: strings.TrimSpace(b.SourceNodeID),
-				SourceOutput: strings.TrimSpace(b.SourceOutput),
+				SourceNodeID: srcNode,
+				SourceOutput: srcOut,
 				StaticValue:  b.StaticValue,
 			}
 		}
@@ -97,6 +105,8 @@ func NormalizeGraph(g Graph) Graph {
 			binding.Mode = "auto"
 		}
 		binding.Device = strings.TrimSpace(binding.Device)
+		binding.WarehouseModelName = strings.TrimSpace(binding.WarehouseModelName)
+		binding.WarehouseModelTask = strings.TrimSpace(binding.WarehouseModelTask)
 
 		nodeTypeByID[id] = nodeType
 		out.Nodes = append(out.Nodes, Node{
@@ -225,6 +235,8 @@ func ValidateGraph(raw Graph) ValidationResult {
 			imgOut, ok := outByKey["image"]
 			if !ok || !imgOut.Enabled {
 				addErr("start_missing_image", n.ID, "", "image", "开始节点必须启用「目标图片 (image)」输入槽位")
+			} else if imgOut.Type != PortImage {
+				addErr("start_invalid_image_type", n.ID, "", "image", "开始节点的「目标图片 (image)」槽位类型必须为图片 (image)")
 			}
 		}
 	}
@@ -244,7 +256,6 @@ func ValidateGraph(raw Graph) ValidationResult {
 	outEdges := make(map[string][]Edge, len(g.Nodes))
 	inEdges := make(map[string][]Edge, len(g.Nodes))
 	seenEdge := make(map[string]bool, len(g.Edges))
-	validEdges := make([]Edge, 0, len(g.Edges))
 
 	for _, e := range g.Edges {
 		srcNode, srcOK := nodeMap[e.Source]
@@ -265,8 +276,21 @@ func ValidateGraph(raw Graph) ValidationResult {
 			addErr("start_incoming_edge", dstNode.ID, e.ID, "", fmt.Sprintf("开始节点「%s」不能作为下游连线目标", dstNode.Title))
 			continue
 		}
-		if srcNode.Type == NodeIfElse && e.SourceHandle != HandleTrue && e.SourceHandle != HandleFalse {
-			addErr("invalid_branch_handle", srcNode.ID, e.ID, "", fmt.Sprintf("条件分支节点「%s」的连线出口必须是 IF 或 ELSE", srcNode.Title))
+		handleInvalid := false
+		if srcNode.Type == NodeIfElse {
+			if e.SourceHandle != HandleTrue && e.SourceHandle != HandleFalse {
+				addErr("invalid_branch_handle", srcNode.ID, e.ID, "", fmt.Sprintf("条件分支节点「%s」的连线出口必须是 IF 或 ELSE", srcNode.Title))
+				handleInvalid = true
+			}
+		} else if e.SourceHandle != HandleOut {
+			addErr("invalid_source_handle", srcNode.ID, e.ID, "", fmt.Sprintf("节点「%s」的连线出口标识无效：%s", srcNode.Title, e.SourceHandle))
+			handleInvalid = true
+		}
+		if e.TargetHandle != HandleIn {
+			addErr("invalid_target_handle", dstNode.ID, e.ID, "", fmt.Sprintf("节点「%s」的连线入口标识无效：%s", dstNode.Title, e.TargetHandle))
+			handleInvalid = true
+		}
+		if handleInvalid {
 			continue
 		}
 		sig := e.Source + "|" + e.SourceHandle + "->" + e.Target + "|" + e.TargetHandle
@@ -275,7 +299,6 @@ func ValidateGraph(raw Graph) ValidationResult {
 			continue
 		}
 		seenEdge[sig] = true
-		validEdges = append(validEdges, e)
 		outEdges[e.Source] = append(outEdges[e.Source], e)
 		inEdges[e.Target] = append(inEdges[e.Target], e)
 	}
@@ -309,11 +332,16 @@ func ValidateGraph(raw Graph) ValidationResult {
 
 	hasCycle := len(topo) != len(nodeMap)
 	if hasCycle {
+		cyclicIDs := make([]string, 0)
 		for id, deg := range inDegree {
 			if deg > 0 {
-				n := nodeMap[id]
-				addErr("cycle_detected", id, "", "", fmt.Sprintf("流水线存在循环依赖（涉及节点「%s」），请移除回环连线", n.Title))
+				cyclicIDs = append(cyclicIDs, id)
 			}
+		}
+		sortNodeIDsByPosition(cyclicIDs, nodeMap)
+		for _, id := range cyclicIDs {
+			n := nodeMap[id]
+			addErr("cycle_detected", id, "", "", fmt.Sprintf("流水线存在循环依赖（涉及节点「%s」），请移除回环连线", n.Title))
 		}
 	} else {
 		res.TopologicalOrder = topo
@@ -373,54 +401,68 @@ func ValidateGraph(raw Graph) ValidationResult {
 		}
 	}
 
-	// Helper to validate a single ref binding on node n.
-	validateRef := func(n Node, portKey, expectedType string, b InputBinding, required bool, slotLabel string) {
+	// Helper to validate a single input binding on node n.
+	// Returns the resolved upstream output field when a ref binding resolves cleanly.
+	validateRef := func(n Node, portKey, expectedType string, b InputBinding, required bool, slotLabel string) (NodeOutputField, bool) {
 		switch b.Mode {
 		case BindNone, "":
 			if required {
 				addErr("missing_required_input", n.ID, "", portKey, fmt.Sprintf("节点「%s」缺少必填输入「%s」的来源绑定", n.Title, slotLabel))
 			}
-			return
+			return NodeOutputField{}, false
 		case BindStatic:
+			if n.Type == NodeEnd || (expectedType != "" && !IsPrimitivePortType(expectedType)) {
+				addErr("static_not_supported", n.ID, "", portKey, fmt.Sprintf("节点「%s」的输入「%s」不支持静态值，请绑定上游输出变量", n.Title, slotLabel))
+				return NodeOutputField{}, false
+			}
 			if required && isEmptyStatic(b.StaticValue) {
 				addErr("empty_static_input", n.ID, "", portKey, fmt.Sprintf("节点「%s」的必填输入「%s」静态值为空", n.Title, slotLabel))
 			}
-			return
+			return NodeOutputField{}, false
 		case BindRef:
 			if b.SourceNodeID == "" || b.SourceOutput == "" {
-				if required {
+				if required || b.SourceNodeID != "" || b.SourceOutput != "" {
 					addErr("incomplete_input_binding", n.ID, "", portKey, fmt.Sprintf("节点「%s」的输入「%s」未完整指定上游节点与输出字段", n.Title, slotLabel))
 				}
-				return
+				return NodeOutputField{}, false
 			}
 			srcNode, ok := nodeMap[b.SourceNodeID]
 			if !ok {
 				addErr("missing_source_node", n.ID, "", portKey, fmt.Sprintf("节点「%s」的输入「%s」引用了不存在的节点 %s", n.Title, slotLabel, b.SourceNodeID))
-				return
+				return NodeOutputField{}, false
 			}
 			if !ancestors[n.ID][b.SourceNodeID] {
 				addErr("non_upstream_reference", n.ID, "", portKey, fmt.Sprintf("节点「%s」的输入「%s」引用了「%s」，但两者之间尚未建立上游连线路径", n.Title, slotLabel, srcNode.Title))
-				return
+				return NodeOutputField{}, false
 			}
 			srcOut, ok := nodeOutputs[b.SourceNodeID][b.SourceOutput]
 			if !ok {
 				addErr("missing_source_output", n.ID, "", portKey, fmt.Sprintf("节点「%s」的输入「%s」引用了「%s」不存在的输出字段 %s", n.Title, slotLabel, srcNode.Title, b.SourceOutput))
-				return
+				return NodeOutputField{}, false
 			}
 			if !srcOut.Enabled {
 				addErr("disabled_source_output", n.ID, "", portKey, fmt.Sprintf("节点「%s」的输入「%s」引用的「%s.%s」已关闭，请先在上游节点启用该输出", n.Title, slotLabel, srcNode.Title, srcOut.Label))
-				return
+				return NodeOutputField{}, false
 			}
 			if expectedType != "" && !ArePortTypesCompatible(srcOut.Type, expectedType) {
 				addErr("type_mismatch", n.ID, "", portKey, fmt.Sprintf("节点「%s」的输入「%s」期望类型 %s，但「%s.%s」类型为 %s", n.Title, slotLabel, expectedType, srcNode.Title, srcOut.Label, srcOut.Type))
+				return NodeOutputField{}, false
 			}
+			return srcOut, true
 		default:
 			addErr("invalid_binding_mode", n.ID, "", portKey, fmt.Sprintf("节点「%s」的输入「%s」绑定模式无效：%s", n.Title, slotLabel, b.Mode))
+			return NodeOutputField{}, false
 		}
 	}
 
 	// Validate per-node reachability, inputs, and specialized rules.
+	seenValidated := make(map[string]bool, len(nodeMap))
 	for _, n := range g.Nodes {
+		if n.ID == "" || seenValidated[n.ID] {
+			continue
+		}
+		seenValidated[n.ID] = true
+
 		spec, hasSpec := FindNodeSpec(n.Type)
 		if !hasSpec {
 			continue
@@ -433,6 +475,12 @@ func ValidateGraph(raw Graph) ValidationResult {
 			addWarn("dead_end_node", n.ID, "", "", fmt.Sprintf("节点「%s」尚未连接到任何「结束」节点", n.Title))
 		}
 
+		if spec.IsLocalModel && n.Binding.Mode == "node" && n.Binding.Device != "" {
+			if _, ok := NormalizeDeviceSpecifier(n.Binding.Device); !ok {
+				addErr("invalid_device", n.ID, "", "", fmt.Sprintf("节点「%s」指定的运行设备格式无效：%s（请使用 cuda:0、cuda:1 或 cpu）", n.Title, n.Binding.Device))
+			}
+		}
+
 		switch n.Type {
 		case NodeStart:
 			if len(outEdges[n.ID]) == 0 {
@@ -440,13 +488,12 @@ func ValidateGraph(raw Graph) ValidationResult {
 			}
 
 		case NodeEnd:
-			if len(n.Outputs) == 0 {
-				addWarn("end_no_outputs", n.ID, "", "", fmt.Sprintf("结束节点「%s」尚未配置输出字段", n.Title))
-			}
+			enabledCount := 0
 			for _, o := range n.Outputs {
 				if o.Key == "" || !o.Enabled {
 					continue
 				}
+				enabledCount++
 				b, exists := n.Inputs[o.Key]
 				if !exists {
 					b = InputBinding{Mode: BindNone}
@@ -457,6 +504,9 @@ func ValidateGraph(raw Graph) ValidationResult {
 				}
 				validateRef(n, o.Key, o.Type, b, true, label)
 			}
+			if enabledCount == 0 {
+				addWarn("end_no_outputs", n.ID, "", "", fmt.Sprintf("结束节点「%s」尚未配置已启用的输出字段", n.Title))
+			}
 
 		case NodeResultMerge:
 			keys := make([]string, 0, len(n.Inputs))
@@ -465,11 +515,13 @@ func ValidateGraph(raw Graph) ValidationResult {
 					keys = append(keys, k)
 				}
 			}
-			slices.Sort(keys)
+			slices.SortFunc(keys, func(a, b string) int {
+				return compareMultiInputKeys(a, b, spec.MultiInputPrefix)
+			})
 			boundCount := 0
 			for idx, k := range keys {
 				b := n.Inputs[k]
-				if b.Mode == BindRef && b.SourceNodeID != "" {
+				if b.Mode == BindRef && b.SourceNodeID != "" && b.SourceOutput != "" {
 					boundCount++
 				}
 				validateRef(n, k, spec.MultiInputType, b, false, fmt.Sprintf("检测框路 %d", idx+1))
@@ -479,19 +531,45 @@ func ValidateGraph(raw Graph) ValidationResult {
 			}
 
 		case NodeIfElse:
+			if rawLogic, ok := n.Params["logical_operator"]; ok && rawLogic != nil {
+				logic := strings.ToLower(strings.TrimSpace(fmt.Sprint(rawLogic)))
+				if logic != "" && logic != "and" && logic != "or" {
+					addErr("ifelse_invalid_logic", n.ID, "", "", fmt.Sprintf("条件分支节点「%s」的逻辑组合方式无效：%s（仅支持 and / or）", n.Title, logic))
+				}
+			}
 			conds := extractConditions(n.Params)
 			if len(conds) == 0 {
 				addErr("ifelse_no_conditions", n.ID, "", "", fmt.Sprintf("条件分支节点「%s」至少需要配置 1 条判断条件", n.Title))
 			}
 			for idx, c := range conds {
-				if !ValidConditionOperator(c.Operator) {
+				opValid := ValidConditionOperator(c.Operator)
+				if !opValid {
 					addErr("ifelse_invalid_operator", n.ID, "", "", fmt.Sprintf("条件分支节点「%s」第 %d 条规则运算符无效：%s", n.Title, idx+1, c.Operator))
 				}
-				validateRef(n, fmt.Sprintf("cond_%d", idx+1), "", InputBinding{
+				srcOut, resolved := validateRef(n, fmt.Sprintf("cond_%d", idx+1), "", InputBinding{
 					Mode:         BindRef,
 					SourceNodeID: c.SourceNodeID,
 					SourceOutput: c.SourceOutput,
 				}, true, fmt.Sprintf("条件 %d 判断变量", idx+1))
+				if opValid {
+					valStr := strings.TrimSpace(string(c.Value))
+					if IsNumericConditionOperator(c.Operator) {
+						if resolved && srcOut.Type != PortNumber {
+							addErr("ifelse_type_mismatch", n.ID, "", fmt.Sprintf("cond_%d", idx+1), fmt.Sprintf("条件分支节点「%s」第 %d 条规则的数值比较运算符仅适用于数值类型变量", n.Title, idx+1))
+						}
+						if valStr == "" {
+							addErr("ifelse_invalid_value", n.ID, "", fmt.Sprintf("cond_%d", idx+1), fmt.Sprintf("条件分支节点「%s」第 %d 条规则缺少数值比较目标", n.Title, idx+1))
+						} else if f, err := strconv.ParseFloat(valStr, 64); err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+							addErr("ifelse_invalid_value", n.ID, "", fmt.Sprintf("cond_%d", idx+1), fmt.Sprintf("条件分支节点「%s」第 %d 条规则比较值「%s」不是有效数字", n.Title, idx+1, valStr))
+						}
+					} else if IsBooleanConditionOperator(c.Operator) {
+						if resolved && srcOut.Type != PortBoolean {
+							addErr("ifelse_type_mismatch", n.ID, "", fmt.Sprintf("cond_%d", idx+1), fmt.Sprintf("条件分支节点「%s」第 %d 条规则的布尔运算符仅适用于布尔值类型变量", n.Title, idx+1))
+						}
+					} else if ConditionOperatorNeedsValue(c.Operator) && valStr == "" {
+						addErr("ifelse_empty_value", n.ID, "", fmt.Sprintf("cond_%d", idx+1), fmt.Sprintf("条件分支节点「%s」第 %d 条规则缺少比较值", n.Title, idx+1))
+					}
+				}
 			}
 			hasTrue, hasFalse := false, false
 			for _, e := range outEdges[n.ID] {
@@ -516,21 +594,55 @@ func ValidateGraph(raw Graph) ValidationResult {
 				}
 				validateRef(n, inp.Key, inp.Type, b, inp.Required, inp.Label)
 			}
+			if n.Type == NodeBoxFilter {
+				minScore, okMin := floatParam(n.Params, "min_score")
+				maxScore, okMax := floatParam(n.Params, "max_score")
+				if okMin && okMax && minScore > maxScore {
+					addErr("invalid_param_range", n.ID, "", "", fmt.Sprintf("检测框过滤节点「%s」的最低置信度 (%.2f) 不能大于最高置信度 (%.2f)", n.Title, minScore, maxScore))
+				}
+			}
 		}
 	}
 
 	res.Valid = len(res.Errors) == 0
-	res.Prelabel = compilePrelabel(g, nodeMap, outEdges, inEdges, res.Valid)
+	res.Prelabel = compilePrelabel(g, nodeMap, nodeOutputs, outEdges, inEdges, res.Valid)
 	res.PrelabelCompatible = res.Prelabel.Compatible
 	return res
 }
 
+type flexString string
+
+func (f *flexString) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*f = flexString(s)
+		return nil
+	}
+	var num json.Number
+	if err := json.Unmarshal(data, &num); err == nil {
+		*f = flexString(num.String())
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err == nil {
+		*f = flexString(strconv.FormatBool(b))
+		return nil
+	}
+	*f = flexString(trimmed)
+	return nil
+}
+
 type conditionRule struct {
-	ID           string `json:"id"`
-	SourceNodeID string `json:"source_node_id"`
-	SourceOutput string `json:"source_output"`
-	Operator     string `json:"operator"`
-	Value        string `json:"value"`
+	ID           string     `json:"id"`
+	SourceNodeID string     `json:"source_node_id"`
+	SourceOutput string     `json:"source_output"`
+	Operator     string     `json:"operator"`
+	Value        flexString `json:"value"`
 }
 
 func extractConditions(params map[string]any) []conditionRule {
@@ -546,12 +658,50 @@ func extractConditions(params map[string]any) []conditionRule {
 	if err := json.Unmarshal(b, &out); err != nil {
 		return nil
 	}
+	for i := range out {
+		out[i].SourceNodeID = strings.TrimSpace(out[i].SourceNodeID)
+		out[i].SourceOutput = strings.TrimSpace(out[i].SourceOutput)
+		out[i].Operator = strings.TrimSpace(out[i].Operator)
+	}
 	return out
+}
+
+func compareMultiInputKeys(a, b, prefix string) int {
+	na, errA := strconv.Atoi(strings.TrimPrefix(a, prefix))
+	nb, errB := strconv.Atoi(strings.TrimPrefix(b, prefix))
+	if errA == nil && errB == nil && na != nb {
+		return cmp.Compare(na, nb)
+	}
+	return cmp.Compare(a, b)
+}
+
+func floatParam(params map[string]any, key string) (float64, bool) {
+	v, ok := params[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return n, !math.IsNaN(n) && !math.IsInf(n, 0)
+	case float32:
+		f := float64(n)
+		return f, !math.IsNaN(f) && !math.IsInf(f, 0)
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	default:
+		return 0, false
+	}
 }
 
 func compilePrelabel(
 	g Graph,
 	nodeMap map[string]Node,
+	nodeOutputs map[string]map[string]NodeOutputField,
 	outEdges map[string][]Edge,
 	inEdges map[string][]Edge,
 	graphValid bool,
@@ -651,26 +801,40 @@ func compilePrelabel(
 		return comp
 	}
 
-	// Verify sequential box dataflow & build PipelineStep list.
+	// Verify sequential image/box dataflow & build PipelineStep list.
 	steps := make([]prelabel.PipelineStep, 0, len(chain))
 	for i, n := range chain {
+		spec, _ := FindNodeSpec(n.Type)
 		params := make(map[string]any, len(n.Params))
 		for k, v := range n.Params {
 			params[k] = deepCopyAny(v)
 		}
-		if n.Type == NodeVLM && n.Binding.VLMPresetID != nil && *n.Binding.VLMPresetID > 0 {
-			params["preset_id"] = *n.Binding.VLMPresetID
+		if n.Type == NodeVLM {
+			if n.Binding.Mode == "vlm_preset" && n.Binding.VLMPresetID != nil && *n.Binding.VLMPresetID > 0 {
+				params["preset_id"] = *n.Binding.VLMPresetID
+			} else {
+				delete(params, "preset_id")
+			}
+		}
+
+		// Verify image input references the Start node's primary input image.
+		if imgB, ok := n.Inputs["image"]; ok && imgB.Mode == BindRef && imgB.SourceNodeID != "" {
+			if imgB.SourceNodeID != startNode.ID {
+				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的目标图片输入引用了中间节点产物，线性预标注引擎固定对原始目标图片执行推理", n.Title))
+			}
 		}
 
 		// Verify box binding aligns with linear step semantics.
 		if b, ok := n.Inputs["boxes"]; ok && b.Mode == BindRef && b.SourceNodeID != "" {
 			if i == 0 {
-				if b.SourceNodeID == startNode.ID && b.SourceOutput == "input_boxes" {
-					comp.NeedsInputBoxes = true
-					comp.SuggestedBoxSrc = prelabel.BoxSourceDatasetBase
+				if b.SourceNodeID == startNode.ID {
+					if srcOut, ok := nodeOutputs[startNode.ID][b.SourceOutput]; ok && srcOut.Type == PortBoxes {
+						comp.NeedsInputBoxes = true
+						comp.SuggestedBoxSrc = prelabel.BoxSourceDatasetBase
+					}
 				}
-			} else if b.SourceNodeID != chain[i-1].ID && b.SourceNodeID != startNode.ID {
-				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的检测框输入跨步引用了非紧邻上游节点，线性预标注引擎按顺序传递检测框", n.Title))
+			} else if b.SourceNodeID != chain[i-1].ID {
+				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的检测框输入未连接紧邻上游节点「%s」，线性预标注引擎按顺序传递检测框", n.Title, chain[i-1].Title))
 			}
 		}
 
@@ -694,21 +858,29 @@ func compilePrelabel(
 			Model:     n.Type,
 			Params:    params,
 		}
-		if n.Binding.ServiceID != nil && *n.Binding.ServiceID > 0 {
-			sid := *n.Binding.ServiceID
-			step.ServiceID = &sid
-		}
-		if n.Binding.NodeID != nil && *n.Binding.NodeID > 0 {
-			nid := *n.Binding.NodeID
-			step.NodeID = &nid
-			if comp.DefaultTargetNode == nil {
-				comp.DefaultTargetNode = &nid
-			}
-		}
-		if n.Binding.Device != "" {
-			step.Device = n.Binding.Device
-			if comp.DefaultDevice == "" {
-				comp.DefaultDevice = n.Binding.Device
+		if spec.IsLocalModel {
+			switch n.Binding.Mode {
+			case "service":
+				if n.Binding.ServiceID != nil && *n.Binding.ServiceID > 0 {
+					sid := *n.Binding.ServiceID
+					step.ServiceID = &sid
+				}
+			case "node":
+				if n.Binding.NodeID != nil && *n.Binding.NodeID > 0 {
+					nid := *n.Binding.NodeID
+					step.NodeID = &nid
+					if comp.DefaultTargetNode == nil {
+						comp.DefaultTargetNode = &nid
+					}
+				}
+				if n.Binding.Device != "" {
+					if normDev, ok := NormalizeDeviceSpecifier(n.Binding.Device); ok && normDev != "" {
+						step.Device = normDev
+						if comp.DefaultDevice == "" {
+							comp.DefaultDevice = normDev
+						}
+					}
+				}
 			}
 		}
 		steps = append(steps, step)

@@ -62,9 +62,9 @@ import {
 import {
   FALLBACK_NODE_CATALOG,
   getNodeAccent,
+  getNodeIcon,
   getNodeSpec,
   NODE_CATEGORY_META,
-  NODE_ICONS,
 } from "@/features/pipelines/catalog"
 import { NodeInspector } from "@/features/pipelines/components/node-inspector"
 import {
@@ -85,6 +85,7 @@ import {
   PIPELINES_PATH,
 } from "@/features/pipelines/paths"
 import type {
+  InputBinding,
   NodePosition,
   PipelineGraph,
   PipelineNode,
@@ -107,17 +108,24 @@ const PALETTE_GROUPS: PipelineNodeCategory[] = [
   "control",
 ]
 
+type GraphHistory = {
+  present: PipelineGraph
+  past: PipelineGraph[]
+  future: PipelineGraph[]
+}
+
 export function PipelineEditorPage() {
   const { templateId } = useParams<{ templateId?: string }>()
   const isNew = !templateId
-  const numericId = templateId ? Number(templateId) : 0
+  const numericId = templateId && /^\d+$/.test(templateId) ? Number(templateId) : NaN
+  const invalidTemplateId = !isNew && (!Number.isSafeInteger(numericId) || numericId <= 0)
   const navigate = useNavigate()
   const qc = useQueryClient()
 
   const catalogQ = useQuery(pipelineNodeCatalogQuery())
   const templateQ = useQuery({
-    ...pipelineTemplateQuery(numericId),
-    enabled: !isNew && Number.isFinite(numericId) && numericId > 0,
+    ...pipelineTemplateQuery(Number.isFinite(numericId) ? numericId : 0),
+    enabled: !isNew && !invalidTemplateId,
   })
   const vlmQ = useQuery(prelabelVLMPresetsQuery())
   const servicesQ = useQuery(prelabelServicesQuery())
@@ -137,7 +145,15 @@ export function PipelineEditorPage() {
   const [description, setDescription] = useState("")
   const [category, setCategory] = useState<PipelineTemplateCategory>("custom")
   const [tagsText, setTagsText] = useState("")
-  const [graph, setGraph] = useState<PipelineGraph>(() => createBlankGraph(catalog))
+  const [history, setHistory] = useState<GraphHistory>(() => ({
+    present: createBlankGraph(catalog),
+    past: [],
+    future: [],
+  }))
+  const graph = history.present
+  const past = history.past
+  const future = history.future
+
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [cloning, setCloning] = useState(false)
@@ -154,10 +170,12 @@ export function PipelineEditorPage() {
   } | null>(null)
   const [fitNonce, setFitNonce] = useState(0)
 
-  // Undo / Redo stacks
-  const [past, setPast] = useState<PipelineGraph[]>([])
-  const [future, setFuture] = useState<PipelineGraph[]>([])
-  const dragOriginRef = useRef<PipelineGraph | null>(null)
+  const dragOriginRef = useRef<{
+    graph: PipelineGraph
+    nodeId: string
+    origX: number
+    origY: number
+  } | null>(null)
   const hydratedIdRef = useRef<number | "new" | null>(null)
 
   // Hydrate editor state when opening a new or existing template.
@@ -165,16 +183,15 @@ export function PipelineEditorPage() {
     if (isNew) {
       if (hydratedIdRef.current !== "new") {
         hydratedIdRef.current = "new"
+        dragOriginRef.current = null
         const blank = createBlankGraph(catalog)
         setName("新建 AI 流水线")
         setDescription("")
         setCategory("custom")
         setTagsText("")
-        setGraph(blank)
+        setHistory({ present: blank, past: [], future: [] })
         setSelectedNodeId(blank.nodes[0]?.id ?? null)
         setSelectedEdgeId(null)
-        setPast([])
-        setFuture([])
         setDirty(false)
         setFitNonce((n) => n + 1)
       }
@@ -182,15 +199,20 @@ export function PipelineEditorPage() {
     }
     if (loadedTemplate && hydratedIdRef.current !== loadedTemplate.id) {
       hydratedIdRef.current = loadedTemplate.id
+      dragOriginRef.current = null
       setName(loadedTemplate.name)
       setDescription(loadedTemplate.description)
       setCategory(loadedTemplate.category)
       setTagsText((loadedTemplate.tags ?? []).join(", "))
-      setGraph(cloneGraph(loadedTemplate.graph))
-      setSelectedNodeId(loadedTemplate.graph.nodes[1]?.id ?? loadedTemplate.graph.nodes[0]?.id ?? null)
+      setHistory({
+        present: cloneGraph(loadedTemplate.graph),
+        past: [],
+        future: [],
+      })
+      setSelectedNodeId(
+        loadedTemplate.graph.nodes[1]?.id ?? loadedTemplate.graph.nodes[0]?.id ?? null
+      )
       setSelectedEdgeId(null)
-      setPast([])
-      setFuture([])
       setDirty(false)
       setFitNonce((n) => n + 1)
     }
@@ -208,61 +230,117 @@ export function PipelineEditorPage() {
     [graph.nodes, selectedNodeId]
   )
 
-  // Commit a graph mutation onto the undo stack.
+  // Commit a graph mutation atomically onto the undo stack.
   const commitGraph = useCallback(
     (updater: (prev: PipelineGraph) => PipelineGraph) => {
       if (readOnly) return
-      setGraph((prev) => {
-        const next = updater(prev)
-        setPast((p) => [...p.slice(-39), cloneGraph(prev)])
-        setFuture([])
-        return next
+      setHistory((prev) => {
+        const nextPresent = updater(prev.present)
+        if (nextPresent === prev.present) return prev
+        return {
+          present: nextPresent,
+          past: [...prev.past.slice(-39), cloneGraph(prev.present)],
+          future: [],
+        }
       })
       setDirty(true)
     },
     [readOnly]
   )
 
+  const historyRef = useRef(history)
+  useEffect(() => {
+    historyRef.current = history
+  }, [history])
+
   const handleUndo = useCallback(() => {
-    if (readOnly || past.length === 0) return
-    const previous = past[past.length - 1]
-    setPast((p) => p.slice(0, -1))
-    setFuture((f) => [cloneGraph(graph), ...f.slice(0, 39)])
-    setGraph(previous)
+    if (readOnly || historyRef.current.past.length === 0) return
+    dragOriginRef.current = null
+    setHistory((prev) => {
+      if (prev.past.length === 0) return prev
+      const previous = prev.past[prev.past.length - 1]
+      return {
+        present: previous,
+        past: prev.past.slice(0, -1),
+        future: [cloneGraph(prev.present), ...prev.future.slice(0, 39)],
+      }
+    })
     setDirty(true)
-  }, [readOnly, past, graph])
+  }, [readOnly])
 
   const handleRedo = useCallback(() => {
-    if (readOnly || future.length === 0) return
-    const next = future[0]
-    setFuture((f) => f.slice(1))
-    setPast((p) => [...p.slice(-39), cloneGraph(graph)])
-    setGraph(next)
+    if (readOnly || historyRef.current.future.length === 0) return
+    dragOriginRef.current = null
+    setHistory((prev) => {
+      if (prev.future.length === 0) return prev
+      const next = prev.future[0]
+      return {
+        present: next,
+        past: [...prev.past.slice(-39), cloneGraph(prev.present)],
+        future: prev.future.slice(1),
+      }
+    })
     setDirty(true)
-  }, [readOnly, future, graph])
+  }, [readOnly])
 
   const handleMoveNode = useCallback(
     (nodeId: string, position: NodePosition, commit: boolean) => {
       if (readOnly) return
-      if (!dragOriginRef.current) {
-        dragOriginRef.current = cloneGraph(graph)
+      if (!dragOriginRef.current || dragOriginRef.current.nodeId !== nodeId) {
+        const curGraph = historyRef.current.present
+        const origNode = curGraph.nodes.find((n) => n.id === nodeId)
+        if (!origNode) return
+        dragOriginRef.current = {
+          graph: cloneGraph(curGraph),
+          nodeId,
+          origX: origNode.position.x,
+          origY: origNode.position.y,
+        }
       }
-      setGraph((prev) => ({
-        ...prev,
-        nodes: prev.nodes.map((n) =>
-          n.id === nodeId ? { ...n, position } : n
-        ),
-      }))
-      if (commit && dragOriginRef.current) {
-        const origin = dragOriginRef.current
+      const origin = dragOriginRef.current
+      if (commit) {
         dragOriginRef.current = null
-        setPast((p) => [...p.slice(-39), origin])
-        setFuture([])
-        setDirty(true)
+        const moved =
+          origin.origX !== position.x || origin.origY !== position.y
+        if (moved) {
+          setHistory((prev) => ({
+            present: {
+              ...prev.present,
+              nodes: prev.present.nodes.map((n) =>
+                n.id === nodeId ? { ...n, position } : n
+              ),
+            },
+            past: [...prev.past.slice(-39), origin.graph],
+            future: [],
+          }))
+          setDirty(true)
+        } else {
+          setHistory((prev) => ({ ...prev, present: origin.graph }))
+        }
+        return
       }
+      setHistory((prev) => ({
+        ...prev,
+        present: {
+          ...prev.present,
+          nodes: prev.present.nodes.map((n) =>
+            n.id === nodeId ? { ...n, position } : n
+          ),
+        },
+      }))
     },
-    [readOnly, graph]
+    [readOnly]
   )
+
+  const handleCancelMoveNode = useCallback(() => {
+    const origin = dragOriginRef.current
+    dragOriginRef.current = null
+    if (!origin) return
+    setHistory((prev) => ({
+      ...prev,
+      present: origin.graph,
+    }))
+  }, [])
 
   const handleConnectNodes = useCallback(
     (sourceId: string, sourceHandle: string, targetId: string) => {
@@ -278,9 +356,11 @@ export function PipelineEditorPage() {
         toast.error(res.error)
         return
       }
-      setPast((p) => [...p.slice(-39), cloneGraph(graph)])
-      setFuture([])
-      setGraph(res.graph)
+      setHistory((prev) => ({
+        present: res.graph,
+        past: [...prev.past.slice(-39), cloneGraph(prev.present)],
+        future: [],
+      }))
       setSelectedNodeId(targetId)
       setSelectedEdgeId(null)
       setDirty(true)
@@ -325,16 +405,18 @@ export function PipelineEditorPage() {
 
   const handleChangeNode = useCallback(
     (nodeId: string, updater: (node: PipelineNode) => PipelineNode) => {
+      if (readOnly) return
       commitGraph((prev) => ({
         ...prev,
         nodes: prev.nodes.map((n) => (n.id === nodeId ? updater(n) : n)),
       }))
     },
-    [commitGraph]
+    [readOnly, commitGraph]
   )
 
   const handleDuplicateNode = useCallback(
     (nodeId: string) => {
+      if (readOnly) return
       const orig = graph.nodes.find((n) => n.id === nodeId)
       if (!orig || orig.type === "start") return
       const fresh = createNode(
@@ -350,6 +432,13 @@ export function PipelineEditorPage() {
         unknown
       >
       fresh.outputs = JSON.parse(JSON.stringify(orig.outputs ?? []))
+      if (orig.type === "end") {
+        const endInputs: Record<string, InputBinding> = {}
+        for (const o of fresh.outputs) {
+          if (o.key) endInputs[o.key] = { mode: "none" }
+        }
+        fresh.inputs = endInputs
+      }
       fresh.binding = orig.binding ? { ...orig.binding } : { mode: "auto" }
       commitGraph((prev) => ({
         ...prev,
@@ -358,11 +447,12 @@ export function PipelineEditorPage() {
       setSelectedNodeId(fresh.id)
       toast.success("已复制节点")
     },
-    [graph.nodes, catalog, commitGraph]
+    [readOnly, graph.nodes, catalog, commitGraph]
   )
 
   const handleDeleteNode = useCallback(
     (nodeId: string) => {
+      if (readOnly) return
       const target = graph.nodes.find((n) => n.id === nodeId)
       if (!target || target.type === "start") {
         toast.error("开始节点不可删除")
@@ -377,28 +467,30 @@ export function PipelineEditorPage() {
       }))
       if (selectedNodeId === nodeId) setSelectedNodeId(null)
     },
-    [graph.nodes, selectedNodeId, commitGraph]
+    [readOnly, graph.nodes, selectedNodeId, commitGraph]
   )
 
   const handleDeleteEdge = useCallback(
     (edgeId: string) => {
+      if (readOnly) return
       commitGraph((prev) => ({
         ...prev,
         edges: prev.edges.filter((e) => e.id !== edgeId),
       }))
       if (selectedEdgeId === edgeId) setSelectedEdgeId(null)
     },
-    [selectedEdgeId, commitGraph]
+    [readOnly, selectedEdgeId, commitGraph]
   )
 
   const handleAutoLayout = useCallback(() => {
+    if (readOnly) return
     commitGraph((prev) => autoLayoutGraph(prev))
     setFitNonce((n) => n + 1)
     toast.success("已自动整理节点布局")
-  }, [commitGraph])
+  }, [readOnly, commitGraph])
 
   const handleSave = useCallback(async () => {
-    if (readOnly || saving) return
+    if (readOnly || saving || invalidTemplateId) return
     const trimmedName = name.trim()
     if (!trimmedName) {
       toast.error("请先填写流水线模板名称")
@@ -419,7 +511,13 @@ export function PipelineEditorPage() {
           tags,
           graph,
         })
+        qc.setQueryData(pipelineKeys.detail(created.id), created)
         void qc.invalidateQueries({ queryKey: pipelineKeys.all })
+        setName(created.name)
+        setDescription(created.description)
+        setCategory(created.category)
+        setTagsText((created.tags ?? []).join(", "))
+        setHistory((prev) => ({ ...prev, present: cloneGraph(created.graph) }))
         setDirty(false)
         hydratedIdRef.current = created.id
         toast.success(
@@ -436,7 +534,13 @@ export function PipelineEditorPage() {
           tags,
           graph,
         })
+        qc.setQueryData(pipelineKeys.detail(updated.id), updated)
         void qc.invalidateQueries({ queryKey: pipelineKeys.all })
+        setName(updated.name)
+        setDescription(updated.description)
+        setCategory(updated.category)
+        setTagsText((updated.tags ?? []).join(", "))
+        setHistory((prev) => ({ ...prev, present: cloneGraph(updated.graph) }))
         setDirty(false)
         toast.success(
           updated.is_valid
@@ -452,6 +556,7 @@ export function PipelineEditorPage() {
   }, [
     readOnly,
     saving,
+    invalidTemplateId,
     name,
     description,
     category,
@@ -468,6 +573,7 @@ export function PipelineEditorPage() {
     setCloning(true)
     try {
       const cloned = await clonePipelineTemplate(loadedTemplate.id)
+      qc.setQueryData(pipelineKeys.detail(cloned.id), cloned)
       void qc.invalidateQueries({ queryKey: pipelineKeys.all })
       toast.success(`已复制为自定义模板「${cloned.name}」，现在可以自由编辑`)
       navigate(pipelineEditorPath(cloned.id))
@@ -502,33 +608,43 @@ export function PipelineEditorPage() {
       const url = URL.createObjectURL(blob)
       const a = document.createElement("a")
       a.href = url
-      a.download = `${(payload.name || "pipeline").replace(/[^\w\u4e00-\u9fa5-]+/g, "_")}.pipeline.json`
+      const safeName =
+        (payload.name || "")
+          .replace(/[^\w\u4e00-\u9fa5-]+/g, "_")
+          .replace(/^_+|_+$/g, "") ||
+        (loadedTemplate ? `pipeline-${loadedTemplate.id}` : "pipeline")
+      a.download = `${safeName}.pipeline.json`
       a.click()
-      URL.revokeObjectURL(url)
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       toast.success("已导出模板 JSON")
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "导出失败")
     }
   }
 
-  // Global keyboard shortcuts: Ctrl+S save, Ctrl+Z undo, Ctrl+Shift+Z redo.
+  // Global keyboard shortcuts: Ctrl+S save, Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return
+      const target = e.target as HTMLElement | null
+      const isTextInput =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        Boolean(target?.isContentEditable)
+
       if (e.key.toLowerCase() === "s") {
         e.preventDefault()
         void handleSave()
       } else if (e.key.toLowerCase() === "z" && !e.shiftKey) {
-        const tag = (e.target as HTMLElement | null)?.tagName
-        if (tag === "INPUT" || tag === "TEXTAREA") return
+        if (isTextInput) return
         e.preventDefault()
         handleUndo()
       } else if (
         (e.key.toLowerCase() === "z" && e.shiftKey) ||
         e.key.toLowerCase() === "y"
       ) {
-        const tag = (e.target as HTMLElement | null)?.tagName
-        if (tag === "INPUT" || tag === "TEXTAREA") return
+        if (isTextInput) return
         e.preventDefault()
         handleRedo()
       }
@@ -553,7 +669,7 @@ export function PipelineEditorPage() {
     })).filter((g) => g.items.length > 0)
   }, [catalog, paletteSearch])
 
-  if (!isNew && templateQ.isError) {
+  if (invalidTemplateId || (!isNew && templateQ.isError)) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
         <AlertCircle className="size-10 text-destructive/70" />
@@ -564,6 +680,15 @@ export function PipelineEditorPage() {
         <Button size="sm" asChild>
           <Link to={PIPELINES_PATH}>返回流水线模板库</Link>
         </Button>
+      </div>
+    )
+  }
+
+  if (!isNew && !loadedTemplate && templateQ.isLoading) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+        <Workflow className="size-8 animate-pulse text-primary/60" />
+        <p className="text-xs text-muted-foreground">正在加载流水线模板画布…</p>
       </div>
     )
   }
@@ -587,9 +712,9 @@ export function PipelineEditorPage() {
               onClick={() => !readOnly && setMetaDialogOpen(true)}
               className={cn(
                 "max-w-[260px] truncate text-sm font-semibold",
-                !readOnly && "hover:text-primary"
+                readOnly ? "cursor-default" : "hover:text-primary"
               )}
-              title="点击编辑模板名称与说明"
+              title={readOnly ? `${name}（系统内置只读）` : "点击编辑模板名称与说明"}
             >
               {name || "未命名流水线"}
             </button>
@@ -853,7 +978,7 @@ export function PipelineEditorPage() {
         {paletteOpen ? (
           <aside className="flex h-full w-64 shrink-0 flex-col border-r bg-card">
             <div className="flex items-center justify-between border-b px-3 py-2.5">
-              <span className="text-xs font-semibold">节点组件库 (12)</span>
+              <span className="text-xs font-semibold">节点组件库 ({catalog.length})</span>
               <Button
                 type="button"
                 variant="ghost"
@@ -890,7 +1015,7 @@ export function PipelineEditorPage() {
                     {group.meta.label}
                   </div>
                   {group.items.map((spec) => {
-                    const Icon = NODE_ICONS[spec.type]
+                    const Icon = getNodeIcon(spec.type)
                     const accent = getNodeAccent(spec.type, catalog)
                     const startDisabled =
                       spec.type === "start" &&
@@ -972,6 +1097,7 @@ export function PipelineEditorPage() {
           onSelectNode={setSelectedNodeId}
           onSelectEdge={setSelectedEdgeId}
           onMoveNode={handleMoveNode}
+          onCancelMoveNode={handleCancelMoveNode}
           onConnectNodes={handleConnectNodes}
           onDeleteEdge={handleDeleteEdge}
           onDeleteNode={handleDeleteNode}

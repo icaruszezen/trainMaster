@@ -164,9 +164,13 @@ export function PipelinesPage() {
       const url = URL.createObjectURL(blob)
       const a = document.createElement("a")
       a.href = url
-      a.download = `${tpl.name.replace(/[^\w\u4e00-\u9fa5-]+/g, "_")}.pipeline.json`
+      const safeName =
+        tpl.name
+          .replace(/[^\w\u4e00-\u9fa5-]+/g, "_")
+          .replace(/^_+|_+$/g, "") || `pipeline-${tpl.id}`
+      a.download = `${safeName}.pipeline.json`
       a.click()
-      URL.revokeObjectURL(url)
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       toast.success("已导出流水线模板 JSON")
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "导出失败")
@@ -195,9 +199,7 @@ export function PipelinesPage() {
       setImportText(text)
       try {
         const parsed = JSON.parse(text) as { name?: string }
-        if (parsed.name && !importNameOverride) {
-          setImportNameOverride(parsed.name)
-        }
+        setImportNameOverride(typeof parsed.name === "string" ? parsed.name : "")
       } catch {
         // Let submit handler report exact JSON syntax error.
       }
@@ -224,6 +226,8 @@ export function PipelinesPage() {
     setImporting(true)
     try {
       const created = await importPipelineTemplate({
+        format: parsed.format,
+        version: parsed.version,
         name: importNameOverride.trim() || parsed.name,
         description: parsed.description ?? "",
         category: parsed.category,
@@ -385,6 +389,26 @@ export function PipelinesPage() {
             <Card key={i} className="h-72 animate-pulse bg-muted/30" />
           ))}
         </div>
+      ) : templatesQ.isError ? (
+        <Card>
+          <CardContent className="flex flex-col items-center justify-center py-14 text-center">
+            <AlertCircle className="mb-3 size-10 text-destructive/60" />
+            <p className="text-sm font-medium">加载流水线模板失败</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {templatesQ.error instanceof Error
+                ? templatesQ.error.message
+                : "请检查后端服务连接后重试。"}
+            </p>
+            <Button
+              size="sm"
+              variant="outline"
+              className="mt-4"
+              onClick={() => void templatesQ.refetch()}
+            >
+              重新加载
+            </Button>
+          </CardContent>
+        </Card>
       ) : filtered.length === 0 ? (
         <Card>
           <CardContent className="flex flex-col items-center justify-center py-14 text-center">
@@ -439,12 +463,14 @@ export function PipelinesPage() {
                             自定义
                           </Badge>
                         )}
-                        <Badge
-                          variant="outline"
-                          className={cn("h-4.5 px-1.5 text-[10px]", catMeta.badgeClass)}
-                        >
-                          {catMeta.label}
-                        </Badge>
+                        {(tpl.is_builtin || tpl.category !== "custom") && (
+                          <Badge
+                            variant="outline"
+                            className={cn("h-4.5 px-1.5 text-[10px]", catMeta.badgeClass)}
+                          >
+                            {catMeta.label}
+                          </Badge>
+                        )}
                         {tpl.is_valid ? (
                           <Badge
                             variant="outline"
@@ -507,6 +533,11 @@ export function PipelinesPage() {
                       <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                         <Sparkles className="size-3" />
                         可直接用于智能预标注
+                      </span>
+                    ) : !tpl.is_valid ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300">
+                        <AlertCircle className="size-3" />
+                        草稿（待完善校验）
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
@@ -599,7 +630,16 @@ export function PipelinesPage() {
       )}
 
       {/* 导入 JSON 弹窗 */}
-      <Dialog open={importOpen} onOpenChange={setImportOpen}>
+      <Dialog
+        open={importOpen}
+        onOpenChange={(open) => {
+          setImportOpen(open)
+          if (!open) {
+            setImportText("")
+            setImportNameOverride("")
+          }
+        }}
+      >
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>导入流水线模板 JSON</DialogTitle>
@@ -617,6 +657,7 @@ export function PipelinesPage() {
                 onChange={(e) => {
                   const f = e.target.files?.[0]
                   if (f) handleReadImportFile(f)
+                  e.target.value = ""
                 }}
               />
               <Button
@@ -677,7 +718,7 @@ export function PipelinesPage() {
       <AlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null)
+          if (!open && busyId === null) setDeleteTarget(null)
         }}
       >
         <AlertDialogContent>
@@ -688,12 +729,16 @@ export function PipelinesPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogCancel disabled={busyId !== null}>取消</AlertDialogCancel>
             <AlertDialogAction
+              disabled={busyId !== null}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => void handleConfirmDelete()}
+              onClick={(e) => {
+                e.preventDefault()
+                void handleConfirmDelete()
+              }}
             >
-              确认删除
+              {busyId !== null ? "删除中…" : "确认删除"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
