@@ -1,15 +1,14 @@
 import { useState } from "react"
-import { Link, useSearchParams } from "react-router"
+import { Link, Navigate, useSearchParams } from "react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowRight,
-  Bot,
+  BrainCircuit,
   CheckCircle2,
   Clock,
   Cpu,
   ExternalLink,
   Flame,
-  HardDrive,
   Play,
   Plus,
   Radio,
@@ -52,10 +51,18 @@ import {
   type PrelabelJobStatus,
   type PrelabelModelKey,
 } from "@/features/prelabel/api"
-import { ModelsAndWeightsTab } from "@/features/prelabel/components/models-and-weights-tab"
 import { PlaygroundTab } from "@/features/prelabel/components/playground-tab"
-import { ServicesTab } from "@/features/prelabel/components/services-tab"
-import { VLMPresetsTab } from "@/features/prelabel/components/vlm-presets-tab"
+import {
+  AI_CONFIG_PATH,
+  aiConfigPath,
+  isMovedConfigTab,
+  isPrelabelModelKey,
+  NEW_PRELABEL_JOB_PATH,
+  parseAiConfigTab,
+  parsePrelabelTab,
+  prelabelJobDetailPath,
+  type PrelabelTab,
+} from "@/features/prelabel/paths"
 import { formatDateTime, formatNumber } from "@/lib/format"
 
 const STATUS_META: Record<
@@ -87,12 +94,15 @@ const STATUS_META: Record<
 export function PrelabelHubPage() {
   const qc = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
-  const activeTab = searchParams.get("tab") || "jobs"
+  const rawTab = searchParams.get("tab")
+  const activeTab = parsePrelabelTab(rawTab)
+  const rawModel = searchParams.get("model")
+  const playgroundModel: PrelabelModelKey = isPrelabelModelKey(rawModel)
+    ? rawModel
+    : "groundingdino"
 
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState("all")
-  const [playgroundModel, setPlaygroundModel] = useState<PrelabelModelKey>("groundingdino")
-  const [deployModelRequest, setDeployModelRequest] = useState<PrelabelModelKey | null>(null)
 
   const modelsQ = useQuery(prelabelModelsQuery())
   const vlmQ = useQuery(prelabelVLMPresetsQuery())
@@ -100,15 +110,25 @@ export function PrelabelHubPage() {
   const servicesQ = useQuery(prelabelServicesQuery())
   const serveNodesQ = useQuery(prelabelServeNodesQuery())
 
+  // 兼容旧链接：模型在线服务、模型权重配置与 LLM配置已迁移至「AI配置中心」。
+  if (isMovedConfigTab(rawTab)) {
+    return <Navigate to={aiConfigPath(parseAiConfigTab(rawTab))} replace />
+  }
+
   const models = modelsQ.data?.items ?? []
   const vlmPresets = vlmQ.data?.items ?? []
   const jobs = jobsQ.data?.items ?? []
   const services = servicesQ.data?.items ?? []
   const serveNodes = serveNodesQ.data?.items ?? []
 
-  const setTab = (tab: string) => {
+  const setTab = (tab: PrelabelTab) => {
     const next = new URLSearchParams(searchParams)
-    next.set("tab", tab)
+    if (tab === "jobs") {
+      next.delete("tab")
+      next.delete("model")
+    } else {
+      next.set("tab", tab)
+    }
     setSearchParams(next, { replace: true })
   }
 
@@ -164,26 +184,28 @@ export function PrelabelHubPage() {
             <Sparkles className="size-5 text-primary" />
             <h1 className="text-2xl font-semibold tracking-tight">智能预标注</h1>
             <Badge variant="secondary" className="text-xs">
-              6 模型协同 · 常驻 API 服务 · 复用训练节点 Docker
+              6 模型协同 · 单图试跑 · 自动生成审图
             </Badge>
           </div>
           <p className="text-sm text-muted-foreground">
-            支持 DINOv2、GroundingDINO、SAM 3、VLM 审核、LocateAnything-3B 与 Anomalib
-            指定节点与显卡常驻部署开放 HTTP API，或自由编排推荐流程自动生成「模型审图」任务。
+            支持 DINOv2、GroundingDINO、SAM 3、LLM / VLM 审核、LocateAnything-3B 与
+            Anomalib 单图试跑调参，或自由编排推荐流程自动生成「模型审图」任务。
           </p>
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setTab("services")}>
-            <Radio className="size-4" />
-            在线模型服务
+          <Button variant="outline" size="sm" asChild>
+            <Link to={AI_CONFIG_PATH}>
+              <BrainCircuit className="size-4" />
+              AI配置中心
+            </Link>
           </Button>
           <Button variant="outline" size="sm" onClick={() => setTab("playground")}>
             <Play className="size-4" />
             单图试跑
           </Button>
           <Button size="sm" asChild>
-            <Link to="/annotation/prelabel/new">
+            <Link to={NEW_PRELABEL_JOB_PATH}>
               <Plus className="size-4" />
               新建预标注任务
             </Link>
@@ -225,62 +247,52 @@ export function PrelabelHubPage() {
           </CardContent>
         </Card>
 
-        <Card
-          className="cursor-pointer transition hover:border-primary/40"
-          onClick={() => setTab("services")}
-        >
-          <CardContent className="flex items-center justify-between py-3.5">
-            <div>
-              <div className="text-xs text-muted-foreground">在线模型服务</div>
-              <div className="mt-0.5 text-xl font-semibold tabular-nums">
-                {runningServicesCount} / {services.length}
-                <span className="ml-1.5 text-xs font-normal text-muted-foreground">
-                  运行中
-                </span>
+        <Link to={aiConfigPath("services")} className="block">
+          <Card className="h-full transition hover:border-primary/40">
+            <CardContent className="flex items-center justify-between py-3.5">
+              <div>
+                <div className="text-xs text-muted-foreground">模型在线服务</div>
+                <div className="mt-0.5 text-xl font-semibold tabular-nums">
+                  {runningServicesCount} / {services.length}
+                  <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                    运行中
+                  </span>
+                </div>
               </div>
-            </div>
-            <Radio className="size-5 text-emerald-500/80" />
-          </CardContent>
-        </Card>
+              <Radio className="size-5 text-emerald-500/80" />
+            </CardContent>
+          </Card>
+        </Link>
 
-        <Card
-          className="cursor-pointer transition hover:border-primary/40"
-          onClick={() => setTab("models")}
-        >
-          <CardContent className="flex items-center justify-between py-3.5">
-            <div>
-              <div className="text-xs text-muted-foreground">已就绪模型 · 在线节点</div>
-              <div className="mt-0.5 text-xl font-semibold tabular-nums">
-                {readyModelsCount}/{models.length || 6} · {workersOnline} 节点
+        <Link to={aiConfigPath("models")} className="block">
+          <Card className="h-full transition hover:border-primary/40">
+            <CardContent className="flex items-center justify-between py-3.5">
+              <div>
+                <div className="text-xs text-muted-foreground">已就绪模型 · 在线节点</div>
+                <div className="mt-0.5 text-xl font-semibold tabular-nums">
+                  {readyModelsCount}/{models.length || 6} · {workersOnline} 节点
+                </div>
               </div>
-            </div>
-            <Cpu className="size-5 text-violet-500/80" />
-          </CardContent>
-        </Card>
+              <Cpu className="size-5 text-violet-500/80" />
+            </CardContent>
+          </Card>
+        </Link>
       </div>
 
       {/* 主标签页 */}
-      <Tabs value={activeTab} onValueChange={setTab} className="grid gap-4">
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => setTab(parsePrelabelTab(v))}
+        className="grid gap-4"
+      >
         <TabsList className="w-fit flex-wrap">
           <TabsTrigger value="jobs" className="gap-1.5">
             <Sparkles className="size-3.5" />
             预标注任务
           </TabsTrigger>
-          <TabsTrigger value="services" className="gap-1.5">
-            <Radio className="size-3.5" />
-            在线模型服务 ({runningServicesCount}/{services.length})
-          </TabsTrigger>
           <TabsTrigger value="playground" className="gap-1.5">
             <Play className="size-3.5" />
             单图试跑与调参
-          </TabsTrigger>
-          <TabsTrigger value="models" className="gap-1.5">
-            <HardDrive className="size-3.5" />
-            模型与权重 ({readyModelsCount}/{models.length || 6})
-          </TabsTrigger>
-          <TabsTrigger value="vlm" className="gap-1.5">
-            <Bot className="size-3.5" />
-            VLM 预设 ({vlmPresets.length})
           </TabsTrigger>
         </TabsList>
 
@@ -324,7 +336,7 @@ export function PrelabelHubPage() {
                 </div>
                 <div className="flex gap-2">
                   <Button asChild size="sm">
-                    <Link to="/annotation/prelabel/new">
+                    <Link to={NEW_PRELABEL_JOB_PATH}>
                       <Plus className="size-4" />
                       新建预标注任务
                     </Link>
@@ -352,7 +364,7 @@ export function PrelabelHubPage() {
                         <div className="min-w-0 grid gap-1.5">
                           <div className="flex flex-wrap items-center gap-2">
                             <Link
-                              to={`/annotation/prelabel/${job.id}`}
+                              to={prelabelJobDetailPath(job.id)}
                               className="text-base font-semibold hover:text-primary hover:underline"
                             >
                               {job.name}
@@ -425,7 +437,7 @@ export function PrelabelHubPage() {
                             </Button>
                           )}
                           <Button size="xs" variant="outline" asChild>
-                            <Link to={`/annotation/prelabel/${job.id}`}>
+                            <Link to={prelabelJobDetailPath(job.id)}>
                               查看详情
                               <ExternalLink className="size-3" />
                             </Link>
@@ -514,16 +526,7 @@ export function PrelabelHubPage() {
           )}
         </TabsContent>
 
-        {/* Tab 2: 在线模型服务 */}
-        <TabsContent value="services">
-          <ServicesTab
-            models={models}
-            deployModelRequest={deployModelRequest}
-            onClearDeployModelRequest={() => setDeployModelRequest(null)}
-          />
-        </TabsContent>
-
-        {/* Tab 3: 单图试跑与调参 */}
+        {/* Tab 2: 单图试跑与调参 */}
         <TabsContent value="playground">
           <PlaygroundTab
             models={models}
@@ -531,29 +534,9 @@ export function PrelabelHubPage() {
             initialModel={playgroundModel}
           />
         </TabsContent>
-
-        {/* Tab 4: 模型与权重 */}
-        <TabsContent value="models">
-          <ModelsAndWeightsTab
-            models={models}
-            onGoVLMTab={() => setTab("vlm")}
-            onGoServicesTab={() => setTab("services")}
-            onDeployModel={(m) => {
-              setDeployModelRequest(m.key)
-              setTab("services")
-            }}
-            onTryModel={(m) => {
-              setPlaygroundModel(m.key)
-              setTab("playground")
-            }}
-          />
-        </TabsContent>
-
-        {/* Tab 5: VLM 预设 */}
-        <TabsContent value="vlm">
-          <VLMPresetsTab presets={vlmPresets} />
-        </TabsContent>
       </Tabs>
     </div>
   )
 }
+
+export const PrelabelPage = PrelabelHubPage

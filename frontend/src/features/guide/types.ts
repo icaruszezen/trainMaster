@@ -1,7 +1,13 @@
 import type { ModuleId } from "@/config/navigation"
 
 export type GuideGroupId =
-  "quickstart" | "data" | "annotation" | "training" | "evaluation" | "system"
+  | "quickstart"
+  | "data"
+  | "annotation"
+  | "ai"
+  | "training"
+  | "evaluation"
+  | "system"
 
 export type GuideChapterId =
   | "quickstart"
@@ -9,6 +15,7 @@ export type GuideChapterId =
   | "datasets"
   | "annotation"
   | "prelabel"
+  | "ai-config"
   | "reviews"
   | "data-versions"
   | "training-jobs"

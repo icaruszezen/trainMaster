@@ -62,6 +62,7 @@ import { ModelParamsEditor } from "@/features/prelabel/components/model-params-e
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
 import { PrelabelImageLightbox } from "@/features/prelabel/components/prelabel-image-lightbox"
 import { PrelabelImagePickerGrid } from "@/features/prelabel/components/prelabel-image-picker-grid"
+import { NEW_PRELABEL_JOB_PATH } from "@/features/prelabel/paths"
 import { formatBytes, formatNumber } from "@/lib/format"
 
 const ALL_IMAGES: ImageFilters = { status: "all", label: "", q: "" }
@@ -543,7 +544,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
             <Button
               variant="outline"
               onClick={() =>
-                navigate("/annotation/prelabel/new", {
+                navigate(NEW_PRELABEL_JOB_PATH, {
                   state: {
                     prefillModel: selectedModel,
                     prefillParams: params,

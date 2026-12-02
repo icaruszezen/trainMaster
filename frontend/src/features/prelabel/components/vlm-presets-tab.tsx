@@ -79,7 +79,7 @@ export function VLMPresetsTab({ presets }: Props) {
     <div className="grid gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">
-          配置 OpenAI 兼容（如 SiliconFlow Qwen3-VL / 内网 vLLM）或 Anthropic 视觉大模型接口，由平台服务端并发调用。
+          配置 OpenAI 兼容（如 SiliconFlow Qwen3-VL / 内网 vLLM）或 Anthropic 多模态大模型（LLM / VLM）接口，由平台服务端并发调用。
         </p>
         <Button
           size="sm"
@@ -89,7 +89,7 @@ export function VLMPresetsTab({ presets }: Props) {
           }}
         >
           <Plus className="size-4" />
-          新建 VLM 预设
+          新建 LLM / VLM 预设
         </Button>
       </div>
 
@@ -98,9 +98,9 @@ export function VLMPresetsTab({ presets }: Props) {
           <CardContent className="flex flex-col items-center justify-center gap-3 py-12 text-center">
             <PlugZap className="size-8 text-muted-foreground/60" />
             <div>
-              <div className="font-medium">还没有配置 VLM 预设</div>
+              <div className="font-medium">还没有配置 LLM / VLM 预设</div>
               <p className="mt-1 text-xs text-muted-foreground">
-                添加视觉大模型端点后，即可在推荐工业缺陷流程与单图试跑中启用 AI 三栏对比审核与双次投票。
+                添加多模态大模型端点后，即可在智能预标注推荐流程与单图试跑中启用 AI 三栏对比审核与双次投票。
               </p>
             </div>
             <Button
@@ -111,7 +111,7 @@ export function VLMPresetsTab({ presets }: Props) {
               }}
             >
               <Plus className="size-4" />
-              添加第一个 VLM 预设
+              添加第一个 LLM / VLM 预设
             </Button>
           </CardContent>
         </Card>

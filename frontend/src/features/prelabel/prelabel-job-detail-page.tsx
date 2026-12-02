@@ -53,6 +53,8 @@ import {
   type HeatmapViewMode,
 } from "@/features/prelabel/components/heatmap-controls"
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
+import { PRELABEL_PATH } from "@/features/prelabel/paths"
+import { usePageTitle } from "@/hooks/use-page-title"
 import { formatDateTime, formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -93,6 +95,8 @@ export function PrelabelJobDetailPage() {
   const job = jobQ.data
   const images = imagesQ.data?.items ?? []
 
+  usePageTitle(job ? job.name : jobQ.isPending ? null : "预标注任务不存在")
+
   const heatmapModel = useMemo(() => {
     const found = job?.pipeline.find(
       (s) => s.model === "dinov2" || s.model === "anomalib"
@@ -113,7 +117,7 @@ export function PrelabelJobDetailPage() {
         <div className="text-lg font-medium">预标注任务不存在或已被删除</div>
         <div>
           <Button asChild variant="outline">
-            <Link to="/annotation/prelabel">返回智能预标注</Link>
+            <Link to={PRELABEL_PATH}>返回智能预标注</Link>
           </Button>
         </div>
       </div>
@@ -186,7 +190,7 @@ export function PrelabelJobDetailPage() {
         <div className="grid gap-1.5">
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="ghost" size="xs" asChild>
-              <Link to="/annotation/prelabel">
+              <Link to={PRELABEL_PATH}>
                 <ArrowLeft className="size-3.5" />
                 返回列表
               </Link>
@@ -302,7 +306,7 @@ export function PrelabelJobDetailPage() {
             onClick={async () => {
               await deletePrelabelJob(job.id)
               toast.success("已删除预标注任务")
-              navigate("/annotation/prelabel")
+              navigate(PRELABEL_PATH)
             }}
           >
             <Trash2 className="size-4" />

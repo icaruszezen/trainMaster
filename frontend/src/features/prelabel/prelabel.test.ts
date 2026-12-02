@@ -20,6 +20,19 @@ import {
   parseHeatmapOpacity,
 } from "@/features/prelabel/components/heatmap-controls"
 import {
+  AI_CONFIG_PATH,
+  aiConfigPath,
+  isMovedConfigTab,
+  isPrelabelModelKey,
+  NEW_PRELABEL_JOB_PATH,
+  parseAiConfigTab,
+  parsePrelabelTab,
+  PRELABEL_PATH,
+  prelabelJobDetailPath,
+  prelabelPlaygroundPath,
+  resolveLegacyPrelabelRedirect,
+} from "@/features/prelabel/paths"
+import {
   groupWorkflowPresets,
   pickDefaultPresetKey,
   presetProducesHeatmaps,
@@ -30,6 +43,63 @@ import {
   reviewModelText,
   reviewModelTitle,
 } from "@/features/reviews/review-format"
+
+describe("prelabel and AI config paths", () => {
+  it("builds canonical /ai/prelabel and /ai/config paths", () => {
+    expect(PRELABEL_PATH).toBe("/ai/prelabel")
+    expect(NEW_PRELABEL_JOB_PATH).toBe("/ai/prelabel/new")
+    expect(AI_CONFIG_PATH).toBe("/ai/config")
+    expect(prelabelJobDetailPath(42)).toBe("/ai/prelabel/42")
+    expect(prelabelPlaygroundPath()).toBe("/ai/prelabel?tab=playground")
+    expect(prelabelPlaygroundPath("sam3")).toBe(
+      "/ai/prelabel?tab=playground&model=sam3"
+    )
+    expect(aiConfigPath()).toBe("/ai/config")
+    expect(aiConfigPath("services")).toBe("/ai/config")
+    expect(aiConfigPath("models")).toBe("/ai/config?tab=models")
+    expect(aiConfigPath("llm")).toBe("/ai/config?tab=llm")
+  })
+
+  it("parses tabs and resolves legacy prelabel redirects accurately", () => {
+    expect(parsePrelabelTab(null)).toBe("jobs")
+    expect(parsePrelabelTab("playground")).toBe("playground")
+    expect(parsePrelabelTab("unknown")).toBe("jobs")
+
+    expect(parseAiConfigTab(null)).toBe("services")
+    expect(parseAiConfigTab("services")).toBe("services")
+    expect(parseAiConfigTab("models")).toBe("models")
+    expect(parseAiConfigTab("llm")).toBe("llm")
+    expect(parseAiConfigTab("vlm")).toBe("llm")
+
+    expect(isMovedConfigTab("services")).toBe(true)
+    expect(isMovedConfigTab("models")).toBe(true)
+    expect(isMovedConfigTab("vlm")).toBe(true)
+    expect(isMovedConfigTab("llm")).toBe(true)
+    expect(isMovedConfigTab("jobs")).toBe(false)
+    expect(isMovedConfigTab("playground")).toBe(false)
+
+    expect(isPrelabelModelKey("dinov2")).toBe(true)
+    expect(isPrelabelModelKey("invalid")).toBe(false)
+
+    expect(resolveLegacyPrelabelRedirect(new URLSearchParams())).toBe(
+      "/ai/prelabel"
+    )
+    expect(
+      resolveLegacyPrelabelRedirect(new URLSearchParams("tab=services"))
+    ).toBe("/ai/config")
+    expect(
+      resolveLegacyPrelabelRedirect(new URLSearchParams("tab=models"))
+    ).toBe("/ai/config?tab=models")
+    expect(
+      resolveLegacyPrelabelRedirect(new URLSearchParams("tab=vlm"))
+    ).toBe("/ai/config?tab=llm")
+    expect(
+      resolveLegacyPrelabelRedirect(
+        new URLSearchParams("tab=playground&model=anomalib")
+      )
+    ).toBe("/ai/prelabel?tab=playground&model=anomalib")
+  })
+})
 
 describe("prelabel api helpers", () => {
   it("builds stable query keys for jobs, presets, models, and services", () => {

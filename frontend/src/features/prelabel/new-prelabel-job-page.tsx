@@ -65,6 +65,11 @@ import { ModelParamsEditor } from "@/features/prelabel/components/model-params-e
 import { PrelabelImageLightbox } from "@/features/prelabel/components/prelabel-image-lightbox"
 import { PrelabelImagePickerGrid } from "@/features/prelabel/components/prelabel-image-picker-grid"
 import {
+  aiConfigPath,
+  PRELABEL_PATH,
+  prelabelJobDetailPath,
+} from "@/features/prelabel/paths"
+import {
   groupWorkflowPresets,
   modelProducesHeatmaps,
   pickDefaultPresetKey,
@@ -75,6 +80,7 @@ import {
 import { projectClassesQuery, projectsQuery } from "@/features/projects/api"
 import { reviewsQuery } from "@/features/reviews/api"
 import { useDebouncedValue } from "@/hooks/use-debounced-value"
+import { usePageTitle } from "@/hooks/use-page-title"
 import { formatBytes, formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -91,6 +97,7 @@ function nextUid() {
 }
 
 export function NewPrelabelJobPage() {
+  usePageTitle("新建预标注任务")
   const navigate = useNavigate()
   const location = useLocation()
   const prefill = (location.state as {
@@ -474,7 +481,7 @@ export function NewPrelabelJobPage() {
         })),
       })
       toast.success("预标注任务已创建并开始执行")
-      navigate(`/annotation/prelabel/${job.id}`)
+      navigate(prelabelJobDetailPath(job.id))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "创建失败")
     } finally {
@@ -589,7 +596,7 @@ export function NewPrelabelJobPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <Button variant="ghost" size="sm" asChild>
-            <Link to="/annotation/prelabel">
+            <Link to={PRELABEL_PATH}>
               <ArrowLeft className="size-4" />
               返回
             </Link>
@@ -673,10 +680,10 @@ export function NewPrelabelJobPage() {
                     </span>
                     {vlmPresets.length === 0 ? (
                       <Link
-                        to="/annotation/prelabel?tab=vlm"
+                        to={aiConfigPath("llm")}
                         className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
                       >
-                        尚未配置 VLM 预设 · 去配置
+                        尚未配置 LLM / VLM 预设 · 前往 AI配置中心
                       </Link>
                     ) : (
                       <Badge variant="secondary" className="text-[10px]">
@@ -1688,12 +1695,12 @@ export function NewPrelabelJobPage() {
                 <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
                   <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                   <span>
-                    当前流程包含 VLM 审核步骤，但平台尚未配置任何 VLM 预设。请前往{" "}
+                    当前流程包含 VLM 审核步骤，但平台尚未配置任何 LLM / VLM 预设。请前往{" "}
                     <Link
-                      to="/annotation/prelabel?tab=vlm"
+                      to={aiConfigPath("llm")}
                       className="font-medium underline underline-offset-4"
                     >
-                      VLM 预设页面
+                      AI配置中心 · LLM配置
                     </Link>{" "}
                     配置，或返回第 1 步改选「纯本地（无需 VLM）」预设流程。
                   </span>
@@ -1707,7 +1714,14 @@ export function NewPrelabelJobPage() {
                 <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
                   <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                   <span>
-                    部分本地视觉模型在平台目录中尚未检测到完整权重。若权重放置在远程训练节点本地目录则可正常执行；否则建议先前往「模型与权重」页面上传或在线拉取。
+                    部分本地视觉模型在平台目录中尚未检测到完整权重。若权重放置在远程训练节点本地目录则可正常执行；否则建议先前往{" "}
+                    <Link
+                      to={aiConfigPath("models")}
+                      className="font-medium underline underline-offset-4"
+                    >
+                      AI配置中心 · 模型权重配置
+                    </Link>{" "}
+                    上传或在线拉取。
                   </span>
                 </div>
               )}

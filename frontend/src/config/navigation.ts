@@ -8,6 +8,7 @@
 import {
   BookOpen,
   Boxes,
+  BrainCircuit,
   Database,
   FolderKanban,
   Gauge,
@@ -38,6 +39,7 @@ export type ModuleId =
   | "annotation-workspace"
   | "labels"
   | "prelabel"
+  | "ai-config"
   | "training-jobs"
   | "training-templates"
   | "compute"
@@ -219,21 +221,42 @@ export const navGroups: NavGroup[] = [
           "跨数据集复用",
         ],
       },
+    ],
+  },
+  {
+    id: "ai",
+    title: "AI",
+    items: [
       {
         id: "prelabel",
         title: "智能预标注",
-        path: "/annotation/prelabel",
+        path: "/ai/prelabel",
         icon: Sparkles,
         description:
-          "结合 DINOv2、Anomalib、GroundingDINO、LocateAnything-3B、SAM 3 与多模态 VLM 审核，支持单模型独立调用或自由编排推荐流程，完成后自动生成待复核的模型审图任务。",
+          "结合 DINOv2、Anomalib、GroundingDINO、LocateAnything-3B、SAM 3 与多模态 LLM 审核，支持单模型独立试跑调参或自由编排推荐流程，完成后自动生成待复核的模型审图任务。",
         status: "ready",
         apiPath: "/api/v1/prelabel",
         features: [
-          "多数据集批量预标注：勾选正常 OK 正样本（缩略图点选、整数据集或子目录前缀）并可星标 VLM 对比参考图",
-          "6 大视觉模型均支持单独独立调用（含单图试跑与调参工作台）及自由编排推荐流程与自定义链路",
-          "自动生成模型审图任务并携带 VLM 判定理由、严重度、置信度与 SAM 3 像素 Mask / 异常热力图",
-          "统一管理本地模型权重（浏览器分片上传 / 训练节点在线下载）与多组 VLM API 预设及连通性测试",
+          "多数据集批量预标注：勾选正常 OK 正样本（缩略图点选、整数据集或子目录前缀）并可星标对照参考图",
+          "6 大视觉模型均支持单图试跑与实时画布调参，满意后一键带入批量任务",
+          "支持纯本地（无需 LLM）与多模态 LLM 复核预设流程及自定义多步编排",
+          "自动生成模型审图任务并携带 AI 判定理由、置信度与 SAM 3 像素 Mask / 异常热力图",
           "支持导出 COCO JSON + RLE 掩码 + masks/*.png + summary.json 完整压缩包",
+        ],
+      },
+      {
+        id: "ai-config",
+        title: "AI配置中心",
+        path: "/ai/config",
+        icon: BrainCircuit,
+        description:
+          "统一管理模型在线服务（指定训练节点、显卡与开放 HTTP API 端口）、本地模型权重上传与在线拉取，以及多模态 LLM / VLM 接口配置与连通性测试。",
+        status: "ready",
+        apiPath: "/api/v1/prelabel",
+        features: [
+          "模型在线服务：将已就绪的本地视觉模型常驻部署到指定训练节点与显卡，开放 HTTP API 端口供外部系统调用并加速预标注",
+          "模型权重配置：集中查看 6 大视觉模型的运行时与权重状态，支持浏览器分片上传、训练节点在线拉取与清理",
+          "LLM配置：统一管理多组 OpenAI 兼容或 Anthropic 视觉大模型接口预设，支持密钥脱敏保管、连通性测试与默认预设切换",
         ],
       },
     ],
@@ -417,7 +440,7 @@ export const navGroups: NavGroup[] = [
           "按工作流整理的界面操作手册，配合真实截图与交互式编号标注，覆盖全部已上线功能模块。",
         status: "ready",
         features: [
-          "覆盖端到端全流程速览与全部 13 个已上线模块的分步界面操作指引",
+          "覆盖端到端全流程速览与全部 15 个已上线模块的分步界面操作指引",
           "配真实高清界面截图与交互式 ①②③ 编号标注，支持点击放大查看与一键隐藏标注",
           "按工作流分组的章节目录、站内关键词检索与快捷直达对应功能页面",
           "标注工作台与模型审图快捷键速查表、离线审图与训练节点接入指引",

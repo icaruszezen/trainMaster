@@ -26,6 +26,7 @@ import {
   AnomalyScoreBadge,
   HeatmapLegendBar,
 } from "@/features/prelabel/components/heatmap-controls"
+import { prelabelJobDetailPath } from "@/features/prelabel/paths"
 import type {
   ReviewImageAIMetadata,
   ReviewImageDetail,
@@ -339,7 +340,7 @@ export function PrelabelAIMetadataCard({
       action={
         !local && jobId ? (
           <Link
-            to={`/annotation/prelabel/${jobId}`}
+            to={prelabelJobDetailPath(jobId)}
             className="inline-flex items-center gap-1 text-xs text-primary underline-offset-4 hover:underline"
           >
             <Sparkles className="size-3" />
