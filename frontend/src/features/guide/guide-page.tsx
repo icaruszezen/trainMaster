@@ -214,7 +214,7 @@ export function GuidePage() {
     <div className="space-y-6">
       <PageHeader
         title="操作指南"
-        description="按工业视觉质检工作流整理的界面操作手册，涵盖全部 13 个已上线模块，配真实界面截图与交互式编号标注。"
+        description={`按工业视觉质检工作流整理的界面操作手册，涵盖全部 ${guideChapters.length} 个已上线模块，配真实界面截图与交互式编号标注。`}
         actions={
           <>
             <DropdownMenu>

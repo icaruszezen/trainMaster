@@ -84,6 +84,8 @@ describe("guide paths and contextual help mapping", () => {
     expect(guideChapterForModule("inference")).toBe("quickstart")
     expect(guideChapterForModule(undefined)).toBe("quickstart")
     expect(guideChapterForModule("reviews")).toBe("reviews")
+    expect(guideChapterForModule("prelabel")).toBe("prelabel")
+    expect(guideChapterForModule("ai-config")).toBe("ai-config")
   })
 })
 
@@ -107,6 +109,12 @@ describe("searchGuideChapters", () => {
     expect(
       searchGuideChapters(guideChapters, "回收站 7 天").map((m) => m.chapter.id)
     ).toContain("recycle-bin")
+    expect(
+      searchGuideChapters(guideChapters, "AI配置中心").map((m) => m.chapter.id)
+    ).toContain("ai-config")
+    expect(
+      searchGuideChapters(guideChapters, "LLM配置").map((m) => m.chapter.id)
+    ).toContain("ai-config")
     expect(searchGuideChapters(guideChapters, "不存在的关键词xyz")).toEqual([])
   })
 })

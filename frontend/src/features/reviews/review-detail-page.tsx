@@ -77,6 +77,7 @@ import {
   ReviewActionsMenu,
   useReviewActions,
 } from "@/features/reviews/review-actions"
+import { prelabelJobDetailPath } from "@/features/prelabel/paths"
 import {
   datasetNamesText,
   inferenceReport,
@@ -338,7 +339,7 @@ function ReviewMeta({ review }: { review: Review }) {
       {isPrelabel ? (
         review.prelabel_job_id ? (
           <Link
-            to={`/annotation/prelabel/${review.prelabel_job_id}`}
+            to={prelabelJobDetailPath(review.prelabel_job_id)}
             className="inline-flex min-w-0 items-center gap-1.5 underline-offset-4 hover:text-foreground hover:underline"
           >
             <Badge
@@ -1005,7 +1006,7 @@ function InferenceInfoCard({ review }: { review: Review }) {
               <Fact label="预标注任务">
                 {review.prelabel_job_id ? (
                   <Link
-                    to={`/annotation/prelabel/${review.prelabel_job_id}`}
+                    to={prelabelJobDetailPath(review.prelabel_job_id)}
                     className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
                   >
                     <Sparkles className="size-3.5" />

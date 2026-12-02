@@ -18,7 +18,8 @@
 | 标注 | 标注任务：分配、进度、审核返修、抽检 | `/annotation/tasks` | `/api/v1/annotation/tasks` | 规划中 |
 | 标注 | 标注工作台：矩形框画框与编辑、按项目类别列表与已有标签提示类别、快捷键、撤销重做、自动保存为 VOC | `/annotation/workspace` | `/api/v1/datasets` | 已完成 |
 | 标注 | 标签体系：缺陷类别、颜色与快捷键、层级与别名 | `/annotation/labels` | `/api/v1/annotation/labels` | 规划中 |
-| 标注 | 智能预标注：模型预标注、视觉大模型、模板匹配 | `/annotation/prelabel` | — | 规划中 |
+| AI | 智能预标注：6 大视觉模型协同预标注、单图试跑调参、纯本地/LLM 复核流程、自动生成模型审图与 COCO + Mask + 热力图导出 | `/ai/prelabel` | `/api/v1/prelabel` | 已完成 |
+| AI | AI配置中心：模型在线服务（指定节点/显卡常驻开放 HTTP API 端口）、模型权重配置（分片上传/在线拉取）、LLM配置（多模态 VLM 端点预设与连通性测试） | `/ai/config` | `/api/v1/prelabel` | 已完成 |
 | 模型训练 | 训练任务：全量 YOLO 参数编辑（官方默认值）、从头训练 / 预训练微调 / 断点续训、排队调度、实时日志与曲线、权重入库 | `/training/jobs` | `/api/v1/training` | 已完成 |
 | 系统 | 回收站：删除的数据集、审图版本、数据版本与模型保留 7 天，期间可以恢复，到期后自动永久删除 | `/system/recycle-bin` | `/api/v1/recycle-bin` | 已完成 |
 | 模型训练 | 计算资源：训练节点自动接入、显卡 / CPU / 内存与 CUDA 环境识别、实时监控、重新检测 | `/training/compute` | `/api/v1/compute` | 已完成 |

@@ -11,12 +11,18 @@ import { EvaluationDetailPage } from "@/features/evaluation/evaluation-detail-pa
 import { EvaluationsPage } from "@/features/evaluation/evaluations-page"
 import { NewEvaluationPage } from "@/features/evaluation/new-evaluation-page"
 import { GuidePage } from "@/features/guide/guide-page"
-import { PrelabelPage } from "@/features/annotation/prelabel-page"
 import { InferencePage } from "@/features/models/inference-page"
 import { ModelDetailPage } from "@/features/models/model-detail-page"
 import { ModelsPage } from "@/features/models/models-page"
+import { AiConfigPage } from "@/features/prelabel/ai-config-page"
+import {
+  LegacyNewPrelabelRedirect,
+  LegacyPrelabelJobRedirect,
+  LegacyPrelabelRedirect,
+} from "@/features/prelabel/legacy-redirects"
 import { NewPrelabelJobPage } from "@/features/prelabel/new-prelabel-job-page"
 import { PrelabelJobDetailPage } from "@/features/prelabel/prelabel-job-detail-page"
+import { PrelabelPage } from "@/features/prelabel/prelabel-page"
 import { ProjectDetailPage } from "@/features/projects/project-detail-page"
 import { ReviewDetailPage } from "@/features/reviews/review-detail-page"
 import { ReviewWorkspacePage } from "@/features/reviews/review-workspace-page"
@@ -132,15 +138,26 @@ describe("routes", () => {
     expect(leafComponent("/datasets/12")).toBe(DatasetDetailPage)
   })
 
-  it("routes prelabel hub, wizard, and job detail pages", () => {
-    expect(leafComponent("/annotation/prelabel")).toBe(PrelabelPage)
-    expect(leafComponent("/annotation/prelabel/new")).toBe(NewPrelabelJobPage)
-    expect(leafComponent("/annotation/prelabel/18")).toBe(PrelabelJobDetailPage)
+  it("routes AI prelabel hub, wizard, job detail, AI config center, and legacy redirects", () => {
+    expect(leafComponent("/ai/prelabel")).toBe(PrelabelPage)
+    expect(leafComponent("/ai/prelabel/new")).toBe(NewPrelabelJobPage)
+    expect(leafComponent("/ai/prelabel/18")).toBe(PrelabelJobDetailPage)
+    expect(leafComponent("/ai/prelabel/18/extra")).toBe(NotFoundPage)
+    expect(leafComponent("/ai/config")).toBe(AiConfigPage)
+    expect(leafComponent("/ai/config/extra")).toBe(NotFoundPage)
+    expect(leafComponent("/annotation/prelabel")).toBe(LegacyPrelabelRedirect)
+    expect(leafComponent("/annotation/prelabel/new")).toBe(
+      LegacyNewPrelabelRedirect
+    )
+    expect(leafComponent("/annotation/prelabel/18")).toBe(
+      LegacyPrelabelJobRedirect
+    )
     expect(leafComponent("/annotation/prelabel/18/extra")).toBe(NotFoundPage)
     for (const path of [
-      "/annotation/prelabel",
-      "/annotation/prelabel/new",
-      "/annotation/prelabel/18",
+      "/ai/prelabel",
+      "/ai/prelabel/new",
+      "/ai/prelabel/18",
+      "/ai/config",
     ]) {
       expect(leaf(path)?.handle, path).toBeUndefined()
     }

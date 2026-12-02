@@ -228,7 +228,7 @@ export function ModelsAndWeightsTab({
                   <div className="flex flex-wrap gap-1.5">
                     {isServer ? (
                       <Button size="xs" variant="outline" onClick={onGoVLMTab}>
-                        配置 VLM 预设
+                        前往 LLM配置
                       </Button>
                     ) : (
                       <>

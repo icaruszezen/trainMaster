@@ -89,18 +89,46 @@ describe("navigation config", () => {
     expect(getNavItem("prelabel")).toMatchObject({
       status: "ready",
       title: "智能预标注",
-      path: "/annotation/prelabel",
+      path: "/ai/prelabel",
       apiPath: "/api/v1/prelabel",
     })
-    expect(findActiveNavItem("/annotation/prelabel/new")).toMatchObject({
-      group: { id: "annotation" },
+    expect(getNavItem("ai-config")).toMatchObject({
+      status: "ready",
+      title: "AI配置中心",
+      path: "/ai/config",
+      apiPath: "/api/v1/prelabel",
+    })
+    const annotationGroup = navGroups.find((g) => g.id === "annotation")
+    expect(annotationGroup?.items.map((item) => item.id)).toEqual([
+      "annotation-tasks",
+      "annotation-workspace",
+      "labels",
+    ])
+    const aiGroup = navGroups.find((g) => g.id === "ai")
+    expect(aiGroup?.title).toBe("AI")
+    expect(aiGroup?.items.map((item) => item.id)).toEqual([
+      "prelabel",
+      "ai-config",
+    ])
+    expect(findActiveNavItem("/ai/prelabel")).toMatchObject({
+      group: { id: "ai", title: "AI" },
+      item: { id: "prelabel" },
+      exact: true,
+    })
+    expect(findActiveNavItem("/ai/prelabel/new")).toMatchObject({
+      group: { id: "ai", title: "AI" },
       item: { id: "prelabel" },
       exact: false,
     })
-    expect(findActiveNavItem("/annotation/prelabel/42")).toMatchObject({
-      group: { id: "annotation" },
+    expect(findActiveNavItem("/ai/prelabel/42")).toMatchObject({
+      group: { id: "ai", title: "AI" },
       item: { id: "prelabel" },
       exact: false,
+    })
+    expect(findActiveNavItem("/ai/config")).toMatchObject({
+      group: { id: "ai", title: "AI" },
+      item: { id: "ai-config" },
+      exact: true,
     })
   })
 

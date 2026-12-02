@@ -1226,9 +1226,9 @@ exports/data-versions/
 | `POST /api/v1/compute/agent/evaluations/{id}/complete` | 节点提交运行摘要完成评估并原子置为 `succeeded` |
 | `POST /api/v1/compute/agent/evaluations/{id}/fail` | 节点上报评估执行失败与异常堆栈 |
 
-## 16. 智能预标注
+## 16. 智能预标注与 AI配置中心
 
-智能预标注（`/annotation/prelabel`，后端 `internal/prelabel`，训练节点 `trainer/trainmaster_trainer/prelabel/`，前端 `src/features/prelabel/`）集成 **DINOv2、Anomalib、GroundingDINO、LocateAnything-3B、SAM 3、多模态 VLM 审核** 6 大视觉模型：支持将已下载的本地视觉模型**按指定训练节点、指定 GPU 卡（或 CPU）与开放 HTTP 端口部署为常驻在线服务**直接对外提供 API；同时支持单模型独立试跑、优先复用常驻服务或指定节点/显卡按需执行，以及按内置推荐流程或自定义链路多步串联，批量任务完成后自动生成 `source_kind = 'prelabel'` 的就绪模型审图任务，纳入平台现有的“人工审图 / 本地离线审图 → 合并审图版本 → 冻结数据版本 → 训练”闭环。
+智能预标注（`/ai/prelabel`）与 AI配置中心（`/ai/config`，均归属侧边栏「AI」分组，后端 `internal/prelabel`，训练节点 `trainer/trainmaster_trainer/prelabel/`，前端 `src/features/prelabel/`）集成 **DINOv2、Anomalib、GroundingDINO、LocateAnything-3B、SAM 3、多模态 LLM / VLM 审核** 6 大视觉模型：AI配置中心集中管理**模型在线服务**（按指定训练节点、指定 GPU 卡/CPU 与开放 HTTP 端口常驻部署并对外提供 API）、**模型权重配置**（浏览器分片上传与训练节点在线拉取）以及 **LLM配置**（多模态视觉大模型接口预设与连通性测试）；智能预标注则聚焦单模型独立试跑调参、优先复用常驻服务或指定节点/显卡按需执行，以及按内置推荐流程或自定义链路多步串联，批量任务完成后自动生成 `source_kind = 'prelabel'` 的就绪模型审图任务，纳入平台现有的“人工审图 / 本地离线审图 → 合并审图版本 → 冻结数据版本 → 训练”闭环。
 
 ### 数据模型（`0022_prelabel.sql`、`0023_prelabel_services.sql`）
 

@@ -330,7 +330,7 @@ export function DeployServiceDialog({
             <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
               <span>
-                模型「{selectedModel?.name ?? modelKey}」的权重尚未就绪，请先前往「模型与权重」页完成下载或上传后再部署。
+                模型「{selectedModel?.name ?? modelKey}」的权重尚未就绪，请先前往「模型权重配置」页签完成下载或上传后再部署。
               </span>
             </div>
           )}

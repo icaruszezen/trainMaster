@@ -19,6 +19,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { MODEL_LABELS, type ModelService } from "@/features/prelabel/api"
+import { aiConfigPath } from "@/features/prelabel/paths"
 import type {
   ComputeNode,
   EnvironmentIssue,
@@ -126,7 +127,7 @@ export function NodeCard({
             <EnvironmentStatusBadge badge={environmentBadge(node)} />
             {runningServices.length > 0 && (
               <Link
-                to="/annotation/prelabel?tab=services"
+                to={aiConfigPath("services")}
                 className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
                 title="查看该节点上的常驻预标注模型服务"
               >
@@ -587,7 +588,7 @@ function NodePrelabelServicesStrip({
         {services.map((svc) => (
           <Link
             key={svc.id}
-            to="/annotation/prelabel?tab=services"
+            to={aiConfigPath("services")}
             className="inline-flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-1 text-xs transition hover:border-primary/40 hover:bg-muted/60"
             title={`${svc.name} (${svc.status}) · 端口 ${svc.port}`}
           >
@@ -657,7 +658,7 @@ function GpuRow({
             {services.map((svc) => (
               <Link
                 key={svc.id}
-                to="/annotation/prelabel?tab=services"
+                to={aiConfigPath("services")}
                 className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
                 title={`常驻预标注服务：${svc.name}（端口 :${svc.port}）`}
               >

@@ -6,7 +6,6 @@ import { AnnotationEditorPage } from "@/features/annotation/annotation-editor-pa
 import { AnnotationTasksPage } from "@/features/annotation/annotation-tasks-page"
 import { AnnotationWorkspacePage } from "@/features/annotation/annotation-workspace-page"
 import { LabelsPage } from "@/features/annotation/labels-page"
-import { PrelabelPage } from "@/features/annotation/prelabel-page"
 import { DashboardPage } from "@/features/dashboard/dashboard-page"
 import { DataVersionDetailPage } from "@/features/data-versions/data-version-detail-page"
 import { DataVersionsPage } from "@/features/data-versions/data-versions-page"
@@ -21,8 +20,15 @@ import { GuidePage } from "@/features/guide/guide-page"
 import { InferencePage } from "@/features/models/inference-page"
 import { ModelDetailPage } from "@/features/models/model-detail-page"
 import { ModelsPage } from "@/features/models/models-page"
+import { AiConfigPage } from "@/features/prelabel/ai-config-page"
+import {
+  LegacyNewPrelabelRedirect,
+  LegacyPrelabelJobRedirect,
+  LegacyPrelabelRedirect,
+} from "@/features/prelabel/legacy-redirects"
 import { NewPrelabelJobPage } from "@/features/prelabel/new-prelabel-job-page"
 import { PrelabelJobDetailPage } from "@/features/prelabel/prelabel-job-detail-page"
+import { PrelabelPage } from "@/features/prelabel/prelabel-page"
 import { ProjectDetailPage } from "@/features/projects/project-detail-page"
 import { ReviewDetailPage } from "@/features/reviews/review-detail-page"
 import { ReviewWorkspacePage } from "@/features/reviews/review-workspace-page"
@@ -58,6 +64,7 @@ export const pages: Record<ModuleId, ComponentType> = {
   "annotation-workspace": AnnotationWorkspacePage,
   labels: LabelsPage,
   prelabel: PrelabelPage,
+  "ai-config": AiConfigPage,
   "training-jobs": TrainingJobsPage,
   "training-templates": TrainingTemplatesPage,
   compute: ComputePage,
@@ -123,10 +130,20 @@ export const routes: RouteObject[] = [
             Component: AnnotationEditorPage,
             handle: { fullBleed: true } satisfies RouteHandle,
           },
-          { path: "/annotation/prelabel/new", Component: NewPrelabelJobPage },
+          { path: "/ai/prelabel/new", Component: NewPrelabelJobPage },
+          {
+            path: "/ai/prelabel/:jobId",
+            Component: PrelabelJobDetailPage,
+          },
+          // 兼容历史 /annotation/prelabel* 地址，自动跳转至新版 /ai/* 路径。
+          { path: "/annotation/prelabel", Component: LegacyPrelabelRedirect },
+          {
+            path: "/annotation/prelabel/new",
+            Component: LegacyNewPrelabelRedirect,
+          },
           {
             path: "/annotation/prelabel/:jobId",
-            Component: PrelabelJobDetailPage,
+            Component: LegacyPrelabelJobRedirect,
           },
           { path: "/evaluation/new", Component: NewEvaluationPage },
           { path: "/evaluation/compare", Component: EvaluationComparePage },
