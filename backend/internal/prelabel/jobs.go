@@ -406,12 +406,30 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 		}
 		initSummary := JobSummary{Steps: stepSummaries, LabelCounts: map[string]int{}}
 
+		var pipelineTemplateID *int64
+		pipelineTemplateName := strings.TrimSpace(in.PipelineTemplateName)
+		if in.PipelineTemplateID != nil && *in.PipelineTemplateID > 0 {
+			var tid int64
+			var tname string
+			err := tx.QueryRow(ctx, `SELECT id, name FROM ai_pipeline_templates WHERE id = $1`, *in.PipelineTemplateID).Scan(&tid, &tname)
+			if err == nil {
+				pipelineTemplateID = &tid
+				if pipelineTemplateName == "" {
+					pipelineTemplateName = tname
+				}
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+
 		if err := tx.QueryRow(ctx, `INSERT INTO prelabel_jobs (
-				name, description, project_id, preset_key, input_box_source, pipeline,
+				name, description, project_id, preset_key, pipeline_template_id, pipeline_template_name,
+				input_box_source, pipeline,
 				reference_dataset_id, reference_image_id, target_node_id, target_device, service_bindings,
 				status, current_step_index, stage, progress_done, progress_total, summary
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'queued', 0, '', 0, $12, $13) RETURNING id`,
-			name, desc, projectID, presetKey, boxSrc, steps,
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'queued', 0, '', 0, $14, $15) RETURNING id`,
+			name, desc, projectID, presetKey, pipelineTemplateID, pipelineTemplateName,
+			boxSrc, steps,
 			resolvedRefDatasetID, resolvedRefImageID, targetNodeID, targetDevice, serviceBindings,
 			targetCount, initSummary).Scan(&jobID); err != nil {
 			return err
@@ -552,6 +570,7 @@ func (s *Service) loadInitialBoxes(ctx context.Context, datasetIDs []int64, src 
 }
 
 const jobSelectSQL = `SELECT j.id, j.name, j.description, j.project_id, p.name, j.preset_key,
+		j.pipeline_template_id, j.pipeline_template_name,
 		j.input_box_source, j.pipeline, j.reference_dataset_id, j.reference_image_id,
 		j.target_node_id, j.target_device, j.service_bindings,
 		j.status, j.current_step_index, j.stage, j.progress_done, j.progress_total,
@@ -571,6 +590,7 @@ func scanJob(row pgx.Row) (Job, error) {
 	var revID *int64
 	var revName *string
 	err := row.Scan(&j.ID, &j.Name, &j.Description, &projID, &projName, &j.PresetKey,
+		&j.PipelineTemplateID, &j.PipelineTemplateName,
 		&j.InputBoxSource, &j.Pipeline, &j.ReferenceDatasetID, &j.ReferenceImageID,
 		&j.TargetNodeID, &j.TargetDevice, &j.ServiceBindings,
 		&j.Status, &j.CurrentStepIndex, &j.Stage, &j.ProgressDone, &j.ProgressTotal,

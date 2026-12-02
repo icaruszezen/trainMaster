@@ -20,6 +20,8 @@ import { GuidePage } from "@/features/guide/guide-page"
 import { InferencePage } from "@/features/models/inference-page"
 import { ModelDetailPage } from "@/features/models/model-detail-page"
 import { ModelsPage } from "@/features/models/models-page"
+import { PipelineEditorPage } from "@/features/pipelines/pipeline-editor-page"
+import { PipelinesPage } from "@/features/pipelines/pipelines-page"
 import { AiConfigPage } from "@/features/prelabel/ai-config-page"
 import {
   LegacyNewPrelabelRedirect,
@@ -50,7 +52,7 @@ import { RouteErrorPage } from "@/pages/route-error-page"
 
 /**
  * 路由的 handle：404 路由带 notFound，标题与面包屑据此显示“页面不存在”；
- * fullBleed 的页面（标注工作台、网页审图）占满顶栏以下的区域，没有内边距、不滚动。
+ * fullBleed 的页面（标注工作台、网页审图、AI 流水线画布）占满顶栏以下的区域，没有内边距、不滚动。
  */
 export type RouteHandle = { notFound?: boolean; fullBleed?: boolean }
 
@@ -64,6 +66,7 @@ export const pages: Record<ModuleId, ComponentType> = {
   "annotation-workspace": AnnotationWorkspacePage,
   labels: LabelsPage,
   prelabel: PrelabelPage,
+  "ai-pipelines": PipelinesPage,
   "ai-config": AiConfigPage,
   "training-jobs": TrainingJobsPage,
   "training-templates": TrainingTemplatesPage,
@@ -134,6 +137,16 @@ export const routes: RouteObject[] = [
           {
             path: "/ai/prelabel/:jobId",
             Component: PrelabelJobDetailPage,
+          },
+          {
+            path: "/ai/pipelines/new",
+            Component: PipelineEditorPage,
+            handle: { fullBleed: true } satisfies RouteHandle,
+          },
+          {
+            path: "/ai/pipelines/:templateId",
+            Component: PipelineEditorPage,
+            handle: { fullBleed: true } satisfies RouteHandle,
           },
           // 兼容历史 /annotation/prelabel* 地址，自动跳转至新版 /ai/* 路径。
           { path: "/annotation/prelabel", Component: LegacyPrelabelRedirect },

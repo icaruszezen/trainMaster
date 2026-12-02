@@ -1,0 +1,1141 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type PointerEvent as ReactPointerEvent,
+  type WheelEvent,
+} from "react"
+import {
+  AlertCircle,
+  AlertTriangle,
+  Cpu,
+  LayoutGrid,
+  Maximize2,
+  Minus,
+  Plus,
+  Radio,
+  Trash2,
+} from "lucide-react"
+
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import {
+  getNodeAccent,
+  getNodeSpec,
+  NODE_ICONS,
+  PORT_TYPE_DOT_CLASSES,
+  PORT_TYPE_MAP,
+} from "@/features/pipelines/catalog"
+import { describeEdgeDataFlows } from "@/features/pipelines/graph-utils"
+import type {
+  NodePosition,
+  NodeSpec,
+  PipelineEdge,
+  PipelineGraph,
+  PipelineNode,
+  PipelineNodeType,
+  ValidationResult,
+} from "@/features/pipelines/types"
+import { cn } from "@/lib/utils"
+
+export const CANVAS_NODE_WIDTH = 276
+const INPUT_ANCHOR_Y = 44
+const OUTPUT_ANCHOR_Y = 44
+const IF_TRUE_ANCHOR_Y = 66
+const IF_FALSE_ANCHOR_Y = 100
+
+type Viewport = {
+  x: number
+  y: number
+  zoom: number
+}
+
+type PendingConnection = {
+  sourceId: string
+  sourceHandle: string
+  startX: number
+  startY: number
+  curX: number
+  curY: number
+}
+
+type Props = {
+  graph: PipelineGraph
+  validation: ValidationResult
+  catalog?: NodeSpec[]
+  selectedNodeId: string | null
+  selectedEdgeId: string | null
+  readOnly?: boolean
+  focusRequest?: { nodeId: string; nonce: number } | null
+  fitRequestNonce?: number
+  onSelectNode: (nodeId: string | null) => void
+  onSelectEdge: (edgeId: string | null) => void
+  onMoveNode: (nodeId: string, position: NodePosition, commit: boolean) => void
+  onConnectNodes: (
+    sourceId: string,
+    sourceHandle: string,
+    targetId: string
+  ) => void
+  onDeleteEdge: (edgeId: string) => void
+  onDeleteNode: (nodeId: string) => void
+  onDropNewNode: (type: PipelineNodeType, position: NodePosition) => void
+  onAutoLayout: () => void
+}
+
+function getOutputAnchor(node: PipelineNode, handle: string): NodePosition {
+  if (node.type === "if_else") {
+    return {
+      x: node.position.x + CANVAS_NODE_WIDTH,
+      y:
+        node.position.y +
+        (handle === "false" ? IF_FALSE_ANCHOR_Y : IF_TRUE_ANCHOR_Y),
+    }
+  }
+  return {
+    x: node.position.x + CANVAS_NODE_WIDTH,
+    y: node.position.y + OUTPUT_ANCHOR_Y,
+  }
+}
+
+function getInputAnchor(node: PipelineNode): NodePosition {
+  return {
+    x: node.position.x,
+    y: node.position.y + INPUT_ANCHOR_Y,
+  }
+}
+
+function bezierPath(x1: number, y1: number, x2: number, y2: number): string {
+  const dx = Math.max(64, Math.min(220, Math.abs(x2 - x1) * 0.48))
+  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+}
+
+export function PipelineCanvas({
+  graph,
+  validation,
+  catalog,
+  selectedNodeId,
+  selectedEdgeId,
+  readOnly = false,
+  focusRequest,
+  fitRequestNonce = 0,
+  onSelectNode,
+  onSelectEdge,
+  onMoveNode,
+  onConnectNodes,
+  onDeleteEdge,
+  onDeleteNode,
+  onDropNewNode,
+  onAutoLayout,
+}: Props) {
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [viewport, setViewport] = useState<Viewport>({ x: 48, y: 56, zoom: 0.92 })
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null)
+  const [hoveredTargetNodeId, setHoveredTargetNodeId] = useState<string | null>(null)
+  const [pendingConn, setPendingConn] = useState<PendingConnection | null>(null)
+  const [isPanning, setIsPanning] = useState(false)
+
+  // Dragging refs to avoid stale closures on window pointer events.
+  const panStateRef = useRef<{
+    startClientX: number
+    startClientY: number
+    origX: number
+    origY: number
+  } | null>(null)
+
+  const nodeDragRef = useRef<{
+    nodeId: string
+    startClientX: number
+    startClientY: number
+    origX: number
+    origY: number
+    moved: boolean
+  } | null>(null)
+
+  const nodeMap = useMemo(
+    () => new Map(graph.nodes.map((n) => [n.id, n])),
+    [graph.nodes]
+  )
+
+  const issuesByNode = useMemo(() => {
+    const map = new Map<string, { errors: number; warnings: number }>()
+    for (const iss of validation.errors) {
+      if (!iss.node_id) continue
+      const cur = map.get(iss.node_id) ?? { errors: 0, warnings: 0 }
+      cur.errors += 1
+      map.set(iss.node_id, cur)
+    }
+    for (const iss of validation.warnings) {
+      if (!iss.node_id) continue
+      const cur = map.get(iss.node_id) ?? { errors: 0, warnings: 0 }
+      cur.warnings += 1
+      map.set(iss.node_id, cur)
+    }
+    return map
+  }, [validation])
+
+  // Convert screen client coordinates into canvas world coordinates.
+  const clientToWorld = useCallback(
+    (clientX: number, clientY: number): NodePosition => {
+      const rect = containerRef.current?.getBoundingClientRect()
+      if (!rect) return { x: 0, y: 0 }
+      return {
+        x: (clientX - rect.left - viewport.x) / viewport.zoom,
+        y: (clientY - rect.top - viewport.y) / viewport.zoom,
+      }
+    },
+    [viewport]
+  )
+
+  // Fit all nodes comfortably inside the canvas viewport.
+  const fitView = useCallback(() => {
+    const rect = containerRef.current?.getBoundingClientRect()
+    if (!rect || graph.nodes.length === 0) return
+    const xs = graph.nodes.map((n) => n.position.x)
+    const ys = graph.nodes.map((n) => n.position.y)
+    const minX = Math.min(...xs)
+    const maxX = Math.max(...xs) + CANVAS_NODE_WIDTH
+    const minY = Math.min(...ys)
+    const maxY = Math.max(...ys) + 195
+    const contentW = Math.max(320, maxX - minX)
+    const contentH = Math.max(220, maxY - minY)
+    const pad = 42
+    const zoom = Math.max(
+      0.42,
+      Math.min(1.05, Math.min((rect.width - pad * 2) / contentW, (rect.height - pad * 2) / contentH))
+    )
+    const cx = (minX + maxX) / 2
+    const cy = (minY + maxY) / 2
+    setViewport({
+      zoom,
+      x: rect.width / 2 - cx * zoom,
+      y: rect.height / 2 - cy * zoom,
+    })
+  }, [graph.nodes])
+
+  // Fit view on initial mount or explicit fitRequestNonce changes.
+  const initialFitDoneRef = useRef(false)
+  useEffect(() => {
+    if (!initialFitDoneRef.current && graph.nodes.length > 0) {
+      initialFitDoneRef.current = true
+      const timer = requestAnimationFrame(() => fitView())
+      return () => cancelAnimationFrame(timer)
+    }
+  }, [graph.nodes.length, fitView])
+
+  useEffect(() => {
+    if (fitRequestNonce > 0) {
+      const timer = requestAnimationFrame(() => fitView())
+      return () => cancelAnimationFrame(timer)
+    }
+  }, [fitRequestNonce, fitView])
+
+  // Center viewport on a specific node (e.g. when user clicks a validation issue).
+  useEffect(() => {
+    if (!focusRequest) return
+    const target = nodeMap.get(focusRequest.nodeId)
+    const rect = containerRef.current?.getBoundingClientRect()
+    if (!target || !rect) return
+    const z = Math.max(viewport.zoom, 0.85)
+    setViewport({
+      zoom: z,
+      x: rect.width / 2 - (target.position.x + CANVAS_NODE_WIDTH / 2) * z,
+      y: rect.height / 2 - (target.position.y + 90) * z,
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusRequest?.nonce])
+
+  // Keyboard delete for selected edge or node (ignoring inputs/textareas).
+  useEffect(() => {
+    if (readOnly) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return
+      if ((e.target as HTMLElement | null)?.isContentEditable) return
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (selectedEdgeId) {
+          e.preventDefault()
+          onDeleteEdge(selectedEdgeId)
+        } else if (selectedNodeId) {
+          const n = nodeMap.get(selectedNodeId)
+          if (n && n.type !== "start") {
+            e.preventDefault()
+            onDeleteNode(selectedNodeId)
+          }
+        }
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [readOnly, selectedEdgeId, selectedNodeId, nodeMap, onDeleteEdge, onDeleteNode])
+
+  // Window pointermove & pointerup for panning, node dragging, and wire drawing.
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      if (panStateRef.current) {
+        const dx = e.clientX - panStateRef.current.startClientX
+        const dy = e.clientY - panStateRef.current.startClientY
+        setViewport((vp) => ({
+          ...vp,
+          x: panStateRef.current!.origX + dx,
+          y: panStateRef.current!.origY + dy,
+        }))
+        return
+      }
+      if (nodeDragRef.current) {
+        const drag = nodeDragRef.current
+        const dx = (e.clientX - drag.startClientX) / viewport.zoom
+        const dy = (e.clientY - drag.startClientY) / viewport.zoom
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+          drag.moved = true
+        }
+        onMoveNode(
+          drag.nodeId,
+          {
+            x: Math.round((drag.origX + dx) / 8) * 8,
+            y: Math.round((drag.origY + dy) / 8) * 8,
+          },
+          false
+        )
+        return
+      }
+      if (pendingConn) {
+        const world = clientToWorld(e.clientX, e.clientY)
+        setPendingConn((prev) =>
+          prev ? { ...prev, curX: world.x, curY: world.y } : null
+        )
+      }
+    }
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (panStateRef.current) {
+        panStateRef.current = null
+        setIsPanning(false)
+      }
+      if (nodeDragRef.current) {
+        const drag = nodeDragRef.current
+        nodeDragRef.current = null
+        if (drag.moved) {
+          const dx = (e.clientX - drag.startClientX) / viewport.zoom
+          const dy = (e.clientY - drag.startClientY) / viewport.zoom
+          onMoveNode(
+            drag.nodeId,
+            {
+              x: Math.round((drag.origX + dx) / 8) * 8,
+              y: Math.round((drag.origY + dy) / 8) * 8,
+            },
+            true
+          )
+        }
+      }
+      if (pendingConn) {
+        if (hoveredTargetNodeId && hoveredTargetNodeId !== pendingConn.sourceId) {
+          onConnectNodes(
+            pendingConn.sourceId,
+            pendingConn.sourceHandle,
+            hoveredTargetNodeId
+          )
+        }
+        setPendingConn(null)
+        setHoveredTargetNodeId(null)
+      }
+    }
+
+    window.addEventListener("pointermove", onPointerMove)
+    window.addEventListener("pointerup", onPointerUp)
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove)
+      window.removeEventListener("pointerup", onPointerUp)
+    }
+  }, [
+    viewport.zoom,
+    pendingConn,
+    hoveredTargetNodeId,
+    clientToWorld,
+    onMoveNode,
+    onConnectNodes,
+  ])
+
+  const handleCanvasPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    // Only pan when pressing directly on the canvas background or middle button.
+    if (e.button === 1 || e.target === e.currentTarget || (e.target as HTMLElement).dataset.canvasBg === "true") {
+      onSelectNode(null)
+      onSelectEdge(null)
+      panStateRef.current = {
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        origX: viewport.x,
+        origY: viewport.y,
+      }
+      setIsPanning(true)
+    }
+  }
+
+  const handleWheel = (e: WheelEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    const rect = containerRef.current?.getBoundingClientRect()
+    if (!rect) return
+    const factor = e.deltaY < 0 ? 1.09 : 0.92
+    setViewport((vp) => {
+      const nextZoom = Math.max(0.32, Math.min(1.65, vp.zoom * factor))
+      const mx = e.clientX - rect.left
+      const my = e.clientY - rect.top
+      const ratio = nextZoom / vp.zoom
+      return {
+        zoom: nextZoom,
+        x: mx - (mx - vp.x) * ratio,
+        y: my - (my - vp.y) * ratio,
+      }
+    })
+  }
+
+  const handleNodePointerDown = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    node: PipelineNode
+  ) => {
+    e.stopPropagation()
+    onSelectEdge(null)
+    onSelectNode(node.id)
+    if (readOnly || e.button !== 0) return
+    nodeDragRef.current = {
+      nodeId: node.id,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: node.position.x,
+      origY: node.position.y,
+      moved: false,
+    }
+  }
+
+  const handleStartConnect = (
+    e: ReactPointerEvent<HTMLButtonElement>,
+    node: PipelineNode,
+    handle: string
+  ) => {
+    e.stopPropagation()
+    e.preventDefault()
+    if (readOnly) return
+    const anchor = getOutputAnchor(node, handle)
+    setPendingConn({
+      sourceId: node.id,
+      sourceHandle: handle,
+      startX: anchor.x,
+      startY: anchor.y,
+      curX: anchor.x + 20,
+      curY: anchor.y,
+    })
+  }
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (readOnly) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = "copy"
+  }
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (readOnly) return
+    e.preventDefault()
+    const nodeType = e.dataTransfer.getData("application/x-tm-pipeline-node") as
+      | PipelineNodeType
+      | ""
+    if (!nodeType) return
+    const world = clientToWorld(e.clientX, e.clientY)
+    onDropNewNode(nodeType, {
+      x: Math.round((world.x - CANVAS_NODE_WIDTH / 2) / 8) * 8,
+      y: Math.round((world.y - 44) / 8) * 8,
+    })
+  }
+
+  const zoomStep = (delta: number) => {
+    const rect = containerRef.current?.getBoundingClientRect()
+    setViewport((vp) => {
+      const nextZoom = Math.max(0.35, Math.min(1.6, vp.zoom + delta))
+      if (!rect) return { ...vp, zoom: nextZoom }
+      const cx = rect.width / 2
+      const cy = rect.height / 2
+      const ratio = nextZoom / vp.zoom
+      return {
+        zoom: nextZoom,
+        x: cx - (cx - vp.x) * ratio,
+        y: cy - (cy - vp.y) * ratio,
+      }
+    })
+  }
+
+  // Highlight direct connected edges when a node is selected.
+  const activeEdges = useMemo(() => {
+    if (!selectedNodeId) return new Set<string>()
+    return new Set(
+      graph.edges
+        .filter((e) => e.source === selectedNodeId || e.target === selectedNodeId)
+        .map((e) => e.id)
+    )
+  }, [graph.edges, selectedNodeId])
+
+  // Minimap bounds
+  const minimapBounds = useMemo(() => {
+    if (graph.nodes.length === 0) {
+      return { minX: 0, minY: 0, width: 1000, height: 600 }
+    }
+    const xs = graph.nodes.map((n) => n.position.x)
+    const ys = graph.nodes.map((n) => n.position.y)
+    const minX = Math.min(...xs) - 100
+    const minY = Math.min(...ys) - 100
+    const maxX = Math.max(...xs) + CANVAS_NODE_WIDTH + 120
+    const maxY = Math.max(...ys) + 260
+    return {
+      minX,
+      minY,
+      width: Math.max(600, maxX - minX),
+      height: Math.max(360, maxY - minY),
+    }
+  }, [graph.nodes])
+
+  const renderEdge = (edge: PipelineEdge) => {
+    const src = nodeMap.get(edge.source)
+    const dst = nodeMap.get(edge.target)
+    if (!src || !dst) return null
+    const p1 = getOutputAnchor(src, edge.source_handle)
+    const p2 = getInputAnchor(dst)
+    const pathD = bezierPath(p1.x, p1.y, p2.x, p2.y)
+    const midX = (p1.x + p2.x) / 2
+    const midY = (p1.y + p2.y) / 2
+    const isSelected = selectedEdgeId === edge.id
+    const isHovered = hoveredEdgeId === edge.id
+    const isLinked = activeEdges.has(edge.id)
+    const flow = describeEdgeDataFlows(graph, edge)
+
+    const baseStroke =
+      src.type === "if_else"
+        ? edge.source_handle === "false"
+          ? "#f43f5e"
+          : "#10b981"
+        : isSelected || isHovered
+          ? "var(--primary)"
+          : isLinked
+            ? "#3b82f6"
+            : "#94a3b8"
+
+    const badgeText = [
+      flow.branchLabel,
+      flow.labels.length > 0 ? flow.labels.slice(0, 2).join(" · ") : null,
+    ]
+      .filter(Boolean)
+      .join(" · ")
+
+    return (
+      <g
+        key={edge.id}
+        className="pointer-events-auto cursor-pointer"
+        onMouseEnter={() => setHoveredEdgeId(edge.id)}
+        onMouseLeave={() => setHoveredEdgeId((prev) => (prev === edge.id ? null : prev))}
+        onClick={(e) => {
+          e.stopPropagation()
+          onSelectNode(null)
+          onSelectEdge(edge.id)
+        }}
+      >
+        {/* Invisible wide hit-area path */}
+        <path d={pathD} fill="none" stroke="transparent" strokeWidth={18} />
+        <path
+          d={pathD}
+          fill="none"
+          stroke={baseStroke}
+          strokeWidth={isSelected || isHovered || isLinked ? 2.6 : 2}
+          strokeLinecap="round"
+          markerEnd={
+            src.type === "if_else"
+              ? edge.source_handle === "false"
+                ? "url(#arrow-rose)"
+                : "url(#arrow-emerald)"
+              : isSelected || isHovered || isLinked
+                ? "url(#arrow-primary)"
+                : "url(#arrow-muted)"
+          }
+        />
+
+        {/* Midpoint data-flow pill or delete trigger */}
+        {(badgeText || (isSelected && !readOnly)) && (
+          <foreignObject
+            x={midX - 96}
+            y={midY - 14}
+            width={192}
+            height={28}
+            className="overflow-visible"
+          >
+            <div className="flex items-center justify-center gap-1">
+              {badgeText && (
+                <span
+                  className={cn(
+                    "inline-flex max-w-[164px] items-center truncate rounded-full border px-2 py-0.5 text-[10px] font-medium shadow-xs backdrop-blur-xs",
+                    isSelected || isHovered
+                      ? "border-primary/50 bg-background text-primary"
+                      : src.type === "if_else" && edge.source_handle === "true"
+                        ? "border-emerald-500/40 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/90 dark:text-emerald-300"
+                        : src.type === "if_else" && edge.source_handle === "false"
+                          ? "border-rose-500/40 bg-rose-50 text-rose-700 dark:bg-rose-950/90 dark:text-rose-300"
+                          : "border-border bg-background/95 text-muted-foreground"
+                  )}
+                >
+                  {badgeText}
+                </span>
+              )}
+              {isSelected && !readOnly && (
+                <button
+                  type="button"
+                  title="删除连线"
+                  onClick={(ev) => {
+                    ev.stopPropagation()
+                    onDeleteEdge(edge.id)
+                  }}
+                  className="inline-flex size-5 items-center justify-center rounded-full border border-destructive/40 bg-background text-destructive shadow-xs hover:bg-destructive hover:text-destructive-foreground"
+                >
+                  <Trash2 className="size-3" />
+                </button>
+              )}
+            </div>
+          </foreignObject>
+        )}
+      </g>
+    )
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      data-canvas-bg="true"
+      onPointerDown={handleCanvasPointerDown}
+      onWheel={handleWheel}
+      onDragOver={handleDragOver}
+      onDrop={handleDrop}
+      className={cn(
+        "relative h-full w-full flex-1 overflow-hidden bg-muted/20 select-none",
+        isPanning ? "cursor-grabbing" : "cursor-grab"
+      )}
+      style={{
+        backgroundImage:
+          "radial-gradient(circle, color-mix(in oklch, var(--foreground) 13%, transparent) 1.15px, transparent 1.15px)",
+        backgroundSize: `${22 * viewport.zoom}px ${22 * viewport.zoom}px`,
+        backgroundPosition: `${viewport.x}px ${viewport.y}px`,
+      }}
+    >
+      {/* Transformed world layer */}
+      <div
+        data-canvas-bg="true"
+        className="absolute inset-0 origin-top-left"
+        style={{
+          transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`,
+        }}
+      >
+        {/* SVG Edges Layer */}
+        <svg className="pointer-events-none absolute top-0 left-0 h-[1px] w-[1px] overflow-visible">
+          <defs>
+            <marker
+              id="arrow-muted"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#94a3b8" />
+            </marker>
+            <marker
+              id="arrow-primary"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#3b82f6" />
+            </marker>
+            <marker
+              id="arrow-emerald"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981" />
+            </marker>
+            <marker
+              id="arrow-rose"
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f43f5e" />
+            </marker>
+          </defs>
+
+          {graph.edges.map(renderEdge)}
+
+          {/* Active wire being drawn */}
+          {pendingConn && (
+            <path
+              d={bezierPath(
+                pendingConn.startX,
+                pendingConn.startY,
+                pendingConn.curX,
+                pendingConn.curY
+              )}
+              fill="none"
+              stroke={
+                pendingConn.sourceHandle === "false"
+                  ? "#f43f5e"
+                  : pendingConn.sourceHandle === "true"
+                    ? "#10b981"
+                    : "#3b82f6"
+              }
+              strokeWidth={2.5}
+              strokeDasharray="6 4"
+            />
+          )}
+        </svg>
+
+        {/* Nodes Layer */}
+        {graph.nodes.map((node) => {
+          const spec = getNodeSpec(node.type, catalog)
+          const accent = getNodeAccent(node.type, catalog)
+          const Icon = NODE_ICONS[node.type]
+          const isSelected = selectedNodeId === node.id
+          const isDropTarget =
+            pendingConn !== null &&
+            hoveredTargetNodeId === node.id &&
+            pendingConn.sourceId !== node.id &&
+            node.type !== "start"
+          const counts = issuesByNode.get(node.id)
+          const enabledOutputs = (node.outputs ?? []).filter((o) => o.enabled)
+
+          // Build compact input summary pills.
+          const inputChips: {
+            key: string
+            label: string
+            sourceText: string | null
+            missingRequired: boolean
+          }[] = []
+
+          if (node.type === "end") {
+            for (const o of enabledOutputs) {
+              const b = node.inputs?.[o.key]
+              const srcNode =
+                b?.mode === "ref" && b.source_node_id
+                  ? nodeMap.get(b.source_node_id)
+                  : undefined
+              inputChips.push({
+                key: o.key,
+                label: o.label || o.key,
+                sourceText: srcNode
+                  ? `${srcNode.title}.${b?.source_output}`
+                  : null,
+                missingRequired: !srcNode,
+              })
+            }
+          } else if (node.type === "result_merge") {
+            const keys = Object.keys(node.inputs ?? {})
+              .filter((k) => k.startsWith("boxes_"))
+              .sort()
+            keys.forEach((k, idx) => {
+              const b = node.inputs[k]
+              const srcNode =
+                b?.mode === "ref" && b.source_node_id
+                  ? nodeMap.get(b.source_node_id)
+                  : undefined
+              inputChips.push({
+                key: k,
+                label: `检测框路 ${idx + 1}`,
+                sourceText: srcNode
+                  ? `${srcNode.title}.${b?.source_output}`
+                  : null,
+                missingRequired: idx < 2 && !srcNode,
+              })
+            })
+          } else if (node.type !== "start" && node.type !== "if_else") {
+            for (const inp of spec.inputs) {
+              const b = node.inputs?.[inp.key]
+              const srcNode =
+                b?.mode === "ref" && b.source_node_id
+                  ? nodeMap.get(b.source_node_id)
+                  : undefined
+              const hasStatic =
+                b?.mode === "static" &&
+                b.static_value !== undefined &&
+                String(b.static_value).trim() !== ""
+              if (!inp.required && !srcNode && !hasStatic) continue
+              inputChips.push({
+                key: inp.key,
+                label: inp.label,
+                sourceText: srcNode
+                  ? `${srcNode.title}.${b?.source_output}`
+                  : hasStatic
+                    ? `静态值`
+                    : null,
+                missingRequired: Boolean(inp.required) && !srcNode && !hasStatic,
+              })
+            }
+          }
+
+          return (
+            <div
+              key={node.id}
+              onPointerDown={(e) => handleNodePointerDown(e, node)}
+              onPointerEnter={() => {
+                if (pendingConn && node.type !== "start" && pendingConn.sourceId !== node.id) {
+                  setHoveredTargetNodeId(node.id)
+                }
+              }}
+              onPointerLeave={() => {
+                if (hoveredTargetNodeId === node.id) {
+                  setHoveredTargetNodeId(null)
+                }
+              }}
+              style={{
+                left: node.position.x,
+                top: node.position.y,
+                width: CANVAS_NODE_WIDTH,
+              }}
+              className={cn(
+                "group absolute rounded-xl border bg-card text-card-foreground shadow-sm transition-shadow",
+                isSelected
+                  ? cn("shadow-md ring-2", accent.ring)
+                  : "border-border/90 hover:border-primary/40 hover:shadow-md",
+                isDropTarget && "ring-2 ring-primary border-primary bg-primary/[0.03]",
+                counts && counts.errors > 0 && !isSelected && "border-destructive/60"
+              )}
+            >
+              {/* Left Input Handle */}
+              {node.type !== "start" && (
+                <div
+                  style={{ top: INPUT_ANCHOR_Y - 8 }}
+                  className={cn(
+                    "absolute -left-2 z-20 flex size-4 items-center justify-center rounded-full border-2 border-background shadow-xs transition-transform",
+                    isDropTarget
+                      ? "scale-125 bg-primary"
+                      : "bg-muted-foreground/60 group-hover:bg-primary"
+                  )}
+                  title="上游输入连接点"
+                />
+              )}
+
+              {/* Right Output Handle(s) */}
+              {node.type !== "end" && node.type !== "if_else" && (
+                <button
+                  type="button"
+                  disabled={readOnly}
+                  onPointerDown={(e) => handleStartConnect(e, node, "out")}
+                  style={{ top: OUTPUT_ANCHOR_Y - 9 }}
+                  title={readOnly ? "只读模板" : "拖出连线到下游节点"}
+                  className={cn(
+                    "absolute -right-2.5 z-20 flex size-[18px] items-center justify-center rounded-full border-2 border-background shadow-xs transition-transform",
+                    accent.dot,
+                    readOnly
+                      ? "cursor-default opacity-75"
+                      : "cursor-crosshair hover:scale-125"
+                  )}
+                >
+                  <Plus className="size-2.5 text-white" />
+                </button>
+              )}
+
+              {node.type === "if_else" && (
+                <>
+                  <button
+                    type="button"
+                    disabled={readOnly}
+                    onPointerDown={(e) => handleStartConnect(e, node, "true")}
+                    style={{ top: IF_TRUE_ANCHOR_Y - 10 }}
+                    title="从 IF（条件成立）分支连线"
+                    className={cn(
+                      "absolute -right-2.5 z-20 flex h-5 items-center gap-0.5 rounded-full border-2 border-background bg-emerald-500 px-1.5 text-[9px] font-semibold text-white shadow-xs transition-transform",
+                      readOnly
+                        ? "cursor-default opacity-80"
+                        : "cursor-crosshair hover:scale-110"
+                    )}
+                  >
+                    IF
+                  </button>
+                  <button
+                    type="button"
+                    disabled={readOnly}
+                    onPointerDown={(e) => handleStartConnect(e, node, "false")}
+                    style={{ top: IF_FALSE_ANCHOR_Y - 10 }}
+                    title="从 ELSE（条件不成立）分支连线"
+                    className={cn(
+                      "absolute -right-2.5 z-20 flex h-5 items-center gap-0.5 rounded-full border-2 border-background bg-rose-500 px-1.5 text-[9px] font-semibold text-white shadow-xs transition-transform",
+                      readOnly
+                        ? "cursor-default opacity-80"
+                        : "cursor-crosshair hover:scale-110"
+                    )}
+                  >
+                    ELSE
+                  </button>
+                </>
+              )}
+
+              {/* Header */}
+              <div
+                className={cn(
+                  "flex items-center gap-2.5 rounded-t-xl px-3 py-2.5",
+                  accent.headerBg
+                )}
+              >
+                <div
+                  className={cn(
+                    "flex size-7 shrink-0 items-center justify-center rounded-lg shadow-xs",
+                    accent.iconBox
+                  )}
+                >
+                  <Icon className="size-3.5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-xs font-semibold leading-tight">
+                    {node.title || spec.short_name}
+                  </div>
+                  <div className="truncate text-[10px] text-muted-foreground">
+                    {spec.short_name}
+                    {node.type === "yolo" && node.binding?.warehouse_model_name
+                      ? ` · ${node.binding.warehouse_model_name}`
+                      : ""}
+                  </div>
+                </div>
+
+                {/* Validation / Runtime badges */}
+                <div className="flex shrink-0 items-center gap-1">
+                  {node.binding?.service_id && (
+                    <span
+                      title="已绑定在线服务"
+                      className="inline-flex size-5 items-center justify-center rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                    >
+                      <Radio className="size-3" />
+                    </span>
+                  )}
+                  {!node.binding?.service_id && node.binding?.node_id && (
+                    <span
+                      title="已指定算力节点"
+                      className="inline-flex size-5 items-center justify-center rounded bg-blue-500/15 text-blue-600 dark:text-blue-300"
+                    >
+                      <Cpu className="size-3" />
+                    </span>
+                  )}
+                  {counts && counts.errors > 0 && (
+                    <span
+                      title={`${counts.errors} 项配置错误`}
+                      className="inline-flex items-center gap-0.5 rounded-full bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive"
+                    >
+                      <AlertCircle className="size-3" />
+                      {counts.errors}
+                    </span>
+                  )}
+                  {(!counts || counts.errors === 0) &&
+                    counts &&
+                    counts.warnings > 0 && (
+                      <span
+                        title={`${counts.warnings} 项提示`}
+                        className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                      >
+                        <AlertTriangle className="size-3" />
+                        {counts.warnings}
+                      </span>
+                    )}
+                </div>
+              </div>
+
+              {/* Body: Inputs & Outputs */}
+              <div className="grid gap-2 px-3 py-2.5 text-[11px]">
+                {/* IF/ELSE condition summary */}
+                {node.type === "if_else" && (
+                  <div className="grid gap-1.5 pr-6">
+                    <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+                      <span>条件路由</span>
+                      <Badge variant="outline" className="h-4 px-1 text-[9px]">
+                        {String(node.params?.logical_operator ?? "and").toUpperCase()}
+                      </Badge>
+                    </div>
+                    <div className="rounded-md bg-muted/50 px-2 py-1 text-[10px] text-muted-foreground">
+                      {Array.isArray(node.params?.conditions) &&
+                      node.params.conditions.length > 0
+                        ? `已配置 ${node.params.conditions.length} 条分支判断规则`
+                        : "点击右侧配置判断规则"}
+                    </div>
+                  </div>
+                )}
+
+                {/* Inputs section */}
+                {inputChips.length > 0 && (
+                  <div className="grid gap-1">
+                    <div className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
+                      {node.type === "end" ? "产出映射" : "输入来源"}
+                    </div>
+                    {inputChips.map((chip) => (
+                      <div
+                        key={chip.key}
+                        className={cn(
+                          "flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[10px]",
+                          chip.missingRequired
+                            ? "border-destructive/40 bg-destructive/5 text-destructive"
+                            : "border-border/60 bg-muted/35"
+                        )}
+                      >
+                        <span className="shrink-0 font-medium">{chip.label}</span>
+                        <span
+                          className={cn(
+                            "truncate font-mono text-[10px]",
+                            chip.sourceText
+                              ? "text-primary"
+                              : "text-destructive"
+                          )}
+                        >
+                          {chip.sourceText ? `← ${chip.sourceText}` : "未绑定"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Outputs section */}
+                {node.type !== "end" && (
+                  <div className="grid gap-1">
+                    <div className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
+                      {node.type === "start" ? "流水线入参" : "启用输出"}
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {enabledOutputs.length === 0 ? (
+                        <span className="text-[10px] text-muted-foreground">
+                          未开启输出字段
+                        </span>
+                      ) : (
+                        enabledOutputs.map((o) => (
+                          <span
+                            key={o.key}
+                            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background px-1.5 py-0.5 text-[10px] font-medium"
+                            title={`${o.label} (${PORT_TYPE_MAP[o.type]?.label ?? o.type})`}
+                          >
+                            <span
+                              className={cn(
+                                "size-1.5 rounded-full",
+                                PORT_TYPE_DOT_CLASSES[o.type]
+                              )}
+                            />
+                            {o.label}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+
+      {/* Bottom-left Minimap */}
+      <div className="pointer-events-auto absolute bottom-3 left-3 hidden w-44 overflow-hidden rounded-lg border bg-card/90 p-1.5 shadow-sm backdrop-blur-xs md:block">
+        <div className="mb-1 flex items-center justify-between px-1 text-[10px] text-muted-foreground">
+          <span>缩略导览</span>
+          <span className="tabular-nums">{graph.nodes.length} 节点</span>
+        </div>
+        <svg
+          viewBox={`${minimapBounds.minX} ${minimapBounds.minY} ${minimapBounds.width} ${minimapBounds.height}`}
+          className="h-24 w-full rounded bg-muted/40"
+        >
+          {graph.edges.map((e) => {
+            const s = nodeMap.get(e.source)
+            const t = nodeMap.get(e.target)
+            if (!s || !t) return null
+            return (
+              <line
+                key={e.id}
+                x1={s.position.x + CANVAS_NODE_WIDTH}
+                y1={s.position.y + 44}
+                x2={t.position.x}
+                y2={t.position.y + 44}
+                stroke="#94a3b8"
+                strokeWidth={10}
+                opacity={0.7}
+              />
+            )
+          })}
+          {graph.nodes.map((n) => {
+            const accent = getNodeAccent(n.type, catalog)
+            const isSel = selectedNodeId === n.id
+            return (
+              <rect
+                key={n.id}
+                x={n.position.x}
+                y={n.position.y}
+                width={CANVAS_NODE_WIDTH}
+                height={120}
+                rx={24}
+                fill={accent.miniFill}
+                stroke={isSel ? "#0f172a" : "none"}
+                strokeWidth={isSel ? 18 : 0}
+                opacity={isSel ? 1 : 0.85}
+              />
+            )
+          })}
+        </svg>
+      </div>
+
+      {/* Bottom-center Floating Canvas Controls (Dify-style) */}
+      <div className="pointer-events-auto absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-xl border bg-card/95 px-2 py-1 shadow-md backdrop-blur-xs">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-7"
+          title="缩小"
+          onClick={() => zoomStep(-0.12)}
+        >
+          <Minus className="size-3.5" />
+        </Button>
+        <span className="w-11 text-center text-xs font-medium tabular-nums">
+          {Math.round(viewport.zoom * 100)}%
+        </span>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-7"
+          title="放大"
+          onClick={() => zoomStep(0.12)}
+        >
+          <Plus className="size-3.5" />
+        </Button>
+        <div className="mx-1 h-4 w-px bg-border" />
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-7 gap-1 px-2 text-xs"
+          onClick={fitView}
+        >
+          <Maximize2 className="size-3.5" />
+          适应视图
+        </Button>
+        {!readOnly && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2 text-xs"
+            onClick={onAutoLayout}
+          >
+            <LayoutGrid className="size-3.5" />
+            整理布局
+          </Button>
+        )}
+      </div>
+    </div>
+  )
+}

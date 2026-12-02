@@ -8,6 +8,7 @@ import {
   Radio,
   Server,
   Sparkles,
+  Workflow,
 } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
@@ -99,6 +100,12 @@ export function AiConfigPage() {
             <Link to="/training/compute">
               <Server className="size-4" />
               计算资源
+            </Link>
+          </Button>
+          <Button variant="outline" size="sm" asChild>
+            <Link to="/ai/pipelines">
+              <Workflow className="size-4" />
+              AI流水线
             </Link>
           </Button>
           <Button variant="outline" size="sm" asChild>

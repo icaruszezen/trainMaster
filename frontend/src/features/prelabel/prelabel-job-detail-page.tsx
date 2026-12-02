@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Square,
   Trash2,
+  Workflow,
   XCircle,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -235,6 +236,23 @@ export function PrelabelJobDetailPage() {
               </Badge>
             )}
             {job.project && <Badge variant="secondary">项目：{job.project.name}</Badge>}
+            {job.pipeline_template_name &&
+              (job.pipeline_template_id ? (
+                <Link to={`/ai/pipelines/${job.pipeline_template_id}`}>
+                  <Badge
+                    variant="outline"
+                    className="gap-1 border-primary/40 bg-primary/5 text-[11px] text-primary hover:bg-primary/10"
+                  >
+                    <Workflow className="size-3" />
+                    流水线模板：{job.pipeline_template_name}
+                  </Badge>
+                </Link>
+              ) : (
+                <Badge variant="outline" className="gap-1 text-[11px]">
+                  <Workflow className="size-3" />
+                  流水线模板：{job.pipeline_template_name}
+                </Badge>
+              ))}
           </div>
           {job.description && (
             <p className="text-xs text-muted-foreground">{job.description}</p>

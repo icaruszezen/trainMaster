@@ -14,6 +14,8 @@ import { GuidePage } from "@/features/guide/guide-page"
 import { InferencePage } from "@/features/models/inference-page"
 import { ModelDetailPage } from "@/features/models/model-detail-page"
 import { ModelsPage } from "@/features/models/models-page"
+import { PipelineEditorPage } from "@/features/pipelines/pipeline-editor-page"
+import { PipelinesPage } from "@/features/pipelines/pipelines-page"
 import { AiConfigPage } from "@/features/prelabel/ai-config-page"
 import {
   LegacyNewPrelabelRedirect,
@@ -145,6 +147,12 @@ describe("routes", () => {
     expect(leafComponent("/ai/prelabel/18/extra")).toBe(NotFoundPage)
     expect(leafComponent("/ai/config")).toBe(AiConfigPage)
     expect(leafComponent("/ai/config/extra")).toBe(NotFoundPage)
+    expect(leafComponent("/ai/pipelines")).toBe(PipelinesPage)
+    expect(leafComponent("/ai/pipelines/new")).toBe(PipelineEditorPage)
+    expect(leafComponent("/ai/pipelines/7")).toBe(PipelineEditorPage)
+    expect(leafComponent("/ai/pipelines/7/extra")).toBe(NotFoundPage)
+    expect(leaf("/ai/pipelines/new")?.handle).toEqual({ fullBleed: true })
+    expect(leaf("/ai/pipelines/7")?.handle).toEqual({ fullBleed: true })
     expect(leafComponent("/annotation/prelabel")).toBe(LegacyPrelabelRedirect)
     expect(leafComponent("/annotation/prelabel/new")).toBe(
       LegacyNewPrelabelRedirect
@@ -157,6 +165,7 @@ describe("routes", () => {
       "/ai/prelabel",
       "/ai/prelabel/new",
       "/ai/prelabel/18",
+      "/ai/pipelines",
       "/ai/config",
     ]) {
       expect(leaf(path)?.handle, path).toBeUndefined()

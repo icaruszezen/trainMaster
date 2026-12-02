@@ -1,4 +1,6 @@
 import aiConfigCenterImg from "@/features/guide/assets/ai-config-center.webp"
+import aiPipelinesEditorImg from "@/features/guide/assets/ai-pipelines-editor.webp"
+import aiPipelinesLibraryImg from "@/features/guide/assets/ai-pipelines-library.webp"
 import prelabelHubImg from "@/features/guide/assets/prelabel-hub.webp"
 import prelabelJobDetailImg from "@/features/guide/assets/prelabel-job-detail.webp"
 import type { GuideChapter } from "@/features/guide/types"
@@ -148,6 +150,155 @@ export const aiChapters: GuideChapter[] = [
                 box: { x: 20.5, y: 56.0, width: 76.5, height: 22.0 },
               },
             ],
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "ai-pipelines",
+    groupId: "ai",
+    title: "AI流水线：Dify 风格可视化节点模板编排",
+    shortTitle: "AI流水线",
+    summary:
+      "位于侧边栏「AI → AI流水线」，支持以节点式画布自由编排 6 大 AI 视觉模型、模型仓库 YOLO 模型以及框过滤、多路结果合并与条件分支（IF/ELSE）节点，精细配置每个节点的上游输入变量映射与启用输出产物，并与「智能预标注」双向打通。",
+    moduleId: "ai-pipelines",
+    targetPath: "/ai/pipelines",
+    targetLabel: "AI流水线",
+    keywords: [
+      "AI",
+      "AI流水线",
+      "流水线",
+      "模板",
+      "节点",
+      "DAG",
+      "Dify",
+      "输入输出",
+      "变量映射",
+      "条件分支",
+      "IF/ELSE",
+      "多路结果合并",
+      "NMS",
+      "检测框过滤",
+      "YOLO",
+      "JSON 导入导出",
+    ],
+    sections: [
+      {
+        id: "ai-pipelines-library",
+        title: "流水线模板库与迷你拓扑预览",
+        summary:
+          "统一管理自定义流水线与系统内置起始模板，每张卡片内置迷你拓扑预览图、结构校验状态及「智能预标注」兼容徽标。",
+        figures: [
+          {
+            id: "fig-ai-pipelines-library",
+            src: aiPipelinesLibraryImg,
+            alt: "AI流水线模板库页面截图，展示 KPI 概览、分类筛选、迷你拓扑预览卡片及新建与 JSON 导入入口",
+            caption:
+              "AI流水线模板库：KPI 统计、分类过滤、可视化迷你拓扑卡片与一键发起预标注入口",
+            width: 1440,
+            height: 940,
+            callouts: [
+              {
+                index: 1,
+                label: "导入 JSON 与新建流水线模板",
+                description:
+                  "右上角可一键进入全屏画布新建空白流水线，或导入由其他环境导出的 `.pipeline.json` 模板文件。",
+                x: 88.5,
+                y: 10.2,
+                box: { x: 80.2, y: 8.2, width: 18.2, height: 4.0 },
+              },
+              {
+                index: 2,
+                label: "分类与预标注兼容筛选条",
+                description:
+                  "按「可直连智能预标注」「纯本地视觉」「VLM 复核」「DAG 高级编排」或「我的自定义」快速筛选并关键词检索模板。",
+                x: 42.0,
+                y: 38.6,
+                box: { x: 19.3, y: 36.8, width: 79.0, height: 3.8 },
+              },
+              {
+                index: 3,
+                label: "迷你拓扑预览与快捷操作",
+                description:
+                  "每张模板卡片直接渲染节点拓扑缩略图、校验通过/草稿徽标与模型构成；兼容模板可直接点击「发起预标注」带入批量任务，系统内置模板支持只读浏览或一键复制为自定义模板。",
+                x: 59.0,
+                y: 66.0,
+                box: { x: 46.0, y: 43.2, width: 25.8, height: 47.0 },
+              },
+            ],
+          },
+        ],
+      },
+      {
+        id: "ai-pipelines-editor",
+        title: "可视化节点画布与类型化输入输出映射",
+        summary:
+          "全屏画布编辑器采用左中右三栏布局：左侧 12 类节点组件库、中央交互式贝塞尔连线画布与小地图、右侧 Dify 风格节点属性抽屉。",
+        figures: [
+          {
+            id: "fig-ai-pipelines-editor",
+            src: aiPipelinesEditorImg,
+            alt: "AI流水线全屏画布编辑器截图，展示左侧节点库、中央多路合并与 IF/ELSE 分支 DAG 以及右侧条件规则与输出开关面板",
+            caption:
+              "AI流水线画布编辑器：12 类模型与控制节点、带数据类型徽章的连线、小地图导览与右侧变量映射/输出配置抽屉",
+            width: 1440,
+            height: 940,
+            callouts: [
+              {
+                index: 1,
+                label: "左侧 12 类节点组件库",
+                description:
+                  "按「入口与出口 / AI 视觉模型 / 模型仓库 / 处理与逻辑控制」分组，支持搜索、点击添加或直接拖拽到画布指定位置。",
+                x: 12.0,
+                y: 45.0,
+                box: { x: 3.2, y: 12.0, width: 17.8, height: 86.0 },
+              },
+              {
+                index: 2,
+                label: "交互式 DAG 画布与类型数据连线",
+                description:
+                  "从节点右侧圆点拖出连线即自动按端口类型智能绑定上游输出，连线上实时展示传递的数据徽章（如检测框、数值、IF/ELSE）；底部提供缩放、适应视图、一键整理布局与缩略导览。",
+                x: 47.0,
+                y: 55.0,
+                box: { x: 21.5, y: 38.0, width: 51.0, height: 34.0 },
+              },
+              {
+                index: 3,
+                label: "右侧节点属性与输入/输出映射抽屉",
+                description:
+                  "支持精细改绑任意可达上游节点的已启用输出（如 `{{节点名.boxes}}`）、调节模型超参、配置 IF/ELSE 分支条件、按需开关本节点输出产物以及可选绑定在线服务、节点/GPU、VLM 预设或仓库 YOLO 版本。",
+                x: 86.5,
+                y: 52.0,
+                box: { x: 73.2, y: 12.0, width: 26.5, height: 86.0 },
+              },
+              {
+                index: 4,
+                label: "实时结构校验与预标注兼容状态栏",
+                description:
+                  "顶栏实时展示校验状态（点击可逐条定位高亮问题节点）、预标注兼容状态、撤销/重做、导出 JSON、随时保存草稿以及兼容模板的「发起预标注」直达入口。",
+                x: 83.5,
+                y: 8.8,
+                box: { x: 67.5, y: 6.4, width: 31.8, height: 4.8 },
+              },
+            ],
+          },
+        ],
+        steps: [
+          {
+            title: "配置「开始」节点输入并拖入模型与处理节点",
+            description:
+              "「开始」节点默认提供目标图片与 OK 正样本集、正常参考图、已有候选框、文本提示词等标准槽位，并支持添加自定义输入变量；从左侧组件库拖入所需 AI 模型、YOLO 模型或框过滤/合并/IF-ELSE 节点。",
+          },
+          {
+            title: "连线自动绑定与右侧精细配置输入输出",
+            description:
+              "从上游节点右侧输出口拉线至下游节点即可自动匹配兼容类型；选中节点后可在右侧抽屉重新绑定任意可达上游节点的具体输出字段、配置模型参数、勾选开启/关闭本节点输出，并在「结束」节点汇总命名最终交付产物（支持多个结束节点承接不同分支）。",
+          },
+          {
+            title: "与「智能预标注」双向复用",
+            description:
+              "校验通过且为 6 大 AI 模型线性链路的模板会自动标记「可直连预标注」，可直接点击「发起预标注」或在「新建预标注任务」页面选用；反之，在「新建预标注任务」中微调好的多步编排也可一键「另存为流水线模板」。",
           },
         ],
       },

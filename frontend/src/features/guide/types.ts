@@ -15,6 +15,7 @@ export type GuideChapterId =
   | "datasets"
   | "annotation"
   | "prelabel"
+  | "ai-pipelines"
   | "ai-config"
   | "reviews"
   | "data-versions"

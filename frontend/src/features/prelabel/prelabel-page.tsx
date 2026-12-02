@@ -19,6 +19,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Workflow,
   XCircle,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -194,6 +195,12 @@ export function PrelabelHubPage() {
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" asChild>
+            <Link to="/ai/pipelines">
+              <Workflow className="size-4" />
+              AI流水线
+            </Link>
+          </Button>
           <Button variant="outline" size="sm" asChild>
             <Link to={AI_CONFIG_PATH}>
               <BrainCircuit className="size-4" />

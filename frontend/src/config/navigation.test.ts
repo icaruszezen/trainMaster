@@ -92,6 +92,12 @@ describe("navigation config", () => {
       path: "/ai/prelabel",
       apiPath: "/api/v1/prelabel",
     })
+    expect(getNavItem("ai-pipelines")).toMatchObject({
+      status: "ready",
+      title: "AI流水线",
+      path: "/ai/pipelines",
+      apiPath: "/api/v1/pipelines",
+    })
     expect(getNavItem("ai-config")).toMatchObject({
       status: "ready",
       title: "AI配置中心",
@@ -108,6 +114,7 @@ describe("navigation config", () => {
     expect(aiGroup?.title).toBe("AI")
     expect(aiGroup?.items.map((item) => item.id)).toEqual([
       "prelabel",
+      "ai-pipelines",
       "ai-config",
     ])
     expect(findActiveNavItem("/ai/prelabel")).toMatchObject({
@@ -123,6 +130,21 @@ describe("navigation config", () => {
     expect(findActiveNavItem("/ai/prelabel/42")).toMatchObject({
       group: { id: "ai", title: "AI" },
       item: { id: "prelabel" },
+      exact: false,
+    })
+    expect(findActiveNavItem("/ai/pipelines")).toMatchObject({
+      group: { id: "ai", title: "AI" },
+      item: { id: "ai-pipelines" },
+      exact: true,
+    })
+    expect(findActiveNavItem("/ai/pipelines/new")).toMatchObject({
+      group: { id: "ai", title: "AI" },
+      item: { id: "ai-pipelines" },
+      exact: false,
+    })
+    expect(findActiveNavItem("/ai/pipelines/7")).toMatchObject({
+      group: { id: "ai", title: "AI" },
+      item: { id: "ai-pipelines" },
       exact: false,
     })
     expect(findActiveNavItem("/ai/config")).toMatchObject({

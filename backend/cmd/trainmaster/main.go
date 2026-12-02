@@ -23,6 +23,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/hostinfo"
 	"github.com/icaruszezen/trainmaster/backend/internal/httpapi"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
+	"github.com/icaruszezen/trainmaster/backend/internal/pipeline"
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
 	"github.com/icaruszezen/trainmaster/backend/internal/review"
@@ -129,6 +130,9 @@ func run() error {
 		DB: db.Pool, Storage: store, Logger: log,
 		Datasets: datasets, Projects: projects, Models: models, Reviews: reviews,
 	})
+	pipelineSvc := pipeline.NewService(pipeline.Options{
+		DB: db.Pool, Logger: log,
+	})
 	trainingJobs := training.NewService(training.Options{DB: db.Pool, Storage: store,
 		StorageNodes: storageNodes, Logger: log, Projects: projects, DataVersions: dataVersions, Models: models})
 	models.Start(ctx)
@@ -145,6 +149,9 @@ func run() error {
 		return interrupted(ctx, log, err)
 	}
 	defer prelabelSvc.Stop()
+	if err := pipelineSvc.Start(ctx); err != nil {
+		return interrupted(ctx, log, err)
+	}
 	if err := dataVersions.Start(ctx); err != nil {
 		return interrupted(ctx, log, err)
 	}
@@ -178,6 +185,7 @@ func run() error {
 		Models:            models,
 		Reviews:           reviews,
 		Prelabel:          prelabelSvc,
+		Pipelines:         pipelineSvc,
 		DataVersions:      dataVersions,
 		Training:          trainingJobs,
 		Evaluations:       evaluations,
