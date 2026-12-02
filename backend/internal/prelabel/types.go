@@ -347,36 +347,38 @@ type JobSummary struct {
 
 // Job is a batch pre-annotation job.
 type Job struct {
-	ID                 int64            `json:"id"`
-	Name               string           `json:"name"`
-	Description        string           `json:"description"`
-	Project            *ProjectRef      `json:"project"`
-	PresetKey          string           `json:"preset_key"`
-	InputBoxSource     InputBoxSource   `json:"input_box_source"`
-	Pipeline           []PipelineStep   `json:"pipeline"`
-	ReferenceDatasetID *int64           `json:"reference_dataset_id"`
-	ReferenceImageID   *int64           `json:"reference_image_id"`
-	TargetNodeID       *int64           `json:"target_node_id,omitempty"`
-	TargetDevice       string           `json:"target_device,omitempty"`
-	ServiceBindings    map[string]int64 `json:"service_bindings,omitempty"`
-	Status             string           `json:"status"`
-	CurrentStepIndex   int              `json:"current_step_index"`
-	Stage              string           `json:"stage"`
-	ProgressDone       int              `json:"progress_done"`
-	ProgressTotal      int              `json:"progress_total"`
-	Node               *NodeRef         `json:"node"`
-	Attempts           int              `json:"attempts"`
-	Error              string           `json:"error"`
-	ErrorDetail        string           `json:"error_detail"`
-	Summary            JobSummary       `json:"summary"`
-	GeneratedReview    *ReviewRef       `json:"generated_review"`
-	Counts             JobCounts        `json:"counts"`
-	Datasets           []JobDataset     `json:"datasets"`
-	WorkersOnline      int              `json:"workers_online"`
-	CreatedAt          time.Time        `json:"created_at"`
-	UpdatedAt          time.Time        `json:"updated_at"`
-	StartedAt          *time.Time       `json:"started_at"`
-	FinishedAt         *time.Time       `json:"finished_at"`
+	ID                   int64            `json:"id"`
+	Name                 string           `json:"name"`
+	Description          string           `json:"description"`
+	Project              *ProjectRef      `json:"project"`
+	PresetKey            string           `json:"preset_key"`
+	PipelineTemplateID   *int64           `json:"pipeline_template_id,omitempty"`
+	PipelineTemplateName string           `json:"pipeline_template_name,omitempty"`
+	InputBoxSource       InputBoxSource   `json:"input_box_source"`
+	Pipeline             []PipelineStep   `json:"pipeline"`
+	ReferenceDatasetID   *int64           `json:"reference_dataset_id"`
+	ReferenceImageID     *int64           `json:"reference_image_id"`
+	TargetNodeID         *int64           `json:"target_node_id,omitempty"`
+	TargetDevice         string           `json:"target_device,omitempty"`
+	ServiceBindings      map[string]int64 `json:"service_bindings,omitempty"`
+	Status               string           `json:"status"`
+	CurrentStepIndex     int              `json:"current_step_index"`
+	Stage                string           `json:"stage"`
+	ProgressDone         int              `json:"progress_done"`
+	ProgressTotal        int              `json:"progress_total"`
+	Node                 *NodeRef         `json:"node"`
+	Attempts             int              `json:"attempts"`
+	Error                string           `json:"error"`
+	ErrorDetail          string           `json:"error_detail"`
+	Summary              JobSummary       `json:"summary"`
+	GeneratedReview      *ReviewRef       `json:"generated_review"`
+	Counts               JobCounts        `json:"counts"`
+	Datasets             []JobDataset     `json:"datasets"`
+	WorkersOnline        int              `json:"workers_online"`
+	CreatedAt            time.Time        `json:"created_at"`
+	UpdatedAt            time.Time        `json:"updated_at"`
+	StartedAt            *time.Time       `json:"started_at"`
+	FinishedAt           *time.Time       `json:"finished_at"`
 }
 
 // JobImage represents one image inside a pre-annotation job.
@@ -405,21 +407,23 @@ type JobImage struct {
 
 // CreateJobInput creates a new batch pre-annotation job.
 type CreateJobInput struct {
-	Name             string           `json:"name"`
-	Description      string           `json:"description"`
-	ProjectID        *int64           `json:"project_id"`
-	PresetKey        string           `json:"preset_key"`
-	DatasetIDs       []int64          `json:"dataset_ids"`
-	OKDatasetIDs     []int64          `json:"ok_dataset_ids"`     // entire datasets marked as OK positive samples
-	OKPrefixes       []OKPrefixSpec   `json:"ok_prefixes"`        // subfolder prefixes marked as OK positive samples
-	OKImageIDs       []int64          `json:"ok_image_ids"`       // individually picked OK positive sample image IDs
-	ReferenceImageID *int64           `json:"reference_image_id"` // optional specific OK reference image for VLM
-	InputBoxSource   InputBoxSource   `json:"input_box_source"`
-	Pipeline         []PipelineStep   `json:"pipeline"`
-	TargetNodeID     *int64           `json:"target_node_id,omitempty"`
-	TargetDevice     string           `json:"target_device,omitempty"`
-	ServiceBindings  map[string]int64 `json:"service_bindings,omitempty"` // step_index -> service_id
-	PreferService    *bool            `json:"prefer_service,omitempty"`   // nil/true: auto-reuse running service when compatible
+	Name                 string           `json:"name"`
+	Description          string           `json:"description"`
+	ProjectID            *int64           `json:"project_id"`
+	PresetKey            string           `json:"preset_key"`
+	PipelineTemplateID   *int64           `json:"pipeline_template_id,omitempty"`
+	PipelineTemplateName string           `json:"pipeline_template_name,omitempty"`
+	DatasetIDs           []int64          `json:"dataset_ids"`
+	OKDatasetIDs         []int64          `json:"ok_dataset_ids"`     // entire datasets marked as OK positive samples
+	OKPrefixes           []OKPrefixSpec   `json:"ok_prefixes"`        // subfolder prefixes marked as OK positive samples
+	OKImageIDs           []int64          `json:"ok_image_ids"`       // individually picked OK positive sample image IDs
+	ReferenceImageID     *int64           `json:"reference_image_id"` // optional specific OK reference image for VLM
+	InputBoxSource       InputBoxSource   `json:"input_box_source"`
+	Pipeline             []PipelineStep   `json:"pipeline"`
+	TargetNodeID         *int64           `json:"target_node_id,omitempty"`
+	TargetDevice         string           `json:"target_device,omitempty"`
+	ServiceBindings      map[string]int64 `json:"service_bindings,omitempty"` // step_index -> service_id
+	PreferService        *bool            `json:"prefer_service,omitempty"`   // nil/true: auto-reuse running service when compatible
 }
 
 // OKPrefixSpec marks all images inside dataset_id whose rel_path starts with prefix as OK samples.

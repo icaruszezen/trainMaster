@@ -1,0 +1,685 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// BuiltinTemplateSpec defines a read-only system built-in AI pipeline template.
+type BuiltinTemplateSpec struct {
+	Key         string
+	Order       int
+	Name        string
+	Description string
+	Category    string
+	Tags        []string
+	Graph       Graph
+}
+
+func startOutputs(okSamples, okRef, inputBoxes, prompt bool) []NodeOutputField {
+	return []NodeOutputField{
+		{Key: "image", Label: "目标图片", Type: PortImage, Enabled: true, Builtin: true, Required: true},
+		{Key: "ok_samples", Label: "OK 正样本图集", Type: PortImageList, Enabled: okSamples, Builtin: true},
+		{Key: "ok_reference", Label: "正常参考图", Type: PortImage, Enabled: okRef, Builtin: true},
+		{Key: "input_boxes", Label: "已有候选框", Type: PortBoxes, Enabled: inputBoxes, Builtin: true},
+		{Key: "prompt", Label: "文本提示词", Type: PortText, Enabled: prompt, Builtin: true},
+	}
+}
+
+func ref(nodeID, outputKey string) InputBinding {
+	return InputBinding{Mode: BindRef, SourceNodeID: nodeID, SourceOutput: outputKey}
+}
+
+func edge(id, src, sh, dst string) Edge {
+	if sh == "" {
+		sh = HandleOut
+	}
+	return Edge{ID: id, Source: src, SourceHandle: sh, Target: dst, TargetHandle: HandleIn}
+}
+
+var builtinTemplateSpecs = []BuiltinTemplateSpec{
+	{
+		Key:         "builtin_dinov2_local",
+		Order:       1,
+		Name:        "DINOv2 纯本地异常检测流水线",
+		Description: "无需配置 VLM。由开始节点传入目标图与 OK 正常品正样本，DINOv2 输出像素级异常热力图、异常分与候选缺陷框，可直接用于智能预标注。",
+		Category:    CategoryLocal,
+		Tags:        []string{"纯本地", "异常检测", "热力图", "可直连预标注"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 70, Y: 180},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(true, false, false, false),
+				},
+				{
+					ID: "dinov2_1", Type: NodeDINOv2, Title: "DINOv2 异常检测",
+					Position: Position{X: 410, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image":      ref("start_1", "image"),
+						"ok_samples": ref("start_1", "ok_samples"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "候选缺陷框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, Enabled: true, Builtin: true},
+						{Key: "max_score", Label: "最高异常分", Type: PortNumber, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"max_boxes": 3, "score_threshold": 0.45, "min_area": 120, "default_label": "defect"},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
+					Position: Position{X: 770, Y: 180},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("dinov2_1", "boxes"),
+						"heatmap":     ref("dinov2_1", "heatmap"),
+						"max_score":   ref("dinov2_1", "max_score"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "最终候选缺陷框", Type: PortBoxes, Enabled: true},
+						{Key: "heatmap", Label: "像素异常热力图", Type: PortHeatmap, Enabled: true},
+						{Key: "max_score", Label: "最高异常分", Type: PortNumber, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "dinov2_1"),
+				edge("e2", "dinov2_1", HandleOut, "end_1"),
+			},
+		},
+	},
+	{
+		Key:         "builtin_anomalib_sam3",
+		Order:       2,
+		Name:        "Anomalib 异常检测 + SAM 3 像素分割",
+		Description: "纯本地工业异常检测进阶流程：先通过 Anomalib (PatchCore) 定位异常区域与热力图，再将候选框送入 SAM 3 生成像素级 Mask 并收紧外接框。",
+		Category:    CategoryLocal,
+		Tags:        []string{"纯本地", "Anomalib", "SAM 3", "像素掩码"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 60, Y: 180},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(true, false, false, false),
+				},
+				{
+					ID: "anomalib_1", Type: NodeAnomalib, Title: "Anomalib PatchCore",
+					Position: Position{X: 370, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image":      ref("start_1", "image"),
+						"ok_samples": ref("start_1", "ok_samples"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "候选缺陷框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, Enabled: true, Builtin: true},
+						{Key: "max_score", Label: "最高异常分", Type: PortNumber, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"algorithm": "patchcore", "max_boxes": 3, "score_threshold": 0.50, "min_area": 120, "default_label": "defect"},
+				},
+				{
+					ID: "sam3_1", Type: NodeSAM3, Title: "SAM 3 像素抠图",
+					Position: Position{X: 700, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image": ref("start_1", "image"),
+						"boxes": ref("anomalib_1", "boxes"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "精修检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: true, Builtin: true},
+						{Key: "mask_overlay", Label: "掩码叠加图", Type: PortImage, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
+					Position: Position{X: 1030, Y: 180},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("sam3_1", "boxes"),
+						"masks":       ref("sam3_1", "masks"),
+						"heatmap":     ref("anomalib_1", "heatmap"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "收紧后检测框", Type: PortBoxes, Enabled: true},
+						{Key: "masks", Label: "像素级 Mask", Type: PortMasks, Enabled: true},
+						{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "anomalib_1"),
+				edge("e2", "anomalib_1", HandleOut, "sam3_1"),
+				edge("e3", "sam3_1", HandleOut, "end_1"),
+			},
+		},
+	},
+	{
+		Key:         "builtin_groundingdino_local",
+		Order:       3,
+		Name:        "GroundingDINO 开放词表零样本检测",
+		Description: "无需 OK 正常样本与 VLM，直接按文本词表提示（scratch / dent / stain 等）零样本定位目标并输出检测框。",
+		Category:    CategoryLocal,
+		Tags:        []string{"纯本地", "无需 OK 图", "开放词表"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 70, Y: 180},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(false, false, false, true),
+				},
+				{
+					ID: "gdino_1", Type: NodeGroundingDINO, Title: "GroundingDINO 检测",
+					Position: Position{X: 410, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image":  ref("start_1", "image"),
+						"prompt": ref("start_1", "prompt"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "检测框列表", Type: PortBoxes, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"caption": "defect . scratch . dent . stain", "box_threshold": 0.30, "text_threshold": 0.25, "max_boxes": 20},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
+					Position: Position{X: 770, Y: 180},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("gdino_1", "boxes"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "最终检测框", Type: PortBoxes, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "gdino_1"),
+				edge("e2", "gdino_1", HandleOut, "end_1"),
+			},
+		},
+	},
+	{
+		Key:         "builtin_dinov2_vlm_sam3",
+		Order:       4,
+		Name:        "工业缺陷三段式闭环（DINOv2 → VLM → SAM 3）",
+		Description: "经典工业质检全自动预标注流水线：DINOv2 提取异常候选框与热图 → VLM 结合正常参考图三栏对比剔除误报并归类 → SAM 3 生成像素级 Mask 并收紧边界框。",
+		Category:    CategoryVLM,
+		Tags:        []string{"推荐", "VLM 复核", "三段闭环", "可直连预标注"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 50, Y: 180},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(true, true, false, false),
+				},
+				{
+					ID: "dinov2_1", Type: NodeDINOv2, Title: "DINOv2 候选框提取",
+					Position: Position{X: 340, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image":      ref("start_1", "image"),
+						"ok_samples": ref("start_1", "ok_samples"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "候选缺陷框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, Enabled: true, Builtin: true},
+						{Key: "max_score", Label: "最高异常分", Type: PortNumber, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"max_boxes": 3, "score_threshold": 0.45, "min_area": 120, "default_label": "defect"},
+				},
+				{
+					ID: "vlm_1", Type: NodeVLM, Title: "VLM 对比复核与归类",
+					Position: Position{X: 650, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image":        ref("start_1", "image"),
+						"boxes":        ref("dinov2_1", "boxes"),
+						"ok_reference": ref("start_1", "ok_reference"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "审核后检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "verdicts", Label: "逐框审核结论", Type: PortVerdict, Enabled: true, Builtin: true},
+						{Key: "image_verdict", Label: "整图 OK/NG 判定", Type: PortVerdict, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{
+						"votes": 2, "workers": 4, "drop_rejected": true, "whole_image_mode": false,
+						"hint": "正常边缘完整光滑；边缘缺口、裂纹、划痕、凹坑、明显污渍算缺陷，反光和均匀纹理不算。",
+					},
+				},
+				{
+					ID: "sam3_1", Type: NodeSAM3, Title: "SAM 3 掩码收紧",
+					Position: Position{X: 960, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image": ref("start_1", "image"),
+						"boxes": ref("vlm_1", "boxes"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "精修检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: true, Builtin: true},
+						{Key: "mask_overlay", Label: "掩码叠加图", Type: PortImage, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
+					Position: Position{X: 1270, Y: 180},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("sam3_1", "boxes"),
+						"masks":       ref("sam3_1", "masks"),
+						"heatmap":     ref("dinov2_1", "heatmap"),
+						"verdicts":    ref("vlm_1", "verdicts"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "最终精修框", Type: PortBoxes, Enabled: true},
+						{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: true},
+						{Key: "heatmap", Label: "DINOv2 热力图", Type: PortHeatmap, Enabled: true},
+						{Key: "verdicts", Label: "VLM 判定理由", Type: PortVerdict, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "dinov2_1"),
+				edge("e2", "dinov2_1", HandleOut, "vlm_1"),
+				edge("e3", "vlm_1", HandleOut, "sam3_1"),
+				edge("e4", "sam3_1", HandleOut, "end_1"),
+			},
+		},
+	},
+	{
+		Key:         "builtin_open_vocab_vlm",
+		Order:       5,
+		Name:        "开放词表定位 + VLM 复核归类",
+		Description: "无需 OK 正样本，先用 GroundingDINO 按词表提示快速检出候选区域，再由 VLM 审核剔除误报并完成精细类别命名。",
+		Category:    CategoryVLM,
+		Tags:        []string{"无需 OK 图", "VLM 复核", "可直连预标注"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 60, Y: 180},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(false, true, false, false),
+				},
+				{
+					ID: "gdino_1", Type: NodeGroundingDINO, Title: "GroundingDINO 初检",
+					Position: Position{X: 370, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image": ref("start_1", "image"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "检测框列表", Type: PortBoxes, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"caption": "defect . scratch . dent . stain", "box_threshold": 0.30, "text_threshold": 0.25, "max_boxes": 20},
+				},
+				{
+					ID: "vlm_1", Type: NodeVLM, Title: "VLM 审核确认",
+					Position: Position{X: 700, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image":        ref("start_1", "image"),
+						"boxes":        ref("gdino_1", "boxes"),
+						"ok_reference": ref("start_1", "ok_reference"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "审核后检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "verdicts", Label: "逐框审核结论", Type: PortVerdict, Enabled: true, Builtin: true},
+						{Key: "image_verdict", Label: "整图 OK/NG 判定", Type: PortVerdict, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{
+						"votes": 2, "workers": 4, "drop_rejected": true, "whole_image_mode": false,
+						"hint": "确认检测框内是否为真实目标或缺陷，过滤误报并给出准确类别名称。",
+					},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
+					Position: Position{X: 1030, Y: 180},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("vlm_1", "boxes"),
+						"verdicts":    ref("vlm_1", "verdicts"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "最终审核框", Type: PortBoxes, Enabled: true},
+						{Key: "verdicts", Label: "审核依据", Type: PortVerdict, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "gdino_1"),
+				edge("e2", "gdino_1", HandleOut, "vlm_1"),
+				edge("e3", "vlm_1", HandleOut, "end_1"),
+			},
+		},
+	},
+	{
+		Key:         "builtin_parallel_ensemble_dag",
+		Order:       6,
+		Name:        "双路并行初检 + NMS 融合 + VLM 复核（DAG 示例）",
+		Description: "展示 Dify 风格多路并行编排：DINOv2（未知异常）与 GroundingDINO（已知词表）并行检出候选框 → 多路结果合并执行 NMS 去重 → 检测框过滤 → VLM 终审。",
+		Category:    CategoryDAG,
+		Tags:        []string{"DAG 并行", "多路融合", "NMS", "VLM 复核"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 40, Y: 210},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(true, true, false, false),
+				},
+				{
+					ID: "dinov2_1", Type: NodeDINOv2, Title: "DINOv2 未知异常",
+					Position: Position{X: 340, Y: 70},
+					Inputs: map[string]InputBinding{
+						"image":      ref("start_1", "image"),
+						"ok_samples": ref("start_1", "ok_samples"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "候选缺陷框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, Enabled: true, Builtin: true},
+						{Key: "max_score", Label: "最高异常分", Type: PortNumber, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"max_boxes": 5, "score_threshold": 0.42, "min_area": 100, "default_label": "anomaly"},
+				},
+				{
+					ID: "gdino_1", Type: NodeGroundingDINO, Title: "GroundingDINO 已知缺陷",
+					Position: Position{X: 340, Y: 340},
+					Inputs: map[string]InputBinding{
+						"image": ref("start_1", "image"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "检测框列表", Type: PortBoxes, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"caption": "scratch . dent . crack . stain", "box_threshold": 0.28, "text_threshold": 0.25, "max_boxes": 15},
+				},
+				{
+					ID: "merge_1", Type: NodeResultMerge, Title: "多路 NMS 合并",
+					Position: Position{X: 670, Y: 210},
+					Inputs: map[string]InputBinding{
+						"boxes_1": ref("dinov2_1", "boxes"),
+						"boxes_2": ref("gdino_1", "boxes"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "合并后检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "box_count", Label: "合并框数量", Type: PortNumber, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"strategy": "nms", "iou_threshold": 0.50, "label_conflict": "highest_score"},
+				},
+				{
+					ID: "filter_1", Type: NodeBoxFilter, Title: "低分噪点过滤",
+					Position: Position{X: 960, Y: 210},
+					Inputs: map[string]InputBinding{
+						"boxes": ref("merge_1", "boxes"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "保留检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "rejected_boxes", Label: "被滤除框", Type: PortBoxes, Enabled: false, Builtin: true},
+						{Key: "box_count", Label: "保留框数量", Type: PortNumber, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"min_score": 0.30, "max_score": 1.0, "min_area": 80, "max_boxes": 15, "drop_rejected": true},
+				},
+				{
+					ID: "vlm_1", Type: NodeVLM, Title: "VLM 联合终审",
+					Position: Position{X: 1250, Y: 210},
+					Inputs: map[string]InputBinding{
+						"image":        ref("start_1", "image"),
+						"boxes":        ref("filter_1", "boxes"),
+						"ok_reference": ref("start_1", "ok_reference"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "审核后检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "verdicts", Label: "逐框审核结论", Type: PortVerdict, Enabled: true, Builtin: true},
+						{Key: "image_verdict", Label: "整图 OK/NG 判定", Type: PortVerdict, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{"votes": 2, "workers": 4, "drop_rejected": true, "whole_image_mode": false, "hint": "综合多模型候选框做最终真假缺陷复核。"},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（联合输出）",
+					Position: Position{X: 1550, Y: 210},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("vlm_1", "boxes"),
+						"heatmap":     ref("dinov2_1", "heatmap"),
+						"verdicts":    ref("vlm_1", "verdicts"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "最终融合审核框", Type: PortBoxes, Enabled: true},
+						{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, Enabled: true},
+						{Key: "verdicts", Label: "VLM 审核结论", Type: PortVerdict, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "dinov2_1"),
+				edge("e2", "start_1", HandleOut, "gdino_1"),
+				edge("e3", "dinov2_1", HandleOut, "merge_1"),
+				edge("e4", "gdino_1", HandleOut, "merge_1"),
+				edge("e5", "merge_1", HandleOut, "filter_1"),
+				edge("e6", "filter_1", HandleOut, "vlm_1"),
+				edge("e7", "vlm_1", HandleOut, "end_1"),
+			},
+		},
+	},
+	{
+		Key:         "builtin_yolo_branch_dag",
+		Order:       7,
+		Name:        "YOLO 初检 + 条件分流 + VLM/SAM 3 精修（DAG 分支示例）",
+		Description: "展示模型仓库 YOLO 与 IF/ELSE 多结束节点编排：YOLO 高速初检后经条件分支判断是否存在疑似框；有框走 VLM 复核 + SAM 3 像素精修，无框直接放行结束。",
+		Category:    CategoryDAG,
+		Tags:        []string{"YOLO", "IF/ELSE 分支", "多结束节点", "DAG"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 40, Y: 220},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(false, true, false, false),
+				},
+				{
+					ID: "yolo_1", Type: NodeYOLO, Title: "YOLO 高速初检",
+					Position: Position{X: 330, Y: 220},
+					Inputs: map[string]InputBinding{
+						"image": ref("start_1", "image"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "YOLO 检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "masks", Label: "分割掩码", Type: PortMasks, Enabled: false, Builtin: true},
+						{Key: "box_count", Label: "目标数量", Type: PortNumber, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"conf": 0.25, "iou": 0.45, "imgsz": 640, "max_det": 100},
+				},
+				{
+					ID: "if_1", Type: NodeIfElse, Title: "检出目标分流",
+					Position: Position{X: 640, Y: 220},
+					Inputs:   map[string]InputBinding{},
+					Outputs: []NodeOutputField{
+						{Key: "matched", Label: "分支命中结果", Type: PortBoolean, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{
+						"logical_operator": "and",
+						"conditions": []map[string]any{
+							{
+								"id":             "cond_1",
+								"source_node_id": "yolo_1",
+								"source_output":  "box_count",
+								"operator":       "gt",
+								"value":          "0",
+							},
+						},
+					},
+				},
+				{
+					ID: "vlm_1", Type: NodeVLM, Title: "VLM 复核疑似缺陷",
+					Position: Position{X: 960, Y: 80},
+					Inputs: map[string]InputBinding{
+						"image":        ref("start_1", "image"),
+						"boxes":        ref("yolo_1", "boxes"),
+						"ok_reference": ref("start_1", "ok_reference"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "审核后检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "verdicts", Label: "逐框审核结论", Type: PortVerdict, Enabled: true, Builtin: true},
+						{Key: "image_verdict", Label: "整图 OK/NG 判定", Type: PortVerdict, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{"votes": 2, "workers": 4, "drop_rejected": true, "whole_image_mode": false, "hint": "复核 YOLO 检出的疑似缺陷框，剔除误报。"},
+				},
+				{
+					ID: "sam3_1", Type: NodeSAM3, Title: "SAM 3 像素精修",
+					Position: Position{X: 1270, Y: 80},
+					Inputs: map[string]InputBinding{
+						"image": ref("start_1", "image"),
+						"boxes": ref("vlm_1", "boxes"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "精修检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: true, Builtin: true},
+						{Key: "mask_overlay", Label: "掩码叠加图", Type: PortImage, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+				},
+				{
+					ID: "end_ng", Type: NodeEnd, Title: "结束（缺陷精修输出）",
+					Position: Position{X: 1580, Y: 80},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("sam3_1", "boxes"),
+						"masks":       ref("sam3_1", "masks"),
+						"verdicts":    ref("vlm_1", "verdicts"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "精修缺陷框", Type: PortBoxes, Enabled: true},
+						{Key: "masks", Label: "缺陷像素掩码", Type: PortMasks, Enabled: true},
+						{Key: "verdicts", Label: "复核理由", Type: PortVerdict, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+				{
+					ID: "end_ok", Type: NodeEnd, Title: "结束（OK 直通放行）",
+					Position: Position{X: 960, Y: 360},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("yolo_1", "boxes"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "空框直通输出", Type: PortBoxes, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "structured_output"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "yolo_1"),
+				edge("e2", "yolo_1", HandleOut, "if_1"),
+				edge("e3", "if_1", HandleTrue, "vlm_1"),
+				edge("e4", "vlm_1", HandleOut, "sam3_1"),
+				edge("e5", "sam3_1", HandleOut, "end_ng"),
+				edge("e6", "if_1", HandleFalse, "end_ok"),
+			},
+		},
+	},
+}
+
+// BuiltinTemplateSpecs returns a shallow copy of the authoritative system built-in templates.
+func BuiltinTemplateSpecs() []BuiltinTemplateSpec {
+	return slices.Clone(builtinTemplateSpecs)
+}
+
+// EnsureBuiltinTemplates idempotently inserts or refreshes all system built-in
+// AI pipeline templates without modifying any user-created custom templates.
+func (s *Service) EnsureBuiltinTemplates(ctx context.Context) error {
+	if s.db == nil {
+		return nil
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin ensure builtin pipeline templates: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	for _, spec := range builtinTemplateSpecs {
+		graph := NormalizeGraph(spec.Graph)
+		val := ValidateGraph(graph)
+		modelKeys := ExtractModelKeys(graph, val.TopologicalOrder)
+		graphJSON, err := json.Marshal(graph)
+		if err != nil {
+			return fmt.Errorf("marshal builtin pipeline %q: %w", spec.Key, err)
+		}
+
+		var existingID int64
+		lookupErr := tx.QueryRow(ctx,
+			`SELECT id FROM ai_pipeline_templates WHERE builtin_key = $1 FOR UPDATE`,
+			spec.Key,
+		).Scan(&existingID)
+		if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
+			return fmt.Errorf("lookup builtin pipeline %q: %w", spec.Key, lookupErr)
+		}
+		notFound := errors.Is(lookupErr, pgx.ErrNoRows)
+
+		name, err := resolveBuiltinPipelineName(ctx, tx, spec.Name, spec.Key, existingID)
+		if err != nil {
+			return fmt.Errorf("resolve builtin pipeline name %q: %w", spec.Key, err)
+		}
+
+		if notFound {
+			if _, err := tx.Exec(ctx, `INSERT INTO ai_pipeline_templates (
+					name, description, category, tags, graph,
+					is_builtin, builtin_key, builtin_order,
+					node_count, is_valid, prelabel_compatible, model_keys
+				) VALUES ($1, $2, $3, $4, $5, true, $6, $7, $8, $9, $10, $11)`,
+				name, spec.Description, spec.Category, spec.Tags, graphJSON,
+				spec.Key, spec.Order,
+				len(graph.Nodes), val.Valid, val.PrelabelCompatible, modelKeys,
+			); err != nil {
+				return fmt.Errorf("insert builtin pipeline %q: %w", spec.Key, err)
+			}
+			continue
+		}
+
+		if _, err := tx.Exec(ctx, `UPDATE ai_pipeline_templates
+			SET name = $1, description = $2, category = $3, tags = $4, graph = $5,
+				builtin_order = $6, node_count = $7, is_valid = $8,
+				prelabel_compatible = $9, model_keys = $10
+			WHERE id = $11`,
+			name, spec.Description, spec.Category, spec.Tags, graphJSON,
+			spec.Order, len(graph.Nodes), val.Valid, val.PrelabelCompatible, modelKeys, existingID,
+		); err != nil {
+			return fmt.Errorf("sync builtin pipeline %q: %w", spec.Key, err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit ensure builtin pipeline templates: %w", err)
+	}
+	return nil
+}
+
+func resolveBuiltinPipelineName(ctx context.Context, tx pgx.Tx, baseName, key string, selfID int64) (string, error) {
+	candidates := []string{
+		baseName,
+		baseName + "（系统内置）",
+		fmt.Sprintf("%s（系统内置-%s）", baseName, key),
+	}
+	for _, cand := range candidates {
+		var conflictID int64
+		err := tx.QueryRow(ctx,
+			`SELECT id FROM ai_pipeline_templates WHERE lower(name) = lower($1) AND id <> $2`,
+			cand, selfID,
+		).Scan(&conflictID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return cand, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return candidates[len(candidates)-1], nil
+}

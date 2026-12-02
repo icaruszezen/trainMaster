@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
-import { Link, useLocation, useNavigate } from "react-router"
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router"
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   AlertTriangle,
   ArrowDown,
@@ -12,16 +12,19 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  ExternalLink,
   Flame,
   Layers,
   Maximize2,
   Plus,
   Radio,
+  Save,
   Search,
   ShieldCheck,
   Sparkles,
   Star,
   Trash2,
+  Workflow,
   Zap,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -30,6 +33,14 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -49,6 +60,14 @@ import {
   type ImageFilters,
 } from "@/features/datasets/api"
 import { flattenImagePages, loadMoreImages } from "@/features/datasets/images"
+import {
+  createPipelineTemplate,
+  pipelineKeys,
+  pipelineTemplatesQuery,
+} from "@/features/pipelines/api"
+import { buildGraphFromPrelabelSteps } from "@/features/pipelines/graph-utils"
+import { pipelineEditorPath, PIPELINES_PATH } from "@/features/pipelines/paths"
+import type { PipelineTemplate } from "@/features/pipelines/types"
 import {
   createPrelabelJob,
   MODEL_LABELS,
@@ -99,7 +118,12 @@ function nextUid() {
 export function NewPrelabelJobPage() {
   usePageTitle("新建预标注任务")
   const navigate = useNavigate()
+  const qc = useQueryClient()
   const location = useLocation()
+  const [searchParams] = useSearchParams()
+  const urlPipelineTemplateId = Number(searchParams.get("pipeline_template") || "0")
+  const hasUrlPipelineTemplate =
+    Number.isFinite(urlPipelineTemplateId) && urlPipelineTemplateId > 0
   const prefill = (location.state as {
     prefillModel?: PrelabelModelKey
     prefillParams?: Record<string, unknown>
@@ -129,11 +153,20 @@ export function NewPrelabelJobPage() {
   )
 
   const [userTouchedPreset, setUserTouchedPreset] = useState<boolean>(
-    Boolean(prefill?.prefillModel)
+    Boolean(prefill?.prefillModel) || hasUrlPipelineTemplate
   )
   const [defaultSynced, setDefaultSynced] = useState<boolean>(
-    Boolean(prefill?.prefillModel)
+    Boolean(prefill?.prefillModel) || hasUrlPipelineTemplate
   )
+  const [urlTemplateApplied, setUrlTemplateApplied] = useState(false)
+  const [selectedPipelineTemplate, setSelectedPipelineTemplate] = useState<{
+    id: number
+    name: string
+  } | null>(null)
+  const [saveTplOpen, setSaveTplOpen] = useState(false)
+  const [saveTplName, setSaveTplName] = useState("")
+  const [saveTplDesc, setSaveTplDesc] = useState("")
+  const [savingTpl, setSavingTpl] = useState(false)
   const [presetKey, setPresetKey] = useState<string>(
     prefill?.prefillModel ? "single_model" : "dinov2_local"
   )
@@ -180,6 +213,9 @@ export function NewPrelabelJobPage() {
   const reviewsQ = useQuery(reviewsQuery())
   const servicesQ = useQuery(prelabelServicesQuery())
   const serveNodesQ = useQuery(prelabelServeNodesQuery())
+  const pipelineTemplatesQ = useQuery(
+    pipelineTemplatesQuery({ compatible_only: true, valid_only: true })
+  )
 
   const classesQ = useQuery({
     ...projectClassesQuery(projectId ?? 0),
@@ -192,6 +228,13 @@ export function NewPrelabelJobPage() {
   const presets = useMemo(() => presetsQ.data?.items ?? [], [presetsQ.data])
   const vlmPresets = useMemo(() => vlmPresetsQ.data?.items ?? [], [vlmPresetsQ.data])
   const reviews = reviewsQ.data?.items ?? []
+  const compatiblePipelineTemplates = useMemo(
+    () =>
+      (pipelineTemplatesQ.data?.items ?? []).filter(
+        (t) => t.is_valid && t.prelabel_compatible && t.validation?.prelabel?.steps?.length > 0
+      ),
+    [pipelineTemplatesQ.data]
+  )
   const runningServices = useMemo(
     () => (servicesQ.data?.items ?? []).filter((s) => s.status === "running"),
     [servicesQ.data]
@@ -338,10 +381,107 @@ export function NewPrelabelJobPage() {
     }
   }
 
+  const applyPipelineTemplate = (tpl: PipelineTemplate) => {
+    const compiled = tpl.validation?.prelabel
+    if (!compiled?.compatible || compiled.steps.length === 0) {
+      toast.error("该流水线模板暂不兼容线性预标注任务")
+      return
+    }
+    setUserTouchedPreset(true)
+    setPresetKey("pipeline_template")
+    setSelectedPipelineTemplate({ id: tpl.id, name: tpl.name })
+    setPipeline(
+      compiled.steps.map((st) => ({
+        uid: nextUid(),
+        model: st.model,
+        params: { ...(st.params ?? {}) },
+        ...(st.service_id ? { service_id: st.service_id } : {}),
+      }))
+    )
+    if (compiled.needs_input_boxes) {
+      setBoxSourceKind(
+        (compiled.suggested_box_source as PrelabelBoxSourceKind) || "dataset_base"
+      )
+    } else {
+      setBoxSourceKind("none")
+    }
+    if (compiled.default_target_node_id) {
+      setTargetNodeId(compiled.default_target_node_id)
+    }
+    if (compiled.default_device) {
+      setTargetDevice(compiled.default_device)
+    }
+  }
+
+  if (
+    hasUrlPipelineTemplate &&
+    !urlTemplateApplied &&
+    pipelineTemplatesQ.isSuccess
+  ) {
+    setUrlTemplateApplied(true)
+    const found = compatiblePipelineTemplates.find(
+      (t) => t.id === urlPipelineTemplateId
+    )
+    if (found) {
+      applyPipelineTemplate(found)
+    }
+  }
+
+  const handleSaveAsPipelineTemplate = async () => {
+    const tplName = saveTplName.trim()
+    if (!tplName) {
+      toast.error("请输入流水线模板名称")
+      return
+    }
+    if (pipeline.length === 0) {
+      toast.error("当前流水线没有任何模型步骤")
+      return
+    }
+    setSavingTpl(true)
+    try {
+      const graph = buildGraphFromPrelabelSteps(
+        pipeline.map((s) => ({
+          model: s.model,
+          params: s.params,
+          ...(s.service_id ? { service_id: s.service_id } : {}),
+        })),
+        {
+          hasInputBoxSource: boxSourceKind !== "none",
+          targetNodeId,
+          targetDevice,
+        }
+      )
+      const created = await createPipelineTemplate({
+        name: tplName,
+        description: saveTplDesc.trim() || `由智能预标注编排保存（${pipeline.map((s) => MODEL_LABELS[s.model]).join(" → ")}）`,
+        category: pipeline.some((s) => s.model === "vlm") ? "vlm" : "local",
+        tags: ["预标注保存"],
+        graph,
+      })
+      void qc.invalidateQueries({ queryKey: pipelineKeys.all })
+      setSelectedPipelineTemplate({ id: created.id, name: created.name })
+      setPresetKey("pipeline_template")
+      setSaveTplOpen(false)
+      setSaveTplName("")
+      setSaveTplDesc("")
+      toast.success(`已保存为流水线模板「${created.name}」`, {
+        action: {
+          label: "画布打开",
+          onClick: () => navigate(pipelineEditorPath(created.id)),
+        },
+      })
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "保存流水线模板失败")
+    } finally {
+      setSavingTpl(false)
+    }
+  }
+
   const applyPreset = (key: string) => {
     const found = presets.find((p) => p.key === key)
     if (!found) return
     setUserTouchedPreset(true)
+    setSelectedPipelineTemplate(null)
     setPresetKey(found.key)
     setPipeline(
       resolvePresetSteps(found, [], projectClasses).map((st) => ({
@@ -380,6 +520,7 @@ export function NewPrelabelJobPage() {
   const applySingleModel = (modelKey: PrelabelModelKey) => {
     const spec = models.find((m) => m.key === modelKey)
     setUserTouchedPreset(true)
+    setSelectedPipelineTemplate(null)
     setPresetKey("single_model")
     setPipeline([
       {
@@ -455,6 +596,12 @@ export function NewPrelabelJobPage() {
         description: description.trim() || undefined,
         project_id: projectId,
         preset_key: presetKey,
+        ...(selectedPipelineTemplate
+          ? {
+              pipeline_template_id: selectedPipelineTemplate.id,
+              pipeline_template_name: selectedPipelineTemplate.name,
+            }
+          : {}),
         dataset_ids: selectedDatasetIds,
         ok_dataset_ids: showOKSection ? okDatasetIds : [],
         ok_prefixes: okPrefixes,
@@ -700,6 +847,109 @@ export function NewPrelabelJobPage() {
                 </div>
               </div>
 
+              {/* 已校验兼容的 AI 流水线模板 */}
+              {compatiblePipelineTemplates.length > 0 && (
+                <div className="grid gap-2.5 border-t pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Workflow className="size-4 text-primary" />
+                      <span className="text-sm font-semibold">
+                        AI 流水线模板（已校验兼容）
+                      </span>
+                      <Badge variant="secondary" className="text-[10px]">
+                        {compatiblePipelineTemplates.length} 套可用
+                      </Badge>
+                    </div>
+                    <Link
+                      to={PIPELINES_PATH}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                    >
+                      前往 AI流水线 编排更多模板
+                      <ExternalLink className="size-3" />
+                    </Link>
+                  </div>
+                  <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+                    {compatiblePipelineTemplates.map((tpl) => {
+                      const isSelected = selectedPipelineTemplate?.id === tpl.id
+                      const compiled = tpl.validation.prelabel
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => applyPipelineTemplate(tpl)}
+                          className={cn(
+                            "grid content-start gap-2 rounded-lg border p-3 text-left transition",
+                            isSelected
+                              ? "border-primary bg-primary/5 ring-1 ring-primary"
+                              : "bg-card hover:border-primary/40"
+                          )}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="line-clamp-1 text-sm font-medium leading-snug">
+                              {tpl.name}
+                            </span>
+                            <Badge
+                              variant={tpl.is_builtin ? "secondary" : "outline"}
+                              className={cn(
+                                "shrink-0 text-[10px]",
+                                !tpl.is_builtin &&
+                                  "border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300"
+                              )}
+                            >
+                              {tpl.is_builtin ? "内置模板" : "自定义"}
+                            </Badge>
+                          </div>
+                          <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                            {tpl.description || "可视化流水线编排模板"}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[11px]">
+                            {compiled.steps.map((st, idx) => (
+                              <span
+                                key={`${tpl.id}-st-${idx}`}
+                                className="inline-flex items-center gap-1"
+                              >
+                                {idx > 0 && (
+                                  <ArrowRight className="size-3 text-muted-foreground/70" />
+                                )}
+                                <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
+                                  {MODEL_LABELS[st.model]}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {compiled.produces_heatmaps && (
+                              <Badge
+                                variant="outline"
+                                className="gap-1 border-orange-500/40 bg-orange-500/10 px-1.5 py-0 text-[10px] text-orange-700 dark:text-orange-300"
+                              >
+                                <Flame className="size-2.5" />
+                                热力图
+                              </Badge>
+                            )}
+                            {compiled.uses_vlm && (
+                              <Badge
+                                variant="outline"
+                                className="gap-1 border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
+                              >
+                                <Bot className="size-2.5" />
+                                VLM
+                              </Badge>
+                            )}
+                            <Badge
+                              variant="secondary"
+                              className="px-1.5 py-0 text-[10px]"
+                            >
+                              {compiled.needs_ok_samples ? "需 OK 正样本" : "无需 OK 图"}
+                            </Badge>
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* 单模型快捷入口 */}
               <div className="flex flex-wrap items-center gap-2 border-t pt-3">
                 <span className="text-xs font-medium text-muted-foreground">
@@ -739,6 +989,15 @@ export function NewPrelabelJobPage() {
                   <span>
                     当前执行流水线（共 {pipeline.length} 步，可自由增删与调参）
                   </span>
+                  {selectedPipelineTemplate && (
+                    <Badge
+                      variant="outline"
+                      className="gap-1 border-primary/40 bg-primary/5 text-[11px] font-normal text-primary"
+                    >
+                      <Workflow className="size-3" />
+                      来自模板：{selectedPipelineTemplate.name}
+                    </Badge>
+                  )}
                   {pipelineProducesHeatmaps && (
                     <Badge
                       variant="outline"
@@ -749,7 +1008,25 @@ export function NewPrelabelJobPage() {
                     </Badge>
                   )}
                 </CardTitle>
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    className="gap-1"
+                    disabled={pipeline.length === 0}
+                    onClick={() => {
+                      setSaveTplName(
+                        name.trim() ||
+                          `预标注流水线（${pipeline.map((s) => MODEL_LABELS[s.model]).join("→")}）`
+                      )
+                      setSaveTplDesc(description.trim())
+                      setSaveTplOpen(true)
+                    }}
+                  >
+                    <Save className="size-3" />
+                    另存为流水线模板
+                  </Button>
                   {models.map((m) => (
                     <Button
                       key={m.key}
@@ -1753,6 +2030,71 @@ export function NewPrelabelJobPage() {
           </div>
         </div>
       )}
+
+      {/* 另存为 AI 流水线模板弹窗 */}
+      <Dialog open={saveTplOpen} onOpenChange={setSaveTplOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Workflow className="size-4 text-primary" />
+              另存为 AI 流水线模板
+            </DialogTitle>
+            <DialogDescription>
+              将当前 {pipeline.length} 步模型编排（含参数与服务/节点绑定）自动生成节点式流水线模板，保存后可在「AI流水线」画布中继续扩展或复用。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3 py-1">
+            <div className="grid gap-1.5">
+              <Label className="text-xs">模板名称</Label>
+              <Input
+                className="h-8 text-xs"
+                value={saveTplName}
+                onChange={(e) => setSaveTplName(e.target.value)}
+                placeholder="例如：产线 A 划痕 DINOv2→VLM 流水线"
+              />
+            </div>
+            <div className="grid gap-1.5">
+              <Label className="text-xs">模板说明（可选）</Label>
+              <Textarea
+                rows={3}
+                className="text-xs"
+                value={saveTplDesc}
+                onChange={(e) => setSaveTplDesc(e.target.value)}
+                placeholder="记录适用产品、阈值调参说明与预期输出…"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-1 rounded-md border bg-muted/30 p-2 text-[11px]">
+              <span className="text-muted-foreground">节点链路：开始</span>
+              {pipeline.map((st, idx) => (
+                <span key={st.uid} className="inline-flex items-center gap-1">
+                  <ArrowRight className="size-3 text-muted-foreground" />
+                  <Badge variant="secondary" className="text-[10px]">
+                    {idx + 1}. {MODEL_LABELS[st.model]}
+                  </Badge>
+                </span>
+              ))}
+              <ArrowRight className="size-3 text-muted-foreground" />
+              <span className="text-muted-foreground">结束</span>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setSaveTplOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              disabled={savingTpl}
+              onClick={() => void handleSaveAsPipelineTemplate()}
+            >
+              {savingTpl ? "保存中…" : "保存模板"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

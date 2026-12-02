@@ -1276,6 +1276,29 @@ exports/data-versions/
 | `GET/POST /api/v1/compute/agent/prelabel/services/{desired,status}` | 训练节点长轮询拉取期望常驻模型服务清单并上报运行态、调用指标与日志尾部 |
 | `GET/POST /api/v1/compute/agent/prelabel/{steps,invocations,weight-downloads}/*` | 训练节点拉取图源/权重、上报批次结果与完成/失败回调 |
 
+## 17. AI 流水线（节点式模板编排）
 
+AI 流水线（`/ai/pipelines` 模板库、`/ai/pipelines/new` 与 `/ai/pipelines/:templateId` 全屏节点画布编辑器，归属侧边栏「AI」分组，后端 `internal/pipeline`，前端 `src/features/pipelines/`）提供类 Dify 风格的可视化节点工作流模板编排能力：
 
+### 数据模型（`0024_ai_pipeline_templates.sql`）
 
+| 表 | 内容 |
+|---|---|
+| `ai_pipeline_templates` | 流水线模板持久化：`name`（全局忽略大小写唯一）、`description`、`category`（`local` / `vlm` / `dag` / `custom`）、`tags`、`graph`（完整节点坐标、输入变量绑定、输出产物开关、节点参数、运行时实例绑定与 DAG 连线）、`is_builtin` / `builtin_key` / `builtin_order`（只读系统内置起始模板，启动时由 `EnsureBuiltinTemplates` 幂等同步）、以及派生摘要字段 `node_count`、`is_valid`、`prelabel_compatible`、`model_keys` |
+| `prelabel_jobs` 扩展 | 新增可选 `pipeline_template_id`（`ON DELETE SET NULL`）与 `pipeline_template_name`，记录批量预标注任务的来源流水线模板 |
+
+### 节点体系、DAG 校验与智能预标注双向打通
+
+- **12 类节点与 10 种强类型端口**：覆盖 `start`（支持预置视觉输入开关与自定义扩展输入变量）、`end`（支持多结束节点与自定义命名输出映射）、6 大 AI 视觉模型（`dinov2` / `anomalib` / `groundingdino` / `locateanything` / `sam3` / `vlm`）、模型仓库 `yolo` 推理节点，以及 `box_filter`、`result_merge`、`if_else`（`IF` / `ELSE` 双出口句柄）三类处理/控制节点；端口类型涵盖 `image`、`image_list`、`boxes`、`masks`、`heatmap`、`points`、`verdict`、`number`、`text`、`boolean`。
+- **前后端一致的实时校验与线性编译**：支持草稿随时保存，实时检查有环依赖、单开始/至少一结束、可达性、必填输入绑定、引用上游输出开关状态与类型兼容性；对仅包含 6 大 AI 模型的无分支线性有效模板自动编译为 `PrelabelCompilation`（`steps`、服务/节点/显卡绑定、OK 样本与已有框来源提示），在「新建预标注任务」页面可直接选用，且新建预标注编排支持一键「另存为流水线模板」。
+
+### 接口一览
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /api/v1/pipelines/node-catalog` | 获取全部 12 类节点与 10 种端口数据类型的规格目录 |
+| `GET /api/v1/pipelines` / `POST /api/v1/pipelines` | 查询（支持关键词、分类、`compatible_only`、`valid_only` 筛选）与新建流水线模板 |
+| `GET/PATCH/DELETE /api/v1/pipelines/{id}` | 获取详情（含实时校验与预标注编译结果）、更新或删除自定义模板（内置模板返回 403 只读保护） |
+| `POST /api/v1/pipelines/{id}/clone` | 将任意模板（含系统内置模板）复制为可编辑自定义模板 |
+| `POST /api/v1/pipelines/validate` | 无副作用校验画布图结构、端口绑定与预标注兼容性 |
+| `GET /api/v1/pipelines/{id}/export` / `POST /api/v1/pipelines/import` | 版本化 JSON 模板导出与导入（重名自动追加序号） |

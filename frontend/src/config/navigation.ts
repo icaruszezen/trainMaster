@@ -27,6 +27,7 @@ import {
   Tags,
   Trash2,
   Users,
+  Workflow,
   type LucideIcon,
 } from "lucide-react"
 
@@ -39,6 +40,7 @@ export type ModuleId =
   | "annotation-workspace"
   | "labels"
   | "prelabel"
+  | "ai-pipelines"
   | "ai-config"
   | "training-jobs"
   | "training-templates"
@@ -245,6 +247,22 @@ export const navGroups: NavGroup[] = [
         ],
       },
       {
+        id: "ai-pipelines",
+        title: "AI流水线",
+        path: "/ai/pipelines",
+        icon: Workflow,
+        description:
+          "以 Dify 风格节点画布可视化编排 AI 流水线模板，配置 6 大视觉模型、模型仓库 YOLO 模型以及框过滤、多路合并与 IF/ELSE 分支的上下游输入输出映射，兼容模板可直接发起智能预标注。",
+        status: "ready",
+        apiPath: "/api/v1/pipelines",
+        features: [
+          "可视化节点画布：拖入开始、结束（支持多结束节点）、6 大 AI 视觉模型、YOLO 模型仓库节点以及过滤/合并/IF-ELSE 控制节点",
+          "强类型输入输出变量映射：连线时按端口类型智能绑定上游输出，支持在右侧面板精细选择任意可达上游字段并开关本节点输出产物",
+          "实时 DAG 结构与端口类型校验，随时保存草稿，支持系统内置起始模板复制与 JSON 导入导出",
+          "与「智能预标注」双向联动：兼容的流水线模板可直接发起批量预标注，预标注编排也可一键另存为流水线模板",
+        ],
+      },
+      {
         id: "ai-config",
         title: "AI配置中心",
         path: "/ai/config",
@@ -440,7 +458,7 @@ export const navGroups: NavGroup[] = [
           "按工作流整理的界面操作手册，配合真实截图与交互式编号标注，覆盖全部已上线功能模块。",
         status: "ready",
         features: [
-          "覆盖端到端全流程速览与全部 15 个已上线模块的分步界面操作指引",
+          "覆盖端到端全流程速览与全部 16 个已上线模块的分步界面操作指引",
           "配真实高清界面截图与交互式 ①②③ 编号标注，支持点击放大查看与一键隐藏标注",
           "按工作流分组的章节目录、站内关键词检索与快捷直达对应功能页面",
           "标注工作台与模型审图快捷键速查表、离线审图与训练节点接入指引",

@@ -255,6 +255,8 @@ export type PrelabelJob = {
   description: string
   project: { id: number; name: string } | null
   preset_key: string
+  pipeline_template_id?: number | null
+  pipeline_template_name?: string
   input_box_source: InputBoxSource
   pipeline: PipelineStep[]
   reference_dataset_id: number | null
@@ -310,6 +312,8 @@ export type CreateJobInput = {
   description?: string
   project_id?: number | null
   preset_key?: string
+  pipeline_template_id?: number | null
+  pipeline_template_name?: string
   dataset_ids: number[]
   ok_dataset_ids?: number[]
   ok_prefixes?: { dataset_id: number; prefix: string }[]

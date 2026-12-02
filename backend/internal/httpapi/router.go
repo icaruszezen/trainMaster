@@ -17,6 +17,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/evaluation"
 	"github.com/icaruszezen/trainmaster/backend/internal/hostinfo"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
+	"github.com/icaruszezen/trainmaster/backend/internal/pipeline"
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
 	"github.com/icaruszezen/trainmaster/backend/internal/review"
@@ -87,6 +88,9 @@ type Options struct {
 	// compute-node callbacks under /api/v1/compute/agent/prelabel. If nil,
 	// those routes are not mounted.
 	Prelabel *prelabel.Service
+	// Pipelines serves /api/v1/pipelines (visual node-based AI workflow templates).
+	// If nil, those routes are not mounted.
+	Pipelines *pipeline.Service
 	// ReviewerTool is the path of the bundled local reviewer for Windows
 	// (TM_REVIEWER_TOOL), served by GET /api/v1/reviews/tool/download.
 	// Empty, or a file that is not there: none is bundled.
@@ -127,6 +131,7 @@ type server struct {
 	models       *model.Service
 	reviews      *review.Service
 	prelabel     *prelabel.Service
+	pipelines    *pipeline.Service
 	training     *training.Service
 	evaluations  *evaluation.Service
 	host         *hostinfo.Host
@@ -146,7 +151,7 @@ type server struct {
 func NewHandler(o Options) http.Handler {
 	s := &server{log: o.Logger, db: o.DB, storage: o.Storage, storageNodes: o.StorageNodes,
 		datasets: o.Datasets, compute: o.Compute,
-		models: o.Models, reviews: o.Reviews, prelabel: o.Prelabel, training: o.Training, evaluations: o.Evaluations,
+		models: o.Models, reviews: o.Reviews, prelabel: o.Prelabel, pipelines: o.Pipelines, training: o.Training, evaluations: o.Evaluations,
 		reviewerTool: o.ReviewerTool, host: o.Host,
 		nodeToken: o.NodeToken, localTrainerMode: o.LocalTrainerMode, startedAt: o.StartedAt,
 		trainerPackage: trainerpkg.New(o.TrainerPackageDir), dataVersions: o.DataVersions}
@@ -196,6 +201,9 @@ func NewHandler(o Options) http.Handler {
 			}
 			if s.prelabel != nil {
 				r.Route("/prelabel", s.prelabelRoutes)
+			}
+			if s.pipelines != nil {
+				r.Route("/pipelines", s.pipelineRoutes)
 			}
 			if s.dataVersions != nil {
 				r.Route("/data-versions", s.dataVersionRoutes)
