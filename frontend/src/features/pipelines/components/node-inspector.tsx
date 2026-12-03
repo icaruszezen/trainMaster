@@ -1182,13 +1182,61 @@ export function NodeInspector({
                       />
                     </div>
                     <div className="grid gap-1">
+                      <Label className="text-xs">NMS 去重 IoU（0 关闭）</Label>
+                      <NumericParamInput
+                        disabled={readOnly}
+                        step="0.05"
+                        min={0}
+                        max={1}
+                        fallback={0.4}
+                        value={Number(node.params?.nms_iou ?? 0.4)}
+                        onChange={(v) => setParam("nms_iou", v)}
+                      />
+                    </div>
+                    <div className="grid gap-1">
+                      <Label className="text-xs">小框包含剔除阈值</Label>
+                      <NumericParamInput
+                        disabled={readOnly}
+                        step="0.05"
+                        min={0}
+                        max={1}
+                        fallback={0.85}
+                        value={Number(node.params?.contain_thr ?? 0.85)}
+                        onChange={(v) => setParam("contain_thr", v)}
+                      />
+                    </div>
+                    <div className="grid gap-1">
+                      <Label className="text-xs">最小面积占比</Label>
+                      <NumericParamInput
+                        disabled={readOnly}
+                        step="0.0001"
+                        min={0}
+                        max={1}
+                        fallback={0.0002}
+                        value={Number(node.params?.min_box_frac ?? 0.0002)}
+                        onChange={(v) => setParam("min_box_frac", v)}
+                      />
+                    </div>
+                    <div className="grid gap-1">
+                      <Label className="text-xs">最大面积占比</Label>
+                      <NumericParamInput
+                        disabled={readOnly}
+                        step="0.05"
+                        min={0}
+                        max={1}
+                        fallback={0.7}
+                        value={Number(node.params?.max_box_frac ?? 0.7)}
+                        onChange={(v) => setParam("max_box_frac", v)}
+                      />
+                    </div>
+                    <div className="grid gap-1">
                       <Label className="text-xs">最小框面积 (px²)</Label>
                       <NumericParamInput
                         disabled={readOnly}
                         integer
                         min={0}
-                        fallback={0}
-                        value={Number(node.params?.min_area ?? 0)}
+                        fallback={120}
+                        value={Number(node.params?.min_area ?? 120)}
                         onChange={(v) => setParam("min_area", v)}
                       />
                     </div>
@@ -1199,8 +1247,8 @@ export function NodeInspector({
                         integer
                         min={1}
                         max={500}
-                        fallback={50}
-                        value={Number(node.params?.max_boxes ?? 50)}
+                        fallback={10}
+                        value={Number(node.params?.max_boxes ?? 10)}
                         onChange={(v) => setParam("max_boxes", v)}
                       />
                     </div>

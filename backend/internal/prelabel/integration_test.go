@@ -798,3 +798,303 @@ func TestIntegrationPrelabelModelServicesLifecycleAndRouting(t *testing.T) {
 		t.Fatalf("expected svc1 idle-stopped, got %+v err=%v", svc1Idle, err)
 	}
 }
+
+func TestIntegrationIndustrialStageRerunAndSafety(t *testing.T) {
+	vlmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{
+					"content": `{"is_defect":true,"type":"划痕","confidence":0.91,"reason":"绿框裁剪区可见明显线性划痕","pose":{"offset":"large","rotation_deg":12.5,"shift":"右"},"complete":{"complete":true,"missing_part":""}}`,
+				}},
+			},
+		})
+	}))
+	defer vlmServer.Close()
+
+	env := newIntegrationEnv(t, vlmServer.Client())
+	ctx := context.Background()
+
+	preset, err := env.svc.CreateVLMPreset(ctx, CreateVLMPresetInput{
+		Name:           "本地 VLM",
+		Protocol:       ProtocolOpenAI,
+		APIBase:        vlmServer.URL + "/v1",
+		APIKey:         "sk-test-key",
+		Model:          "qwen3-vl",
+		DefaultVotes:   1,
+		TimeoutSeconds: 10,
+		IsDefault:      true,
+	})
+	if err != nil {
+		t.Fatalf("CreateVLMPreset: %v", err)
+	}
+
+	dsID, imgIDs := env.addDatasetWithImages(t, "工业质检批次", "ind-batch", []string{
+		"ok/ok_01.png", "ok/ok_02.png", "ng/ng_01.png",
+	})
+	nodeID := env.addNodeWithPrelabelCaps(t, "ind-node-1")
+
+	// 1. Validation guards: standalone box_filter without input_box_source & cloud_mode=all without cloud_preset_id.
+	if _, err := env.svc.CreateJob(ctx, CreateJobInput{
+		Name:       "bad-box-filter",
+		DatasetIDs: []int64{dsID},
+		Pipeline:   []PipelineStep{{Model: ModelBoxFilter, Params: map[string]any{"nms_iou": 0.5}}},
+	}); err == nil {
+		t.Fatalf("expected standalone box_filter without input_box_source to fail")
+	}
+	if _, err := env.svc.CreateJob(ctx, CreateJobInput{
+		Name:       "bad-cloud-mode",
+		DatasetIDs: []int64{dsID},
+		OKImageIDs: []int64{imgIDs["ok/ok_01.png"]},
+		Pipeline: []PipelineStep{
+			{Model: ModelAnomalib, Params: map[string]any{"algorithm": "patchcore"}},
+			{Model: ModelVLM, Params: map[string]any{"preset_id": preset.ID, "cloud_mode": "all"}},
+		},
+	}); err == nil {
+		t.Fatalf("expected cloud_mode=all without cloud_preset_id to fail")
+	}
+
+	// 2. Create 3-step industrial job: Anomalib -> box_filter -> VLM.
+	job, err := env.svc.CreateJob(ctx, CreateJobInput{
+		Name:       "工业七阶段端到端测试",
+		DatasetIDs: []int64{dsID},
+		OKImageIDs: []int64{imgIDs["ok/ok_01.png"], imgIDs["ok/ok_02.png"]},
+		Pipeline: []PipelineStep{
+			{Model: ModelAnomalib, Params: map[string]any{"algorithm": "patchcore", "box_source": "heat"}},
+			{Model: ModelBoxFilter, Params: map[string]any{"nms_iou": 0.4, "contain_thr": 0.85, "min_area": 100, "max_boxes": 5}},
+			{Model: ModelVLM, Params: map[string]any{"preset_id": preset.ID, "types": []string{"划痕", "凹陷"}, "object_context": "拉丝铝壳"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	// Step 0: trainer claims Anomalib step, submits raw heatmap + 2 boxes (1 contained duplicate -> dropped by box_filter).
+	claimed, err := env.models.ClaimTask(ctx, nodeID, []string{TaskKindStep}, 0)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim step 0: %v", err)
+	}
+	stepTask := claimed.(*StepTask)
+	if stepTask.TargetCount != 1 {
+		t.Fatalf("expected 1 target, got %d", stepTask.TargetCount)
+	}
+	page0, err := env.svc.ListStepImages(ctx, job.ID, 0, nodeID, 0, 50)
+	if err != nil || len(page0.Items) != 1 {
+		t.Fatalf("ListStepImages step0: items=%d err=%v", len(page0.Items), err)
+	}
+	targetJobImgID := page0.Items[0].ID
+
+	// Build raw heatmap with two peaks (8.0 and 4.0)
+	rawVals := make([]float32, 32*32)
+	for y := 6; y <= 12; y++ {
+		for x := 6; x <= 12; x++ {
+			rawVals[y*32+x] = 8.0
+		}
+	}
+	for y := 20; y <= 25; y++ {
+		for x := 20; x <= 25; x++ {
+			rawVals[y*32+x] = 4.0
+		}
+	}
+	rawHMBytes, err := EncodeRawHeatmap(RawHeatmap{Height: 32, Width: 32, Values: rawVals})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hmPNG := makeColoredPNG(t, 200, 150, color.RGBA{200, 40, 20, 255})
+	maskPNG := makeColoredPNG(t, 200, 150, color.RGBA{255, 255, 255, 255})
+	okDSID := dsID
+	okImgID := imgIDs["ok/ok_01.png"]
+	okScore := 0.96
+	if _, err := env.svc.SubmitStepResults(ctx, job.ID, 0, nodeID, []StepResultItem{
+		{
+			ID:                 targetJobImgID,
+			OK:                 true,
+			Width:              200,
+			Height:             150,
+			HeatmapB64:         base64.StdEncoding.EncodeToString(hmPNG),
+			RawHeatmapB64:      base64.StdEncoding.EncodeToString(rawHMBytes),
+			RawHeatmapShape:    [2]int{32, 32},
+			MasksB64:           []string{base64.StdEncoding.EncodeToString(maskPNG), base64.StdEncoding.EncodeToString(maskPNG)},
+			NearestOKDatasetID: &okDSID,
+			NearestOKImageID:   &okImgID,
+			NearestOKScore:     &okScore,
+			MaxScore:           floatPtr(8.0),
+			Boxes: []Box{
+				{X1: 20, Y1: 20, X2: 120, Y2: 110, Label: "defect", Score: 0.92, SourceModel: ModelAnomalib},
+				// Small box completely contained in first box -> must be removed by step 1 box_filter!
+				{X1: 40, Y1: 40, X2: 70, Y2: 70, Label: "defect", Score: 0.70, SourceModel: ModelAnomalib},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SubmitStepResults: %v", err)
+	}
+
+	if err := env.svc.CompleteStep(ctx, job.ID, 0, nodeID, StepSummary{
+		StepIndex:   0,
+		Model:       ModelAnomalib,
+		Status:      StatusSucceeded,
+		OutputBoxes: 2,
+		Calibration: &CalibrationInfo{
+			Method:             "p99",
+			OKCount:            2,
+			OKPeakP50:          2.1,
+			OKPeakP95:          2.8,
+			OKPeakP99:          3.0,
+			Threshold:          3.0,
+			Multiplier:         1.0,
+			EffectiveThreshold: 3.0,
+		},
+	}); err != nil {
+		t.Fatalf("CompleteStep: %v", err)
+	}
+
+	// Wait for step 1 (box_filter) and step 2 (strict 3-image VLM) to complete automatically.
+	var finalJob Job
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		j, gerr := env.svc.GetJob(ctx, job.ID)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		finalJob = j
+		if j.Status == StatusSucceeded || j.Status == StatusFailed {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if finalJob.Status != StatusSucceeded {
+		t.Fatalf("expected job succeeded, got status=%s err=%q", finalJob.Status, finalJob.Error)
+	}
+	if !finalJob.Summary.VLMLabeled || finalJob.Summary.VLMPrompt != "拉丝铝壳" || len(finalJob.Summary.VLMTypes) != 2 {
+		t.Fatalf("expected VLM summary fields persisted, got %+v", finalJob.Summary)
+	}
+	if finalJob.Calibration == nil || finalJob.Calibration.OKPeakP99 != 3.0 {
+		t.Fatalf("expected calibration preserved, got %+v", finalJob.Calibration)
+	}
+	if finalJob.Counts.AcceptedBoxes != 1 || finalJob.Counts.FlaggedImages != 1 {
+		t.Fatalf("expected 1 kept box (after box_filter) + 1 tilt-flagged image, got counts=%+v", finalJob.Counts)
+	}
+
+	// Verify v1 (initial pre-VLM) and v2 (VLM labeled) snapshots exist.
+	anns, err := env.svc.ListJobAnnotations(ctx, job.ID)
+	if err != nil || len(anns) != 2 {
+		t.Fatalf("expected 2 annotations (v2 active, v1 initial), got %d err=%v", len(anns), err)
+	}
+
+	// 3. RecomputeJobBoxes: heat mode with threshold_override (via alias Threshold=2.5) -> finds 2 peaks!
+	// Funnel VLMPassRate MUST be <= 1.0 (not > 100% from comparing against v1!).
+	thrAlias := 2.5
+	minArea := 10
+	v3, err := env.svc.RecomputeJobBoxes(ctx, job.ID, RecomputeBoxesInput{
+		BoxSource: "heat",
+		Threshold: &thrAlias,
+		MinArea:   &minArea,
+	})
+	if err != nil {
+		t.Fatalf("RecomputeJobBoxes: %v", err)
+	}
+	if v3.VersionNo != 3 || !v3.IsActive || v3.VLMLabeled {
+		t.Fatalf("unexpected v3 annotation: %+v", v3)
+	}
+	if v3.Funnel == nil || v3.Funnel.CandidateBoxes != 2 || v3.Funnel.VLMPassRate > 1.0 {
+		t.Fatalf("unexpected v3 funnel (must have 2 boxes and pass_rate <= 1): %+v", v3.Funnel)
+	}
+
+	// Cross-job source_ann_id guard in RecomputeJobBoxes & SyncJobReviewFromAnnotation.
+	bogusAnnID := int64(999999)
+	if _, err := env.svc.RecomputeJobBoxes(ctx, job.ID, RecomputeBoxesInput{SourceAnnID: &bogusAnnID, BoxSource: "mask"}); err == nil {
+		t.Fatalf("expected ErrNotFound for non-existent source_ann_id")
+	}
+	if _, err := env.svc.SyncJobReviewFromAnnotation(ctx, job.ID, SyncReviewInput{AnnotationID: &bogusAnnID}); err == nil {
+		t.Fatalf("expected ErrNotFound for non-existent annotation_id in SyncJobReviewFromAnnotation")
+	}
+
+	// 4. ActivateJobAnnotation: switching to v2 restores VLM metadata; switching to v3 clears it.
+	var v2ID int64
+	for _, a := range anns {
+		if a.VLMLabeled {
+			v2ID = a.ID
+		}
+	}
+	if _, err := env.svc.ActivateJobAnnotation(ctx, job.ID, v2ID); err != nil {
+		t.Fatalf("ActivateJobAnnotation(v2): %v", err)
+	}
+	jAfterV2, _ := env.svc.GetJob(ctx, job.ID)
+	if !jAfterV2.Summary.VLMLabeled || jAfterV2.Summary.VLMPrompt != "拉丝铝壳" {
+		t.Fatalf("expected v2 VLM summary restored, got %+v", jAfterV2.Summary)
+	}
+
+	// 5. StartJobVLMRelabel with nil SourceAnnID must default to latest non-VLM version (v3 with 2 boxes!).
+	if _, err := env.svc.StartJobVLMRelabel(ctx, job.ID, VLMRelabelInput{
+		PresetID:      &preset.ID,
+		Types:         []string{"划痕", "凹陷"},
+		ObjectContext: "复核重打标",
+		Votes:         1,
+		Workers:       1,
+	}); err != nil {
+		t.Fatalf("StartJobVLMRelabel: %v", err)
+	}
+	deadline = time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		j, gerr := env.svc.GetJob(ctx, job.ID)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		finalJob = j
+		if j.Status == StatusSucceeded || j.Status == StatusFailed {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if finalJob.Status != StatusSucceeded {
+		t.Fatalf("expected standalone VLM relabel succeeded, got status=%s err=%q", finalJob.Status, finalJob.Error)
+	}
+	annsAfter, _ := env.svc.ListJobAnnotations(ctx, job.ID)
+	if len(annsAfter) != 4 || annsAfter[0].VersionNo != 4 || annsAfter[0].SourceAnnID == nil || *annsAfter[0].SourceAnnID != v3.ID {
+		t.Fatalf("expected v4 derived from latest non-VLM v3 (%d), got %+v", v3.ID, annsAfter)
+	}
+
+	// 6. SyncJobReviewFromAnnotation, RenderCompare5JPEG, RenderJobHTMLReport, and LookupExport/StreamExport.
+	revRef, err := env.svc.SyncJobReviewFromAnnotation(ctx, job.ID, SyncReviewInput{AnnotationID: &annsAfter[0].ID})
+	if err != nil || revRef.ID <= 0 {
+		t.Fatalf("SyncJobReviewFromAnnotation: ref=%+v err=%v", revRef, err)
+	}
+	cmp5, err := env.svc.RenderCompare5JPEG(ctx, job.ID, targetJobImgID, 240)
+	if err != nil || len(cmp5) < 100 {
+		t.Fatalf("RenderCompare5JPEG failed: len=%d err=%v", len(cmp5), err)
+	}
+	reportHTML, err := env.svc.RenderJobHTMLReport(ctx, job.ID)
+	if err != nil || !strings.Contains(string(reportHTML), "划痕") || !strings.Contains(string(reportHTML), "OK P99") {
+		t.Fatalf("RenderJobHTMLReport missing expected content: err=%v", err)
+	}
+
+	ticket, err := env.svc.CreateExportWithOptions(ctx, job.ID, "yolo")
+	if err != nil {
+		t.Fatalf("CreateExportWithOptions(yolo): %v", err)
+	}
+	tok := ticket.URL[strings.LastIndex(ticket.URL, "/")+1:]
+	fname, err := env.svc.LookupExport(job.ID, tok)
+	if err != nil || !strings.HasSuffix(fname, "-yolo.zip") {
+		t.Fatalf("LookupExport unexpected: fname=%q err=%v", fname, err)
+	}
+	if _, err := env.svc.LookupExport(job.ID, "invalid-token"); err == nil {
+		t.Fatalf("expected LookupExport invalid token to return ErrNotFound")
+	}
+	var zipBuf bytes.Buffer
+	if _, err := env.svc.StreamExport(ctx, job.ID, tok, &zipBuf); err != nil {
+		t.Fatalf("StreamExport: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBuf.Bytes()), int64(zipBuf.Len()))
+	if err != nil {
+		t.Fatalf("invalid exported zip: %v", err)
+	}
+	hasClasses := false
+	for _, f := range zr.File {
+		if f.Name == "yolo/classes.txt" {
+			hasClasses = true
+		}
+	}
+	if !hasClasses {
+		t.Fatalf("expected yolo/classes.txt in yolo export zip")
+	}
+}

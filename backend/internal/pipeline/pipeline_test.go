@@ -12,22 +12,30 @@ import (
 
 func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 	specs := BuiltinTemplateSpecs()
-	if len(specs) < 12 {
-		t.Fatalf("expected at least 12 built-in templates, got %d", len(specs))
+	if len(specs) < 14 {
+		t.Fatalf("expected at least 14 built-in templates, got %d", len(specs))
+	}
+	if specs[0].Key != "builtin_industrial_autolabel_full" || specs[0].Order != 1 {
+		t.Fatalf("expected Order 1 built-in to be builtin_industrial_autolabel_full, got %q (order=%d)", specs[0].Key, specs[0].Order)
+	}
+	if specs[1].Key != "builtin_dinov2_fast_autolabel" || specs[1].Order != 2 {
+		t.Fatalf("expected Order 2 built-in to be builtin_dinov2_fast_autolabel, got %q (order=%d)", specs[1].Key, specs[1].Order)
 	}
 	expectedCompatible := map[string]bool{
-		"builtin_dinov2_local":          true,
-		"builtin_anomalib_sam3":         true,
-		"builtin_groundingdino_local":   true,
-		"builtin_dinov2_vlm_sam3":       true,
-		"builtin_open_vocab_vlm":        true,
-		"builtin_llmdet_sam2_apache":    true,
-		"builtin_wevisone_allinone":     true,
-		"builtin_yoloe26_realtime":      true,
-		"builtin_musc_zero_ok":          true,
-		"builtin_vlm_direct_sam2":       true,
-		"builtin_parallel_ensemble_dag": false,
-		"builtin_yolo_branch_dag":       false,
+		"builtin_industrial_autolabel_full": true,
+		"builtin_dinov2_fast_autolabel":     true,
+		"builtin_dinov2_local":              true,
+		"builtin_anomalib_sam3":             true,
+		"builtin_groundingdino_local":       true,
+		"builtin_dinov2_vlm_sam3":           true,
+		"builtin_open_vocab_vlm":            true,
+		"builtin_llmdet_sam2_apache":        true,
+		"builtin_wevisone_allinone":         true,
+		"builtin_yoloe26_realtime":          true,
+		"builtin_musc_zero_ok":              true,
+		"builtin_vlm_direct_sam2":           true,
+		"builtin_parallel_ensemble_dag":     false,
+		"builtin_yolo_branch_dag":           false,
 	}
 	for _, spec := range specs {
 		res := ValidateGraph(spec.Graph)
@@ -44,6 +52,30 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 		}
 		if wantCompat && len(res.Prelabel.Steps) == 0 {
 			t.Errorf("compatible built-in template %q produced 0 prelabel steps", spec.Key)
+		}
+		if spec.Key == "builtin_industrial_autolabel_full" {
+			wantModels := []string{"anomalib", "sam3", "box_filter", "vlm"}
+			if len(res.Prelabel.Steps) != len(wantModels) {
+				t.Errorf("industrial full template steps=%d want %d", len(res.Prelabel.Steps), len(wantModels))
+			} else {
+				for i, m := range wantModels {
+					if res.Prelabel.Steps[i].Model != m {
+						t.Errorf("industrial full step %d model=%q want %q", i, res.Prelabel.Steps[i].Model, m)
+					}
+				}
+			}
+		}
+		if spec.Key == "builtin_dinov2_fast_autolabel" {
+			wantModels := []string{"dinov2", "box_filter", "vlm"}
+			if len(res.Prelabel.Steps) != len(wantModels) {
+				t.Errorf("dinov2 fast template steps=%d want %d", len(res.Prelabel.Steps), len(wantModels))
+			} else {
+				for i, m := range wantModels {
+					if res.Prelabel.Steps[i].Model != m {
+						t.Errorf("dinov2 fast step %d model=%q want %q", i, res.Prelabel.Steps[i].Model, m)
+					}
+				}
+			}
 		}
 	}
 }

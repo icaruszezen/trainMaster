@@ -33,21 +33,31 @@ var ModelCatalog = []ModelSpec{
 		},
 		DownloadHint: "curl -fL -o /data/prelabel/models/dinov2_vits14_pretrain.pth https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth",
 		DefaultParams: map[string]any{
-			"method":          "subspacead",
-			"backbone":        "dinov2_vits14",
-			"pca_ev":          0.99,
-			"batch_zero_shot": false,
-			"max_boxes":       3,
-			"score_threshold": 0.45,
-			"min_area":        120,
-			"default_label":   "defect",
+			"method":               "subspacead",
+			"backbone":             "dinov2_vits14",
+			"image_size":           518,
+			"pca_ev":               0.99,
+			"batch_zero_shot":      false,
+			"auto_calibrate":       true,
+			"calibration_mode":     "p99",
+			"threshold_multiplier": 1.0,
+			"box_source":           "heat",
+			"heat_ratio":           0.55,
+			"peak_window":          3,
+			"aug_filter":           "none",
+			"aug_filter_kernel":    5,
+			"align_impl":           "none",
+			"max_boxes":            3,
+			"score_threshold":      0.45,
+			"min_area":             120,
+			"default_label":        "defect",
 		},
 	},
 	{
 		Key:              ModelAnomalib,
 		Name:             "Anomalib 工业异常检测",
 		Category:         "anomaly",
-		Description:      "工业级异常检测套件，真正按所选算法分发执行 PatchCore / AnomalyDINO / Dinomaly / AnomalyVFM / WinCLIP / CFA，利用 OK 正样本建库并输出高精度异常热力图与缺陷框。",
+		Description:      "工业级异常检测套件，真正按所选算法分发执行 PatchCore / AnomalyDINO / Dinomaly / AnomalyVFM / WinCLIP / CFA，利用 OK 正样本建库、自动校准原始分阈值并输出高精度异常热力图与缺陷框。",
 		Execution:        "trainer",
 		Venv:             "prelabel-anomalib",
 		License:          "Apache-2.0",
@@ -65,11 +75,21 @@ var ModelCatalog = []ModelSpec{
 		},
 		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download timm/vit_base_patch14_dinov2.lvd142m --local-dir /data/prelabel/models/dinov2_vitb14_timm",
 		DefaultParams: map[string]any{
-			"algorithm":       "patchcore",
-			"max_boxes":       3,
-			"score_threshold": 0.50,
-			"min_area":        120,
-			"default_label":   "defect",
+			"algorithm":            "patchcore",
+			"image_size":           518,
+			"auto_calibrate":       true,
+			"calibration_mode":     "p99",
+			"threshold_multiplier": 1.0,
+			"box_source":           "mask",
+			"heat_ratio":           0.55,
+			"peak_window":          3,
+			"aug_filter":           "none",
+			"aug_filter_kernel":    5,
+			"align_impl":           "none",
+			"max_boxes":            2,
+			"score_threshold":      0.50,
+			"min_area":             120,
+			"default_label":        "defect",
 		},
 	},
 	{
@@ -346,16 +366,22 @@ var ModelCatalog = []ModelSpec{
 		ProducesVerdicts:   true,
 		Weights:            []WeightFileSpec{},
 		DefaultParams: map[string]any{
-			"mode":             "review",
-			"detect_prompt":    "请定位图中所有表面缺陷、划痕、凹坑、缺口或异物污渍",
-			"coord_format":     "auto",
-			"multi_image":      false,
-			"votes":            2,
-			"workers":          4,
-			"hint":             "正常边缘应完整光滑；边缘缺口、裂纹、划痕、凹坑、明显污渍算缺陷，正常反光和均匀纹理不算缺陷。",
-			"whole_image_mode": false,
-			"drop_rejected":    true,
-			"max_boxes":        20,
+			"mode":                 "review",
+			"review_protocol":      "strict_3img",
+			"types":                []string{"边缘不完整/缺损", "凹陷", "磕碰", "开裂", "划痕", "脏污", "刮伤", "异物"},
+			"object_context":       "",
+			"disable_thinking":     true,
+			"cloud_mode":           "off",
+			"cloud_conf_threshold": 0.70,
+			"detect_prompt":        "请定位图中所有表面缺陷、划痕、凹坑、缺口或异物污渍",
+			"coord_format":         "auto",
+			"multi_image":          true,
+			"votes":                1,
+			"workers":              4,
+			"hint":                 "",
+			"whole_image_mode":     false,
+			"drop_rejected":        true,
+			"max_boxes":            20,
 		},
 	},
 }
@@ -363,6 +389,145 @@ var ModelCatalog = []ModelSpec{
 // RecommendedPresets defines built-in recommended workflows grouped into
 // pure-local (no VLM required) and VLM-assisted pipelines.
 var RecommendedPresets = []WorkflowPreset{
+	{
+		Key:              "industrial_autolabel_full",
+		Name:             "工业缺陷预标注完整流水线（Anomalib → SAM 3 → 后处理 → VLM 严格三图审核）",
+		Badge:            "已验证闭环 · 首选",
+		Category:         "vlm",
+		Description:      "完整落地已验证工业预标注闭环：Anomalib (PatchCore DINOv2-B) 建库与 OK 原始分阈值校准 → SAM 3 按连通块细化像素 Mask → 确定性框后处理（包含过滤 / 占比 / NMS）→ VLM 严格三图审核打标签（固定系统提示词、封闭类型表、最近 OK 参考图、姿态/残缺红字提醒）。支持事后免重训调阈值重算与独立 VLM 重标。",
+		NeedsOKSamples:   true,
+		UsesVLM:          true,
+		ProducesHeatmaps: true,
+		Steps: []PresetStep{
+			{
+				Model: ModelAnomalib,
+				Title: "Anomalib PatchCore 正常建模与阈值校准",
+				Params: map[string]any{
+					"algorithm":            "patchcore",
+					"image_size":           518,
+					"auto_calibrate":       true,
+					"calibration_mode":     "p99",
+					"threshold_multiplier": 1.0,
+					"box_source":           "mask",
+					"heat_ratio":           0.55,
+					"peak_window":          3,
+					"aug_filter":           "none",
+					"aug_filter_kernel":    5,
+					"align_impl":           "none",
+					"max_boxes":            2,
+					"min_area":             120,
+					"default_label":        "defect",
+				},
+			},
+			{
+				Model: ModelSAM3,
+				Title: "SAM 3 像素分割与连通块框细化",
+				Params: map[string]any{
+					"prompt_mode":          "box",
+					"mask_mode":            "largest",
+					"confidence_threshold": 0.20,
+					"tighten_boxes":        true,
+					"drop_invalid_mask":    true,
+					"split_components":     true,
+				},
+			},
+			{
+				Model: ModelBoxFilter,
+				Title: "确定性框后处理（包含过滤 / 占比 / NMS）",
+				Params: map[string]any{
+					"min_score":     0.0,
+					"max_score":     1.0,
+					"min_area":      0,
+					"min_box_frac":  0.0002,
+					"max_box_frac":  0.70,
+					"nms_iou":       0.0,
+					"contain_thr":   0.90,
+					"max_boxes":     8,
+					"drop_rejected": true,
+				},
+			},
+			{
+				Model: ModelVLM,
+				Title: "VLM 严格三图逐框审核与封闭类型打标",
+				Params: map[string]any{
+					"mode":                 "review",
+					"review_protocol":      "strict_3img",
+					"types":                []string{"边缘不完整/缺损", "凹陷", "磕碰", "开裂", "划痕", "脏污", "刮伤", "异物"},
+					"object_context":       "",
+					"votes":                1,
+					"workers":              4,
+					"disable_thinking":     true,
+					"cloud_mode":           "off",
+					"cloud_conf_threshold": 0.70,
+					"drop_rejected":        true,
+				},
+			},
+		},
+	},
+	{
+		Key:              "industrial_autolabel_fast_knn",
+		Name:             "DINOv2 / DINOv3 快速异常预标注（kNN 热核 → 后处理 → VLM 严格三图审核）",
+		Badge:            "免分割快速验证",
+		Category:         "vlm",
+		Description:      "无需训练模板与分割模型：DINOv2/DINOv3 现场建记忆库并按 OK 校准阈值输出热核 Mask/RLE → 确定性框后处理 → VLM 严格三图审核与封闭类型打标，适合快速验证与细纹理小缺陷。",
+		NeedsOKSamples:   true,
+		UsesVLM:          true,
+		ProducesHeatmaps: true,
+		Steps: []PresetStep{
+			{
+				Model: ModelDINOv2,
+				Title: "DINOv2 / DINOv3 记忆库与热核出框",
+				Params: map[string]any{
+					"method":               "memory_bank",
+					"backbone":             "dinov2_vits14",
+					"image_size":           518,
+					"auto_calibrate":       true,
+					"calibration_mode":     "p99",
+					"threshold_multiplier": 1.0,
+					"box_source":           "heat",
+					"heat_ratio":           0.55,
+					"peak_window":          3,
+					"aug_filter":           "none",
+					"aug_filter_kernel":    5,
+					"align_impl":           "none",
+					"max_boxes":            3,
+					"min_area":             120,
+					"default_label":        "defect",
+				},
+			},
+			{
+				Model: ModelBoxFilter,
+				Title: "确定性框后处理（包含过滤 / 占比 / NMS）",
+				Params: map[string]any{
+					"min_score":     0.0,
+					"max_score":     1.0,
+					"min_area":      0,
+					"min_box_frac":  0.0002,
+					"max_box_frac":  0.70,
+					"nms_iou":       0.0,
+					"contain_thr":   0.90,
+					"max_boxes":     8,
+					"drop_rejected": true,
+				},
+			},
+			{
+				Model: ModelVLM,
+				Title: "VLM 严格三图逐框审核与封闭类型打标",
+				Params: map[string]any{
+					"mode":                 "review",
+					"review_protocol":      "strict_3img",
+					"types":                []string{"边缘不完整/缺损", "凹陷", "磕碰", "开裂", "划痕", "脏污", "刮伤", "异物"},
+					"object_context":       "",
+					"votes":                1,
+					"workers":              4,
+					"disable_thinking":     true,
+					"cloud_mode":           "off",
+					"cloud_conf_threshold": 0.70,
+					"drop_rejected":        true,
+				},
+			},
+		},
+	},
 	{
 		Key:              "dinov2_local",
 		Name:             "SubspaceAD / DINOv2 纯本地异常检测与热力图",
@@ -701,6 +866,29 @@ func ValidModelKey(key string) bool {
 	return ok
 }
 
+// ValidStepKey reports whether key is a valid executable pre-annotation pipeline step
+// (any of the 11 AI models OR deterministic server-side box_filter).
+func ValidStepKey(key string) bool {
+	return ValidModelKey(key) || key == ModelBoxFilter
+}
+
+// BoxFilterDefaultParams returns default deterministic box post-processing parameters.
+func BoxFilterDefaultParams() map[string]any {
+	return map[string]any{
+		"min_score":      0.0,
+		"max_score":      1.0,
+		"min_area":       0,
+		"min_box_frac":   0.0002,
+		"max_box_frac":   0.70,
+		"nms_iou":        0.0,
+		"contain_thr":    0.90,
+		"max_boxes":      8,
+		"include_labels": []string{},
+		"exclude_labels": []string{},
+		"drop_rejected":  true,
+	}
+}
+
 // LocalModelKeys lists the 10 models that run on training nodes.
 var LocalModelKeys = []string{
 	ModelDINOv2,
@@ -765,7 +953,7 @@ func hasNonEmptySliceParam(params map[string]any, key string) bool {
 // YOLOE-26 requires boxes ONLY in "visual" (SAVPE) mode without inline exemplar_boxes.
 func StepRequiresInputBoxes(model string, params map[string]any) bool {
 	switch model {
-	case ModelSAM2:
+	case ModelSAM2, ModelBoxFilter:
 		return true
 	case ModelSAM3:
 		mode := strings.ToLower(strings.TrimSpace(strParam(params, "prompt_mode", "box")))

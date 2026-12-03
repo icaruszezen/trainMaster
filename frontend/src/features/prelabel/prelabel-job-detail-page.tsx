@@ -1,18 +1,28 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
+  AlertTriangle,
   ArrowDownWideNarrow,
   ArrowLeft,
   ArrowRight,
+  Bot,
   CheckCircle2,
+  ChevronDown,
+  Columns4,
   Download,
+  ExternalLink,
   Eye,
+  FileText,
   Flame,
+  GitBranch,
+  LayoutGrid,
   Layers,
+  MessageSquareText,
   RotateCcw,
   ScanEye,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   Trash2,
   Workflow,
@@ -29,23 +39,37 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { Progress } from "@/components/ui/progress"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { fileUrl, thumbnailUrl } from "@/features/datasets/api"
 import {
+  activatePrelabelJobAnnotation,
   cancelPrelabelJob,
   createPrelabelJobExport,
   deletePrelabelJob,
-  MODEL_LABELS,
   prelabelArtifactUrl,
+  prelabelJobAnnotationsQuery,
   prelabelJobImagesQuery,
   prelabelJobQuery,
+  prelabelJobReportUrl,
   prelabelKeys,
+  prelabelVLMPresetsQuery,
   retryPrelabelJob,
+  stepDisplayName,
+  type PrelabelExportWhat,
   type PrelabelJobImage,
 } from "@/features/prelabel/api"
+import { Compare5Card } from "@/features/prelabel/components/compare5-card"
+import { FunnelMetricsBar } from "@/features/prelabel/components/funnel-metrics-bar"
 import {
   AnomalyScoreBadge,
   DEFAULT_HEATMAP_OPACITY,
@@ -54,16 +78,32 @@ import {
   type HeatmapViewMode,
 } from "@/features/prelabel/components/heatmap-controls"
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
+import {
+  RecomputeBoxesDialog,
+  SyncReviewDialog,
+  VLMRelabelDialog,
+} from "@/features/prelabel/components/stage-rerun-dialogs"
+import { VLMAuditDialog } from "@/features/prelabel/components/vlm-audit-dialog"
 import { PRELABEL_PATH } from "@/features/prelabel/paths"
 import {
   modelProducesHeatmaps,
   modelProducesMasks,
 } from "@/features/prelabel/preset-helpers"
+import { projectClassesQuery } from "@/features/projects/api"
 import { usePageTitle } from "@/hooks/use-page-title"
 import { formatDateTime, formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 type GalleryViewMode = "original" | "overlay" | "heatmap"
+type GalleryLayoutPref = "auto" | "compare5" | "grid"
+
+const EXPORT_LABELS: Record<PrelabelExportWhat, string> = {
+  all: "全量打包（COCO + YOLO + Mask + 热图 + 报告）",
+  coco: "仅导出 COCO JSON",
+  yolo: "仅导出 YOLO Labels",
+  masks: "仅导出像素 Mask PNG",
+  report: "仅导出 HTML 质检报告",
+}
 
 export function PrelabelJobDetailPage() {
   const { jobId } = useParams()
@@ -74,13 +114,20 @@ export function PrelabelJobDetailPage() {
   const [roleTab, setRoleTab] = useState<"target" | "ok_sample">("target")
   const [filter, setFilter] = useState<string>("all")
   const [sort, setSort] = useState<"position" | "score_desc">("position")
+  const [galleryLayoutPref, setGalleryLayoutPref] =
+    useState<GalleryLayoutPref>("auto")
   const [galleryView, setGalleryView] = useState<GalleryViewMode>("original")
   const [selectedImage, setSelectedImage] = useState<PrelabelJobImage | null>(null)
+  const [auditImage, setAuditImage] = useState<PrelabelJobImage | null>(null)
   const [showRejected, setShowRejected] = useState(true)
   const [heatmapMode, setHeatmapMode] = useState<HeatmapViewMode>("overlay")
   const [heatmapOpacity, setHeatmapOpacity] = useState(DEFAULT_HEATMAP_OPACITY)
   const [showMask, setShowMask] = useState(true)
   const [exporting, setExporting] = useState(false)
+  const [activatingAnnId, setActivatingAnnId] = useState<number | null>(null)
+  const [recomputeOpen, setRecomputeOpen] = useState(false)
+  const [relabelOpen, setRelabelOpen] = useState(false)
+  const [syncReviewOpen, setSyncReviewOpen] = useState(false)
 
   const jobQ = useQuery({
     ...prelabelJobQuery(id),
@@ -96,9 +143,37 @@ export function PrelabelJobDetailPage() {
     }),
     enabled: Number.isFinite(id) && id > 0,
   })
+  const annotationsQ = useQuery({
+    ...prelabelJobAnnotationsQuery(id),
+    enabled: Number.isFinite(id) && id > 0,
+  })
+  const vlmPresetsQ = useQuery(prelabelVLMPresetsQuery())
 
   const job = jobQ.data
   const images = imagesQ.data?.items ?? []
+  const annotations = annotationsQ.data?.items ?? []
+  const vlmPresets = vlmPresetsQ.data?.items ?? []
+
+  // Refresh annotation versions & images whenever polled job transitions status or active version.
+  const prevJobSigRef = useRef<string>("")
+  useEffect(() => {
+    if (!job) return
+    const sig = `${job.status}|${job.active_annotation_id ?? ""}|${job.annotations_count ?? 0}`
+    if (prevJobSigRef.current && prevJobSigRef.current !== sig) {
+      void qc.invalidateQueries({ queryKey: prelabelKeys.jobAnnotations(job.id) })
+      void qc.invalidateQueries({ queryKey: prelabelKeys.all })
+    }
+    prevJobSigRef.current = sig
+  }, [job, qc])
+
+  const projectClassesQ = useQuery({
+    ...projectClassesQuery(job?.project?.id ?? 0),
+    enabled: Boolean(job?.project?.id),
+  })
+  const projectClasses = useMemo(
+    () => (projectClassesQ.data?.items ?? []).map((c) => c.name),
+    [projectClassesQ.data]
+  )
 
   usePageTitle(job ? job.name : jobQ.isPending ? null : "预标注任务不存在")
 
@@ -127,34 +202,78 @@ export function PrelabelJobDetailPage() {
     )
   }
 
+  const isBusy = job.status === "running" || job.status === "queued"
   const usesVLM = job.pipeline.some((s) => s.model === "vlm")
   const producesMasks = job.pipeline.some((s) => modelProducesMasks(s.model))
   const heatmapCount = job.counts.heatmap_count ?? 0
+  const rawHeatmapCount = job.counts.raw_heatmap_count ?? 0
+  const flaggedCount = job.counts.flagged_images ?? 0
+  const needsReviewCount = job.counts.needs_review_boxes ?? 0
+  const hasBoxes = job.counts.accepted_boxes + job.counts.rejected_boxes > 0
   const hasHeatmaps =
     heatmapCount > 0 ||
     Boolean(heatmapModel) ||
     images.some((img) => Boolean(img.heatmap_path))
+  const hasCompare5Data =
+    hasHeatmaps ||
+    job.counts.mask_count > 0 ||
+    usesVLM ||
+    images.some(
+      (img) =>
+        Boolean(img.heatmap_path) ||
+        Boolean(img.vlm_records && img.vlm_records.length > 0) ||
+        img.boxes.some((b) => Boolean(b.mask_path) || Boolean(b.vlm))
+    )
+  const effectiveLayout: "compare5" | "grid" =
+    roleTab !== "target"
+      ? "grid"
+      : galleryLayoutPref === "auto"
+        ? hasCompare5Data
+          ? "compare5"
+          : "grid"
+        : galleryLayoutPref
+
+  const hasExplicitActiveFlag = annotations.some((a) => a.is_active)
+  const activeAnnotation =
+    annotations.find((a) => a.is_active) ??
+    annotations.find((a) => a.id === job.active_annotation_id) ??
+    null
 
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: prelabelKeys.job(job.id) })
+    void qc.invalidateQueries({ queryKey: prelabelKeys.jobAnnotations(job.id) })
     void qc.invalidateQueries({ queryKey: prelabelKeys.all })
   }
 
-  const handleExport = async () => {
+  const handleActivateAnnotation = async (annId: number) => {
+    setActivatingAnnId(annId)
+    try {
+      await activatePrelabelJobAnnotation(job.id, annId)
+      const target = annotations.find((a) => a.id === annId)
+      toast.success(
+        target
+          ? `已切换并激活版本 v${target.version_no} · ${target.name}`
+          : "已切换并激活标注版本"
+      )
+      refresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "切换标注版本失败")
+    } finally {
+      setActivatingAnnId(null)
+    }
+  }
+
+  const handleExport = async (what: PrelabelExportWhat = "all") => {
     setExporting(true)
     try {
-      const ticket = await createPrelabelJobExport(job.id)
+      const ticket = await createPrelabelJobExport(job.id, what)
       const a = document.createElement("a")
       a.href = ticket.url
       a.download = ticket.file_name
       document.body.appendChild(a)
       a.click()
       a.remove()
-      toast.success(
-        heatmapCount > 0
-          ? "正在下载 COCO + Mask + 热力图压缩包"
-          : "正在下载 COCO + Mask 压缩包"
-      )
+      toast.success(`正在下载：${EXPORT_LABELS[what]}`)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "导出失败")
     } finally {
@@ -177,6 +296,10 @@ export function PrelabelJobDetailPage() {
     { key: "with_boxes", label: "有有效框" },
     { key: "without_boxes", label: "无框 / OK" },
     ...(hasHeatmaps ? [{ key: "with_heatmaps", label: "含异常热图" }] : []),
+    ...(flaggedCount > 0 ? [{ key: "flagged", label: `位置/残缺提醒 (${flaggedCount})` }] : []),
+    ...(needsReviewCount > 0
+      ? [{ key: "needs_review", label: `待人工复核 (${needsReviewCount})` }]
+      : []),
     ...(usesVLM || job.counts.rejected_boxes > 0
       ? [{ key: "rejected", label: "含 VLM 拒绝框" }]
       : []),
@@ -282,23 +405,61 @@ export function PrelabelJobDetailPage() {
               </Button>
             </>
           )}
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={exporting || job.counts.target_done === 0}
-            onClick={() => void handleExport()}
-          >
-            {exporting ? <Spinner /> : <Download className="size-4" />}
-            {heatmapCount > 0 ? "导出 COCO + Mask + 热图" : "导出 COCO + Mask 包"}
-          </Button>
-          {(job.status === "queued" || job.status === "running") && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={exporting || job.counts.target_done === 0}
+              >
+                {exporting ? <Spinner /> : <Download className="size-4" />}
+                导出产物
+                <ChevronDown className="size-3.5" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-64">
+              <DropdownMenuItem onClick={() => void handleExport("all")}>
+                全量打包（COCO + YOLO + Mask + 热图 + 报告）
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => void handleExport("coco")}>
+                仅导出 COCO JSON（coco.json）
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => void handleExport("yolo")}>
+                仅导出 YOLO Labels（labels/*.txt + classes.txt）
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => void handleExport("masks")}>
+                仅导出像素 Mask（masks/*.png）
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => void handleExport("report")}>
+                仅导出 HTML 质检报告（report.html）
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem asChild>
+                <a
+                  href={prelabelJobReportUrl(job.id)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-center justify-between"
+                >
+                  <span>新窗口打开在线 HTML 质检报告</span>
+                  <ExternalLink className="size-3.5" />
+                </a>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          {isBusy && (
             <Button
               size="sm"
               variant="outline"
               onClick={async () => {
-                await cancelPrelabelJob(job.id)
-                toast.success("任务已取消")
-                refresh()
+                try {
+                  await cancelPrelabelJob(job.id)
+                  toast.success("任务已取消")
+                  refresh()
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "取消任务失败")
+                }
               }}
             >
               <Square className="size-3.5" />
@@ -310,9 +471,13 @@ export function PrelabelJobDetailPage() {
               size="sm"
               variant="outline"
               onClick={async () => {
-                await retryPrelabelJob(job.id)
-                toast.success("已从断点重新排队")
-                refresh()
+                try {
+                  await retryPrelabelJob(job.id)
+                  toast.success("已从断点重新排队")
+                  refresh()
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "断点重试失败")
+                }
               }}
             >
               <RotateCcw className="size-3.5" />
@@ -324,15 +489,152 @@ export function PrelabelJobDetailPage() {
             variant="ghost"
             className="text-destructive hover:text-destructive"
             onClick={async () => {
-              await deletePrelabelJob(job.id)
-              toast.success("已删除预标注任务")
-              navigate(PRELABEL_PATH)
+              try {
+                await deletePrelabelJob(job.id)
+                toast.success("已删除预标注任务")
+                navigate(PRELABEL_PATH)
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : "删除任务失败")
+              }
             }}
           >
             <Trash2 className="size-4" />
           </Button>
         </div>
       </div>
+
+      {/* Stage ① 数据质检告警 + Stage ② OK 自校准 + Stage ⑦ 漏斗 KPI 条 */}
+      <FunnelMetricsBar
+        dataCheck={job.data_check}
+        calibration={job.calibration}
+        funnel={job.funnel ?? job.summary.funnel}
+      />
+
+      {/* 非破坏式标注版本切换 & 阶段级免重跑操作条 */}
+      <Card>
+        <CardHeader className="pb-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-sm font-medium">
+              <GitBranch className="size-4 text-primary" />
+              标注版本与阶段级迭代（非破坏式）
+              {annotations.length > 0 && (
+                <Badge variant="secondary" className="text-[10px]">
+                  共 {annotations.length} 个版本
+                </Badge>
+              )}
+            </CardTitle>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={
+                  isBusy ||
+                  job.counts.target_done === 0 ||
+                  (rawHeatmapCount === 0 && !hasBoxes)
+                }
+                onClick={() => setRecomputeOpen(true)}
+                title={
+                  rawHeatmapCount > 0
+                    ? "基于原始浮点热力图秒级调阈值重算出框（免重跑异常推理）"
+                    : hasBoxes
+                      ? "对已有候选框重新执行 NMS / 包含去重 / 面积过滤等后处理"
+                      : "需存在原始热图或候选框产物才可重算"
+                }
+              >
+                <SlidersHorizontal className="size-3.5" />
+                调阈值/后处理重算
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={isBusy || job.counts.target_done === 0}
+                onClick={() => setRelabelOpen(true)}
+              >
+                <Bot className="size-3.5 text-violet-600" />
+                VLM 独立审核打标签
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={isBusy || job.counts.target_done === 0}
+                onClick={() => setSyncReviewOpen(true)}
+              >
+                <ScanEye className="size-3.5 text-emerald-600" />
+                同步生成审图任务
+              </Button>
+              {job.counts.target_done > 0 && (
+                <Button size="xs" variant="ghost" asChild>
+                  <a
+                    href={prelabelJobReportUrl(job.id)}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <FileText className="size-3.5" />
+                    HTML 质检报告
+                  </a>
+                </Button>
+              )}
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="grid gap-2">
+          {annotations.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {annotations.map((ann) => {
+                const isActive = hasExplicitActiveFlag
+                  ? ann.is_active
+                  : ann.id === job.active_annotation_id
+                const kindLabel =
+                  ann.kind === "threshold_recompute"
+                    ? "阈值重算"
+                    : ann.kind === "vlm_relabel"
+                      ? "VLM 打标"
+                      : "初始版本"
+                return (
+                  <button
+                    key={ann.id}
+                    type="button"
+                    disabled={isActive || isBusy || activatingAnnId !== null}
+                    onClick={() => void handleActivateAnnotation(ann.id)}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition",
+                      isActive
+                        ? "border-primary bg-primary/10 font-medium text-foreground ring-1 ring-primary/40"
+                        : "bg-card text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                    )}
+                  >
+                    {activatingAnnId === ann.id ? (
+                      <Spinner className="size-3" />
+                    ) : isActive ? (
+                      <CheckCircle2 className="size-3.5 text-primary" />
+                    ) : null}
+                    <span className="font-mono text-[11px]">v{ann.version_no}</span>
+                    <span>{ann.name}</span>
+                    <Badge variant="secondary" className="px-1 py-0 text-[10px]">
+                      {kindLabel}
+                    </Badge>
+                    {ann.vlm_labeled && (
+                      <Badge
+                        variant="outline"
+                        className="border-violet-500/40 bg-violet-500/10 px-1 py-0 text-[10px] text-violet-700 dark:text-violet-300"
+                      >
+                        VLM 已标
+                      </Badge>
+                    )}
+                    {isActive && (
+                      <Badge className="bg-primary px-1 py-0 text-[10px]">当前激活</Badge>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              任务完成后自动固化初始版本 v1；后续调阈值重算或 VLM 独立打标将生成 v2 / v3 非破坏式版本，支持随时切换对比。
+            </p>
+          )}
+        </CardContent>
+      </Card>
 
       {/* 流程步骤看板 */}
       <Card>
@@ -363,7 +665,7 @@ export function PrelabelJobDetailPage() {
                     <div className="flex items-center gap-1.5 font-medium">
                       {isDone && <CheckCircle2 className="size-3.5 text-emerald-500" />}
                       <span>
-                        步骤 {idx + 1} · {MODEL_LABELS[st.model]}
+                        步骤 {idx + 1} · {stepDisplayName(st.model)}
                       </span>
                       {stepMakesHeatmap && (
                         <Flame
@@ -376,6 +678,7 @@ export function PrelabelJobDetailPage() {
                       <div className="text-[11px] text-muted-foreground">
                         产出 {sum.output_boxes} 框
                         {sum.rejected_boxes ? ` · 拒检 ${sum.rejected_boxes}` : ""}
+                        {sum.needs_review_boxes ? ` · 待复核 ${sum.needs_review_boxes}` : ""}
                         {sum.masks_generated ? ` · Mask ${sum.masks_generated}` : ""}
                       </div>
                     ) : (
@@ -482,7 +785,7 @@ export function PrelabelJobDetailPage() {
               </div>
             </div>
             <div>
-              <div className="text-muted-foreground">SAM 3 Mask</div>
+              <div className="text-muted-foreground">像素 Mask</div>
               <div className="mt-0.5 text-lg font-semibold tabular-nums text-cyan-600">
                 {formatNumber(job.counts.mask_count)}
               </div>
@@ -521,62 +824,100 @@ export function PrelabelJobDetailPage() {
                 </TabsList>
               </Tabs>
 
-              {roleTab === "target" && hasHeatmaps && (
+              {roleTab === "target" && (
                 <div className="flex flex-wrap items-center gap-2">
-                  {/* 画廊缩略图热力图预览切换 */}
+                  {/* 五联图质检视图 vs 经典画廊视图切换 */}
                   <div
                     role="group"
-                    aria-label="画廊缩略图视图"
+                    aria-label="结果布局模式"
                     className="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5 text-[11px]"
                   >
-                    {(
-                      [
-                        { key: "original", label: "原图", icon: Eye },
-                        { key: "overlay", label: "热图叠加", icon: Layers },
-                        { key: "heatmap", label: "纯热图", icon: Flame },
-                      ] as const
-                    ).map((m) => {
-                      const Icon = m.icon
-                      const active = galleryView === m.key
-                      return (
-                        <button
-                          key={m.key}
-                          type="button"
-                          onClick={() => setGalleryView(m.key)}
-                          className={cn(
-                            "inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition",
-                            active
-                              ? m.key === "original"
-                                ? "bg-background text-foreground shadow-xs"
-                                : "bg-orange-600 text-white shadow-xs"
-                              : "text-muted-foreground hover:text-foreground"
-                          )}
-                        >
-                          <Icon className="size-3" />
-                          {m.label}
-                        </button>
-                      )
-                    })}
+                    <button
+                      type="button"
+                      onClick={() => setGalleryLayoutPref("compare5")}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition",
+                        effectiveLayout === "compare5"
+                          ? "bg-primary text-primary-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      <Columns4 className="size-3" />
+                      五联图质检
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGalleryLayoutPref("grid")}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition",
+                        effectiveLayout === "grid"
+                          ? "bg-background text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      <LayoutGrid className="size-3" />
+                      缩略图画廊
+                    </button>
                   </div>
 
+                  {/* 经典画廊缩略图热力图预览切换 */}
+                  {effectiveLayout === "grid" && hasHeatmaps && (
+                    <div
+                      role="group"
+                      aria-label="画廊缩略图视图"
+                      className="inline-flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5 text-[11px]"
+                    >
+                      {(
+                        [
+                          { key: "original", label: "原图", icon: Eye },
+                          { key: "overlay", label: "热图叠加", icon: Layers },
+                          { key: "heatmap", label: "纯热图", icon: Flame },
+                        ] as const
+                      ).map((m) => {
+                        const Icon = m.icon
+                        const active = galleryView === m.key
+                        return (
+                          <button
+                            key={m.key}
+                            type="button"
+                            onClick={() => setGalleryView(m.key)}
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition",
+                              active
+                                ? m.key === "original"
+                                  ? "bg-background text-foreground shadow-xs"
+                                  : "bg-orange-600 text-white shadow-xs"
+                                : "text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            <Icon className="size-3" />
+                            {m.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+
                   {/* 排序切换 */}
-                  <Button
-                    size="xs"
-                    variant={sort === "score_desc" ? "default" : "outline"}
-                    className={
-                      sort === "score_desc"
-                        ? "bg-orange-600 text-white hover:bg-orange-700"
-                        : ""
-                    }
-                    onClick={() =>
-                      setSort((prev) =>
-                        prev === "score_desc" ? "position" : "score_desc"
-                      )
-                    }
-                  >
-                    <ArrowDownWideNarrow className="size-3.5" />
-                    {sort === "score_desc" ? "按异常分降序中" : "按异常分排序"}
-                  </Button>
+                  {hasHeatmaps && (
+                    <Button
+                      size="xs"
+                      variant={sort === "score_desc" ? "default" : "outline"}
+                      className={
+                        sort === "score_desc"
+                          ? "bg-orange-600 text-white hover:bg-orange-700"
+                          : ""
+                      }
+                      onClick={() =>
+                        setSort((prev) =>
+                          prev === "score_desc" ? "position" : "score_desc"
+                        )
+                      }
+                    >
+                      <ArrowDownWideNarrow className="size-3.5" />
+                      {sort === "score_desc" ? "按异常分降序中" : "按异常分排序"}
+                    </Button>
+                  )}
                 </div>
               )}
             </div>
@@ -598,9 +939,12 @@ export function PrelabelJobDetailPage() {
               </div>
             )}
 
-            {roleTab === "target" && hasHeatmaps && galleryView !== "original" && (
-              <HeatmapLegendBar model={heatmapModel} compact />
-            )}
+            {roleTab === "target" &&
+              effectiveLayout === "grid" &&
+              hasHeatmaps &&
+              galleryView !== "original" && (
+                <HeatmapLegendBar model={heatmapModel} compact />
+              )}
           </div>
         </CardHeader>
         <CardContent>
@@ -608,11 +952,26 @@ export function PrelabelJobDetailPage() {
             <div className="rounded-lg border border-dashed py-12 text-center text-sm text-muted-foreground">
               当前筛选条件下没有图片
             </div>
+          ) : effectiveLayout === "compare5" ? (
+            <div className="grid gap-4">
+              {images.map((item) => (
+                <Compare5Card
+                  key={`${item.id}-${job.active_annotation_id ?? 0}`}
+                  jobId={job.id}
+                  item={item}
+                  cacheKey={job.active_annotation_id ?? item.updated_at}
+                  onOpenCanvas={(it) => setSelectedImage(it)}
+                  onOpenAudit={(it) => setAuditImage(it)}
+                />
+              ))}
+            </div>
           ) : (
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
               {images.map((item) => {
                 const accepted = item.boxes.filter((b) => !b.rejected)
                 const rejected = item.boxes.filter((b) => b.rejected)
+                const needsRev = item.boxes.filter((b) => b.review_status === "needs_review")
+                const flags = item.image_flags ?? []
                 const hasMask = item.boxes.some((b) => Boolean(b.mask_path))
                 const itemHeatmapUrl = item.heatmap_path
                   ? prelabelArtifactUrl(job.id, "heatmaps", item.heatmap_path)
@@ -664,6 +1023,11 @@ export function PrelabelJobDetailPage() {
                             {accepted.length} 框
                           </Badge>
                         )}
+                        {needsRev.length > 0 && (
+                          <Badge className="bg-amber-600 text-[10px] text-white">
+                            待复核 {needsRev.length}
+                          </Badge>
+                        )}
                         {rejected.length > 0 && (
                           <Badge variant="destructive" className="text-[10px]">
                             拒 {rejected.length}
@@ -679,6 +1043,19 @@ export function PrelabelJobDetailPage() {
                           </Badge>
                         )}
                       </div>
+                      {flags.length > 0 && (
+                        <div className="absolute right-1.5 bottom-1.5 left-1.5 flex flex-wrap gap-1">
+                          {flags.map((f, fi) => (
+                            <Badge
+                              key={fi}
+                              variant="destructive"
+                              className="bg-red-600/95 px-1.5 py-0 text-[10px] text-white"
+                            >
+                              {f.text}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
                       {typeof item.max_score === "number" && (
                         <div className="absolute top-1.5 right-1.5">
                           <AnomalyScoreBadge
@@ -731,21 +1108,54 @@ export function PrelabelJobDetailPage() {
           {selectedImage && (
             <>
               <DialogHeader>
-                <DialogTitle className="flex flex-wrap items-center gap-2 text-base">
-                  <span>{selectedImage.file_name}</span>
-                  <span className="font-mono text-xs font-normal text-muted-foreground">
-                    {selectedImage.rel_path}
-                  </span>
-                  {!selectedHeatmapUrl && typeof selectedImage.max_score === "number" && (
-                    <AnomalyScoreBadge
-                      score={selectedImage.max_score}
-                      model={heatmapModel}
-                    />
+                <DialogTitle className="flex flex-wrap items-center justify-between gap-2 text-base">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span>{selectedImage.file_name}</span>
+                    <span className="font-mono text-xs font-normal text-muted-foreground">
+                      {selectedImage.rel_path}
+                    </span>
+                    {!selectedHeatmapUrl && typeof selectedImage.max_score === "number" && (
+                      <AnomalyScoreBadge
+                        score={selectedImage.max_score}
+                        model={heatmapModel}
+                      />
+                    )}
+                  </div>
+                  {((selectedImage.vlm_records && selectedImage.vlm_records.length > 0) ||
+                    selectedImage.boxes.some((b) => Boolean(b.vlm))) && (
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => {
+                        const target = selectedImage
+                        setSelectedImage(null)
+                        setAuditImage(target)
+                      }}
+                    >
+                      <MessageSquareText className="size-3.5" />
+                      查看逐框 VLM 审核详情 ›
+                    </Button>
                   )}
                 </DialogTitle>
               </DialogHeader>
 
               <div className="grid gap-4">
+                {selectedImage.image_flags && selectedImage.image_flags.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+                    <AlertTriangle className="size-4 shrink-0 text-red-600 dark:text-red-400" />
+                    <span className="font-semibold">位置/完整性红字提醒（不写入缺陷标签）：</span>
+                    {selectedImage.image_flags.map((f, fi) => (
+                      <Badge
+                        key={fi}
+                        variant="destructive"
+                        className="bg-red-600 text-[11px] text-white hover:bg-red-600"
+                      >
+                        {f.text}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+
                 {selectedHeatmapUrl && (
                   <HeatmapControlBar
                     mode={heatmapMode}
@@ -782,7 +1192,7 @@ export function PrelabelJobDetailPage() {
                           onCheckedChange={setShowMask}
                         />
                         <Layers className="size-3.5 text-cyan-500" />
-                        叠加 SAM 3 Mask
+                        叠加像素 Mask
                       </label>
                     )}
                   </div>
@@ -844,13 +1254,28 @@ export function PrelabelJobDetailPage() {
                       <div
                         key={idx}
                         className={`grid gap-1 rounded-md border p-2.5 ${
-                          b.rejected ? "border-destructive/30 bg-destructive/5" : "bg-card"
+                          b.review_status === "needs_review"
+                            ? "border-amber-500/40 bg-amber-500/5"
+                            : b.rejected
+                              ? "border-destructive/30 bg-destructive/5"
+                              : "bg-card"
                         }`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
-                            <Badge variant={b.rejected ? "destructive" : "default"}>
-                              {b.rejected ? "VLM 拒绝" : b.label}
+                            <Badge
+                              variant={b.rejected ? "destructive" : "default"}
+                              className={
+                                b.review_status === "needs_review"
+                                  ? "bg-amber-600 text-white hover:bg-amber-600"
+                                  : ""
+                              }
+                            >
+                              {b.review_status === "needs_review"
+                                ? `待人工复核 · ${b.label}`
+                                : b.rejected
+                                  ? "VLM 拒绝"
+                                  : b.label}
                             </Badge>
                             <span className="font-mono text-[11px] text-muted-foreground">
                               [{Math.round(b.x1)}, {Math.round(b.y1)}, {Math.round(b.x2)}, {Math.round(b.y2)}]
@@ -868,15 +1293,23 @@ export function PrelabelJobDetailPage() {
                                 Mask {Math.round(b.mask_area)} px²
                               </Badge>
                             ) : null}
+                            {b.heat_stats && (
+                              <Badge variant="outline" className="text-[10px] tabular-nums">
+                                热值 mean {b.heat_stats.mean.toFixed(2)} / max{" "}
+                                {b.heat_stats.max.toFixed(2)}
+                              </Badge>
+                            )}
                           </div>
                         </div>
                         {b.vlm && (
                           <div className="text-[11px] text-muted-foreground">
                             <strong>VLM 判定依据：</strong>
                             {b.vlm.reason}
-                            {b.vlm.type_raw ? `（原始描述：${b.vlm.type_raw}）` : ""} · 严重度{" "}
-                            {b.vlm.severity} · {b.vlm.votes} 票一致性{" "}
-                            {(b.vlm.consistency * 100).toFixed(0)}%
+                            {b.vlm.type_raw ? `（原始描述：${b.vlm.type_raw}）` : ""}
+                            {b.vlm.severity ? ` · 严重度 ${b.vlm.severity}` : ""}
+                            {b.vlm.votes
+                              ? ` · ${b.vlm.votes} 票一致性 ${(b.vlm.consistency * 100).toFixed(0)}%`
+                              : ""}
                           </div>
                         )}
                       </div>
@@ -888,6 +1321,47 @@ export function PrelabelJobDetailPage() {
           )}
         </DialogContent>
       </Dialog>
+
+      {/* 逐框 VLM 审核详情弹窗 */}
+      <VLMAuditDialog
+        jobId={job.id}
+        image={auditImage}
+        open={auditImage !== null}
+        onOpenChange={(open) => {
+          if (!open) setAuditImage(null)
+        }}
+      />
+
+      {/* 阶段重算：调阈值/后处理重算弹窗 */}
+      <RecomputeBoxesDialog
+        job={job}
+        open={recomputeOpen}
+        onOpenChange={setRecomputeOpen}
+        onSuccess={refresh}
+      />
+
+      {/* 阶段重算：VLM 独立审核打标签弹窗 */}
+      <VLMRelabelDialog
+        job={job}
+        annotations={annotations}
+        vlmPresets={vlmPresets}
+        projectClasses={projectClasses}
+        open={relabelOpen}
+        onOpenChange={setRelabelOpen}
+        onSuccess={refresh}
+      />
+
+      {/* 同步当前版本至审图任务弹窗 */}
+      <SyncReviewDialog
+        job={job}
+        activeAnnotation={activeAnnotation}
+        open={syncReviewOpen}
+        onOpenChange={setSyncReviewOpen}
+        onSynced={(reviewId) => {
+          refresh()
+          navigate(`/datasets/reviews/${reviewId}/workspace`)
+        }}
+      />
     </div>
   )
 }

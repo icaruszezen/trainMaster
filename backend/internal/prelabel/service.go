@@ -85,6 +85,7 @@ type Service struct {
 
 type exportEntry struct {
 	jobID     int64
+	what      string
 	fileName  string
 	expiresAt time.Time
 }

@@ -1,4 +1,4 @@
-import type { PrelabelModelKey } from "@/features/prelabel/api"
+import type { PrelabelStepModelKey } from "@/features/prelabel/api"
 import {
   modelProducesHeatmaps,
   modelProducesMasks,
@@ -1147,7 +1147,24 @@ export function validateGraphClient(
         ) {
           addErr(
             "invalid_param_range",
-            `检测框过滤节点「${n.title}」的最低置信度 (${minScore.toFixed(2)}) 不能大于最高置信度 (${maxScore.toFixed(2)})`,
+            `检测框后处理节点「${n.title}」的最低置信度 (${minScore.toFixed(2)}) 不能大于最高置信度 (${maxScore.toFixed(2)})`,
+            { node_id: id }
+          )
+        }
+        const minFrac = Number(n.params?.min_box_frac)
+        const maxFrac = Number(n.params?.max_box_frac)
+        if (
+          n.params?.min_box_frac !== undefined &&
+          n.params?.max_box_frac !== undefined &&
+          Number.isFinite(minFrac) &&
+          Number.isFinite(maxFrac) &&
+          minFrac > 0 &&
+          maxFrac > 0 &&
+          minFrac > maxFrac
+        ) {
+          addErr(
+            "invalid_param_range",
+            `检测框后处理节点「${n.title}」的最小面积占比 (${minFrac}) 不能大于最大面积占比 (${maxFrac})`,
             { node_id: id }
           )
         }
@@ -1236,14 +1253,14 @@ function compilePrelabelClient(
   for (const n of graph.nodes) {
     if (n.type === "start") startNode = n
     else if (n.type === "end") endCount++
-    else if (!isPrelabelModelType(n.type)) {
+    else if (!isPrelabelModelType(n.type) && n.type !== "box_filter") {
       const label = getNodeSpec(n.type, catalog).short_name
       if (!nonPrelabel.includes(label)) nonPrelabel.push(label)
     }
   }
   if (nonPrelabel.length > 0) {
     comp.reasons.push(
-      `包含非预标注扩展节点（${nonPrelabel.join("、")}），当前智能预标注批量引擎暂仅支持内置 11 大 AI 模型`
+      `包含非预标注扩展节点（${nonPrelabel.join("、")}），当前智能预标注批量引擎暂仅支持内置 AI 预标注模型与框后处理节点`
     )
   }
   if (endCount !== 1) {
@@ -1364,7 +1381,7 @@ function compilePrelabelClient(
       }
     }
 
-    const modelKey = n.type as PrelabelModelKey
+    const modelKey = n.type as PrelabelStepModelKey
     if (stepNeedsOKSamples(modelKey, params)) {
       comp.needs_ok_samples = true
     }
@@ -1425,7 +1442,7 @@ function compilePrelabelClient(
  */
 export function buildGraphFromPrelabelSteps(
   steps: {
-    model: PrelabelModelKey
+    model: PrelabelStepModelKey
     params: Record<string, unknown>
     service_id?: number | null
     node_id?: number | null
@@ -1478,10 +1495,12 @@ export function buildGraphFromPrelabelSteps(
     node.params = { ...node.params, ...clonedParams }
 
     // Bind image + required/relevant inputs cleanly.
-    node.inputs.image = {
-      mode: "ref",
-      source_node_id: start.id,
-      source_output: "image",
+    if (st.model !== "box_filter") {
+      node.inputs.image = {
+        mode: "ref",
+        source_node_id: start.id,
+        source_output: "image",
+      }
     }
     if (stepNeedsOKSamples(st.model, clonedParams)) {
       node.inputs.ok_samples = {
@@ -1495,6 +1514,7 @@ export function buildGraphFromPrelabelSteps(
     }
     if (
       (st.model === "sam2" ||
+        st.model === "box_filter" ||
         (st.model === "sam3" &&
           String(clonedParams.prompt_mode ?? "box").toLowerCase() !== "text") ||
         (st.model === "vlm" &&
@@ -1522,6 +1542,8 @@ export function buildGraphFromPrelabelSteps(
           vlm_preset_id: pid,
         }
       }
+    } else if (st.model === "box_filter") {
+      // Pure post-processing step; no service or GPU node binding.
     } else if (st.service_id && st.service_id > 0) {
       node.binding = { mode: "service", service_id: st.service_id }
     } else {

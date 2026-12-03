@@ -397,6 +397,7 @@ class PrelabelStepTask:
 
             ok_dir = work_dir / "ok"
             ok_paths: list[str] = []
+            ok_meta: list[dict[str, Any]] = []
             for idx, ok_item in enumerate(self.task.get("ok_images") or []):
                 if self._cancel.is_set():
                     raise TaskFailed("训练节点正在停止，预标注已中断", retryable=True)
@@ -405,6 +406,22 @@ class PrelabelStepTask:
                 dst = ok_dir / f"{idx:04d}_{fname}"
                 _download_file(self.client, self.node_key, url, dst)
                 ok_paths.append(str(dst))
+                ok_meta.append(
+                    {
+                        "dataset_id": ok_item.get("dataset_id"),
+                        "image_id": ok_item.get("image_id"),
+                    }
+                )
+
+            def enrich_nearest_ok(res_item: dict[str, Any]) -> dict[str, Any]:
+                nidx = res_item.get("nearest_ok_index")
+                if isinstance(nidx, int) and 0 <= nidx < len(ok_meta):
+                    meta = ok_meta[nidx]
+                    if meta.get("dataset_id") is not None:
+                        res_item["nearest_ok_dataset_id"] = meta["dataset_id"]
+                    if meta.get("image_id") is not None:
+                        res_item["nearest_ok_image_id"] = meta["image_id"]
+                return res_item
 
             self._heartbeat("loading_model")
             requested_device = str(self.task.get("device") or "").strip() or None
@@ -534,6 +551,7 @@ class PrelabelStepTask:
 
                             for res in failed_early + chunk_results:
                                 if res.get("ok"):
+                                    enrich_nearest_ok(res)
                                     output_boxes_total += len(res.get("boxes") or [])
                                     masks_total += sum(1 for m in (res.get("masks_b64") or []) if m)
                                 batch.append(res)
@@ -570,6 +588,7 @@ class PrelabelStepTask:
                                     local_img.unlink()
 
                             if res.get("ok"):
+                                enrich_nearest_ok(res)
                                 output_boxes_total += len(res.get("boxes") or [])
                                 masks_total += sum(1 for m in (res.get("masks_b64") or []) if m)
                             batch.append(res)
@@ -585,7 +604,7 @@ class PrelabelStepTask:
                 worker.close()
                 self._worker = None
 
-            summary = {
+            summary: dict[str, Any] = {
                 "step_index": step_index,
                 "model": model_key,
                 "device": requested_device or str(ready.get("device") or "cpu"),
@@ -594,6 +613,8 @@ class PrelabelStepTask:
                 "masks_generated": masks_total,
                 "elapsed_seconds": round(time.monotonic() - started, 3),
             }
+            if ready.get("calibration") is not None:
+                summary["calibration"] = ready["calibration"]
             self.client.post(
                 str(self.task["complete_url"]),
                 summary,

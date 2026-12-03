@@ -69,6 +69,13 @@ func (s *server) prelabelRoutes(r chi.Router) {
 			r.Post("/cancel", s.cancelPrelabelJob)
 			r.Post("/retry", s.retryPrelabelJob)
 			r.Get("/images", s.listPrelabelJobImages)
+			r.Get("/images/{jobImageID}/compare5", s.getPrelabelJobImageCompare5)
+			r.Get("/annotations", s.listPrelabelJobAnnotations)
+			r.Post("/annotations/{annID}/activate", s.activatePrelabelJobAnnotation)
+			r.Post("/recompute-boxes", s.recomputePrelabelJobBoxes)
+			r.Post("/vlm-relabel", s.startPrelabelJobVLMRelabel)
+			r.Post("/sync-review", s.syncPrelabelJobReview)
+			r.Get("/report", s.getPrelabelJobReport)
 			r.Get("/artifacts/{kind}/{fileName}", s.getPrelabelJobArtifact)
 			r.Post("/exports", s.createPrelabelJobExport)
 			r.Get("/exports/{token}", s.downloadPrelabelJobExport)
@@ -554,9 +561,141 @@ func (s *server) getPrelabelJobArtifact(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer f.Close()
-	w.Header().Set("Content-Type", "image/png")
+	lowerName := strings.ToLower(fi.Name())
+	if kind == "review_panels" || strings.HasSuffix(lowerName, ".jpg") || strings.HasSuffix(lowerName, ".jpeg") {
+		w.Header().Set("Content-Type", "image/jpeg")
+	} else {
+		w.Header().Set("Content-Type", "image/png")
+	}
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+}
+
+func (s *server) getPrelabelJobImageCompare5(w http.ResponseWriter, r *http.Request) {
+	jobID, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	imgID, ok := pathIDOr404(w, r, "jobImageID", "预标注图片不存在")
+	if !ok {
+		return
+	}
+	panelW, ok := intParam(w, r, "panel_width", 360, 160, 640)
+	if !ok {
+		return
+	}
+	data, err := s.prelabel.RenderCompare5JPEG(r.Context(), jobID, imgID, panelW)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "private, max-age=60")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *server) listPrelabelJobAnnotations(w http.ResponseWriter, r *http.Request) {
+	jobID, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	items, err := s.prelabel.ListJobAnnotations(r.Context(), jobID)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+func (s *server) activatePrelabelJobAnnotation(w http.ResponseWriter, r *http.Request) {
+	jobID, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	annID, ok := pathIDOr404(w, r, "annID", "标注版本不存在")
+	if !ok {
+		return
+	}
+	job, err := s.prelabel.ActivateJobAnnotation(r.Context(), jobID, annID)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *server) recomputePrelabelJobBoxes(w http.ResponseWriter, r *http.Request) {
+	jobID, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	var req prelabel.RecomputeBoxesInput
+	if r.ContentLength != 0 {
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+	}
+	ann, err := s.prelabel.RecomputeJobBoxes(r.Context(), jobID, req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, ann)
+}
+
+func (s *server) startPrelabelJobVLMRelabel(w http.ResponseWriter, r *http.Request) {
+	jobID, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	var req prelabel.VLMRelabelInput
+	if r.ContentLength != 0 {
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+	}
+	job, err := s.prelabel.StartJobVLMRelabel(r.Context(), jobID, req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *server) syncPrelabelJobReview(w http.ResponseWriter, r *http.Request) {
+	jobID, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	var req prelabel.SyncReviewInput
+	if r.ContentLength != 0 {
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+	}
+	ref, err := s.prelabel.SyncJobReviewFromAnnotation(r.Context(), jobID, req)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, ref)
+}
+
+func (s *server) getPrelabelJobReport(w http.ResponseWriter, r *http.Request) {
+	jobID, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	htmlBytes, err := s.prelabel.RenderJobHTMLReport(r.Context(), jobID)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(htmlBytes)
 }
 
 func (s *server) createPrelabelJobExport(w http.ResponseWriter, r *http.Request) {
@@ -564,7 +703,16 @@ func (s *server) createPrelabelJobExport(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	ticket, err := s.prelabel.CreateExport(r.Context(), id)
+	what := strings.TrimSpace(r.URL.Query().Get("what"))
+	if what == "" && r.ContentLength != 0 {
+		var body struct {
+			What string `json:"what"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body) == nil && body.What != "" {
+			what = strings.TrimSpace(body.What)
+		}
+	}
+	ticket, err := s.prelabel.CreateExportWithOptions(r.Context(), id, what)
 	if err != nil {
 		s.prelabelError(w, r, err)
 		return
@@ -578,14 +726,16 @@ func (s *server) downloadPrelabelJobExport(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	token := chi.URLParam(r, "token")
+	fileName, err := s.prelabel.LookupExport(id, token)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="prelabel-job-%d-coco-masks.zip"`, id))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fileName))
 	if _, err := s.prelabel.StreamExport(r.Context(), id, token, w); err != nil {
-		// Note: headers may already be sent if error happens mid-stream.
-		var pe *prelabel.Error
-		if errors.As(err, &pe) && pe.Kind == prelabel.ErrNotFound {
-			s.prelabelError(w, r, err)
-		}
+		// Headers were already sent if streaming started; only log/ignore mid-stream errors.
+		s.log.Warn("stream prelabel export failed", "job_id", id, "err", err)
 	}
 }
 

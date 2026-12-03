@@ -15,6 +15,19 @@ export type PrelabelModelKey =
   | "sam3"
   | "vlm"
 
+export type PrelabelStepModelKey = PrelabelModelKey | "box_filter"
+
+export const DEFAULT_INDUSTRIAL_DEFECT_TYPES: readonly string[] = [
+  "边缘不完整/缺损",
+  "凹陷",
+  "磕碰",
+  "开裂",
+  "划痕",
+  "脏污",
+  "刮伤",
+  "异物",
+]
+
 export type PrelabelJobStatus =
   | "queued"
   | "running"
@@ -107,7 +120,7 @@ export type ModelStatus = {
 }
 
 export type PresetStep = {
-  model: PrelabelModelKey
+  model: PrelabelStepModelKey
   optional?: boolean
   title: string
   params: Record<string, unknown>
@@ -166,6 +179,32 @@ export type MaskRLE = {
   counts: string
 }
 
+export type VLMPose = {
+  offset: "none" | "slight" | "medium" | "large" | string
+  rotation_deg: number
+  shift?: string
+}
+
+export type VLMComplete = {
+  complete: boolean
+  missing_part?: string
+}
+
+export type ImageFlag = {
+  kind: "tilt" | "incomplete" | string
+  text: string
+  offset?: string
+  rotation_deg?: number | null
+  shift?: string
+  missing_part?: string
+}
+
+export type HeatStats = {
+  min: number
+  mean: number
+  max: number
+}
+
 export type VLMBoxVerdict = {
   is_defect: boolean
   type: string
@@ -175,6 +214,34 @@ export type VLMBoxVerdict = {
   confidence: number
   consistency: number
   votes: number
+  review_status?: "vlm_labeled" | "vlm_dropped" | "needs_review" | string
+  pose?: VLMPose | null
+  complete?: VLMComplete | null
+  panel?: string
+  used_cloud?: boolean
+}
+
+export type VLMBoxRecord = {
+  box_id: number
+  bbox: [number, number, number, number]
+  is_defect: boolean
+  status: "vlm_labeled" | "vlm_dropped" | "needs_review" | string
+  type: string
+  confidence: number
+  reason: string
+  pose?: VLMPose | null
+  complete?: VLMComplete | null
+  panel?: string
+  ok_ref_file?: string
+  _sys?: string
+  _usr?: string
+  _text?: string
+  system_prompt?: string
+  user_prompt?: string
+  raw_reply?: string
+  used_cloud?: boolean
+  votes?: number
+  error?: string
 }
 
 export type ImageVerdict = {
@@ -195,11 +262,14 @@ export type PrelabelBox = {
   label: string
   score: number
   source_model?: string
+  sources?: string[]
+  review_status?: "vlm_labeled" | "vlm_dropped" | "needs_review" | string
   rejected?: boolean
   mask_path?: string
   mask_rle?: MaskRLE | null
   mask_area?: number
   mask_score?: number
+  heat_stats?: HeatStats | null
   vlm?: VLMBoxVerdict | null
 }
 
@@ -211,30 +281,148 @@ export type InputBoxSource = {
 
 export type PipelineStep = {
   step_index: number
-  model: PrelabelModelKey
+  model: PrelabelStepModelKey
   params: Record<string, unknown>
   service_id?: number | null
   node_id?: number | null
   device?: string
 }
 
+export type DataCheckSummary = {
+  ok_total: number
+  ok_unique: number
+  ok_duplicates_removed: number
+  ng_total: number
+  warnings?: string[]
+  defect_types?: string[]
+}
+
+export type CalibrationInfo = {
+  method?: string
+  mode?: string
+  ok_count: number
+  ok_dedup_removed?: number
+  ok_peak_p50?: number
+  ok_peak_p95?: number
+  ok_peak_p99?: number
+  ok_p50?: number
+  ok_p95?: number
+  ok_p99?: number
+  ok_mean?: number
+  ok_std?: number
+  threshold: number
+  multiplier?: number
+  effective_threshold: number
+  ok_recheck_fp_images: number
+  ok_recheck_fp_boxes: number
+  ok_recheck_rate?: number
+  model?: string
+  algorithm?: string
+  backbone?: string
+  image_size?: number
+}
+
+export type FunnelMetrics = {
+  ok_total: number
+  ok_unique: number
+  ok_duplicates_removed?: number
+  ok_recheck_fp_images: number
+  ok_recheck_fp_boxes: number
+  ng_total: number
+  detected_images: number
+  detection_rate: number
+  candidate_boxes: number
+  avg_boxes_per_image: number
+  vlm_kept_boxes: number
+  vlm_pass_rate: number
+  vlm_dropped_boxes: number
+  needs_review_boxes: number
+  images_with_labels: number
+  masks_generated: number
+  flagged_images: number
+  tilt_images: number
+  incomplete_images: number
+}
+
+export type AnnotationVersion = {
+  id: number
+  job_id: number
+  version_no: number
+  name: string
+  kind: "initial" | "threshold_recompute" | "vlm_relabel" | string
+  source_ann_id?: number | null
+  is_active: boolean
+  vlm_labeled: boolean
+  params?: Record<string, unknown>
+  summary?: Record<string, unknown>
+  funnel?: FunnelMetrics | null
+  generated_review?: { id: number; name: string } | null
+  created_at: string
+}
+
+export type RecomputeBoxesInput = {
+  name?: string
+  source_ann_id?: number | null
+  box_source?: "heat" | "mask"
+  threshold_multiplier?: number | null
+  threshold_override?: number | null
+  heat_ratio?: number | null
+  peak_window?: number
+  nms_iou?: number | null
+  contain_thr?: number | null
+  min_box_frac?: number | null
+  max_box_frac?: number | null
+  min_area?: number | null
+  max_boxes?: number
+  default_label?: string
+}
+
+export type VLMRelabelInput = {
+  name?: string
+  source_ann_id?: number | null
+  preset_id?: number | null
+  cloud_preset_id?: number | null
+  cloud_mode?: "off" | "low" | "all"
+  cloud_conf_threshold?: number | null
+  types?: string[]
+  object_context?: string
+  prompt?: string
+  votes?: number
+  workers?: number
+  disable_thinking?: boolean | null
+}
+
+export type SyncReviewInput = {
+  annotation_id?: number | null
+  name?: string
+}
+
+export type PrelabelExportWhat = "all" | "coco" | "yolo" | "masks" | "report"
+
 export type StepSummary = {
   step_index: number
-  model: PrelabelModelKey
+  model: PrelabelStepModelKey
   status: string
   input_boxes: number
   output_boxes: number
   rejected_boxes?: number
+  needs_review_boxes?: number
   masks_generated?: number
+  flagged_images?: number
   elapsed_seconds?: number
   service_id?: number | null
   device?: string
+  calibration?: CalibrationInfo | null
 }
 
 export type JobSummary = {
   steps: StepSummary[]
   label_counts?: Record<string, number>
   review_auto_note?: string
+  vlm_labeled?: boolean
+  vlm_types?: string[]
+  vlm_prompt?: string
+  funnel?: FunnelMetrics | null
 }
 
 export type JobCounts = {
@@ -245,8 +433,11 @@ export type JobCounts = {
   images_with_boxes: number
   accepted_boxes: number
   rejected_boxes: number
+  needs_review_boxes?: number
   mask_count: number
   heatmap_count?: number
+  raw_heatmap_count?: number
+  flagged_images?: number
 }
 
 export type JobDataset = {
@@ -282,6 +473,11 @@ export type PrelabelJob = {
   error: string
   error_detail: string
   summary: JobSummary
+  data_check?: DataCheckSummary | null
+  calibration?: CalibrationInfo | null
+  funnel?: FunnelMetrics | null
+  active_annotation_id?: number | null
+  annotations_count?: number
   generated_review: { id: number; name: string } | null
   counts: JobCounts
   datasets: JobDataset[]
@@ -308,9 +504,18 @@ export type PrelabelJobImage = {
   last_step_index: number
   error: string
   boxes: PrelabelBox[]
+  source_boxes?: PrelabelBox[]
   step_outputs?: Record<string, unknown>
   image_verdict?: ImageVerdict | null
   heatmap_path?: string
+  raw_heatmap_path?: string
+  nearest_ok_dataset_id?: number | null
+  nearest_ok_image_id?: number | null
+  nearest_ok_score?: number | null
+  image_flags?: ImageFlag[]
+  pose_summary?: VLMPose | null
+  complete_summary?: VLMComplete | null
+  vlm_records?: VLMBoxRecord[]
   max_score?: number | null
   updated_at: string
 }
@@ -329,7 +534,7 @@ export type CreateJobInput = {
   reference_image_id?: number | null
   input_box_source?: InputBoxSource
   pipeline: {
-    model: PrelabelModelKey
+    model: PrelabelStepModelKey
     params: Record<string, unknown>
     service_id?: number | null
     node_id?: number | null
@@ -556,6 +761,15 @@ export const MODEL_LABELS: Record<PrelabelModelKey, string> = {
   vlm: "VLM 视觉大模型",
 }
 
+export const STEP_LABELS: Record<PrelabelStepModelKey, string> = {
+  ...MODEL_LABELS,
+  box_filter: "框后处理（NMS/包含/尺寸）",
+}
+
+export function stepDisplayName(model: PrelabelStepModelKey | string): string {
+  return (STEP_LABELS as Record<string, string>)[model] ?? model
+}
+
 export const prelabelKeys = {
   all: ["prelabel"] as const,
   models: () => [...prelabelKeys.all, "models"] as const,
@@ -567,9 +781,17 @@ export const prelabelKeys = {
   jobs: (filters?: { q?: string; status?: string }) =>
     [...prelabelKeys.all, "jobs", filters ?? {}] as const,
   job: (id: number) => [...prelabelKeys.all, "job", id] as const,
+  jobAnnotations: (id: number) => [...prelabelKeys.all, "job-annotations", id] as const,
   jobImages: (
     id: number,
-    params: { offset?: number; limit?: number; role?: string; filter?: string; q?: string }
+    params: {
+      offset?: number
+      limit?: number
+      role?: string
+      filter?: string
+      sort?: string
+      q?: string
+    }
   ) => [...prelabelKeys.all, "job-images", id, params] as const,
   invocations: (model?: string) =>
     [...prelabelKeys.all, "invocations", model ?? ""] as const,
@@ -617,6 +839,13 @@ export const prelabelJobQuery = (id: number) =>
       const st = query.state.data?.status
       return st === "queued" || st === "running" ? 2_500 : false
     },
+  })
+
+export const prelabelJobAnnotationsQuery = (id: number) =>
+  queryOptions({
+    queryKey: prelabelKeys.jobAnnotations(id),
+    queryFn: () =>
+      apiGet<ListResponse<AnnotationVersion>>(`/api/v1/prelabel/jobs/${id}/annotations`),
   })
 
 export const prelabelJobImagesQuery = (
@@ -697,8 +926,36 @@ export function deletePrelabelJob(id: number) {
   return apiSend("DELETE", `/api/v1/prelabel/jobs/${id}`)
 }
 
-export function createPrelabelJobExport(id: number) {
-  return apiSend<ExportTicket>("POST", `/api/v1/prelabel/jobs/${id}/exports`)
+export function activatePrelabelJobAnnotation(jobId: number, annId: number) {
+  return apiSend<AnnotationVersion>(
+    "POST",
+    `/api/v1/prelabel/jobs/${jobId}/annotations/${annId}/activate`
+  )
+}
+
+export function recomputePrelabelJobBoxes(jobId: number, input: RecomputeBoxesInput) {
+  return apiSend<AnnotationVersion>(
+    "POST",
+    `/api/v1/prelabel/jobs/${jobId}/recompute-boxes`,
+    input
+  )
+}
+
+export function startPrelabelJobVLMRelabel(jobId: number, input: VLMRelabelInput) {
+  return apiSend<PrelabelJob>("POST", `/api/v1/prelabel/jobs/${jobId}/vlm-relabel`, input)
+}
+
+export function syncPrelabelJobReview(jobId: number, input: SyncReviewInput = {}) {
+  return apiSend<{ id: number; name: string }>(
+    "POST",
+    `/api/v1/prelabel/jobs/${jobId}/sync-review`,
+    input
+  )
+}
+
+export function createPrelabelJobExport(id: number, what: PrelabelExportWhat = "all") {
+  const qs = what && what !== "all" ? `?what=${encodeURIComponent(what)}` : ""
+  return apiSend<ExportTicket>("POST", `/api/v1/prelabel/jobs/${id}/exports${qs}`, { what })
 }
 
 export function invokePrelabelModel(model: PrelabelModelKey, input: InvokeInput) {
@@ -782,10 +1039,20 @@ export async function uploadModelWeightFile(
 
 export function prelabelArtifactUrl(
   jobId: number,
-  kind: "masks" | "heatmaps",
+  kind: "masks" | "heatmaps" | "review_panels",
   fileName: string
 ) {
   return `/api/v1/prelabel/jobs/${jobId}/artifacts/${kind}/${encodeURIComponent(fileName)}`
+}
+
+export function prelabelCompare5Url(jobId: number, jobImageId: number, panelWidth = 340, cacheKey?: string | number) {
+  const sp = new URLSearchParams({ panel_width: String(panelWidth) })
+  if (cacheKey !== undefined && cacheKey !== "") sp.set("v", String(cacheKey))
+  return `/api/v1/prelabel/jobs/${jobId}/images/${jobImageId}/compare5?${sp.toString()}`
+}
+
+export function prelabelJobReportUrl(jobId: number) {
+  return `/api/v1/prelabel/jobs/${jobId}/report`
 }
 
 // ---- Persistent model services ----

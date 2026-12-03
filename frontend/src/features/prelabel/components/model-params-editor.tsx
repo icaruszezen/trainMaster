@@ -1,5 +1,6 @@
 import { useState } from "react"
 
+import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -11,11 +12,15 @@ import {
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
-import type { PrelabelModelKey, VLMPreset } from "@/features/prelabel/api"
+import {
+  DEFAULT_INDUSTRIAL_DEFECT_TYPES,
+  type PrelabelStepModelKey,
+  type VLMPreset,
+} from "@/features/prelabel/api"
 import { cn } from "@/lib/utils"
 
 type Props = {
-  model: PrelabelModelKey
+  model: PrelabelStepModelKey
   params: Record<string, unknown>
   onChange: (next: Record<string, unknown>) => void
   vlmPresets?: VLMPreset[]
@@ -164,53 +169,263 @@ export function ModelParamsEditor({
     ? "grid gap-2.5 grid-cols-2"
     : "grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
 
-  if (model === "dinov2") {
+  if (model === "dinov2" || model === "anomalib") {
+    const isDino = model === "dinov2"
     const method = String(params.method ?? "subspacead")
     const batchZeroShot = Boolean(params.batch_zero_shot ?? false)
+    const calMode = String(params.calibration_mode ?? "p99")
+    const boxSource = String(params.box_source ?? (isDino ? "heat" : "mask"))
+    const augFilter = String(params.aug_filter ?? "none")
+    const alignImpl = String(params.align_impl ?? "none")
     return (
       <div className="grid gap-3">
         <div className={gridClass}>
-          <div className={cn("grid gap-1.5", compact && "col-span-2")}>
-            <Label className="text-xs">异常建模方法</Label>
+          {isDino ? (
+            <>
+              <div className={cn("grid gap-1.5", compact && "col-span-2")}>
+                <Label className="text-xs">异常建模方法</Label>
+                <Select
+                  disabled={disabled}
+                  value={method}
+                  onValueChange={(v) => {
+                    if (disabled) return
+                    if (v === "memory_bank") {
+                      onChange({ ...params, method: v, batch_zero_shot: false })
+                    } else {
+                      set("method", v)
+                    }
+                  }}
+                >
+                  <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="subspacead">SubspaceAD（PCA 子空间残差 · 推荐）</SelectItem>
+                    <SelectItem value="memory_bank">Memory Bank（kNN 最近邻余弦距离）</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className={cn("grid gap-1.5", compact && "col-span-2")}>
+                <Label className="text-xs">视觉骨干网络</Label>
+                <Select
+                  disabled={disabled}
+                  value={String(params.backbone ?? "dinov2_vits14")}
+                  onValueChange={(v) => set("backbone", v)}
+                >
+                  <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="dinov2_vits14">DINOv2 ViT-S/14（默认内置）</SelectItem>
+                    <SelectItem value="dinov3_vits16">DINOv3 ViT-S/16（需可选权重）</SelectItem>
+                    <SelectItem value="dinov3_vitb16">DINOv3 ViT-B/16（需可选权重）</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </>
+          ) : (
+            <div className={cn("grid gap-1.5", compact && "col-span-2")}>
+              <Label className="text-xs">异常检测算法</Label>
+              <Select
+                disabled={disabled}
+                value={String(params.algorithm ?? "patchcore")}
+                onValueChange={(v) => set("algorithm", v)}
+              >
+                <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="patchcore">PatchCore（Coreset 记忆库 · 推荐）</SelectItem>
+                  <SelectItem value="anomalydino">AnomalyDINO（PCA 前景 + 多视角）</SelectItem>
+                  <SelectItem value="dinomaly">Dinomaly（多层瓶颈重构）</SelectItem>
+                  <SelectItem value="anomalyvfm">AnomalyVFM（基础模型多尺度重构）</SelectItem>
+                  <SelectItem value="winclip">WinCLIP（零/少样本窗口对比）</SelectItem>
+                  <SelectItem value="cfa">CFA（耦合超球体特征适应）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+
+          <div className="grid gap-1.5">
+            <Label className="text-xs">输入尺寸 (image_size)</Label>
             <Select
               disabled={disabled}
-              value={method}
+              value={String(params.image_size ?? 518)}
+              onValueChange={(v) => set("image_size", Number(v))}
+            >
+              <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="448">448（高速）</SelectItem>
+                <SelectItem value="518">518（推荐默认）</SelectItem>
+                <SelectItem value="560">560（中小缺陷增强）</SelectItem>
+                <SelectItem value="616">616（细小缺陷高精度）</SelectItem>
+                <SelectItem value="686">686（极细缺陷 · 高显存）</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="grid gap-1.5">
+            <Label className="text-xs">OK 阈值校准方式</Label>
+            <Select
+              disabled={disabled}
+              value={calMode}
               onValueChange={(v) => {
                 if (disabled) return
-                if (v === "memory_bank") {
-                  onChange({ ...params, method: v, batch_zero_shot: false })
-                } else {
-                  set("method", v)
-                }
+                onChange({
+                  ...params,
+                  calibration_mode: v,
+                  auto_calibrate: v !== "manual",
+                })
               }}
             >
               <SelectTrigger className="h-8 w-full min-w-0 text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="subspacead">SubspaceAD（PCA 子空间残差 · 推荐）</SelectItem>
-                <SelectItem value="memory_bank">Memory Bank（最近邻余弦距离）</SelectItem>
+                <SelectItem value="p99">OK P99 分位自校准（推荐）</SelectItem>
+                <SelectItem value="mean_sigma">OK 均值 + 3σ 自校准</SelectItem>
+                <SelectItem value="manual">手动指定固定阈值</SelectItem>
               </SelectContent>
             </Select>
           </div>
-          <div className={cn("grid gap-1.5", compact && "col-span-2")}>
-            <Label className="text-xs">视觉骨干网络</Label>
+
+          {calMode === "manual" ? (
+            <div className="grid gap-1.5">
+              <Label className="text-xs">手动异常阈值</Label>
+              <NumericParamInput
+                disabled={disabled}
+                step="0.05"
+                min={0.01}
+                max={100}
+                fallback={isDino ? 0.45 : 0.5}
+                value={Number(params.score_threshold ?? (isDino ? 0.45 : 0.5))}
+                onChange={(v) => set("score_threshold", v)}
+              />
+            </div>
+          ) : (
+            <div className="grid gap-1.5">
+              <Label className="text-xs">校准阈值倍率 (0.1–3.0×)</Label>
+              <NumericParamInput
+                disabled={disabled}
+                step="0.1"
+                min={0.1}
+                max={3.0}
+                fallback={1.0}
+                value={Number(params.threshold_multiplier ?? 1.0)}
+                onChange={(v) => set("threshold_multiplier", v)}
+              />
+            </div>
+          )}
+
+          <div className="grid gap-1.5">
+            <Label className="text-xs">候选框来源 (box_source)</Label>
             <Select
               disabled={disabled}
-              value={String(params.backbone ?? "dinov2_vits14")}
-              onValueChange={(v) => set("backbone", v)}
+              value={boxSource}
+              onValueChange={(v) => set("box_source", v)}
             >
               <SelectTrigger className="h-8 w-full min-w-0 text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="dinov2_vits14">DINOv2 ViT-S/14（默认内置）</SelectItem>
-                <SelectItem value="dinov3_vits16">DINOv3 ViT-S/16（需可选权重）</SelectItem>
-                <SelectItem value="dinov3_vitb16">DINOv3 ViT-B/16（需可选权重）</SelectItem>
+                <SelectItem value="mask">mask（连通域输出 → 交下游 SAM 精修）</SelectItem>
+                <SelectItem value="heat">heat（热核收缩直接出框与 Mask · 免 SAM）</SelectItem>
               </SelectContent>
             </Select>
           </div>
-          {method === "subspacead" && (
+
+          {boxSource === "heat" && (
+            <div className="grid gap-1.5">
+              <Label className="text-xs">热核保留比例 (heat_ratio)</Label>
+              <NumericParamInput
+                disabled={disabled}
+                step="0.05"
+                min={0.05}
+                max={0.95}
+                fallback={0.55}
+                value={Number(params.heat_ratio ?? 0.55)}
+                onChange={(v) => set("heat_ratio", v)}
+              />
+            </div>
+          )}
+
+          <div className="grid gap-1.5">
+            <Label className="text-xs">局部峰值窗口 (peak_window)</Label>
+            <Select
+              disabled={disabled}
+              value={String(params.peak_window ?? 3)}
+              onValueChange={(v) => set("peak_window", Number(v))}
+            >
+              <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="3">3×3 局部峰值（灵敏）</SelectItem>
+                <SelectItem value="5">5×5 局部峰值（抗噪）</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="grid gap-1.5">
+            <Label className="text-xs">预处理去噪滤波 (aug_filter)</Label>
+            <Select
+              disabled={disabled}
+              value={augFilter}
+              onValueChange={(v) => set("aug_filter", v)}
+            >
+              <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">关闭（原图推理）</SelectItem>
+                <SelectItem value="mean">均值滤波（mean）</SelectItem>
+                <SelectItem value="gaussian">高斯滤波（gaussian）</SelectItem>
+                <SelectItem value="bilateral">双边保边滤波（bilateral）</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          {augFilter !== "none" && (
+            <div className="grid gap-1.5">
+              <Label className="text-xs">滤波核尺寸（奇数）</Label>
+              <NumericParamInput
+                disabled={disabled}
+                integer
+                min={3}
+                max={15}
+                step={2}
+                fallback={3}
+                value={Number(params.aug_filter_kernel ?? 3)}
+                onChange={(v) => {
+                  const clamped = Math.max(3, Math.min(15, Math.round(v)))
+                  const odd = clamped % 2 === 0 ? (clamped >= 15 ? 15 : clamped + 1) : clamped
+                  set("aug_filter_kernel", odd)
+                }}
+              />
+            </div>
+          )}
+
+          <div className="grid gap-1.5">
+            <Label className="text-xs">位置自动对齐 (align_impl)</Label>
+            <Select
+              disabled={disabled}
+              value={alignImpl}
+              onValueChange={(v) => set("align_impl", v)}
+            >
+              <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">关闭（固定工位推荐）</SelectItem>
+                <SelectItem value="contour">轮廓外接矩形对齐（失败自动回退）</SelectItem>
+                <SelectItem value="sift">SIFT 特征点仿射对齐（失败自动回退）</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          {isDino && method === "subspacead" && (
             <div className="grid gap-1.5">
               <Label className="text-xs">PCA 方差保留率 (pca_ev)</Label>
               <NumericParamInput
@@ -224,18 +439,7 @@ export function ModelParamsEditor({
               />
             </div>
           )}
-          <div className="grid gap-1.5">
-            <Label className="text-xs">异常得分阈值 (0–1)</Label>
-            <NumericParamInput
-              disabled={disabled}
-              step="0.05"
-              min={0.05}
-              max={0.99}
-              fallback={0.45}
-              value={Number(params.score_threshold ?? 0.45)}
-              onChange={(v) => set("score_threshold", v)}
-            />
-          </div>
+
           <div className="grid gap-1.5">
             <Label className="text-xs">每图最大候选框数</Label>
             <NumericParamInput
@@ -243,8 +447,8 @@ export function ModelParamsEditor({
               integer
               min={1}
               max={50}
-              fallback={3}
-              value={Number(params.max_boxes ?? 3)}
+              fallback={10}
+              value={Number(params.max_boxes ?? 10)}
               onChange={(v) => set("max_boxes", v)}
             />
           </div>
@@ -271,7 +475,7 @@ export function ModelParamsEditor({
             />
           </div>
         </div>
-        {method === "subspacead" && (
+        {isDino && method === "subspacead" && (
           <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5">
             <Label className="text-xs font-normal">
               零 OK 样本批量子空间模式（无需事先挑选 OK 正样本，直接在批次内拟合主子空间）
@@ -284,79 +488,6 @@ export function ModelParamsEditor({
             />
           </div>
         )}
-      </div>
-    )
-  }
-
-  if (model === "anomalib") {
-    return (
-      <div className={gridClass}>
-        <div className={cn("grid gap-1.5", compact && "col-span-2")}>
-          <Label className="text-xs">异常检测算法</Label>
-          <Select
-            disabled={disabled}
-            value={String(params.algorithm ?? "patchcore")}
-            onValueChange={(v) => set("algorithm", v)}
-          >
-            <SelectTrigger className="h-8 w-full min-w-0 text-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="patchcore">PatchCore（Coreset 记忆库 · 推荐）</SelectItem>
-              <SelectItem value="anomalydino">AnomalyDINO（PCA 前景 + 多视角）</SelectItem>
-              <SelectItem value="dinomaly">Dinomaly（多层瓶颈重构）</SelectItem>
-              <SelectItem value="anomalyvfm">AnomalyVFM（基础模型多尺度重构）</SelectItem>
-              <SelectItem value="winclip">WinCLIP（零/少样本窗口对比）</SelectItem>
-              <SelectItem value="cfa">CFA（耦合超球体特征适应）</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="grid gap-1.5">
-          <Label className="text-xs">异常得分阈值 (0–1)</Label>
-          <NumericParamInput
-            disabled={disabled}
-            step="0.05"
-            min={0.05}
-            max={0.99}
-            fallback={0.5}
-            value={Number(params.score_threshold ?? 0.5)}
-            onChange={(v) => set("score_threshold", v)}
-          />
-        </div>
-        <div className="grid gap-1.5">
-          <Label className="text-xs">每图最大候选框数</Label>
-          <NumericParamInput
-            disabled={disabled}
-            integer
-            min={1}
-            max={50}
-            fallback={3}
-            value={Number(params.max_boxes ?? 3)}
-            onChange={(v) => set("max_boxes", v)}
-          />
-        </div>
-        <div className="grid gap-1.5">
-          <Label className="text-xs">最小连通面积 (px²)</Label>
-          <NumericParamInput
-            disabled={disabled}
-            integer
-            min={10}
-            max={50000}
-            fallback={120}
-            value={Number(params.min_area ?? 120)}
-            onChange={(v) => set("min_area", v)}
-          />
-        </div>
-        <div className="grid gap-1.5">
-          <Label className="text-xs">默认候选标签名</Label>
-          <Input
-            disabled={disabled}
-            className="h-8 text-xs"
-            value={String(params.default_label ?? "defect")}
-            onChange={(e) => set("default_label", e.target.value)}
-            placeholder="defect"
-          />
-        </div>
       </div>
     )
   }
@@ -792,6 +923,28 @@ export function ModelParamsEditor({
         </div>
         <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 sm:col-span-2">
           <Label className="text-xs font-normal">
+            Mask 无效或为空时直接丢弃候选框（drop_invalid_mask，推荐开启防误报）
+          </Label>
+          <Switch
+            size="sm"
+            disabled={disabled}
+            checked={Boolean(params.drop_invalid_mask ?? true)}
+            onCheckedChange={(checked) => set("drop_invalid_mask", checked)}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 sm:col-span-2">
+          <Label className="text-xs font-normal">
+            将非连通 Mask 区域拆分为独立缺陷框（split_components）
+          </Label>
+          <Switch
+            size="sm"
+            disabled={disabled}
+            checked={Boolean(params.split_components ?? false)}
+            onCheckedChange={(checked) => set("split_components", checked)}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 sm:col-span-2">
+          <Label className="text-xs font-normal">
             上游无框时自动使用点位（points）作为分割提示
           </Label>
           <Switch
@@ -877,6 +1030,144 @@ export function ModelParamsEditor({
             onCheckedChange={(checked) => set("tighten_boxes", checked)}
           />
         </div>
+        <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 sm:col-span-2">
+          <Label className="text-xs font-normal">
+            Mask 无效或为空时直接丢弃候选框（drop_invalid_mask，推荐开启防误报）
+          </Label>
+          <Switch
+            size="sm"
+            disabled={disabled}
+            checked={Boolean(params.drop_invalid_mask ?? true)}
+            onCheckedChange={(checked) => set("drop_invalid_mask", checked)}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 sm:col-span-2">
+          <Label className="text-xs font-normal">
+            将非连通 Mask 区域拆分为独立缺陷框（split_components）
+          </Label>
+          <Switch
+            size="sm"
+            disabled={disabled}
+            checked={Boolean(params.split_components ?? false)}
+            onCheckedChange={(checked) => set("split_components", checked)}
+          />
+        </div>
+      </div>
+    )
+  }
+
+  if (model === "box_filter") {
+    return (
+      <div className="grid gap-3">
+        <div className={gridClass}>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">NMS IoU 阈值 (nms_iou · 0 关闭)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              step="0.05"
+              min={0}
+              max={1.0}
+              fallback={0}
+              value={Number(params.nms_iou ?? 0)}
+              onChange={(v) => set("nms_iou", v)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">嵌套包含去重 (contain_thr · 0 关闭)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              step="0.05"
+              min={0}
+              max={1.0}
+              fallback={0.75}
+              value={Number(params.contain_thr ?? 0.75)}
+              onChange={(v) => set("contain_thr", v)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">最小面积占比 (min_box_frac)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              step="0.0001"
+              min={0}
+              max={0.5}
+              fallback={0.0002}
+              value={Number(params.min_box_frac ?? 0.0002)}
+              onChange={(v) => set("min_box_frac", v)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">最大面积占比 (max_box_frac)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              step="0.05"
+              min={0.05}
+              max={1.0}
+              fallback={0.7}
+              value={Number(params.max_box_frac ?? 0.7)}
+              onChange={(v) => set("max_box_frac", v)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">最小像素面积 (min_area)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              integer
+              min={0}
+              max={100000}
+              fallback={0}
+              value={Number(params.min_area ?? 0)}
+              onChange={(v) => set("min_area", v)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">单图最大框数 (max_boxes)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              integer
+              min={1}
+              max={100}
+              fallback={8}
+              value={Number(params.max_boxes ?? 8)}
+              onChange={(v) => set("max_boxes", v)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">最低置信度 (min_score)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              step="0.05"
+              min={0}
+              max={1.0}
+              fallback={0}
+              value={Number(params.min_score ?? 0)}
+              onChange={(v) => set("min_score", v)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">最高置信度 (max_score)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              step="0.05"
+              min={0}
+              max={1.0}
+              fallback={1.0}
+              value={Number(params.max_score ?? 1.0)}
+              onChange={(v) => set("max_score", v)}
+            />
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5">
+          <Label className="text-xs font-normal">
+            过滤已被上游（如 VLM）标记为拒绝的误报框（drop_rejected）
+          </Label>
+          <Switch
+            size="sm"
+            disabled={disabled}
+            checked={Boolean(params.drop_rejected ?? true)}
+            onCheckedChange={(checked) => set("drop_rejected", checked)}
+          />
+        </div>
       </div>
     )
   }
@@ -885,6 +1176,8 @@ export function ModelParamsEditor({
   const vlmMode = String(params.mode ?? "review")
   const isDirectMode =
     vlmMode === "detect" || vlmMode === "ground" || vlmMode === "point"
+  const reviewProtocol = String(params.review_protocol ?? "strict_3img")
+  const isStrict3Img = !isDirectMode && vlmMode !== "whole_image" && reviewProtocol !== "legacy_collage"
   const presetIdNum =
     typeof params.preset_id === "number" && params.preset_id > 0
       ? params.preset_id
@@ -892,6 +1185,21 @@ export function ModelParamsEditor({
   const selectedPreset = presetIdNum ? String(presetIdNum) : "default"
   const presetMissing =
     presetIdNum !== null && !vlmPresets.some((p) => p.id === presetIdNum)
+
+  const cloudMode = String(params.cloud_mode ?? "off")
+  const cloudPresetIdNum =
+    typeof params.cloud_preset_id === "number" && params.cloud_preset_id > 0
+      ? params.cloud_preset_id
+      : null
+  const selectedCloudPreset = cloudPresetIdNum ? String(cloudPresetIdNum) : "none"
+
+  const resolvedDefectTypes: string[] = Array.isArray(params.types)
+    ? (params.types as unknown[]).map((x) => String(x).trim()).filter(Boolean)
+    : Array.isArray(params.defect_types)
+      ? (params.defect_types as unknown[]).map((x) => String(x).trim()).filter(Boolean)
+      : projectClasses.length > 0
+        ? projectClasses
+        : [...DEFAULT_INDUSTRIAL_DEFECT_TYPES]
 
   return (
     <div className="grid gap-3">
@@ -903,7 +1211,7 @@ export function ModelParamsEditor({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="review">review（复核上游候选框 + 投票去误报 + 归类）</SelectItem>
+              <SelectItem value="review">review（复核上游候选框 + 去误报 + 闭集缺陷分类）</SelectItem>
               <SelectItem value="detect">detect（直接定位输出检测框 · Qwen3.5 / Gemma 4）</SelectItem>
               <SelectItem value="ground">ground（按自然语言描述精准指代定位）</SelectItem>
               <SelectItem value="point">point（直接定位目标 2D 点位，可接 SAM 2.1/3）</SelectItem>
@@ -911,8 +1219,32 @@ export function ModelParamsEditor({
             </SelectContent>
           </Select>
         </div>
+
+        {vlmMode === "review" && (
+          <div className="grid min-w-0 gap-1.5 sm:col-span-2">
+            <Label className="text-xs">VLM 审核协议 (review_protocol)</Label>
+            <Select
+              disabled={disabled}
+              value={reviewProtocol}
+              onValueChange={(v) => set("review_protocol", v)}
+            >
+              <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="strict_3img">
+                  strict_3img（严格三图独立发送 · 精确原框特写 · 工业质检推荐）
+                </SelectItem>
+                <SelectItem value="legacy_collage">
+                  legacy_collage（经典三栏拼图兼容模式）
+                </SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        )}
+
         <div className="grid min-w-0 gap-1.5 sm:col-span-2">
-          <Label className="text-xs">VLM 端点预设</Label>
+          <Label className="text-xs">主 VLM 端点预设</Label>
           <Select
             disabled={disabled}
             value={selectedPreset}
@@ -938,6 +1270,7 @@ export function ModelParamsEditor({
             </SelectContent>
           </Select>
         </div>
+
         {isDirectMode ? (
           <>
             <div className="grid min-w-0 gap-1.5 sm:col-span-2">
@@ -989,14 +1322,16 @@ export function ModelParamsEditor({
           </>
         ) : (
           <div className="grid min-w-0 gap-1.5">
-            <Label className="text-xs">投票次数（推荐 2 次防误报）</Label>
+            <Label className="text-xs">
+              {isStrict3Img ? "投票次数（严格三图推荐 1 次）" : "投票次数（推荐 2 次防误报）"}
+            </Label>
             <NumericParamInput
               disabled={disabled}
               integer
               min={1}
               max={5}
-              fallback={2}
-              value={Number(params.votes ?? 2)}
+              fallback={isStrict3Img ? 1 : 2}
+              value={Number(params.votes ?? (isStrict3Img ? 1 : 2))}
               onChange={(v) => set("votes", v)}
             />
           </div>
@@ -1014,34 +1349,166 @@ export function ModelParamsEditor({
           />
         </div>
       </div>
-      <div className="grid gap-1.5">
-        <Label className="text-xs">缺陷定义与业务判定说明 (hint)</Label>
-        <Textarea
-          disabled={disabled}
-          rows={2}
-          className="text-xs"
-          value={String(params.hint ?? "")}
-          onChange={(e) => set("hint", e.target.value)}
-          placeholder="说明正常品长什么样，哪些算真实缺陷，哪些反光/纹理不算缺陷…"
-        />
-        {projectClasses.length > 0 && (
-          <p className="text-[11px] text-muted-foreground">
-            已自动带入项目类别用于归类约束：{projectClasses.join("、")}
-          </p>
-        )}
-      </div>
+
+      {isStrict3Img ? (
+        <div className="grid gap-3 rounded-md border border-violet-500/25 bg-violet-500/5 p-3">
+          <div className="text-[11px] leading-relaxed text-violet-800 dark:text-violet-200">
+            <strong>严格三图工业审核协议已启用：</strong>
+            系统提示词固定不可改（内置工业质检规则 + 每张 NG 自动匹配最相似 OK 正常品），3
+            张带角标图片独立发送且 <code>IMAGE 3</code> 严格使用原框零外扩特写；倾斜/物品残缺仅作红色图级提醒，绝不污染缺陷类别；VLM
+            解析失败自动保留框并标为「待人工复核」。
+          </div>
+
+          <div className="grid gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label className="text-xs">闭集缺陷类型表 (types，严格校验，未命中归入「未分类」)</Label>
+              <div className="flex items-center gap-1.5">
+                {projectClasses.length > 0 && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={disabled}
+                    onClick={() => set("types", [...projectClasses])}
+                  >
+                    带入项目类别 ({projectClasses.length})
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={disabled}
+                  onClick={() => set("types", [...DEFAULT_INDUSTRIAL_DEFECT_TYPES])}
+                >
+                  恢复默认 8 类
+                </Button>
+              </div>
+            </div>
+            <CommaListInput
+              disabled={disabled}
+              value={resolvedDefectTypes}
+              onChange={(next) => set("types", next)}
+              placeholder={DEFAULT_INDUSTRIAL_DEFECT_TYPES.join(", ")}
+            />
+          </div>
+
+          <div className="grid gap-1.5">
+            <Label className="text-xs">
+              物体情况补充说明 (object_context · 可选，自动以「物体情况：…」追加到提示词)
+            </Label>
+            <Textarea
+              disabled={disabled}
+              rows={2}
+              className="bg-background text-xs"
+              value={String(params.object_context ?? "")}
+              onChange={(e) => set("object_context", e.target.value)}
+              placeholder="例如：铝合金压铸外壳，表面有均匀拉丝纹属正常；边缘倒角反光不算缺损，仅黑色油污/深划痕/崩边算真缺陷"
+            />
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid min-w-0 gap-1.5">
+              <Label className="text-xs">云端复核兜底 (cloud_mode)</Label>
+              <Select
+                disabled={disabled}
+                value={cloudMode}
+                onValueChange={(v) => set("cloud_mode", v)}
+              >
+                <SelectTrigger className="h-8 w-full min-w-0 bg-background text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="off">off（仅本地 VLM）</SelectItem>
+                  <SelectItem value="low">low（低置信度 / 解析失败自动云端复核）</SelectItem>
+                  <SelectItem value="all">all（全部候选框交云端复核）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            {cloudMode !== "off" && (
+              <div className="grid min-w-0 gap-1.5">
+                <Label className="text-xs">云端 VLM 预设 (cloud_preset_id)</Label>
+                <Select
+                  disabled={disabled}
+                  value={selectedCloudPreset}
+                  onValueChange={(v) =>
+                    set("cloud_preset_id", v === "none" ? undefined : Number(v))
+                  }
+                >
+                  <SelectTrigger className="h-8 w-full min-w-0 bg-background text-xs">
+                    <SelectValue placeholder="请选择云端 VLM 预设" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">未指定</SelectItem>
+                    {vlmPresets.map((p) => (
+                      <SelectItem key={p.id} value={String(p.id)}>
+                        {p.name} ({p.model})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+            {cloudMode === "low" && (
+              <div className="grid min-w-0 gap-1.5">
+                <Label className="text-xs">触发云端复核置信度阈值</Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  className="bg-background"
+                  step="0.05"
+                  min={0.1}
+                  max={0.99}
+                  fallback={0.7}
+                  value={Number(params.cloud_conf_threshold ?? 0.7)}
+                  onChange={(v) => set("cloud_conf_threshold", v)}
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="grid gap-1.5">
+          <Label className="text-xs">缺陷定义与业务判定说明 (hint)</Label>
+          <Textarea
+            disabled={disabled}
+            rows={2}
+            className="text-xs"
+            value={String(params.hint ?? "")}
+            onChange={(e) => set("hint", e.target.value)}
+            placeholder="说明正常品长什么样，哪些算真实缺陷，哪些反光/纹理不算缺陷…"
+          />
+          {projectClasses.length > 0 && (
+            <p className="text-[11px] text-muted-foreground">
+              已自动带入项目类别用于归类约束：{projectClasses.join("、")}
+            </p>
+          )}
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center gap-4">
         {!isDirectMode && (
           <>
-            <label className="flex items-center gap-2 text-xs text-muted-foreground">
-              <Switch
-                size="sm"
-                disabled={disabled}
-                checked={Boolean(params.multi_image ?? false)}
-                onCheckedChange={(checked) => set("multi_image", checked)}
-              />
-              原生多图发送（保持原始长宽比，避免拼图畸变）
-            </label>
+            {isStrict3Img ? (
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Switch
+                  size="sm"
+                  disabled={disabled}
+                  checked={Boolean(params.disable_thinking ?? true)}
+                  onCheckedChange={(checked) => set("disable_thinking", checked)}
+                />
+                关闭思考链（enable_thinking=false，推荐开启提速稳格式）
+              </label>
+            ) : (
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Switch
+                  size="sm"
+                  disabled={disabled}
+                  checked={Boolean(params.multi_image ?? false)}
+                  onCheckedChange={(checked) => set("multi_image", checked)}
+                />
+                原生多图发送（保持原始长宽比，避免拼图畸变）
+              </label>
+            )}
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
               <Switch
                 size="sm"

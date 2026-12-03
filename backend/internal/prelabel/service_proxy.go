@@ -102,20 +102,24 @@ type servedPredictPayload struct {
 }
 
 type servedPredictResponse struct {
-	OK             bool           `json:"ok"`
-	Error          string         `json:"error,omitempty"`
-	Model          string         `json:"model,omitempty"`
-	Device         string         `json:"device,omitempty"`
-	Width          int            `json:"width,omitempty"`
-	Height         int            `json:"height,omitempty"`
-	Boxes          []Box          `json:"boxes"`
-	Points         [][2]float64   `json:"points,omitempty"`
-	MasksB64       []string       `json:"masks_b64,omitempty"`
-	MaxScore       *float64       `json:"max_score,omitempty"`
-	HeatmapB64     string         `json:"heatmap_b64,omitempty"`
-	MaskOverlayB64 string         `json:"mask_overlay_b64,omitempty"`
-	ElapsedSeconds float64        `json:"elapsed_seconds,omitempty"`
-	Meta           map[string]any `json:"meta,omitempty"`
+	OK              bool           `json:"ok"`
+	Error           string         `json:"error,omitempty"`
+	Model           string         `json:"model,omitempty"`
+	Device          string         `json:"device,omitempty"`
+	Width           int            `json:"width,omitempty"`
+	Height          int            `json:"height,omitempty"`
+	Boxes           []Box          `json:"boxes"`
+	Points          [][2]float64   `json:"points,omitempty"`
+	MasksB64        []string       `json:"masks_b64,omitempty"`
+	MaxScore        *float64       `json:"max_score,omitempty"`
+	HeatmapB64      string         `json:"heatmap_b64,omitempty"`
+	RawHeatmapB64   string         `json:"raw_heatmap_b64,omitempty"`
+	RawHeatmapShape [2]int         `json:"raw_heatmap_shape,omitempty"`
+	NearestOKIndex  *int           `json:"nearest_ok_index,omitempty"`
+	NearestOKScore  *float64       `json:"nearest_ok_score,omitempty"`
+	MaskOverlayB64  string         `json:"mask_overlay_b64,omitempty"`
+	ElapsedSeconds  float64        `json:"elapsed_seconds,omitempty"`
+	Meta            map[string]any `json:"meta,omitempty"`
 }
 
 // callServicePredict issues a direct HTTP POST /predict to a running resident model service.
@@ -199,11 +203,12 @@ func (s *Service) callServicePredictWithPoints(
 	return out, nil
 }
 
-// callServiceMemoryBank updates a running DINOv2 / Anomalib service's OK memory bank before batch inference.
-func (s *Service) callServiceMemoryBank(ctx context.Context, svc ModelService, apiKey string, okImagesBytes [][]byte) error {
+// callServiceMemoryBank updates a running DINOv2 / Anomalib service's OK memory bank before batch inference
+// and returns any Stage 2 OK calibration metadata reported by the service.
+func (s *Service) callServiceMemoryBank(ctx context.Context, svc ModelService, apiKey string, okImagesBytes [][]byte) (*CalibrationInfo, error) {
 	base, err := serviceInternalBaseURL(svc)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	encoded := make([]string, 0, len(okImagesBytes))
 	for _, raw := range okImagesBytes {
@@ -211,11 +216,11 @@ func (s *Service) callServiceMemoryBank(ctx context.Context, svc ModelService, a
 	}
 	body, err := json.Marshal(map[string]any{"ok_images_b64": encoded})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/memory-bank", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if svc.AuthEnabled && apiKey != "" {
@@ -223,12 +228,19 @@ func (s *Service) callServiceMemoryBank(ctx context.Context, svc ModelService, a
 	}
 	resp, err := s.serviceHTTPClient().Do(req)
 	if err != nil {
-		return fmt.Errorf("刷新模型服务 OK 记忆库失败：%w", err)
+		return nil, fmt.Errorf("刷新模型服务 OK 记忆库失败：%w", err)
 	}
 	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 400 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("刷新模型服务 OK 记忆库失败（HTTP %d）：%s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, fmt.Errorf("刷新模型服务 OK 记忆库失败（HTTP %d）：%s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	return nil
+	var parsed struct {
+		Calibration *CalibrationInfo `json:"calibration"`
+	}
+	if len(raw) > 2 && json.Unmarshal(raw, &parsed) == nil && parsed.Calibration != nil &&
+		(parsed.Calibration.Threshold > 0 || parsed.Calibration.OKCount > 0) {
+		return parsed.Calibration, nil
+	}
+	return nil, nil
 }

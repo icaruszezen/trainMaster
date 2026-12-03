@@ -193,7 +193,17 @@ export type ReviewImageAIBoxVLM = {
   votes: number
 }
 
-/** 预标注图片上单个框的 AI 元数据（含 VLM 与 SAM 3 掩码）。 */
+/** 图级位置/完整性红字提醒（不写入缺陷标签）。 */
+export type ReviewImageFlag = {
+  kind: "tilt" | "incomplete" | string
+  text: string
+  offset?: string
+  rotation_deg?: number | null
+  shift?: string
+  missing_part?: string
+}
+
+/** 预标注图片上单个框的 AI 元数据（含 VLM、三图审核板与像素掩码）。 */
 export type ReviewImageAIBox = {
   x1: number
   y1: number
@@ -202,8 +212,10 @@ export type ReviewImageAIBox = {
   label: string
   score: number
   source_model?: string
+  review_status?: "vlm_labeled" | "vlm_dropped" | "needs_review" | string
   rejected?: boolean
   vlm?: ReviewImageAIBoxVLM
+  review_panel_url?: string
   mask_url?: string
   mask_area?: number
   mask_score?: number
@@ -228,6 +240,16 @@ export type ReviewImageAIMetadata = {
   heatmap_url?: string
   max_score?: number | null
   heatmap_model?: string
+  image_flags?: ReviewImageFlag[]
+  pose_summary?: {
+    offset: string
+    rotation_deg: number
+    shift?: string
+  } | null
+  complete_summary?: {
+    complete: boolean
+    missing_part?: string
+  } | null
 }
 
 export type Review = {
