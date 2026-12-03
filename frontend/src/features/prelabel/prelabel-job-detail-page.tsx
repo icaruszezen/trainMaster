@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
@@ -154,6 +154,18 @@ export function PrelabelJobDetailPage() {
   const annotations = annotationsQ.data?.items ?? []
   const vlmPresets = vlmPresetsQ.data?.items ?? []
 
+  // Refresh annotation versions & images whenever polled job transitions status or active version.
+  const prevJobSigRef = useRef<string>("")
+  useEffect(() => {
+    if (!job) return
+    const sig = `${job.status}|${job.active_annotation_id ?? ""}|${job.annotations_count ?? 0}`
+    if (prevJobSigRef.current && prevJobSigRef.current !== sig) {
+      void qc.invalidateQueries({ queryKey: prelabelKeys.jobAnnotations(job.id) })
+      void qc.invalidateQueries({ queryKey: prelabelKeys.all })
+    }
+    prevJobSigRef.current = sig
+  }, [job, qc])
+
   const projectClassesQ = useQuery({
     ...projectClassesQuery(job?.project?.id ?? 0),
     enabled: Boolean(job?.project?.id),
@@ -190,12 +202,14 @@ export function PrelabelJobDetailPage() {
     )
   }
 
+  const isBusy = job.status === "running" || job.status === "queued"
   const usesVLM = job.pipeline.some((s) => s.model === "vlm")
   const producesMasks = job.pipeline.some((s) => modelProducesMasks(s.model))
   const heatmapCount = job.counts.heatmap_count ?? 0
   const rawHeatmapCount = job.counts.raw_heatmap_count ?? 0
   const flaggedCount = job.counts.flagged_images ?? 0
   const needsReviewCount = job.counts.needs_review_boxes ?? 0
+  const hasBoxes = job.counts.accepted_boxes + job.counts.rejected_boxes > 0
   const hasHeatmaps =
     heatmapCount > 0 ||
     Boolean(heatmapModel) ||
@@ -219,6 +233,7 @@ export function PrelabelJobDetailPage() {
           : "grid"
         : galleryLayoutPref
 
+  const hasExplicitActiveFlag = annotations.some((a) => a.is_active)
   const activeAnnotation =
     annotations.find((a) => a.is_active) ??
     annotations.find((a) => a.id === job.active_annotation_id) ??
@@ -433,14 +448,18 @@ export function PrelabelJobDetailPage() {
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          {(job.status === "queued" || job.status === "running") && (
+          {isBusy && (
             <Button
               size="sm"
               variant="outline"
               onClick={async () => {
-                await cancelPrelabelJob(job.id)
-                toast.success("任务已取消")
-                refresh()
+                try {
+                  await cancelPrelabelJob(job.id)
+                  toast.success("任务已取消")
+                  refresh()
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "取消任务失败")
+                }
               }}
             >
               <Square className="size-3.5" />
@@ -452,9 +471,13 @@ export function PrelabelJobDetailPage() {
               size="sm"
               variant="outline"
               onClick={async () => {
-                await retryPrelabelJob(job.id)
-                toast.success("已从断点重新排队")
-                refresh()
+                try {
+                  await retryPrelabelJob(job.id)
+                  toast.success("已从断点重新排队")
+                  refresh()
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "断点重试失败")
+                }
               }}
             >
               <RotateCcw className="size-3.5" />
@@ -466,9 +489,13 @@ export function PrelabelJobDetailPage() {
             variant="ghost"
             className="text-destructive hover:text-destructive"
             onClick={async () => {
-              await deletePrelabelJob(job.id)
-              toast.success("已删除预标注任务")
-              navigate(PRELABEL_PATH)
+              try {
+                await deletePrelabelJob(job.id)
+                toast.success("已删除预标注任务")
+                navigate(PRELABEL_PATH)
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : "删除任务失败")
+              }
             }}
           >
             <Trash2 className="size-4" />
@@ -500,12 +527,18 @@ export function PrelabelJobDetailPage() {
               <Button
                 size="xs"
                 variant="outline"
-                disabled={job.counts.target_done === 0 || (rawHeatmapCount === 0 && !hasHeatmaps)}
+                disabled={
+                  isBusy ||
+                  job.counts.target_done === 0 ||
+                  (rawHeatmapCount === 0 && !hasBoxes)
+                }
                 onClick={() => setRecomputeOpen(true)}
                 title={
                   rawHeatmapCount > 0
                     ? "基于原始浮点热力图秒级调阈值重算出框（免重跑异常推理）"
-                    : "需存在异常热力图产物才可调阈值重算"
+                    : hasBoxes
+                      ? "对已有候选框重新执行 NMS / 包含去重 / 面积过滤等后处理"
+                      : "需存在原始热图或候选框产物才可重算"
                 }
               >
                 <SlidersHorizontal className="size-3.5" />
@@ -514,7 +547,7 @@ export function PrelabelJobDetailPage() {
               <Button
                 size="xs"
                 variant="outline"
-                disabled={job.counts.target_done === 0 || job.status === "running"}
+                disabled={isBusy || job.counts.target_done === 0}
                 onClick={() => setRelabelOpen(true)}
               >
                 <Bot className="size-3.5 text-violet-600" />
@@ -523,7 +556,7 @@ export function PrelabelJobDetailPage() {
               <Button
                 size="xs"
                 variant="outline"
-                disabled={job.counts.target_done === 0}
+                disabled={isBusy || job.counts.target_done === 0}
                 onClick={() => setSyncReviewOpen(true)}
               >
                 <ScanEye className="size-3.5 text-emerald-600" />
@@ -548,7 +581,9 @@ export function PrelabelJobDetailPage() {
           {annotations.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2">
               {annotations.map((ann) => {
-                const isActive = ann.is_active || ann.id === job.active_annotation_id
+                const isActive = hasExplicitActiveFlag
+                  ? ann.is_active
+                  : ann.id === job.active_annotation_id
                 const kindLabel =
                   ann.kind === "threshold_recompute"
                     ? "阈值重算"
@@ -559,7 +594,7 @@ export function PrelabelJobDetailPage() {
                   <button
                     key={ann.id}
                     type="button"
-                    disabled={isActive || activatingAnnId !== null}
+                    disabled={isActive || isBusy || activatingAnnId !== null}
                     onClick={() => void handleActivateAnnotation(ann.id)}
                     className={cn(
                       "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition",

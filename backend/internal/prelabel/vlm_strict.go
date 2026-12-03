@@ -243,7 +243,9 @@ func drawImageBanner(dst *image.RGBA, label string) {
 	if bw <= 0 || bh <= 0 {
 		return
 	}
-	xdraw.NearestNeighbor.Scale(dst, image.Rect(b.Min.X, b.Min.Y, b.Min.X+bw, b.Min.Y+bh), tmp, tmp.Bounds(), xdraw.Over, nil)
+	srcW := min(textW, max(1, bw/scale))
+	srcH := min(textH, max(1, bh/scale))
+	xdraw.NearestNeighbor.Scale(dst, image.Rect(b.Min.X, b.Min.Y, b.Min.X+bw, b.Min.Y+bh), tmp, image.Rect(0, 0, srcW, srcH), xdraw.Over, nil)
 }
 
 func stitchHorizontalPanel(imgs []*image.RGBA, targetH int) ([]byte, error) {
@@ -259,11 +261,20 @@ func stitchHorizontalPanel(imgs []*image.RGBA, targetH int) ([]byte, error) {
 		if w <= 0 || h <= 0 {
 			continue
 		}
-		nw := max(48, min(640, int(math.Round(float64(w)*float64(targetH)/float64(h)))))
-		dst := image.NewRGBA(image.Rect(0, 0, nw, targetH))
-		xdraw.BiLinear.Scale(dst, dst.Bounds(), im, b, xdraw.Over, nil)
+		scale := float64(targetH) / float64(h)
+		if float64(w)*scale > 640 {
+			scale = 640.0 / float64(w)
+		}
+		drawW := max(1, int(math.Round(float64(w)*scale)))
+		drawH := max(1, min(targetH, int(math.Round(float64(h)*scale))))
+		boxW := max(48, drawW)
+		dst := image.NewRGBA(image.Rect(0, 0, boxW, targetH))
+		fillSolid(dst, color.RGBA{R: 18, G: 20, B: 26, A: 255})
+		xOff := (boxW - drawW) / 2
+		yOff := (targetH - drawH) / 2
+		xdraw.BiLinear.Scale(dst, image.Rect(xOff, yOff, xOff+drawW, yOff+drawH), im, b, xdraw.Over, nil)
 		scaled = append(scaled, dst)
-		totalW += nw
+		totalW += boxW
 	}
 	if len(scaled) == 0 {
 		return nil, nil
@@ -376,10 +387,12 @@ func ValidateClosedDefectType(rawType string, types []string) string {
 			return item
 		}
 	}
-	// 2. Direct contains (either raw contains item, or item contains raw)
+	// 2. Direct contains (require >= 2 runes for substring matches to avoid 1-char false hits like "/" or "不")
+	cleanLen := len([]rune(lowerClean))
 	for _, item := range closed {
 		li := strings.ToLower(item)
-		if strings.Contains(lowerClean, li) || strings.Contains(li, lowerClean) {
+		liLen := len([]rune(li))
+		if (liLen >= 2 && strings.Contains(lowerClean, li)) || (cleanLen >= 2 && strings.Contains(li, lowerClean)) {
 			return item
 		}
 	}
@@ -390,7 +403,7 @@ func ValidateClosedDefectType(rawType string, types []string) string {
 		})
 		for _, p := range parts {
 			lp := strings.ToLower(strings.TrimSpace(p))
-			if len([]rune(lp)) >= 2 && (strings.Contains(lowerClean, lp) || strings.Contains(lp, lowerClean)) {
+			if len([]rune(lp)) >= 2 && (strings.Contains(lowerClean, lp) || (cleanLen >= 2 && strings.Contains(lp, lowerClean))) {
 				return item
 			}
 		}
@@ -408,7 +421,65 @@ type strictVLMRawAnswer struct {
 	RawText    string
 }
 
-// ParseStrictVLMJSON parses the strict JSON object from raw VLM text (first '{' to last '}').
+func parseFlexibleComplete(raw any) bool {
+	if raw == nil {
+		return true
+	}
+	if s, ok := raw.(string); ok {
+		lower := strings.ToLower(strings.TrimSpace(s))
+		if lower == "" || lower == "完整" || lower == "complete" || lower == "ok" || lower == "normal" {
+			return true
+		}
+	}
+	return ParseFlexibleIsDefect(raw)
+}
+
+func extractJSONObjectCandidates(s string) []string {
+	var out []string
+	depth := 0
+	start := -1
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			if depth > 0 {
+				inStr = true
+			}
+		case '{':
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 && start >= 0 {
+					out = append(out, s[start:i+1])
+					start = -1
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ParseStrictVLMJSON parses the strict JSON object from raw VLM text.
+// Requires an explicit non-nil "is_defect" field so malformed JSON triggers needs_review
+// retention instead of silently dropping a defect box.
 func ParseStrictVLMJSON(reply string) (strictVLMRawAnswer, error) {
 	cleaned := cleanJSONText(reply)
 	start := strings.IndexByte(cleaned, '{')
@@ -419,12 +490,40 @@ func ParseStrictVLMJSON(reply string) (strictVLMRawAnswer, error) {
 	jsonPart := cleaned[start : end+1]
 
 	var obj map[string]any
-	if err := json.Unmarshal([]byte(jsonPart), &obj); err != nil {
-		return strictVLMRawAnswer{RawText: reply}, fmt.Errorf("VLM 返回 JSON 解析失败（%v）：%s", err, truncateString(reply, 200))
+	parseErr := json.Unmarshal([]byte(jsonPart), &obj)
+	if parseErr != nil || obj == nil {
+		// Fallback: scan balanced top-level JSON objects in case stray braces appear before/after JSON.
+		cands := extractJSONObjectCandidates(cleaned)
+		var fallback map[string]any
+		for i := len(cands) - 1; i >= 0; i-- {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(cands[i]), &m); err == nil && m != nil {
+				if _, ok := m["is_defect"]; ok {
+					obj = m
+					parseErr = nil
+					break
+				}
+				if fallback == nil {
+					fallback = m
+				}
+			}
+		}
+		if obj == nil && fallback != nil {
+			obj = fallback
+			parseErr = nil
+		}
+	}
+	if parseErr != nil || obj == nil {
+		return strictVLMRawAnswer{RawText: reply}, fmt.Errorf("VLM 返回 JSON 解析失败（%v）：%s", parseErr, truncateString(reply, 200))
+	}
+
+	rawIsDefect, hasIsDefect := obj["is_defect"]
+	if !hasIsDefect || rawIsDefect == nil {
+		return strictVLMRawAnswer{RawText: reply}, fmt.Errorf("VLM 返回 JSON 缺少必填字段 is_defect：%s", truncateString(reply, 200))
 	}
 
 	out := strictVLMRawAnswer{
-		IsDefect: ParseFlexibleIsDefect(obj["is_defect"]),
+		IsDefect: ParseFlexibleIsDefect(rawIsDefect),
 		RawText:  reply,
 	}
 	if s, ok := obj["type"].(string); ok {
@@ -457,7 +556,7 @@ func ParseStrictVLMJSON(reply string) (strictVLMRawAnswer, error) {
 	if rawComp, ok := obj["complete"].(map[string]any); ok {
 		isComplete := true
 		if cv, exists := rawComp["complete"]; exists {
-			isComplete = ParseFlexibleIsDefect(cv)
+			isComplete = parseFlexibleComplete(cv)
 		}
 		missing := strings.TrimSpace(strParam(rawComp, "missing_part", ""))
 		if isComplete {
@@ -691,12 +790,18 @@ func (s *Service) reviewBoxStrict3Image(
 		var lastRaw string
 		var lastErr error
 		for i := 0; i < votes; i++ {
+			if ctx.Err() != nil {
+				break
+			}
 			ans, aerr := callOnceWithRetry(cfg)
 			if ans.RawText != "" {
 				lastRaw = ans.RawText
 			}
 			if aerr != nil {
 				lastErr = aerr
+				if ctx.Err() != nil {
+					break
+				}
 				continue
 			}
 			answers = append(answers, ans)
@@ -735,16 +840,18 @@ func (s *Service) reviewBoxStrict3Image(
 		}
 		agreed := 0
 		var confSum float64
+		hasChosen := false
 		for _, a := range list {
 			if a.IsDefect == isDef {
 				agreed++
 				confSum += a.Confidence
-				if chosen.Reason == "" || a.Confidence > chosen.Confidence {
+				if !hasChosen || a.Confidence > chosen.Confidence {
 					chosen = a
+					hasChosen = true
 				}
 			}
 		}
-		if chosen.Reason == "" && len(list) > 0 {
+		if !hasChosen && len(list) > 0 {
 			chosen = list[0]
 		}
 		if agreed > 0 {
@@ -754,12 +861,65 @@ func (s *Service) reviewBoxStrict3Image(
 		}
 		consistency = float64(agreed) / float64(max(1, len(list)))
 		if isDef {
-			validatedType = ValidateClosedDefectType(chosen.Type, closedTypes)
+			type typeStat struct {
+				count   int
+				confSum float64
+				maxConf float64
+				bestAns strictVLMRawAnswer
+			}
+			stats := map[string]*typeStat{}
+			for _, a := range list {
+				if !a.IsDefect {
+					continue
+				}
+				vt := ValidateClosedDefectType(a.Type, closedTypes)
+				st := stats[vt]
+				if st == nil {
+					st = &typeStat{maxConf: -1}
+					stats[vt] = st
+				}
+				st.count++
+				st.confSum += a.Confidence
+				if a.Confidence > st.maxConf {
+					st.maxConf = a.Confidence
+					st.bestAns = a
+				}
+			}
+			var bestType string
+			var bestStat *typeStat
+			for t, st := range stats {
+				if bestStat == nil {
+					bestType = t
+					bestStat = st
+					continue
+				}
+				if bestType == "未分类" && t != "未分类" {
+					bestType = t
+					bestStat = st
+					continue
+				}
+				if bestType != "未分类" && t == "未分类" {
+					continue
+				}
+				if st.count > bestStat.count ||
+					(st.count == bestStat.count && st.confSum > bestStat.confSum) ||
+					(st.count == bestStat.count && st.confSum == bestStat.confSum && st.maxConf > bestStat.maxConf) ||
+					(st.count == bestStat.count && st.confSum == bestStat.confSum && st.maxConf == bestStat.maxConf && t < bestType) {
+					bestType = t
+					bestStat = st
+				}
+			}
+			if bestStat != nil {
+				validatedType = bestType
+				chosen = bestStat.bestAns
+			} else {
+				validatedType = ValidateClosedDefectType(chosen.Type, closedTypes)
+			}
 		}
 		return
 	}
 
-	if !useCloudDirect && cloudMode == "low" && opts.Cloud != nil {
+	if !useCloudDirect && cloudMode == "low" && opts.Cloud != nil && ctx.Err() == nil {
 		shouldEscalate := len(answers) == 0
 		if !shouldEscalate {
 			isDef, _, avgConf, consistency, vType := aggregateAnswers(answers)
@@ -869,14 +1029,12 @@ func (s *Service) callVLMAPIWithSystem(
 	disableThinking bool,
 ) (string, error) {
 	reply, statusCode, err := s.doVLMAPIWithSystem(ctx, cfg, systemPrompt, userPrompt, imagesB64, maxTokens, disableThinking)
-	// Some strict OpenAI providers reject extra keys like enable_thinking / chat_template_kwargs with HTTP 400.
-	if err != nil && disableThinking && cfg.Protocol != ProtocolAnthropic && statusCode == http.StatusBadRequest {
-		lower := strings.ToLower(err.Error())
-		if strings.Contains(lower, "enable_thinking") || strings.Contains(lower, "chat_template_kwargs") || strings.Contains(lower, "unknown") || strings.Contains(lower, "extra") || strings.Contains(lower, "unrecognized") {
-			reply2, _, err2 := s.doVLMAPIWithSystem(ctx, cfg, systemPrompt, userPrompt, imagesB64, maxTokens, false)
-			if err2 == nil {
-				return reply2, nil
-			}
+	// Some strict OpenAI/FastAPI/vLLM providers reject extra keys like enable_thinking / chat_template_kwargs with HTTP 400 or 422.
+	if err != nil && disableThinking && cfg.Protocol != ProtocolAnthropic && ctx.Err() == nil &&
+		(statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) {
+		reply2, _, err2 := s.doVLMAPIWithSystem(ctx, cfg, systemPrompt, userPrompt, imagesB64, maxTokens, false)
+		if err2 == nil {
+			return reply2, nil
 		}
 	}
 	return reply, err

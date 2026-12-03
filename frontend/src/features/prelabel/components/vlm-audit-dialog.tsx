@@ -43,7 +43,7 @@ function buildFallbackRecords(image: PrelabelJobImage): VLMBoxRecord[] {
         (b.rejected ? "vlm_dropped" : "vlm_labeled")
       return {
         box_id: idx + 1,
-        bbox: [b.x1, b.y1, b.x2, b.y2],
+        bbox: [b.x1, b.y1, Math.max(0, b.x2 - b.x1), Math.max(0, b.y2 - b.y1)],
         is_defect: b.vlm.is_defect,
         status,
         type: b.vlm.type || b.label,
@@ -219,7 +219,9 @@ export function VLMAuditDialog({ jobId, image, open, onOpenChange }: Props) {
                                   {rec.pose.rotation_deg
                                     ? ` · 旋转 ${rec.pose.rotation_deg}°`
                                     : ""}
-                                  {rec.pose.shift ? ` · ${rec.pose.shift}` : ""}
+                                  {rec.pose.shift && rec.pose.shift !== "无"
+                                    ? ` · ${rec.pose.shift}`
+                                    : ""}
                                 </span>
                               )}
                               {rec.complete && (

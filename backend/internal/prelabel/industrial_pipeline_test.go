@@ -306,3 +306,202 @@ func TestStrictVLMReviewParseFailureRetainsNeedsReviewAndCloudFallback(t *testin
 		t.Fatalf("expected cloud fallback to succeed with 划痕, got verdict=%+v rec=%+v", verdict2, rec2)
 	}
 }
+
+func TestCalibrationInfoAliasUnmarshal(t *testing.T) {
+	raw := `{"mode":"fixed","ok_count":10,"ok_p50":0.25,"ok_p95":0.42,"ok_p99":0.55,"threshold":0.5,"effective_threshold":0.5,"ok_recheck_fp_images":2,"ok_recheck_fp_boxes":3}`
+	var cal CalibrationInfo
+	if err := json.Unmarshal([]byte(raw), &cal); err != nil {
+		t.Fatalf("unmarshal CalibrationInfo: %v", err)
+	}
+	if cal.Method != "manual" {
+		t.Fatalf("expected fixed -> manual, got %q", cal.Method)
+	}
+	if cal.OKPeakP50 != 0.25 || cal.OKPeakP95 != 0.42 || cal.OKPeakP99 != 0.55 {
+		t.Fatalf("legacy ok_p50/95/99 aliases not mapped: %+v", cal)
+	}
+	if math.Abs(cal.OKRecheckRate-0.2) > 1e-6 {
+		t.Fatalf("expected derived ok_recheck_rate=0.2, got %v", cal.OKRecheckRate)
+	}
+}
+
+func TestEncodeDecodeMaskRLEStandardCOCO(t *testing.T) {
+	w, h := 53, 37
+	mask := make([]uint8, w*h)
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 2; x++ {
+			mask[y*w+x] = 1
+		}
+	}
+	for y := 10; y < 25; y++ {
+		for x := 15; x < 40; x++ {
+			mask[y*w+x] = 1
+		}
+	}
+	mask[(h-1)*w+(w-1)] = 1
+
+	rle := EncodeMaskRLE(mask, w, h)
+	if rle == nil || rle.Size != [2]int{h, w} {
+		t.Fatalf("unexpected RLE header: %+v", rle)
+	}
+	if strings.Contains(rle.Counts, ",") {
+		t.Fatalf("expected standard COCO LEB128 RLE without commas, got %q", rle.Counts)
+	}
+	decoded, err := DecodeMaskRLE(rle)
+	if err != nil {
+		t.Fatalf("DecodeMaskRLE: %v", err)
+	}
+	for i := range mask {
+		if decoded[i] != mask[i] {
+			t.Fatalf("RLE mismatch at pixel %d: got %d want %d", i, decoded[i], mask[i])
+		}
+	}
+
+	// Empty and full masks
+	empty := make([]uint8, 12*16)
+	decEmpty, err := DecodeMaskRLE(EncodeMaskRLE(empty, 12, 16))
+	if err != nil || len(decEmpty) != len(empty) {
+		t.Fatalf("empty RLE roundtrip failed: err=%v", err)
+	}
+	full := make([]uint8, 12*16)
+	for i := range full {
+		full[i] = 1
+	}
+	decFull, err := DecodeMaskRLE(EncodeMaskRLE(full, 12, 16))
+	if err != nil {
+		t.Fatalf("full RLE roundtrip failed: %v", err)
+	}
+	for i, v := range decFull {
+		if v != 1 {
+			t.Fatalf("full mask pixel %d == 0", i)
+		}
+	}
+
+	// Legacy comma-separated RLE compatibility
+	legacyDec, err := DecodeMaskRLE(&MaskRLE{Size: [2]int{2, 2}, Counts: "1,2,1"})
+	if err != nil || len(legacyDec) != 4 || legacyDec[0] != 0 || legacyDec[2] != 1 || legacyDec[1] != 1 || legacyDec[3] != 0 {
+		t.Fatalf("legacy RLE decode unexpected: %v err=%v", legacyDec, err)
+	}
+}
+
+func TestExtractBoxesMonotonicScoreAndNaNSanitization(t *testing.T) {
+	vals := make([]float32, 32*32)
+	vals[1] = float32(math.NaN())
+	vals[2] = float32(math.Inf(1))
+	// Spot 1: peak 0.9, Spot 2: peak 1.15 (must score strictly higher than 0.9, no discontinuity at 1.0!)
+	for y := 6; y <= 10; y++ {
+		for x := 6; x <= 10; x++ {
+			vals[y*32+x] = 0.90
+		}
+	}
+	for y := 20; y <= 24; y++ {
+		for x := 20; x <= 24; x++ {
+			vals[y*32+x] = 1.15
+		}
+	}
+	hm := RawHeatmap{Height: 32, Width: 32, Values: vals}
+	boxes, masks, err := ExtractBoxesFromRawHeatmap(hm, 160, 160, HeatmapExtractOptions{
+		Threshold: 0.70,
+		HeatRatio: 0.55,
+		Post:      BoxPostprocessOptions{MinArea: 20, MaxBoxes: 5},
+	})
+	if err != nil {
+		t.Fatalf("ExtractBoxesFromRawHeatmap: %v", err)
+	}
+	if len(boxes) != 2 || len(masks) != 2 {
+		t.Fatalf("expected 2 boxes and 2 masks, got %d / %d", len(boxes), len(masks))
+	}
+	if boxes[0].Score <= boxes[1].Score {
+		t.Fatalf("expected monotonic score across 1.0 boundary (peak 1.15 > 0.90), got %.4f <= %.4f", boxes[0].Score, boxes[1].Score)
+	}
+	if boxes[0].MaskRLE == nil || strings.Contains(boxes[0].MaskRLE.Counts, ",") {
+		t.Fatalf("expected COCO LEB128 mask_rle on extracted box, got %+v", boxes[0].MaskRLE)
+	}
+}
+
+func TestContainmentFilteringAreaOrder(t *testing.T) {
+	// A (120x100=12000) contains 90% of B (100x100=10000); B contains 100% of C (8x80=640)
+	// in B's rightmost strip outside A. Because A suppresses B, B must NOT suppress C.
+	boxA := Box{X1: 0, Y1: 0, X2: 120, Y2: 100, Label: "defect", Score: 0.95}
+	boxB := Box{X1: 30, Y1: 0, X2: 130, Y2: 100, Label: "defect", Score: 0.80}
+	boxC := Box{X1: 121, Y1: 10, X2: 129, Y2: 90, Label: "defect", Score: 0.70}
+
+	kept, _ := FilterAndPostprocessBoxes([]Box{boxC, boxB, boxA}, 200, 200, BoxPostprocessOptions{
+		MinArea:    1,
+		ContainThr: 0.85,
+		MaxBoxes:   10,
+	})
+	if len(kept) != 2 {
+		t.Fatalf("expected A and C to survive (B suppressed by A), got %+v", kept)
+	}
+	if kept[0].Score != 0.95 || kept[1].Score != 0.70 {
+		t.Fatalf("unexpected surviving boxes: %+v", kept)
+	}
+}
+
+func TestParseStrictVLMJSONEdgeCasesAndMajorityVote(t *testing.T) {
+	// 1. Missing is_defect MUST fail parsing (so box is retained as needs_review, never silently dropped!)
+	if _, err := ParseStrictVLMJSON(`{"type":"划痕","confidence":0.9,"reason":"oops"}`); err == nil {
+		t.Fatalf("expected error when is_defect is missing")
+	}
+
+	// 2. Stray braces before JSON + Chinese complete:"完整"
+	ans, err := ParseStrictVLMJSON(`分析提示 {参考备注} 结果如下：{"is_defect": true, "type": "划痕", "confidence": 0.88, "reason": "清晰划痕", "complete": {"complete": "完整", "missing_part": ""}}`)
+	if err != nil {
+		t.Fatalf("ParseStrictVLMJSON with stray braces: %v", err)
+	}
+	if !ans.IsDefect || ans.Type != "划痕" || ans.Complete == nil || !ans.Complete.Complete {
+		t.Fatalf("unexpected parsed answer: %+v", ans)
+	}
+
+	// 3. Single-rune strings must NOT falsely match multi-char defect types via substring.
+	if got := ValidateClosedDefectType("/", DefaultIndustrialDefectTypes); got != "未分类" {
+		t.Fatalf("expected '/' -> 未分类, got %q", got)
+	}
+	if got := ValidateClosedDefectType("不", DefaultIndustrialDefectTypes); got != "未分类" {
+		t.Fatalf("expected '不' -> 未分类, got %q", got)
+	}
+
+	// 4. 3-vote majority type aggregation + HTTP 422 disable_thinking fallback
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "enable_thinking") {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"detail":"extra inputs are not permitted"}`))
+			return
+		}
+		n := calls.Add(1)
+		reply := `{"is_defect": true, "type": "划痕", "confidence": 0.82, "reason": "划痕特征明显"}`
+		if n == 1 {
+			// Single high-confidence outlier vote should NOT beat 2-vote majority "划痕"
+			reply = `{"is_defect": true, "type": "凹陷", "confidence": 0.96, "reason": "疑似凹陷"}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": reply}}},
+		})
+	}))
+	defer srv.Close()
+
+	svc := &Service{httpClient: srv.Client()}
+	img := image.NewRGBA(image.Rect(0, 0, 100, 100))
+	verdict, _, _ := svc.reviewBoxStrict3Image(context.Background(), StrictVLMOptions{
+		Primary:         VLMRuntimeConfig{Protocol: ProtocolOpenAI, APIBase: srv.URL + "/v1", Model: "strict-vlm", TimeoutSeconds: 10},
+		Types:           DefaultIndustrialDefectTypes,
+		Votes:           3,
+		DisableThinking: true,
+	}, img, img, "ok.jpg", Box{X1: 10, Y1: 10, X2: 60, Y2: 60}, 1)
+
+	if verdict.ReviewStatus != ReviewStatusVLMLabeled || verdict.Type != "划痕" {
+		t.Fatalf("expected HTTP 422 fallback + majority vote 划痕, got %+v", verdict)
+	}
+}
+
+func TestStepRequiresInputBoxesIncludesBoxFilter(t *testing.T) {
+	if !StepRequiresInputBoxes(ModelBoxFilter, nil) {
+		t.Fatalf("expected box_filter to require input boxes when used as step 0")
+	}
+	if _, err := normalizeInputBoxSourceForStep(InputBoxSource{Kind: BoxSourceNone}, PipelineStep{Model: ModelBoxFilter}); err == nil {
+		t.Fatalf("expected error when running standalone box_filter with input_box_source=none")
+	}
+}

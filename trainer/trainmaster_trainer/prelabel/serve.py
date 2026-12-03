@@ -965,7 +965,10 @@ class ServedModelInstance:
             if self._on_change is not None:
                 with contextlib.suppress(Exception):
                     self._on_change()
-            return HTTPStatus.OK, {"ok": True, "memory_bank_size": count}
+            resp_payload: dict[str, Any] = {"ok": True, "memory_bank_size": count}
+            if res.get("calibration") is not None:
+                resp_payload["calibration"] = res["calibration"]
+            return HTTPStatus.OK, resp_payload
         except Exception as exc:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)}
 

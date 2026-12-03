@@ -51,7 +51,13 @@ func (s *Service) CreateExportWithOptions(ctx context.Context, jobID int64, what
 		fileName = fmt.Sprintf("prelabel-job-%d-report.zip", jobID)
 	}
 
+	now := s.clock().UTC()
 	s.expMu.Lock()
+	for k, e := range s.exports {
+		if now.After(e.expiresAt) {
+			delete(s.exports, k)
+		}
+	}
 	s.exports[tok] = exportEntry{jobID: jobID, what: mode, fileName: fileName, expiresAt: expires}
 	s.expMu.Unlock()
 
@@ -61,6 +67,18 @@ func (s *Service) CreateExportWithOptions(ctx context.Context, jobID int64, what
 		What:      mode,
 		ExpiresAt: expires,
 	}, nil
+}
+
+// LookupExport validates an export ticket and returns its resolved ZIP filename
+// before HTTP download headers are written.
+func (s *Service) LookupExport(jobID int64, token string) (string, error) {
+	s.expMu.Lock()
+	entry, ok := s.exports[token]
+	s.expMu.Unlock()
+	if !ok || entry.jobID != jobID || s.clock().After(entry.expiresAt) {
+		return "", &Error{Kind: ErrNotFound, Message: "导出链接已失效，请重新生成下载链接"}
+	}
+	return entry.fileName, nil
 }
 
 // StreamExport writes COCO (bbox + RLE + review_status + image_flags), YOLO (labels/*.txt + classes.txt),
@@ -202,8 +220,15 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 			PoseSummary:     poseSummary,
 			CompleteSummary: completeSummary,
 		})
+		recKey := rel
+		if _, dup := labelRecords[recKey]; dup {
+			recKey = fmt.Sprintf("ds%d/%s", did, rel)
+			if _, dup2 := labelRecords[recKey]; dup2 {
+				recKey = fmt.Sprintf("%s#%d", recKey, imgSeq)
+			}
+		}
 		if len(vlmRecords) > 0 {
-			labelRecords[rel] = vlmRecords
+			labelRecords[recKey] = vlmRecords
 			for _, rec := range vlmRecords {
 				if rec.Panel != "" {
 					pb := path.Base(rec.Panel)
@@ -213,8 +238,15 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 				}
 			}
 		}
+		flagKey := rel
+		if _, dup := imageFlagsSummary[flagKey]; dup {
+			flagKey = fmt.Sprintf("ds%d/%s", did, rel)
+			if _, dup2 := imageFlagsSummary[flagKey]; dup2 {
+				flagKey = fmt.Sprintf("%s#%d", flagKey, imgSeq)
+			}
+		}
 		if len(imageFlags) > 0 || poseSummary != nil || completeSummary != nil {
-			imageFlagsSummary[rel] = map[string]any{
+			imageFlagsSummary[flagKey] = map[string]any{
 				"pose":     poseSummary,
 				"complete": completeSummary,
 				"flags":    imageFlags,
@@ -302,7 +334,6 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 	}
 
 	zw := zip.NewWriter(w)
-	defer zw.Close()
 
 	// 1. coco.json (included in all, coco)
 	if what == "all" || what == "coco" {
@@ -312,6 +343,7 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 			"categories":  cats,
 		}, "", "  ")
 		if err != nil {
+			_ = zw.Close()
 			return "", err
 		}
 		if fw, err := zw.Create("coco.json"); err == nil {
@@ -321,7 +353,7 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 
 	// 2. yolo/classes.txt + yolo/labels/*.txt (included in all, yolo)
 	if what == "all" || what == "yolo" {
-		if fw, err := zw.Create("yolo/classes.txt"); err == nil {
+		if fw, err := zw.Create("yolo/classes.txt"); err == nil && len(catNames) > 0 {
 			_, _ = fw.Write([]byte(strings.Join(catNames, "\n") + "\n"))
 		}
 		keys := make([]string, 0, len(yoloLinesByFile))
@@ -420,5 +452,8 @@ func (s *Service) StreamExport(ctx context.Context, jobID int64, token string, w
 		}
 	}
 
+	if err := zw.Close(); err != nil {
+		return "", err
+	}
 	return entry.fileName, nil
 }

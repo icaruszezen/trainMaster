@@ -468,4 +468,12 @@ describe("industrial autolabel pipeline helpers", () => {
     ])
     expect(resolved[3].params.types).toEqual(["崩边", "深划痕"])
   })
+
+  it("encodes compare5 cacheKey safely and marks box_filter as requiring input boxes", () => {
+    expect(prelabelCompare5Url(15, 88, 360, "v2")).toBe(
+      "/api/v1/prelabel/jobs/15/images/88/compare5?panel_width=360&v=v2"
+    )
+    expect(stepNeedsInputBoxes("box_filter", {})).toBe(true)
+  })
 })
+

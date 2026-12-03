@@ -113,6 +113,8 @@ func normalizeInputBoxSourceForStep(in InputBoxSource, firstStep PipelineStep) (
 			return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "SAM 3 在框提示模式下单独运行时，必须指定已有候选框来源（或将 prompt_mode 切换为 text 使用概念文本直接分割）"}
 		case ModelYOLOE26:
 			return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "YOLOE-26 在视觉范例（visual）模式下单独运行时，必须指定已有候选框来源（或提供 exemplar_boxes 参数）"}
+		case ModelBoxFilter:
+			return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "单独运行框后处理节点（box_filter）时，必须指定已有候选框来源（数据集基础标注、审图版本或已有审图任务）"}
 		default:
 			return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "单独运行 SAM 2.1 时，必须指定已有候选框来源（数据集基础标注、审图版本或已有审图任务）"}
 		}
@@ -142,11 +144,23 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 		return Job{}, err
 	}
 
-	// Validate VLM config upfront if pipeline uses VLM so bad credentials fail fast.
+	// Validate VLM config (including optional cloud escalation config) upfront so bad credentials fail fast.
 	for _, st := range steps {
 		if st.Model == ModelVLM {
 			if _, err := s.resolveVLMConfig(ctx, st.Params); err != nil {
 				return Job{}, err
+			}
+			cm := strings.ToLower(strings.TrimSpace(strParam(st.Params, "cloud_mode", "off")))
+			if cm != "" && cm != "off" && cm != "low" && cm != "all" {
+				return Job{}, &Error{Kind: ErrInvalid, Message: "VLM 步骤的 cloud_mode 只能是 off、low 或 all"}
+			}
+			cid := int64(intParam(st.Params, "cloud_preset_id", 0))
+			if cid > 0 {
+				if _, cerr := s.resolveVLMConfig(ctx, map[string]any{"preset_id": cid}); cerr != nil {
+					return Job{}, &Error{Kind: ErrInvalid, Message: "云端兜底 VLM 预设无效：" + cerr.Error()}
+				}
+			} else if cm == "all" {
+				return Job{}, &Error{Kind: ErrInvalid, Message: "VLM 步骤配置 cloud_mode=all 时必须指定云端 VLM 预设"}
 			}
 		}
 	}
@@ -781,6 +795,7 @@ func (s *Service) fillJobs(ctx context.Context, jobs []Job) error {
 			count(*) FILTER (WHERE role = 'target' AND EXISTS (
 				SELECT 1 FROM jsonb_array_elements(boxes) b WHERE coalesce((b->>'rejected')::boolean, false) = false
 			)),
+			count(*) FILTER (WHERE role = 'target' AND jsonb_array_length(boxes) > 0),
 			coalesce(sum((
 				SELECT count(*) FROM jsonb_array_elements(boxes) b WHERE coalesce((b->>'rejected')::boolean, false) = false
 			)) FILTER (WHERE role = 'target'), 0),
@@ -809,12 +824,13 @@ func (s *Service) fillJobs(ctx context.Context, jobs []Job) error {
 		return err
 	}
 	defer crows.Close()
+	detectedImgsByJob := map[int64]int{}
 	tiltByJob := map[int64]int{}
 	incompByJob := map[int64]int{}
 	for crows.Next() {
 		var jid, did int64
-		var tTotal, tDone, tFail, okCnt, imgBoxes, accBoxes, rejBoxes, needRev, masks, heatmaps, rawHeatmaps, flagged, tiltCnt, incompCnt int
-		if err := crows.Scan(&jid, &did, &tTotal, &tDone, &tFail, &okCnt, &imgBoxes, &accBoxes, &rejBoxes, &needRev, &masks, &heatmaps, &rawHeatmaps, &flagged, &tiltCnt, &incompCnt); err != nil {
+		var tTotal, tDone, tFail, okCnt, imgBoxes, anyBoxImgs, accBoxes, rejBoxes, needRev, masks, heatmaps, rawHeatmaps, flagged, tiltCnt, incompCnt int
+		if err := crows.Scan(&jid, &did, &tTotal, &tDone, &tFail, &okCnt, &imgBoxes, &anyBoxImgs, &accBoxes, &rejBoxes, &needRev, &masks, &heatmaps, &rawHeatmaps, &flagged, &tiltCnt, &incompCnt); err != nil {
 			return err
 		}
 		j := index[jid]
@@ -830,6 +846,7 @@ func (s *Service) fillJobs(ctx context.Context, jobs []Job) error {
 		j.Counts.HeatmapCount += heatmaps
 		j.Counts.RawHeatmapCount += rawHeatmaps
 		j.Counts.FlaggedImages += flagged
+		detectedImgsByJob[jid] += anyBoxImgs
 		tiltByJob[jid] += tiltCnt
 		incompByJob[jid] += incompCnt
 		for i := range j.Datasets {
@@ -848,7 +865,7 @@ func (s *Service) fillJobs(ctx context.Context, jobs []Job) error {
 		j := &jobs[i]
 		if j.Funnel == nil && j.Counts.TargetTotal > 0 {
 			candBoxes := j.Counts.AcceptedBoxes + j.Counts.RejectedBoxes
-			detImgs := j.Counts.ImagesWithBoxes
+			detImgs := detectedImgsByJob[j.ID]
 			detRate := 0.0
 			avgPerImg := 0.0
 			passRate := 0.0
@@ -1297,7 +1314,7 @@ func (s *Service) dispatchStep(jobID int64, stepIdx int, steps []PipelineStep, b
 }
 
 func (s *Service) resumeServerVLMJobs(ctx context.Context) {
-	rows, err := s.db.Query(ctx, `SELECT id, current_step_index, pipeline, service_bindings FROM prelabel_jobs WHERE status IN ('queued', 'running')`)
+	rows, err := s.db.Query(ctx, `SELECT id, current_step_index, stage, pipeline, service_bindings FROM prelabel_jobs WHERE status IN ('queued', 'running')`)
 	if err != nil {
 		return
 	}
@@ -1305,9 +1322,18 @@ func (s *Service) resumeServerVLMJobs(ctx context.Context) {
 	for rows.Next() {
 		var id int64
 		var idx int
+		var stage string
 		var steps []PipelineStep
 		var bindings map[string]int64
-		if rows.Scan(&id, &idx, &steps, &bindings) == nil && idx >= 0 && idx < len(steps) {
+		if rows.Scan(&id, &idx, &stage, &steps, &bindings) != nil {
+			continue
+		}
+		if stage == "vlm_relabeling" {
+			// Standalone VLM relabeling parameters are not persisted in pipeline steps; fail cleanly so user can re-trigger.
+			s.failJob(id, "服务重启导致 VLM 独立打标中断，请重新发起 VLM 审核打标签", "")
+			continue
+		}
+		if idx >= 0 && idx < len(steps) {
 			if steps[idx].Model == ModelVLM {
 				s.launchVLMStep(id, idx)
 			} else if steps[idx].Model == ModelBoxFilter {
@@ -1391,12 +1417,14 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 	// If anomaly model and job provides OK images while the bound service has an empty bank, seed its memory bank.
 	spec, _ := FindModelSpec(step.Model)
 	type okRef struct{ did, iid int64 }
-	var refs []okRef
+	var seededRefs []okRef
 	var perReqOKBytes [][]byte
+	var stepCalib *CalibrationInfo
 	if spec.NeedsOKSamples {
 		okRows, okErr := s.db.Query(ctx, `SELECT dataset_id, image_id FROM prelabel_job_images
 			WHERE job_id = $1 AND role <> 'target' ORDER BY position LIMIT 200`, jobID)
 		if okErr == nil {
+			var refs []okRef
 			for okRows.Next() {
 				var r okRef
 				if okRows.Scan(&r.did, &r.iid) == nil {
@@ -1406,18 +1434,25 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 			okRows.Close()
 			if len(refs) > 0 && svc.MemoryBankSize == 0 {
 				var okBytes [][]byte
+				var loadedRefs []okRef
 				for _, r := range refs {
 					if raw, rerr := s.readDatasetImageBytes(ctx, r.did, r.iid); rerr == nil {
 						okBytes = append(okBytes, raw)
+						loadedRefs = append(loadedRefs, r)
 					}
 				}
 				if len(okBytes) > 0 {
-					if mbErr := s.callServiceMemoryBank(ctx, svc, apiKey, okBytes); mbErr != nil {
+					if cal, mbErr := s.callServiceMemoryBank(ctx, svc, apiKey, okBytes); mbErr == nil {
+						seededRefs = loadedRefs
+						stepCalib = cal
+					} else {
 						// Fallback: pass up to 40 OK images per request.
 						if len(okBytes) > 40 {
 							perReqOKBytes = okBytes[:40]
+							seededRefs = loadedRefs[:40]
 						} else {
 							perReqOKBytes = okBytes
+							seededRefs = loadedRefs
 						}
 					}
 				}
@@ -1513,8 +1548,8 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 			}
 		}
 		var nearestOKDID, nearestOKIID *int64
-		if resp.NearestOKIndex != nil && *resp.NearestOKIndex >= 0 && *resp.NearestOKIndex < len(refs) {
-			r := refs[*resp.NearestOKIndex]
+		if len(seededRefs) > 0 && resp.NearestOKIndex != nil && *resp.NearestOKIndex >= 0 && *resp.NearestOKIndex < len(seededRefs) {
+			r := seededRefs[*resp.NearestOKIndex]
 			nearestOKDID = &r.did
 			nearestOKIID = &r.iid
 		}
@@ -1527,6 +1562,7 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 			if boxes[bi].SourceModel == "" {
 				boxes[bi].SourceModel = step.Model
 			}
+			boxes[bi].Sources = mergeBoxSources(boxes[bi].Sources, boxes[bi].SourceModel)
 			if bi < len(resp.MasksB64) && resp.MasksB64[bi] != "" {
 				if raw, derr := base64.StdEncoding.DecodeString(resp.MasksB64[bi]); derr == nil && len(raw) > 0 {
 					if os.MkdirAll(masksDir, 0o755) == nil {
@@ -1598,6 +1634,7 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		ElapsedSeconds: time.Since(started).Seconds(),
 		ServiceID:      &sid,
 		Device:         dev,
+		Calibration:    stepCalib,
 	}
 	release()
 	s.advanceStep(context.Background(), jobID, stepIdx, summary)
@@ -1642,12 +1679,25 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	useOKRef := boolParam(step.Params, "use_ok_reference", true)
 	disableThinking := boolParam(step.Params, "disable_thinking", true)
 	cloudMode := strings.ToLower(strings.TrimSpace(strParam(step.Params, "cloud_mode", "off")))
+	if cloudMode == "" {
+		cloudMode = "off"
+	}
+	if cloudMode != "off" && cloudMode != "low" && cloudMode != "all" {
+		s.failJob(jobID, "VLM 步骤的 cloud_mode 只能是 off、low 或 all", "")
+		return
+	}
 	cloudConfThr := floatParamVal(step.Params, "cloud_conf_threshold", 0.70)
 	var cloudCfg *VLMRuntimeConfig
 	if cid := int64(intParam(step.Params, "cloud_preset_id", 0)); cid > 0 {
-		if cc, cerr := s.resolveVLMConfig(ctx, map[string]any{"preset_id": cid}); cerr == nil {
-			cloudCfg = &cc
+		cc, cerr := s.resolveVLMConfig(ctx, map[string]any{"preset_id": cid})
+		if cerr != nil {
+			s.failJob(jobID, "云端兜底 VLM 预设无效："+cerr.Error(), "")
+			return
 		}
+		cloudCfg = &cc
+	} else if cloudMode == "all" {
+		s.failJob(jobID, "VLM 步骤配置 cloud_mode=all 时必须指定云端 VLM 预设", "")
+		return
 	}
 
 	wholeImageMode := boolParam(step.Params, "whole_image_mode", false)
@@ -1700,13 +1750,14 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 			if refImg == nil {
 				if data, rerr := s.readDatasetImageBytes(ctx, *j.ReferenceDatasetID, *j.ReferenceImageID); rerr == nil {
 					if img, derr := decodeImageBytes(data); derr == nil {
-						refImg = img
+						scaled := resizeProportionalRGBA(img, vlmFullMaxSide)
+						refImg = scaled
 						okPool = append([]okRefCandidate{{
 							datasetID: *j.ReferenceDatasetID,
 							imageID:   *j.ReferenceImageID,
 							fileName:  fmt.Sprintf("ok_%d", *j.ReferenceImageID),
-							img:       img,
-							desc:      ComputeCompactVisualDescriptor(img),
+							img:       scaled,
+							desc:      ComputeCompactVisualDescriptor(scaled),
 						}}, okPool...)
 					}
 				}
@@ -1720,7 +1771,7 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	_ = os.MkdirAll(panelsDir, 0o755)
 
 	// Load target images needing this step.
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, boxes, nearest_ok_image_id
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, boxes, nearest_ok_dataset_id, nearest_ok_image_id
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2
 		ORDER BY position`, jobID, stepIdx)
@@ -1731,12 +1782,13 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	type workItem struct {
 		id, datasetID, imageID int64
 		boxes                  []Box
+		nearestOKDatasetID     *int64
 		nearestOKImageID       *int64
 	}
 	items := []workItem{}
 	for rows.Next() {
 		var w workItem
-		if scanErr := rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.boxes, &w.nearestOKImageID); scanErr == nil {
+		if scanErr := rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.boxes, &w.nearestOKDatasetID, &w.nearestOKImageID); scanErr == nil {
 			items = append(items, w)
 		}
 	}
@@ -1872,8 +1924,8 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 					// Default industrial protocol: strict_3img (3 independent images + fixed system prompt + closed defect types + pose/complete flags).
 					var chosenRef image.Image
 					var chosenRefFile string
-					if useOKRef && len(okPool) > 0 {
-						chosenRef, chosenRefFile, matchedDID, matchedIID, matchedSc = pickNearestOKFromPool(okPool, targetImg, it.nearestOKImageID)
+					if useOKRef && (len(okPool) > 0 || it.nearestOKImageID != nil) {
+						chosenRef, chosenRefFile, matchedDID, matchedIID, matchedSc = s.resolveNearestOKForTarget(ctx, jobID, okPool, targetImg, it.nearestOKDatasetID, it.nearestOKImageID)
 					}
 					outBoxes = make([]Box, 0, len(activeIn))
 					vlmRecs = make([]VLMBoxRecord, 0, len(activeIn))
@@ -1975,10 +2027,11 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 		wg.Add(1)
 		go workerFn()
 	}
+sendLoop:
 	for _, it := range items {
 		select {
 		case <-ctx.Done():
-			break
+			break sendLoop
 		case workCh <- it:
 		}
 	}
@@ -2149,10 +2202,22 @@ func (s *Service) finalizeJob(ctx context.Context, j Job) {
 
 	// Determine whether a VLM step ran and link pre-VLM v1 snapshot as source_ann_id if present.
 	hasVLM := false
+	var vlmTypes []string
+	var vlmPrompt string
 	for _, st := range j.Pipeline {
 		if st.Model == ModelVLM {
 			hasVLM = true
-			break
+			if ts := strSliceParam(st.Params, "types"); len(ts) > 0 {
+				vlmTypes = ts
+			} else if ts := strSliceParam(st.Params, "defect_types"); len(ts) > 0 {
+				vlmTypes = ts
+			} else if ts := strSliceParam(st.Params, "allowed_labels"); len(ts) > 0 {
+				vlmTypes = ts
+			}
+			vlmPrompt = strings.TrimSpace(strParam(st.Params, "object_context", ""))
+			if vlmPrompt == "" {
+				vlmPrompt = strings.TrimSpace(strParam(st.Params, "hint", ""))
+			}
 		}
 	}
 	var srcAnnID *int64
@@ -2164,6 +2229,7 @@ func (s *Service) finalizeJob(ctx context.Context, j Job) {
 	}
 	finalKind := AnnotationKindInitial
 	finalName := "v1 · 流水线预标注结果"
+	var extraSummary map[string]any
 	if hasVLM {
 		finalKind = AnnotationKindVLMRelabel
 		if srcAnnID != nil {
@@ -2171,11 +2237,18 @@ func (s *Service) finalizeJob(ctx context.Context, j Job) {
 		} else {
 			finalName = "v1 · VLM 审核打标签"
 		}
+		j.Summary.VLMLabeled = true
+		j.Summary.VLMTypes = vlmTypes
+		j.Summary.VLMPrompt = vlmPrompt
+		extraSummary = map[string]any{
+			"vlm_types":  vlmTypes,
+			"vlm_prompt": vlmPrompt,
+		}
 	}
 	if ann, aerr := s.snapshotCurrentJobImages(ctx, j.ID, finalKind, finalName, srcAnnID, hasVLM, map[string]any{
 		"preset_key": j.PresetKey,
 		"steps":      len(j.Pipeline),
-	}, nil, genReviewID); aerr == nil && ann.Funnel != nil {
+	}, extraSummary, genReviewID); aerr == nil && ann.Funnel != nil {
 		fcp := *ann.Funnel
 		j.Summary.Funnel = &fcp
 	}

@@ -255,6 +255,8 @@ def invert_aligned_map_and_boxes(
     import numpy as np
 
     inv = cv2.invertAffineTransform(affine_m.astype(np.float32))
+    if not np.all(np.isfinite(inv)):
+        return score_map, boxes, masks_b64
 
     # Warp full-resolution score map back to original coordinates, then downsample back to grid size.
     sh, sw = score_map.shape[:2]
@@ -307,10 +309,16 @@ def invert_aligned_map_and_boxes(
                         borderValue=0,
                     )
                     bin_m = (warped_m > 127).astype(np.uint8)
-                    nb["mask_area"] = float(int(np.sum(bin_m)))
-                    ok_enc, buf = cv2.imencode(".png", bin_m * 255)
-                    if ok_enc:
-                        m_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+                    area_m = int(np.sum(bin_m))
+                    nb["mask_area"] = float(area_m)
+                    if area_m > 0:
+                        nb["mask_rle"] = _encode_rle_pure(bin_m)
+                        ok_enc, buf = cv2.imencode(".png", bin_m * 255)
+                        if ok_enc:
+                            m_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+                    else:
+                        nb.pop("mask_rle", None)
+                        m_b64 = ""
             except Exception:
                 pass
         inv_boxes.append(nb)
@@ -327,8 +335,13 @@ def calibrate_ok_threshold(
     user_threshold: float | None = None,
     ok_dedup_removed: int = 0,
     model: str = "",
+    algorithm: str = "",
     backbone: str = "",
     image_size: int = 0,
+    aug_filter: str = "",
+    aug_filter_kernel: int = 0,
+    align_impl: str = "",
+    raw_score_scale: bool = True,
     ok_recheck_box_counts: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """根据 OK 正样本峰值分布自动校准阈值（P99 或 mean+3σ）并统计 OK 复检误报数。"""
@@ -338,29 +351,44 @@ def calibrate_ok_threshold(
         [float(x) for x in ok_peak_scores if math.isfinite(float(x))], dtype=np.float64
     )
     cal_mode = str(mode or "p99").strip().lower()
+    if cal_mode == "fixed":
+        cal_mode = "manual"
     if cal_mode not in ("p99", "mean_sigma", "manual"):
         cal_mode = "p99"
     mult = float(multiplier if multiplier and multiplier > 0 else 1.0)
 
+    common_meta: dict[str, Any] = {
+        "model": model,
+        "algorithm": algorithm,
+        "backbone": backbone,
+        "image_size": int(image_size),
+        "raw_score_scale": bool(raw_score_scale),
+        "aug_filter": str(aug_filter or ""),
+        "aug_filter_kernel": int(aug_filter_kernel or 0),
+        "align_impl": str(align_impl or ""),
+    }
+
     if arr.size == 0:
         base_thr = float(user_threshold) if (user_threshold and user_threshold > 0) else 0.50
+        eff_thr = (
+            base_thr if (cal_mode == "manual" or user_threshold) else max(base_thr * mult, 1e-4)
+        )
         return {
-            "mode": cal_mode,
+            "method": cal_mode,
             "ok_count": 0,
             "ok_dedup_removed": int(ok_dedup_removed),
-            "ok_p50": 0.0,
-            "ok_p95": 0.0,
-            "ok_p99": 0.0,
+            "ok_peak_p50": 0.0,
+            "ok_peak_p95": 0.0,
+            "ok_peak_p99": 0.0,
             "ok_mean": 0.0,
             "ok_std": 0.0,
             "threshold": round(base_thr, 6),
             "multiplier": round(mult, 3),
-            "effective_threshold": round(base_thr * mult if not user_threshold else base_thr, 6),
+            "effective_threshold": round(eff_thr, 6),
             "ok_recheck_fp_images": 0,
             "ok_recheck_fp_boxes": 0,
-            "model": model,
-            "backbone": backbone,
-            "image_size": int(image_size),
+            "ok_recheck_rate": 0.0,
+            **common_meta,
         }
 
     p50 = float(np.percentile(arr, 50))
@@ -390,12 +418,12 @@ def calibrate_ok_threshold(
         fp_boxes = fp_imgs
 
     return {
-        "mode": cal_mode,
+        "method": cal_mode,
         "ok_count": int(arr.size),
         "ok_dedup_removed": int(ok_dedup_removed),
-        "ok_p50": round(p50, 6),
-        "ok_p95": round(p95, 6),
-        "ok_p99": round(p99, 6),
+        "ok_peak_p50": round(p50, 6),
+        "ok_peak_p95": round(p95, 6),
+        "ok_peak_p99": round(p99, 6),
         "ok_mean": round(mean, 6),
         "ok_std": round(std, 6),
         "threshold": round(base_thr, 6),
@@ -403,9 +431,8 @@ def calibrate_ok_threshold(
         "effective_threshold": round(eff_thr, 6),
         "ok_recheck_fp_images": int(fp_imgs),
         "ok_recheck_fp_boxes": int(fp_boxes),
-        "model": model,
-        "backbone": backbone,
-        "image_size": int(image_size),
+        "ok_recheck_rate": round(float(fp_imgs) / float(arr.size), 4),
+        **common_meta,
     }
 
 
@@ -464,25 +491,28 @@ def filter_and_postprocess_boxes(
 
     indexed.sort(key=_rank_key, reverse=True)
 
-    # Containment filtering: drop smaller box nearly fully inside a larger box.
+    # Containment filtering: iterate largest area first so a suppressed box never suppresses others.
     if contain_thr > 0 and len(indexed) > 1:
+        area_order = sorted(
+            range(len(indexed)),
+            key=lambda pos: (_box_area(indexed[pos][1]), -pos),
+            reverse=True,
+        )
         dropped_pos: set[int] = set()
-        for i in range(len(indexed)):
-            if i in dropped_pos:
+        for a_idx, pos_i in enumerate(area_order):
+            if pos_i in dropped_pos:
                 continue
-            ai = _box_area(indexed[i][1])
-            for j in range(i + 1, len(indexed)):
-                if j in dropped_pos:
+            box_i = indexed[pos_i][1]
+            for pos_j in area_order[a_idx + 1 :]:
+                if pos_j in dropped_pos:
                     continue
-                aj = _box_area(indexed[j][1])
-                inter = _box_inter(indexed[i][1], indexed[j][1])
-                if inter <= 0:
+                box_j = indexed[pos_j][1]
+                aj = _box_area(box_j)
+                if aj <= 0:
                     continue
-                if aj <= ai and aj > 0 and (inter / aj) >= contain_thr:
-                    dropped_pos.add(j)
-                elif ai < aj and ai > 0 and (inter / ai) >= contain_thr:
-                    dropped_pos.add(i)
-                    break
+                inter = _box_inter(box_i, box_j)
+                if inter > 0 and (inter / aj) >= contain_thr:
+                    dropped_pos.add(pos_j)
         indexed = [pair for pos, pair in enumerate(indexed) if pos not in dropped_pos]
 
     # Greedy NMS
@@ -508,6 +538,24 @@ def filter_and_postprocess_boxes(
     return [p[1] for p in kept_pairs], [p[0] for p in kept_pairs]
 
 
+def _coco_rle_leb128_encode(counts: Sequence[int]) -> str:
+    """将 COCO 列优先游程编码为 pycocotools 兼容的标准 LEB128 压缩 ASCII 字符串。"""
+    out: list[int] = []
+    for i, raw_cnt in enumerate(counts):
+        x = int(raw_cnt)
+        if i > 2:
+            x -= int(counts[i - 2])
+        more = True
+        while more:
+            c = x & 0x1F
+            x >>= 5
+            more = (x != -1) if (c & 0x10) else (x != 0)
+            if more:
+                c |= 0x20
+            out.append(c + 48)
+    return bytes(out).decode("ascii")
+
+
 def _encode_rle_pure(mask_bin: Any) -> dict[str, Any]:
     import numpy as np
 
@@ -523,19 +571,41 @@ def _encode_rle_pure(mask_bin: Any) -> dict[str, Any]:
         return {"size": [h, w], "counts": counts}
     except Exception:
         flat = binary.ravel(order="F")
-        counts_list: list[int] = []
-        prev = 0
-        run = 0
-        for val in flat:
-            v = int(val)
-            if v == prev:
-                run += 1
-            else:
-                counts_list.append(run)
-                run = 1
-                prev = v
-        counts_list.append(run)
-        return {"size": [h, w], "counts": ",".join(str(x) for x in counts_list)}
+        n = int(flat.size)
+        if n == 0:
+            return {"size": [h, w], "counts": ""}
+        change_idx = np.flatnonzero(flat[1:] != flat[:-1]) + 1
+        starts = np.concatenate(([0], change_idx))
+        ends = np.concatenate((change_idx, [n]))
+        lengths = (ends - starts).tolist()
+        if int(flat[0]) == 1:
+            lengths.insert(0, 0)
+        return {"size": [h, w], "counts": _coco_rle_leb128_encode(lengths)}
+
+
+def render_heatmap_png_b64(
+    score_map: Any,
+    width: int,
+    height: int,
+    threshold: float,
+) -> tuple[str, float]:
+    """将原始浮点异常分数图按阈值锚定渲染为伪彩 PNG（base64）并返回全图最高分。"""
+    import cv2
+    import numpy as np
+
+    raw = np.nan_to_num(np.asarray(score_map, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if raw.size == 0 or width <= 0 or height <= 0:
+        return "", 0.0
+    resized = cv2.resize(raw, (width, height), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    max_score = float(np.max(resized))
+    thr = max(float(threshold), 1e-6)
+    vis_hi = max(max_score, thr * 2.5, 1e-4)
+    vis_lo = min(float(np.min(resized)), 0.0)
+    vis_norm = np.clip((resized - vis_lo) / max(vis_hi - vis_lo, 1e-6), 0.0, 1.0)
+    heat_color = cv2.applyColorMap((vis_norm * 255.0).astype(np.uint8), cv2.COLORMAP_JET)
+    ok_hm, hm_buf = cv2.imencode(".png", heat_color)
+    heatmap_b64 = base64.b64encode(hm_buf.tobytes()).decode("ascii") if ok_hm else ""
+    return heatmap_b64, round(max_score, 6)
 
 
 def extract_boxes_from_raw_heatmap(
@@ -560,12 +630,12 @@ def extract_boxes_from_raw_heatmap(
     import cv2
     import numpy as np
 
-    raw = np.asarray(score_map, dtype=np.float32)
-    if raw.size == 0:
+    raw = np.nan_to_num(np.asarray(score_map, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if raw.size == 0 or width <= 0 or height <= 0:
         return [], [], "", 0.0
 
-    # Upsample raw float32 heatmap WITHOUT premature [0,1] clamping!
-    resized = cv2.resize(raw, (width, height), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+    # Upsample raw float32 heatmap WITHOUT premature [0,1] clamping or cubic ringing overshoot!
+    resized = cv2.resize(raw, (width, height), interpolation=cv2.INTER_LINEAR).astype(np.float32)
     max_score = float(np.max(resized))
     thr = max(float(threshold), 1e-6)
 
@@ -585,16 +655,35 @@ def extract_boxes_from_raw_heatmap(
     if not np.any(peak_mask_grid):
         return [], [], heatmap_b64, round(max_score, 6)
 
+    # Map native grid local peaks to image coordinates so we verify each component has a real peak.
+    gh, gw = int(raw.shape[0]), int(raw.shape[1])
+    peak_ys_g, peak_xs_g = np.where(peak_mask_grid)
+    peak_xs_img = np.clip(
+        np.round((peak_xs_g.astype(np.float64) + 0.5) * (width / float(gw))).astype(np.int32),
+        0,
+        width - 1,
+    )
+    peak_ys_img = np.clip(
+        np.round((peak_ys_g.astype(np.float64) + 0.5) * (height / float(gh))).astype(np.int32),
+        0,
+        height - 1,
+    )
+
     binary = (resized >= thr).astype(np.uint8)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    peak_cids = {int(labels[py, px]) for py, px in zip(peak_ys_img, peak_xs_img, strict=True)}
+    peak_cids.discard(0)
 
     use_heat_core = str(box_source or "heat").strip().lower() == "heat"
     ratio = min(0.99, max(0.01, float(heat_ratio if heat_ratio is not None else 0.55)))
 
     raw_boxes: list[dict[str, Any]] = []
-    raw_masks: list[str] = []
+    # Defer expensive full-res mask RLE/PNG encoding until after post-processing filtering!
+    raw_core_specs: list[tuple[int, int, int, int, Any] | None] = []
 
     for cid in range(1, num_labels):
+        if peak_cids and cid not in peak_cids:
+            continue
         x, y, bw, bh, area = (int(stats[cid, i]) for i in range(5))
         if area < max(16, int(min_area)) or bw <= 1 or bh <= 1:
             continue
@@ -608,11 +697,10 @@ def extract_boxes_from_raw_heatmap(
         c_min = float(np.min(comp_vals))
         c_mean = float(np.mean(comp_vals))
 
-        # Normalized [0, 1] display confidence derived from threshold multiple.
+        # Normalized [0, 1] display confidence derived monotonically from threshold multiple.
         norm_conf = round(min(1.0, max(0.0, c_max / max(thr * 2.0, 1e-6))), 4)
         bx1, by1, bx2, by2 = float(x), float(y), float(x + bw), float(y + bh)
-        m_b64 = ""
-        mask_rle = None
+        core_spec: tuple[int, int, int, int, Any] | None = None
         mask_area = 0.0
 
         if use_heat_core:
@@ -624,13 +712,8 @@ def extract_boxes_from_raw_heatmap(
                 by1 = float(y + int(ys_l.min()))
                 bx2 = float(x + int(xs_l.max()) + 1)
                 by2 = float(y + int(ys_l.max()) + 1)
-                full_mask = np.zeros((height, width), dtype=np.uint8)
-                full_mask[y : y + bh, x : x + bw][core_local] = 1
                 mask_area = float(int(xs_l.size))
-                mask_rle = _encode_rle_pure(full_mask)
-                ok_m, m_buf = cv2.imencode(".png", full_mask * 255)
-                if ok_m:
-                    m_b64 = base64.b64encode(m_buf.tobytes()).decode("ascii")
+                core_spec = (x, y, bw, bh, core_local)
 
         box_obj: dict[str, Any] = {
             "x1": bx1,
@@ -646,12 +729,11 @@ def extract_boxes_from_raw_heatmap(
                 "max": round(c_max, 6),
             },
         }
-        if mask_rle is not None:
-            box_obj["mask_rle"] = mask_rle
+        if core_spec is not None:
             box_obj["mask_area"] = mask_area
             box_obj["mask_score"] = norm_conf
         raw_boxes.append(box_obj)
-        raw_masks.append(m_b64)
+        raw_core_specs.append(core_spec)
 
     kept_boxes, kept_idx = filter_and_postprocess_boxes(
         raw_boxes,
@@ -664,7 +746,21 @@ def extract_boxes_from_raw_heatmap(
         contain_thr=float(contain_thr),
         max_boxes=int(max_boxes),
     )
-    kept_masks = [raw_masks[i] for i in kept_idx]
+
+    kept_masks: list[str] = []
+    for box_obj, orig_i in zip(kept_boxes, kept_idx, strict=True):
+        spec = raw_core_specs[orig_i]
+        m_b64 = ""
+        if spec is not None:
+            sx, sy, sbw, sbh, core_local = spec
+            full_mask = np.zeros((height, width), dtype=np.uint8)
+            full_mask[sy : sy + sbh, sx : sx + sbw][core_local] = 1
+            box_obj["mask_rle"] = _encode_rle_pure(full_mask)
+            ok_m, m_buf = cv2.imencode(".png", full_mask * 255)
+            if ok_m:
+                m_b64 = base64.b64encode(m_buf.tobytes()).decode("ascii")
+        kept_masks.append(m_b64)
+
     return kept_boxes, kept_masks, heatmap_b64, round(max_score, 6)
 
 

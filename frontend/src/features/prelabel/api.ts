@@ -180,7 +180,7 @@ export type MaskRLE = {
 }
 
 export type VLMPose = {
-  offset: "none" | "small" | "medium" | "large" | string
+  offset: "none" | "slight" | "medium" | "large" | string
   rotation_deg: number
   shift?: string
 }
@@ -356,7 +356,7 @@ export type AnnotationVersion = {
   params?: Record<string, unknown>
   summary?: Record<string, unknown>
   funnel?: FunnelMetrics | null
-  generated_review_id?: number | null
+  generated_review?: { id: number; name: string } | null
   created_at: string
 }
 
@@ -365,7 +365,7 @@ export type RecomputeBoxesInput = {
   source_ann_id?: number | null
   box_source?: "heat" | "mask"
   threshold_multiplier?: number | null
-  threshold?: number | null
+  threshold_override?: number | null
   heat_ratio?: number | null
   peak_window?: number
   nms_iou?: number | null
@@ -374,6 +374,7 @@ export type RecomputeBoxesInput = {
   max_box_frac?: number | null
   min_area?: number | null
   max_boxes?: number
+  default_label?: string
 }
 
 export type VLMRelabelInput = {
@@ -418,6 +419,9 @@ export type JobSummary = {
   steps: StepSummary[]
   label_counts?: Record<string, number>
   review_auto_note?: string
+  vlm_labeled?: boolean
+  vlm_types?: string[]
+  vlm_prompt?: string
   funnel?: FunnelMetrics | null
 }
 
@@ -923,7 +927,7 @@ export function deletePrelabelJob(id: number) {
 }
 
 export function activatePrelabelJobAnnotation(jobId: number, annId: number) {
-  return apiSend<PrelabelJob>(
+  return apiSend<AnnotationVersion>(
     "POST",
     `/api/v1/prelabel/jobs/${jobId}/annotations/${annId}/activate`
   )

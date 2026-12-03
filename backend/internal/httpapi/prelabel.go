@@ -726,14 +726,16 @@ func (s *server) downloadPrelabelJobExport(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	token := chi.URLParam(r, "token")
+	fileName, err := s.prelabel.LookupExport(id, token)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="prelabel-job-%d-coco-masks.zip"`, id))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fileName))
 	if _, err := s.prelabel.StreamExport(r.Context(), id, token, w); err != nil {
-		// Note: headers may already be sent if error happens mid-stream.
-		var pe *prelabel.Error
-		if errors.As(err, &pe) && pe.Kind == prelabel.ErrNotFound {
-			s.prelabelError(w, r, err)
-		}
+		// Headers were already sent if streaming started; only log/ignore mid-stream errors.
+		s.log.Warn("stream prelabel export failed", "job_id", id, "err", err)
 	}
 }
 

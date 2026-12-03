@@ -953,7 +953,7 @@ func hasNonEmptySliceParam(params map[string]any, key string) bool {
 // YOLOE-26 requires boxes ONLY in "visual" (SAVPE) mode without inline exemplar_boxes.
 func StepRequiresInputBoxes(model string, params map[string]any) bool {
 	switch model {
-	case ModelSAM2:
+	case ModelSAM2, ModelBoxFilter:
 		return true
 	case ModelSAM3:
 		mode := strings.ToLower(strings.TrimSpace(strParam(params, "prompt_mode", "box")))

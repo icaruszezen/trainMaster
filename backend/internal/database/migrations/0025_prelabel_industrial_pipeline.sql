@@ -26,6 +26,7 @@ CREATE TABLE prelabel_job_annotations (
     UNIQUE (job_id, version_no)
 );
 CREATE INDEX prelabel_job_annotations_job_idx ON prelabel_job_annotations (job_id, version_no DESC);
+CREATE UNIQUE INDEX prelabel_job_annotations_active_idx ON prelabel_job_annotations (job_id) WHERE is_active;
 
 CREATE TABLE prelabel_job_annotation_images (
     annotation_id    bigint NOT NULL REFERENCES prelabel_job_annotations (id) ON DELETE CASCADE,

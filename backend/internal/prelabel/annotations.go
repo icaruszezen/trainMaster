@@ -1,6 +1,7 @@
 package prelabel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -112,7 +113,7 @@ func ComputeJobFunnel(
 		f.AvgBoxesPerImage = math.Round(float64(f.CandidateBoxes)/float64(f.NGTotal)*100) / 100
 	}
 	if f.CandidateBoxes > 0 {
-		f.VLMPassRate = math.Round(float64(f.VLMKeptBoxes)/float64(f.CandidateBoxes)*10000) / 10000
+		f.VLMPassRate = clampFloat(math.Round(float64(f.VLMKeptBoxes)/float64(f.CandidateBoxes)*10000)/10000, 0, 1)
 	}
 	return f
 }
@@ -186,9 +187,11 @@ func (s *Service) persistAnnotationSnapshot(
 		}
 	}
 
-	// If sourceAnnID is provided, read its candidate counts for exact funnel pass rate.
+	// Only use sourceAnnID candidate counts as funnel baseline for VLM relabeling passes
+	// (threshold recompute produces a brand-new candidate set, so comparing against sourceAnnID
+	// would produce misleading >100% pass rates).
 	srcBoxes, srcDetImgs := 0, 0
-	if sourceAnnID != nil && *sourceAnnID > 0 {
+	if vlmLabeled && sourceAnnID != nil && *sourceAnnID > 0 {
 		srows, serr := s.db.Query(ctx, `SELECT boxes FROM prelabel_job_annotation_images WHERE annotation_id = $1`, *sourceAnnID)
 		if serr == nil {
 			for srows.Next() {
@@ -247,6 +250,14 @@ func (s *Service) persistAnnotationSnapshot(
 
 	var out AnnotationVersion
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// Serialize annotation version numbering & active switch on the parent job row.
+		var lockedID int64
+		if err := tx.QueryRow(ctx, `SELECT id FROM prelabel_jobs WHERE id = $1 FOR UPDATE`, jobID).Scan(&lockedID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return &Error{Kind: ErrNotFound, Message: "预标注任务不存在"}
+			}
+			return err
+		}
 		var nextVer int
 		if err := tx.QueryRow(ctx, `SELECT coalesce(max(version_no), 0) + 1 FROM prelabel_job_annotations WHERE job_id = $1`, jobID).Scan(&nextVer); err != nil {
 			return err
@@ -304,11 +315,16 @@ func (s *Service) persistAnnotationSnapshot(
 			curSummary.LabelCounts = labelCounts
 			curSummary.VLMLabeled = vlmLabeled
 			curSummary.Funnel = &funnel
-			if vtypes, ok := extraSummary["vlm_types"].([]string); ok && len(vtypes) > 0 {
-				curSummary.VLMTypes = vtypes
-			}
-			if vprompt, ok := extraSummary["vlm_prompt"].(string); ok {
-				curSummary.VLMPrompt = vprompt
+			if vlmLabeled {
+				if vtypes, ok := extraSummary["vlm_types"].([]string); ok && len(vtypes) > 0 {
+					curSummary.VLMTypes = vtypes
+				}
+				if vprompt, ok := extraSummary["vlm_prompt"].(string); ok {
+					curSummary.VLMPrompt = vprompt
+				}
+			} else {
+				curSummary.VLMTypes = nil
+				curSummary.VLMPrompt = ""
 			}
 			if _, err := tx.Exec(ctx, `UPDATE prelabel_jobs
 				SET active_annotation_id = $2, summary = $3, updated_at = now()
@@ -381,14 +397,21 @@ func (s *Service) ListJobAnnotations(ctx context.Context, jobID int64) ([]Annota
 
 // ActivateJobAnnotation switches the job's active annotation version atomically.
 func (s *Service) ActivateJobAnnotation(ctx context.Context, jobID, annID int64) (AnnotationVersion, error) {
-	j, err := s.GetJob(ctx, jobID)
-	if err != nil {
+	if _, err := s.GetJob(ctx, jobID); err != nil {
 		return AnnotationVersion{}, err
 	}
-	if j.Status == StatusRunning || j.Status == StatusQueued {
-		return AnnotationVersion{}, &Error{Kind: ErrConflict, Message: "任务正在执行中，请等待完成后再切换标注版本"}
-	}
-	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT status FROM prelabel_jobs WHERE id = $1 FOR UPDATE`, jobID).Scan(&status); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return &Error{Kind: ErrNotFound, Message: "预标注任务不存在"}
+			}
+			return err
+		}
+		if status == StatusRunning || status == StatusQueued {
+			return &Error{Kind: ErrConflict, Message: "任务正在执行中，请等待完成后再切换标注版本"}
+		}
+
 		var vlmLabeled bool
 		var funnelRaw, sumRaw []byte
 		err := tx.QueryRow(ctx, `SELECT vlm_labeled, funnel, summary FROM prelabel_job_annotations WHERE id = $1 AND job_id = $2`, annID, jobID).Scan(&vlmLabeled, &funnelRaw, &sumRaw)
@@ -398,7 +421,10 @@ func (s *Service) ActivateJobAnnotation(ctx context.Context, jobID, annID int64)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE prelabel_job_annotations SET is_active = (id = $2) WHERE job_id = $1`, jobID, annID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE prelabel_job_annotations SET is_active = false WHERE job_id = $1 AND is_active`, jobID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE prelabel_job_annotations SET is_active = true WHERE id = $1 AND job_id = $2`, annID, jobID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE prelabel_job_images ji
@@ -417,6 +443,10 @@ func (s *Service) ActivateJobAnnotation(ctx context.Context, jobID, annID int64)
 		var curSummary JobSummary
 		_ = tx.QueryRow(ctx, `SELECT summary FROM prelabel_jobs WHERE id = $1`, jobID).Scan(&curSummary)
 		curSummary.VLMLabeled = vlmLabeled
+		if !vlmLabeled {
+			curSummary.VLMTypes = nil
+			curSummary.VLMPrompt = ""
+		}
 		if len(funnelRaw) > 2 {
 			var fm FunnelMetrics
 			if json.Unmarshal(funnelRaw, &fm) == nil {
@@ -433,10 +463,8 @@ func (s *Service) ActivateJobAnnotation(ctx context.Context, jobID, annID int64)
 				if sm.LabelCounts != nil {
 					curSummary.LabelCounts = sm.LabelCounts
 				}
-				if len(sm.VLMTypes) > 0 {
+				if vlmLabeled {
 					curSummary.VLMTypes = sm.VLMTypes
-				}
-				if sm.VLMPrompt != "" {
 					curSummary.VLMPrompt = sm.VLMPrompt
 				}
 			}
@@ -470,6 +498,9 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 	if j.Status == StatusRunning || j.Status == StatusQueued {
 		return AnnotationVersion{}, &Error{Kind: ErrConflict, Message: "任务正在运行中，无法重算候选框"}
 	}
+	if in.ThresholdOverride == nil && in.Threshold != nil {
+		in.ThresholdOverride = in.Threshold
+	}
 
 	boxSource := strings.ToLower(strings.TrimSpace(in.BoxSource))
 	if boxSource == "" {
@@ -500,7 +531,7 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 		}
 	}
 
-	heatRatio := 0.8
+	heatRatio := 0.55
 	if in.HeatRatio != nil {
 		heatRatio = clampFloat(*in.HeatRatio, 0.01, 1.0)
 	}
@@ -540,29 +571,37 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 		defLabel = "defect"
 	}
 
-	// Load source boxes (from source_ann_id if specified, else current prelabel_job_images).
+	// Validate and load source boxes (from source_ann_id if specified, else current prelabel_job_images).
 	sourceBoxesByID := map[int64][]Box{}
 	if in.SourceAnnID != nil && *in.SourceAnnID > 0 {
-		srows, serr := s.db.Query(ctx, `SELECT job_image_id, boxes FROM prelabel_job_annotation_images WHERE annotation_id = $1`, *in.SourceAnnID)
-		if serr == nil {
-			for srows.Next() {
-				var jid int64
-				var bs []Box
-				if srows.Scan(&jid, &bs) == nil {
-					sourceBoxesByID[jid] = bs
-				}
-			}
-			srows.Close()
+		var exists bool
+		_ = s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM prelabel_job_annotations WHERE id = $1 AND job_id = $2)`, *in.SourceAnnID, jobID).Scan(&exists)
+		if !exists {
+			return AnnotationVersion{}, &Error{Kind: ErrNotFound, Message: "指定的源标注版本不存在"}
 		}
+		srows, serr := s.db.Query(ctx, `SELECT job_image_id, boxes FROM prelabel_job_annotation_images WHERE annotation_id = $1`, *in.SourceAnnID)
+		if serr != nil {
+			return AnnotationVersion{}, serr
+		}
+		for srows.Next() {
+			var jid int64
+			var bs []Box
+			if srows.Scan(&jid, &bs) == nil {
+				sourceBoxesByID[jid] = bs
+			}
+		}
+		srows.Close()
 	}
 
-	rows, err := s.db.Query(ctx, `SELECT id, width, height, boxes, raw_heatmap_path
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, width, height, boxes, raw_heatmap_path
 		FROM prelabel_job_images WHERE job_id = $1 AND role = 'target' ORDER BY position`, jobID)
 	if err != nil {
 		return AnnotationVersion{}, err
 	}
 	type imgRow struct {
 		id             int64
+		datasetID      int64
+		imageID        int64
 		w, h           *int
 		boxes          []Box
 		rawHeatmapPath string
@@ -570,7 +609,7 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 	var imgs []imgRow
 	for rows.Next() {
 		var r imgRow
-		if rows.Scan(&r.id, &r.w, &r.h, &r.boxes, &r.rawHeatmapPath) == nil {
+		if rows.Scan(&r.id, &r.datasetID, &r.imageID, &r.w, &r.h, &r.boxes, &r.rawHeatmapPath) == nil {
 			imgs = append(imgs, r)
 		}
 	}
@@ -585,6 +624,7 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 	tsSuffix := time.Now().UnixNano() % 1_000_000
 
 	snaps := make([]annotationImageRow, 0, len(imgs))
+	decodedHeatmaps := 0
 	for _, im := range imgs {
 		iw, ih := 0, 0
 		if im.w != nil {
@@ -593,11 +633,19 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 		if im.h != nil {
 			ih = *im.h
 		}
+		if iw <= 0 || ih <= 0 {
+			if rawImg, rerr := s.readDatasetImageBytes(ctx, im.datasetID, im.imageID); rerr == nil {
+				if cfg, _, cerr := image.DecodeConfig(bytes.NewReader(rawImg)); cerr == nil && cfg.Width > 0 && cfg.Height > 0 {
+					iw, ih = cfg.Width, cfg.Height
+				}
+			}
+		}
 		var newBoxes []Box
 		if boxSource == "heat" && im.rawHeatmapPath != "" {
 			rawBytes, rerr := os.ReadFile(filepath.Join(rawDir, path.Base(im.rawHeatmapPath)))
 			if rerr == nil {
 				if hm, derr := DecodeRawHeatmap(rawBytes); derr == nil {
+					decodedHeatmaps++
 					srcModel := "anomalib"
 					if j.Calibration != nil && j.Calibration.Model != "" {
 						srcModel = j.Calibration.Model
@@ -630,7 +678,6 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 			if sb, ok := sourceBoxesByID[im.id]; ok {
 				src = sb
 			}
-			// Reset VLM rejected status only when recomputing from non-VLM boxes; FilterAndPostprocessBoxes handles drop_rejected.
 			kept, _ := FilterAndPostprocessBoxes(src, iw, ih, postOpts)
 			newBoxes = kept
 		}
@@ -643,6 +690,10 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 			imageFlags: []ImageFlag{},
 			vlmRecords: []VLMBoxRecord{},
 		})
+	}
+
+	if boxSource == "heat" && len(imgs) > 0 && decodedHeatmaps == 0 {
+		return AnnotationVersion{}, &Error{Kind: ErrConflict, Message: "无法读取或解码原始异常热图文件，请改用 mask 模式对已有候选框做后处理重算"}
 	}
 
 	params := map[string]any{
@@ -714,7 +765,7 @@ func (s *Service) StartJobVLMRelabel(ctx context.Context, jobID int64, in VLMRel
 		return Job{}, &Error{Kind: ErrInvalid, Message: "cloud_mode=all 时必须指定云端 VLM 预设"}
 	}
 
-	// Resolve source annotation snapshot (default to active, or create baseline v1 if none exists yet).
+	// Resolve source annotation snapshot: explicit -> latest non-VLM -> active -> snapshot v1.
 	var sourceAnnID *int64
 	if in.SourceAnnID != nil && *in.SourceAnnID > 0 {
 		var exists bool
@@ -724,14 +775,19 @@ func (s *Service) StartJobVLMRelabel(ctx context.Context, jobID int64, in VLMRel
 		}
 		id := *in.SourceAnnID
 		sourceAnnID = &id
-	} else if j.ActiveAnnotationID != nil && *j.ActiveAnnotationID > 0 {
-		id := *j.ActiveAnnotationID
-		sourceAnnID = &id
 	} else {
-		// Ensure existing job boxes are snapshotted as v1 before non-destructive VLM relabeling.
-		if baseAnn, serr := s.snapshotCurrentJobImages(ctx, jobID, AnnotationKindInitial, "v1 · 初检定位结果", nil, false, nil, nil, j.GeneratedReviewIDPtr()); serr == nil {
-			id := baseAnn.ID
+		var nonVLMID int64
+		if s.db.QueryRow(ctx, `SELECT id FROM prelabel_job_annotations WHERE job_id = $1 AND NOT vlm_labeled ORDER BY version_no DESC LIMIT 1`, jobID).Scan(&nonVLMID) == nil && nonVLMID > 0 {
+			sourceAnnID = &nonVLMID
+		} else if j.ActiveAnnotationID != nil && *j.ActiveAnnotationID > 0 {
+			id := *j.ActiveAnnotationID
 			sourceAnnID = &id
+		} else {
+			// Ensure existing job boxes are snapshotted as v1 before non-destructive VLM relabeling.
+			if baseAnn, serr := s.snapshotCurrentJobImages(ctx, jobID, AnnotationKindInitial, "v1 · 初检定位结果", nil, false, nil, nil, j.GeneratedReviewIDPtr()); serr == nil {
+				id := baseAnn.ID
+				sourceAnnID = &id
+			}
 		}
 	}
 
@@ -770,14 +826,17 @@ func (s *Service) StartJobVLMRelabel(ctx context.Context, jobID int64, in VLMRel
 		cloudConfThr = clampFloat(*in.CloudConfThreshold, 0.1, 0.99)
 	}
 
-	// Mark job running for VLM relabel pass.
-	_, err = s.db.Exec(ctx, `UPDATE prelabel_jobs
+	// Atomically mark job running for VLM relabel pass, guarding against concurrent starts.
+	tag, err := s.db.Exec(ctx, `UPDATE prelabel_jobs
 		SET status = 'running', stage = 'vlm_relabeling', progress_done = 0,
 			progress_total = (SELECT count(*) FROM prelabel_job_images WHERE job_id = $1 AND role = 'target'),
 			error = '', error_detail = '', updated_at = now()
-		WHERE id = $1`, jobID)
+		WHERE id = $1 AND status NOT IN ('queued', 'running')`, jobID)
 	if err != nil {
 		return Job{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return Job{}, &Error{Kind: ErrConflict, Message: "当前任务正在执行中，请勿重复提交 VLM 审核"}
 	}
 
 	opts := StrictVLMOptions{
@@ -840,11 +899,45 @@ func (s *Service) loadOKRefPool(ctx context.Context, jobID int64) []okRefCandida
 		if derr != nil {
 			continue
 		}
-		c.img = img
-		c.desc = ComputeCompactVisualDescriptor(img)
+		// Immediately downscale pooled OK images to vlmFullMaxSide to avoid gigabyte RAM spikes on 4K images.
+		scaled := resizeProportionalRGBA(img, vlmFullMaxSide)
+		c.img = scaled
+		c.desc = ComputeCompactVisualDescriptor(scaled)
 		pool = append(pool, c)
 	}
 	return pool
+}
+
+func (s *Service) resolveNearestOKForTarget(
+	ctx context.Context,
+	jobID int64,
+	pool []okRefCandidate,
+	targetImg image.Image,
+	preferredOKDatasetID, preferredOKImageID *int64,
+) (image.Image, string, *int64, *int64, *float64) {
+	if preferredOKImageID != nil && *preferredOKImageID > 0 {
+		for i := range pool {
+			if pool[i].imageID == *preferredOKImageID &&
+				(preferredOKDatasetID == nil || *preferredOKDatasetID <= 0 || pool[i].datasetID == *preferredOKDatasetID) {
+				did, iid := pool[i].datasetID, pool[i].imageID
+				return pool[i].img, pool[i].fileName, &did, &iid, nil
+			}
+		}
+		// Preferred OK image exceeded the 120-image pool cap; load it on demand so DINOv2 match is honored.
+		if preferredOKDatasetID != nil && *preferredOKDatasetID > 0 {
+			if raw, err := s.readDatasetImageBytes(ctx, *preferredOKDatasetID, *preferredOKImageID); err == nil {
+				if img, derr := decodeImageBytes(raw); derr == nil {
+					var fname string
+					_ = s.db.QueryRow(ctx, `SELECT file_name FROM prelabel_job_images
+						WHERE job_id = $1 AND dataset_id = $2 AND image_id = $3 LIMIT 1`,
+						jobID, *preferredOKDatasetID, *preferredOKImageID).Scan(&fname)
+					did, iid := *preferredOKDatasetID, *preferredOKImageID
+					return resizeProportionalRGBA(img, vlmFullMaxSide), fname, &did, &iid, nil
+				}
+			}
+		}
+	}
+	return pickNearestOKFromPool(pool, targetImg, preferredOKImageID)
 }
 
 func pickNearestOKFromPool(pool []okRefCandidate, targetImg image.Image, preferredOKImageID *int64) (image.Image, string, *int64, *int64, *float64) {
@@ -1004,7 +1097,7 @@ func (s *Service) runStandaloneVLMRelabel(
 					continue
 				}
 
-				refImg, refFile, matchedDID, matchedIID, matchedScore := pickNearestOKFromPool(okPool, targetImg, tr.nearestOKImageID)
+				refImg, refFile, matchedDID, matchedIID, matchedScore := s.resolveNearestOKForTarget(ctx, jobID, okPool, targetImg, tr.nearestOKDatasetID, tr.nearestOKImageID)
 				if tr.nearestOKImageID == nil && matchedIID != nil {
 					_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET nearest_ok_dataset_id = $2, nearest_ok_image_id = $3, nearest_ok_score = $4 WHERE id = $1`,
 						tr.id, matchedDID, matchedIID, matchedScore)
@@ -1067,10 +1160,11 @@ func (s *Service) runStandaloneVLMRelabel(
 		}()
 	}
 
+sendLoop:
 	for idx, tr := range targets {
 		select {
 		case <-ctx.Done():
-			break
+			break sendLoop
 		case workCh <- indexedTarget{idx: idx, row: tr}:
 		}
 	}
@@ -1110,7 +1204,7 @@ func (s *Service) runStandaloneVLMRelabel(
 	_, _ = s.db.Exec(context.Background(), `UPDATE prelabel_jobs
 		SET status = 'succeeded', stage = 'completed', progress_done = progress_total,
 			finished_at = now(), updated_at = now()
-		WHERE id = $1`, jobID)
+		WHERE id = $1 AND status = 'running'`, jobID)
 }
 
 // SyncJobReviewFromAnnotation creates a ready human review task from a chosen (or active)
@@ -1129,6 +1223,11 @@ func (s *Service) SyncJobReviewFromAnnotation(ctx context.Context, jobID int64, 
 
 	annID := j.ActiveAnnotationID
 	if in.AnnotationID != nil && *in.AnnotationID > 0 {
+		var exists bool
+		_ = s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM prelabel_job_annotations WHERE id = $1 AND job_id = $2)`, *in.AnnotationID, jobID).Scan(&exists)
+		if !exists {
+			return ReviewRef{}, &Error{Kind: ErrNotFound, Message: "指定的标注版本不存在"}
+		}
 		annID = in.AnnotationID
 	}
 
@@ -1189,7 +1288,7 @@ func (s *Service) SyncJobReviewFromAnnotation(ctx context.Context, jobID int64, 
 		if annID != nil && *annID > 0 {
 			var verNo int
 			var annName string
-			if s.db.QueryRow(ctx, `SELECT version_no, name FROM prelabel_job_annotations WHERE id = $1`, *annID).Scan(&verNo, &annName) == nil {
+			if s.db.QueryRow(ctx, `SELECT version_no, name FROM prelabel_job_annotations WHERE id = $1 AND job_id = $2`, *annID, jobID).Scan(&verNo, &annName) == nil {
 				reviewName = fmt.Sprintf("%s · v%d 审图", j.Name, verNo)
 			}
 		}
@@ -1222,7 +1321,7 @@ func (s *Service) SyncJobReviewFromAnnotation(ctx context.Context, jobID int64, 
 
 	_, _ = s.db.Exec(ctx, `UPDATE prelabel_jobs SET generated_review_id = $2, updated_at = now() WHERE id = $1`, jobID, rev.ID)
 	if annID != nil && *annID > 0 {
-		_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_annotations SET generated_review_id = $2 WHERE id = $1`, *annID, rev.ID)
+		_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_annotations SET generated_review_id = $2 WHERE id = $1 AND job_id = $3`, *annID, rev.ID, jobID)
 	}
 	return ReviewRef{ID: rev.ID, Name: rev.Name}, nil
 }
@@ -1368,13 +1467,17 @@ func (s *Service) RenderCompare5JPEG(ctx context.Context, jobID, jobImageID int6
 		return nil, err
 	}
 
-	// Fetch source (pre-VLM) boxes if active annotation has a source_ann_id.
+	// Fetch source (pre-VLM) boxes ONLY when the active annotation is a VLM relabel pass.
 	sourceBoxes := boxes
-	var srcAnnID *int64
-	_ = s.db.QueryRow(ctx, `SELECT a.source_ann_id FROM prelabel_jobs j
+	var (
+		annKind    string
+		vlmLabeled bool
+		srcAnnID   *int64
+	)
+	_ = s.db.QueryRow(ctx, `SELECT a.kind, a.vlm_labeled, a.source_ann_id FROM prelabel_jobs j
 		JOIN prelabel_job_annotations a ON a.id = j.active_annotation_id
-		WHERE j.id = $1`, jobID).Scan(&srcAnnID)
-	if srcAnnID != nil && *srcAnnID > 0 {
+		WHERE j.id = $1`, jobID).Scan(&annKind, &vlmLabeled, &srcAnnID)
+	if (annKind == AnnotationKindVLMRelabel || vlmLabeled) && srcAnnID != nil && *srcAnnID > 0 {
 		var sb []Box
 		if s.db.QueryRow(ctx, `SELECT boxes FROM prelabel_job_annotation_images WHERE annotation_id = $1 AND job_image_id = $2`, *srcAnnID, jobImageID).Scan(&sb) == nil && len(sb) > 0 {
 			sourceBoxes = sb
@@ -1420,12 +1523,12 @@ func (s *Service) RenderCompare5JPEG(ctx context.Context, jobID, jobImageID int6
 	}
 	drawImageBanner(p2, "2. HEATMAP")
 
-	// 3. Binary mask composite
+	// 3. Binary mask composite (prefer active version masks; fallback to source masks)
 	p3 := image.NewRGBA(image.Rect(0, 0, panelWidth, panelH))
 	fillSolid(p3, color.RGBA{R: 10, G: 10, B: 14, A: 255})
-	maskSource := sourceBoxes
+	maskSource := boxes
 	if !hasAnyMask(maskSource) {
-		maskSource = boxes
+		maskSource = sourceBoxes
 	}
 	masksDir := filepath.Join(s.jobDir(jobID), "masks")
 	for _, b := range maskSource {
@@ -1453,7 +1556,7 @@ func (s *Service) RenderCompare5JPEG(ctx context.Context, jobID, jobImageID int6
 	}
 	drawImageBanner(p3, "3. BINARY MASK")
 
-	// 4. Source annotation boxes (unlabeled)
+	// 4. Source annotation boxes (unlabeled candidates)
 	p4 := scalePanel(origImg)
 	for _, b := range sourceBoxes {
 		r := image.Rect(int(b.X1*sx), int(b.Y1*sy), int(b.X2*sx), int(b.Y2*sy))
@@ -1461,27 +1564,34 @@ func (s *Service) RenderCompare5JPEG(ctx context.Context, jobID, jobImageID int6
 	}
 	drawImageBanner(p4, "4. CANDIDATE BOXES")
 
-	// 5. Labeled boxes (#index)
+	// 5. Final / VLM labeled boxes (#index matching VLMRecords.BoxID)
 	p5 := scalePanel(origImg)
-	keptIdx := 0
-	for _, b := range boxes {
+	for bi, b := range boxes {
 		if b.Rejected {
 			continue
 		}
-		keptIdx++
 		r := image.Rect(int(b.X1*sx), int(b.Y1*sy), int(b.X2*sx), int(b.Y2*sy))
 		boxCol := color.RGBA{R: 34, G: 197, B: 94, A: 255}
 		if b.ReviewStatus == ReviewStatusNeedsReview {
 			boxCol = color.RGBA{R: 245, G: 158, B: 11, A: 255}
 		}
 		drawRectOutline(p5, r, boxCol, 2)
-		tag := fmt.Sprintf("#%d", keptIdx)
-		tagSub := p5.SubImage(image.Rect(max(0, r.Min.X), max(0, r.Min.Y-18), min(panelWidth, r.Min.X+44), min(panelH, r.Min.Y))).(*image.RGBA)
+		tag := fmt.Sprintf("#%d", bi+1)
+		ty0, ty1 := r.Min.Y-18, r.Min.Y
+		if ty0 < 0 {
+			ty0 = max(0, r.Min.Y)
+			ty1 = min(panelH, ty0+18)
+		}
+		tagSub := p5.SubImage(image.Rect(max(0, r.Min.X), ty0, min(panelWidth, r.Min.X+44), ty1)).(*image.RGBA)
 		if tagSub.Bounds().Dx() > 8 && tagSub.Bounds().Dy() > 8 {
 			drawImageBanner(tagSub, tag)
 		}
 	}
-	drawImageBanner(p5, "5. VLM LABELED")
+	p5Banner := "5. FINAL BOXES"
+	if vlmLabeled {
+		p5Banner = "5. VLM LABELED"
+	}
+	drawImageBanner(p5, p5Banner)
 
 	return stitchHorizontalPanel([]*image.RGBA{p1, p2, p3, p4, p5}, panelH)
 }
@@ -1496,15 +1606,25 @@ func hasAnyMask(boxes []Box) bool {
 }
 
 // RenderJobHTMLReport generates a clean, self-contained HTML inspection report with funnel metrics,
-// calibration summary, red image-level warnings, and per-box VLM audit trace.
+// calibration summary, label distribution, red image-level warnings, and per-box VLM audit trace.
 func (s *Service) RenderJobHTMLReport(ctx context.Context, jobID int64) ([]byte, error) {
 	j, err := s.GetJob(ctx, jobID)
 	if err != nil {
 		return nil, err
 	}
-	items, _, err := s.ListJobImages(ctx, jobID, JobImagesQuery{Role: RoleTarget, Limit: 200, Offset: 0})
-	if err != nil {
-		return nil, err
+	const maxReportItems = 1000
+	var items []JobImage
+	totalTargets := 0
+	for offset := 0; offset < maxReportItems; offset += 200 {
+		page, total, lerr := s.ListJobImages(ctx, jobID, JobImagesQuery{Role: RoleTarget, Limit: 200, Offset: offset})
+		if lerr != nil {
+			return nil, lerr
+		}
+		totalTargets = total
+		items = append(items, page...)
+		if len(page) < 200 || len(items) >= total {
+			break
+		}
 	}
 
 	var b strings.Builder
@@ -1518,6 +1638,8 @@ h1{font-size:22px;margin:0 0 8px;}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:24px;}
 .kpi{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px 14px;}
 .kpi .k{font-size:12px;color:#94a3b8;}.kpi .v{font-size:22px;font-weight:700;margin-top:4px;}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:20px;}
+.chip{background:#1e293b;border:1px solid #334155;border-radius:999px;padding:4px 12px;font-size:12px;color:#e2e8f0;}
 .card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px;margin-bottom:16px;}
 .head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;}
 .flag{color:#f87171;font-weight:700;background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.4);padding:2px 8px;border-radius:999px;font-size:12px;}
@@ -1525,6 +1647,7 @@ h1{font-size:22px;margin:0 0 8px;}
 .badge.ok{background:rgba(16,185,129,.2);color:#34d399;border:1px solid rgba(16,185,129,.4);}
 .badge.drop{background:rgba(244,63,94,.2);color:#fb7185;border:1px solid rgba(244,63,94,.4);}
 .badge.warn{background:rgba(245,158,11,.2);color:#fbbf24;border:1px solid rgba(245,158,11,.4);}
+.notice{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fcd34d;border-radius:10px;padding:10px 14px;font-size:13px;margin-bottom:16px;}
 table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px;}
 th,td{border-bottom:1px solid #334155;padding:8px;text-align:left;vertical-align:top;}
 th{color:#94a3b8;font-weight:600;}
@@ -1555,10 +1678,38 @@ pre{background:#020617;color:#cbd5e1;padding:8px;border-radius:6px;white-space:p
 		addKPI("拒绝框", strconv.Itoa(j.Counts.RejectedBoxes))
 		addKPI("Mask 数", strconv.Itoa(j.Counts.MaskCount))
 	}
-	if j.Calibration != nil && j.Calibration.Threshold > 0 {
-		addKPI("校准阈值 (OK P99)", fmt.Sprintf("%.3f (OK误报 %d图)", j.Calibration.EffectiveThreshold, j.Calibration.OKRecheckFPImages))
+	if j.Calibration != nil && (j.Calibration.EffectiveThreshold > 0 || j.Calibration.Threshold > 0) {
+		calTitle := "校准阈值 (OK P99)"
+		switch strings.ToLower(strings.TrimSpace(j.Calibration.Method)) {
+		case "mean_sigma":
+			calTitle = "校准阈值 (均值+3σ)"
+		case "manual", "fixed":
+			calTitle = "校准阈值 (手动固定)"
+		}
+		effT := j.Calibration.EffectiveThreshold
+		if effT <= 0 {
+			effT = j.Calibration.Threshold
+		}
+		addKPI(calTitle, fmt.Sprintf("%.3f (OK误报 %d图)", effT, j.Calibration.OKRecheckFPImages))
 	}
 	b.WriteString(`</div>`)
+
+	if len(j.Summary.LabelCounts) > 0 {
+		keys := make([]string, 0, len(j.Summary.LabelCounts))
+		for k := range j.Summary.LabelCounts {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		b.WriteString(`<div class="chips">`)
+		for _, k := range keys {
+			b.WriteString(fmt.Sprintf(`<span class="chip">%s：<strong>%d</strong></span>`, html.EscapeString(k), j.Summary.LabelCounts[k]))
+		}
+		b.WriteString(`</div>`)
+	}
+
+	if totalTargets > len(items) {
+		b.WriteString(fmt.Sprintf(`<div class="notice">当前报告仅展示前 %d 张目标图片（共 %d 张），完整标注明细请使用导出包查看。</div>`, len(items), totalTargets))
+	}
 
 	for _, im := range items {
 		kept := 0

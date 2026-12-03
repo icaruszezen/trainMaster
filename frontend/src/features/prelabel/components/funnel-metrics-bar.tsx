@@ -96,19 +96,21 @@ export function FunnelMetricsBar({ dataCheck, calibration, funnel }: Props) {
                     {formatNumber(funnel.ok_recheck_fp_boxes)} 框
                   </Badge>
                 )}
-                {funnel.flagged_images > 0 && (
-                  <Badge
-                    variant="destructive"
-                    className="gap-1 px-1.5 py-0 text-[10px]"
-                  >
-                    <ShieldAlert className="size-3" />
-                    位置/残缺异常提醒 {formatNumber(funnel.flagged_images)} 图
-                    {funnel.tilt_images > 0 ? `（倾斜 ${funnel.tilt_images}` : "（"}
-                    {funnel.incomplete_images > 0
-                      ? `${funnel.tilt_images > 0 ? " · " : ""}残缺 ${funnel.incomplete_images}）`
-                      : "）"}
-                  </Badge>
-                )}
+                {funnel.flagged_images > 0 && (() => {
+                  const detailParts: string[] = []
+                  if (funnel.tilt_images > 0) detailParts.push(`倾斜 ${funnel.tilt_images}`)
+                  if (funnel.incomplete_images > 0) detailParts.push(`残缺 ${funnel.incomplete_images}`)
+                  return (
+                    <Badge
+                      variant="destructive"
+                      className="gap-1 px-1.5 py-0 text-[10px]"
+                    >
+                      <ShieldAlert className="size-3" />
+                      位置/残缺异常提醒 {formatNumber(funnel.flagged_images)} 图
+                      {detailParts.length > 0 ? `（${detailParts.join(" · ")}）` : ""}
+                    </Badge>
+                  )
+                })()}
               </div>
             </div>
           </CardHeader>

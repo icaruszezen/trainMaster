@@ -39,9 +39,7 @@ export function Compare5Card({
     (item.vlm_records && item.vlm_records.length > 0) ||
     item.boxes.some((b) => Boolean(b.vlm))
 
-  const compareUrl = `${prelabelCompare5Url(jobId, item.id, 360)}${
-    cacheKey ? `&v=${encodeURIComponent(String(cacheKey))}` : ""
-  }`
+  const compareUrl = prelabelCompare5Url(jobId, item.id, 360, cacheKey)
 
   const labelSummary = new Map<string, number>()
   for (const b of accepted) {

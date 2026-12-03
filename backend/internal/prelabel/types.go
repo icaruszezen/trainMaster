@@ -2,6 +2,8 @@ package prelabel
 
 import (
 	"encoding/json"
+	"math"
+	"strings"
 	"time"
 )
 
@@ -429,6 +431,43 @@ type CalibrationInfo struct {
 	AlignImpl          string  `json:"align_impl,omitempty"`
 }
 
+// UnmarshalJSON accepts both canonical Go field names and legacy/Python aliases
+// (mode, ok_p50/ok_p95/ok_p99, fixed -> manual) and backfills ok_recheck_rate when omitted.
+func (c *CalibrationInfo) UnmarshalJSON(data []byte) error {
+	type alias CalibrationInfo
+	type compat struct {
+		alias
+		LegacyMode  string   `json:"mode,omitempty"`
+		LegacyOKP50 *float64 `json:"ok_p50,omitempty"`
+		LegacyOKP95 *float64 `json:"ok_p95,omitempty"`
+		LegacyOKP99 *float64 `json:"ok_p99,omitempty"`
+	}
+	var aux compat
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*c = CalibrationInfo(aux.alias)
+	if c.Method == "" && aux.LegacyMode != "" {
+		c.Method = aux.LegacyMode
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Method), "fixed") {
+		c.Method = "manual"
+	}
+	if c.OKPeakP50 == 0 && aux.LegacyOKP50 != nil {
+		c.OKPeakP50 = *aux.LegacyOKP50
+	}
+	if c.OKPeakP95 == 0 && aux.LegacyOKP95 != nil {
+		c.OKPeakP95 = *aux.LegacyOKP95
+	}
+	if c.OKPeakP99 == 0 && aux.LegacyOKP99 != nil {
+		c.OKPeakP99 = *aux.LegacyOKP99
+	}
+	if c.OKCount > 0 && c.OKRecheckRate == 0 && c.OKRecheckFPImages > 0 {
+		c.OKRecheckRate = math.Round((float64(c.OKRecheckFPImages)/float64(c.OKCount))*10000) / 10000
+	}
+	return nil
+}
+
 // FunnelMetrics tracks end-to-end conversion through the industrial pre-annotation funnel.
 type FunnelMetrics struct {
 	NGTotal             int     `json:"ng_total"`
@@ -519,6 +558,7 @@ type RecomputeBoxesInput struct {
 	SourceAnnID         *int64   `json:"source_ann_id,omitempty"`
 	ThresholdMultiplier *float64 `json:"threshold_multiplier,omitempty"` // 0..3x calibrated threshold
 	ThresholdOverride   *float64 `json:"threshold_override,omitempty"`   // explicit raw threshold
+	Threshold           *float64 `json:"threshold,omitempty"`            // alias for threshold_override
 	BoxSource           string   `json:"box_source,omitempty"`           // "heat" (default instant) | "mask" (filter existing masks)
 	HeatRatio           *float64 `json:"heat_ratio,omitempty"`           // 0..1, smaller => larger box
 	PeakWindow          int      `json:"peak_window,omitempty"`          // 3 or 5

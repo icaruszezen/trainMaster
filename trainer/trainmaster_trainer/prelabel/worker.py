@@ -137,36 +137,41 @@ def _encode_png_b64(img_array: Any) -> str:
     return base64.b64encode(buf.tobytes()).decode("ascii")
 
 
-def _encode_rle(mask_u8: Any) -> dict[str, Any] | None:
-    """将二值 uint8 mask (0/1 或 0/255) 编码为 COCO RLE。"""
-    import numpy as np
-
-    binary = np.asfortranarray((mask_u8 > 0).astype(np.uint8))
-    h, w = int(binary.shape[0]), int(binary.shape[1])
+def _param_int(params: dict[str, Any], key: str, default: int) -> int:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
     try:
-        from pycocotools import mask as mask_utils
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
-        rle = mask_utils.encode(binary)
-        counts = rle["counts"]
-        if isinstance(counts, bytes):
-            counts = counts.decode("ascii")
-        return {"size": [h, w], "counts": counts}
-    except Exception:
-        # Pure-Python uncompressed COCO RLE fallback when pycocotools is absent.
-        flat = binary.ravel(order="F")
-        counts_list: list[int] = []
-        prev = 0
-        run = 0
-        for val in flat:
-            v = int(val)
-            if v == prev:
-                run += 1
-            else:
-                counts_list.append(run)
-                run = 1
-                prev = v
-        counts_list.append(run)
-        return {"size": [h, w], "counts": ",".join(str(x) for x in counts_list)}
+
+def _param_float(params: dict[str, Any], key: str, default: float) -> float:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _resolve_calibration_mode(params: dict[str, Any]) -> str:
+    if params.get("auto_calibrate") is False:
+        return "manual"
+    mode = str(params.get("calibration_mode", "p99") or "p99").strip().lower()
+    if mode in ("manual", "fixed", "off", "none"):
+        return "manual"
+    if mode == "mean_sigma":
+        return "mean_sigma"
+    return "p99"
+
+
+def _encode_rle(mask_u8: Any) -> dict[str, Any] | None:
+    """将二值 uint8 mask (0/1 或 0/255) 编码为标准 COCO 压缩 RLE。"""
+    return industrial_ops._encode_rle_pure(mask_u8)
 
 
 def _paint_mask_on_overlay(overlay: Any, mask_bin: Any, idx: int) -> None:
@@ -736,13 +741,17 @@ class DINOv2Runner:
 
         # Leave-one-out / in-distribution OK peak calibration (Spec Stage 2.2)
         method = str(self.params.get("method", "subspacead")).strip().lower()
+        cal_mode = _resolve_calibration_mode(self.params)
+        thr_mult = _param_float(self.params, "threshold_multiplier", 1.0)
+        fallback_thr = _param_float(self.params, "score_threshold", 0.45)
+
         ok_peaks: list[float] = []
-        ok_maps: list[Any] = []
-        for idx_i, p_np in enumerate(per_ok_patches):
-            if method == "subspacead":
-                s_map = score_subspacead_pca(p_np, subspace).reshape(grid_last, grid_last)
-            else:
-                if len(per_ok_patches) > 1:
+        loo_unavailable = method != "subspacead" and len(per_ok_patches) <= 1
+        if not loo_unavailable:
+            for idx_i, p_np in enumerate(per_ok_patches):
+                if method == "subspacead":
+                    s_map = score_subspacead_pca(p_np, subspace).reshape(grid_last, grid_last)
+                else:
                     # Leave-one-out against other OK patches (subsampled for speed)
                     others = [per_ok_patches[j] for j in range(len(per_ok_patches)) if j != idx_i]
                     other_mat = np.concatenate(others, axis=0)
@@ -753,29 +762,26 @@ class DINOv2Runner:
                     s_map = np.clip(1.0 - np.max(sim, axis=-1), 0.0, 2.0).reshape(
                         grid_last, grid_last
                     )
-                else:
-                    s_map = np.zeros((grid_last, grid_last), dtype=np.float32)
-            ok_maps.append(s_map.astype(np.float32))
-            ok_peaks.append(float(np.max(s_map)))
+                ok_peaks.append(float(np.max(s_map)))
 
-        cal_mode = str(self.params.get("calibration_mode", "p99"))
-        thr_mult = float(self.params.get("threshold_multiplier", 1.0) or 1.0)
-        user_thr = self.params.get("score_threshold")
-        user_thr_f = (
-            float(user_thr)
-            if (user_thr is not None and str(cal_mode).lower() == "manual")
-            else None
-        )
+        eff_cal_mode = "manual" if (cal_mode == "manual" or loo_unavailable) else cal_mode
+        user_thr_f = fallback_thr if eff_cal_mode == "manual" else None
         calib = industrial_ops.calibrate_ok_threshold(
             ok_peaks,
-            mode=cal_mode,
+            mode=eff_cal_mode,
             multiplier=thr_mult,
             user_threshold=user_thr_f,
             ok_dedup_removed=dedup_removed,
             model="dinov2",
+            algorithm=method,
             backbone=self.backbone_key,
             image_size=self.img_size,
+            aug_filter=aug_filter,
+            aug_filter_kernel=aug_kernel if aug_filter not in ("", "none", "off") else 0,
+            align_impl=str(self.params.get("align_impl", "none")),
         )
+        if loo_unavailable:
+            calib["ok_count"] = len(kept_paths)
         return {
             "bank": bank_dev,
             "subspace": subspace,
@@ -870,7 +876,7 @@ class DINOv2Runner:
             calib = fitted["calibration"]
 
         aug_filter = str(eff.get("aug_filter", "none"))
-        aug_kernel = int(eff.get("aug_filter_kernel", 3) or 3)
+        aug_kernel = _param_int(eff, "aug_filter_kernel", 3)
         bgr_proc = industrial_ops.apply_aug_filter(bgr_orig, aug_filter, aug_kernel)
         patches_init, grid = self._extract_tokens(bgr_proc)
         nearest_ok_idx, nearest_ok_score, nearest_pos = self._match_nearest_ok(
@@ -902,27 +908,32 @@ class DINOv2Runner:
 
         dist = self._score_from_patches(patches, grid, eff, bank, subspace)
 
-        cal_mode = str(eff.get("calibration_mode", "p99")).strip().lower()
-        thr_mult = float(eff.get("threshold_multiplier", 1.0) or 1.0)
-        if cal_mode != "manual" and calib and float(calib.get("threshold", 0.0)) > 0:
+        cal_mode = _resolve_calibration_mode(eff)
+        thr_mult = _param_float(eff, "threshold_multiplier", 1.0)
+        if (
+            cal_mode != "manual"
+            and calib
+            and str(calib.get("method", "")).lower() != "manual"
+            and float(calib.get("threshold", 0.0)) > 0
+        ):
             eff_thr = float(calib["threshold"]) * thr_mult
         else:
-            eff_thr = float(eff.get("score_threshold", 0.45))
+            eff_thr = _param_float(eff, "score_threshold", 0.45)
 
         boxes, masks_b64, heatmap_b64, max_score = industrial_ops.extract_boxes_from_raw_heatmap(
             dist,
             w,
             h,
             threshold=eff_thr,
-            peak_window=int(eff.get("peak_window", 3) or 3),
+            peak_window=_param_int(eff, "peak_window", 3),
             box_source=str(eff.get("box_source", "heat")),
-            heat_ratio=float(eff.get("heat_ratio", 0.55) or 0.55),
-            min_area=int(eff.get("min_area", 120) or 120),
-            min_box_frac=float(eff.get("min_box_frac", 0.0002) or 0.0),
-            max_box_frac=float(eff.get("max_box_frac", 0.70) or 1.0),
-            nms_iou=float(eff.get("nms_iou", 0.40) or 0.0),
-            contain_thr=float(eff.get("contain_thr", 0.85) or 0.0),
-            max_boxes=int(eff.get("max_boxes", 10) or 10),
+            heat_ratio=_param_float(eff, "heat_ratio", 0.55),
+            min_area=_param_int(eff, "min_area", 120),
+            min_box_frac=_param_float(eff, "min_box_frac", 0.0002),
+            max_box_frac=_param_float(eff, "max_box_frac", 0.70),
+            nms_iou=_param_float(eff, "nms_iou", 0.40),
+            contain_thr=_param_float(eff, "contain_thr", 0.85),
+            max_boxes=_param_int(eff, "max_boxes", 10),
             default_label=str(eff.get("default_label", "defect")),
             source_model="dinov2",
         )
@@ -930,15 +941,7 @@ class DINOv2Runner:
             dist, boxes, masks_b64 = industrial_ops.invert_aligned_map_and_boxes(
                 dist, boxes, masks_b64, affine_m, w, h
             )
-            _, _, heatmap_b64, max_score = industrial_ops.extract_boxes_from_raw_heatmap(
-                dist,
-                w,
-                h,
-                threshold=eff_thr,
-                box_source="mask",
-                max_boxes=0,
-                source_model="dinov2",
-            )
+            heatmap_b64, max_score = industrial_ops.render_heatmap_png_b64(dist, w, h, eff_thr)
 
         raw_hm_b64, raw_hm_shape = industrial_ops.encode_raw_heatmap_b64(dist)
         res: dict[str, Any] = {
@@ -1024,12 +1027,13 @@ class DINOv2Runner:
                 dist,
                 w,
                 h,
-                score_threshold=float(item_eff.get("score_threshold", 0.45)),
-                min_area=int(item_eff.get("min_area", 120)),
-                max_boxes=int(item_eff.get("max_boxes", 3)),
+                score_threshold=_param_float(item_eff, "score_threshold", 0.45),
+                min_area=_param_int(item_eff, "min_area", 120),
+                max_boxes=_param_int(item_eff, "max_boxes", 3),
                 default_label=str(item_eff.get("default_label", "defect")),
                 source_model="dinov2",
             )
+            raw_hm_b64, raw_hm_shape = industrial_ops.encode_raw_heatmap_b64(dist)
             results.append(
                 {
                     "id": it.get("id"),
@@ -1038,6 +1042,8 @@ class DINOv2Runner:
                     "height": h,
                     "boxes": boxes,
                     "heatmap_b64": heatmap_b64,
+                    "raw_heatmap_b64": raw_hm_b64,
+                    "raw_heatmap_shape": raw_hm_shape,
                     "max_score": max_score,
                 }
             )
@@ -1184,12 +1190,15 @@ class MuScRunner:
             default_label=str(eff.get("default_label", "defect")),
             source_model="musc",
         )
+        raw_hm_b64, raw_hm_shape = industrial_ops.encode_raw_heatmap_b64(maps[0])
         return {
             "ok": True,
             "width": w,
             "height": h,
             "boxes": boxes,
             "heatmap_b64": heatmap_b64,
+            "raw_heatmap_b64": raw_hm_b64,
+            "raw_heatmap_shape": raw_hm_shape,
             "max_score": max_score,
         }
 
@@ -1236,12 +1245,13 @@ class MuScRunner:
                 score_maps[idx],
                 w,
                 h,
-                score_threshold=float(item_eff.get("score_threshold", 0.45)),
-                min_area=int(item_eff.get("min_area", 120)),
-                max_boxes=int(item_eff.get("max_boxes", 3)),
+                score_threshold=_param_float(item_eff, "score_threshold", 0.45),
+                min_area=_param_int(item_eff, "min_area", 120),
+                max_boxes=_param_int(item_eff, "max_boxes", 3),
                 default_label=str(item_eff.get("default_label", "defect")),
                 source_model="musc",
             )
+            raw_hm_b64, raw_hm_shape = industrial_ops.encode_raw_heatmap_b64(score_maps[idx])
             results.append(
                 {
                     "id": it.get("id"),
@@ -1250,6 +1260,8 @@ class MuScRunner:
                     "height": h,
                     "boxes": boxes,
                     "heatmap_b64": heatmap_b64,
+                    "raw_heatmap_b64": raw_hm_b64,
+                    "raw_heatmap_shape": raw_hm_shape,
                     "max_score": max_score,
                 }
             )
@@ -1494,43 +1506,71 @@ class AnomalibRunner:
         ok_globals = np.stack(global_vecs, axis=0).astype(np.float32)
 
         # 5. Leave-one-out OK auto-calibration (Spec Stage 2.2)
+        cal_mode = _resolve_calibration_mode(self.params)
+        thr_mult = _param_float(self.params, "threshold_multiplier", 1.0)
+        fallback_thr = _param_float(self.params, "score_threshold", 0.50)
+
         ok_peaks: list[float] = []
         n_ok = len(single_banks)
-        for idx_i in range(n_ok):
-            if self.algorithm in ("dinomaly", "anomalyvfm"):
-                s_map = score_subspacead_pca(multi_banks[idx_i], dinomaly_sub).reshape(
-                    grid_last, grid_last
-                )
-            elif n_ok > 1:
-                others = [single_banks[j] for j in range(n_ok) if j != idx_i]
-                other_mat = np.concatenate(others, axis=0)
-                if other_mat.shape[0] > 4096:
-                    sel = np.linspace(0, other_mat.shape[0] - 1, 4096).astype(np.int64)
-                    other_mat = other_mat[sel]
-                sim = single_banks[idx_i] @ other_mat.T
-                s_map = np.clip(1.0 - np.max(sim, axis=-1), 0.0, 2.0).reshape(grid_last, grid_last)
-            else:
-                s_map = np.zeros((grid_last, grid_last), dtype=np.float32)
-            ok_peaks.append(float(np.max(s_map)))
+        loo_unavailable = self.algorithm not in ("dinomaly", "anomalyvfm") and n_ok <= 1
+        if not loo_unavailable:
+            for idx_i in range(n_ok):
+                if self.algorithm in ("dinomaly", "anomalyvfm"):
+                    s_map = score_subspacead_pca(multi_banks[idx_i], dinomaly_sub).reshape(
+                        grid_last, grid_last
+                    )
+                else:
+                    others = [single_banks[j] for j in range(n_ok) if j != idx_i]
+                    other_mat = np.concatenate(others, axis=0)
+                    if other_mat.shape[0] > 4096:
+                        sel = np.linspace(0, other_mat.shape[0] - 1, 4096).astype(np.int64)
+                        other_mat = other_mat[sel]
+                    sim = single_banks[idx_i] @ other_mat.T
+                    if self.algorithm == "anomalydino":
+                        k = min(3, other_mat.shape[0])
+                        topk = np.partition(sim, -k, axis=-1)[:, -k:]
+                        d = np.clip(1.0 - np.mean(topk, axis=-1), 0.0, 2.0)
+                        fg_i = _pca_foreground_mask(single_banks[idx_i], grid_last)
+                        s_map = np.where(fg_i, d, d * 0.35).reshape(grid_last, grid_last)
+                    elif self.algorithm == "cfa":
+                        c_dist = np.linalg.norm(single_banks[idx_i] - center_norm, axis=-1)
+                        excess = np.clip((c_dist - max(radius, 0.1)) / max(radius, 0.15), 0.0, 2.0)
+                        nn_dist = np.clip(1.0 - np.max(sim, axis=-1), 0.0, 2.0)
+                        s_map = (0.5 * excess + 0.5 * nn_dist).reshape(grid_last, grid_last)
+                    else:
+                        # PatchCore soft-reweighted k=5 neighborhood dispersion (matches _score_by_algorithm).
+                        k = min(5, other_mat.shape[0])
+                        topk_sim = np.sort(np.partition(sim, -k, axis=-1)[:, -k:], axis=-1)[:, ::-1]
+                        dists = np.clip(1.0 - topk_sim, 0.0, 2.0)
+                        nearest = dists[:, 0]
+                        shifted = (dists - np.max(dists, axis=-1, keepdims=True)) * 4.0
+                        exp_w = np.exp(shifted)
+                        weights = exp_w[:, 0] / np.maximum(np.sum(exp_w, axis=-1), 1e-8)
+                        s_map = np.clip(
+                            nearest * (1.0 - 0.35 * weights) + 0.35 * np.mean(dists, axis=-1),
+                            0.0,
+                            2.0,
+                        ).reshape(grid_last, grid_last)
+                ok_peaks.append(float(np.max(s_map)))
 
-        cal_mode = str(self.params.get("calibration_mode", "p99"))
-        thr_mult = float(self.params.get("threshold_multiplier", 1.0) or 1.0)
-        user_thr = self.params.get("score_threshold")
-        user_thr_f = (
-            float(user_thr)
-            if (user_thr is not None and str(cal_mode).lower() == "manual")
-            else None
-        )
+        eff_cal_mode = "manual" if (cal_mode == "manual" or loo_unavailable) else cal_mode
+        user_thr_f = fallback_thr if eff_cal_mode == "manual" else None
         calib = industrial_ops.calibrate_ok_threshold(
             ok_peaks,
-            mode=cal_mode,
+            mode=eff_cal_mode,
             multiplier=thr_mult,
             user_threshold=user_thr_f,
             ok_dedup_removed=dedup_removed,
             model=f"anomalib:{self.algorithm}",
+            algorithm=self.algorithm,
             backbone="dinov2_vitb14",
             image_size=self.img_size,
+            aug_filter=aug_filter,
+            aug_filter_kernel=aug_kernel if aug_filter not in ("", "none", "off") else 0,
+            align_impl=str(self.params.get("align_impl", "none")),
         )
+        if loo_unavailable:
+            calib["ok_count"] = n_ok
 
         return {
             "memory_bank": pc_bank,
@@ -1722,27 +1762,32 @@ class AnomalibRunner:
         dist = self._score_by_algorithm(alg, score_bgr, state)
 
         calib = state.get("calibration")
-        cal_mode = str(eff.get("calibration_mode", "p99")).strip().lower()
-        thr_mult = float(eff.get("threshold_multiplier", 1.0) or 1.0)
-        if cal_mode != "manual" and calib and float(calib.get("threshold", 0.0)) > 0:
+        cal_mode = _resolve_calibration_mode(eff)
+        thr_mult = _param_float(eff, "threshold_multiplier", 1.0)
+        if (
+            cal_mode != "manual"
+            and calib
+            and str(calib.get("method", "")).strip().lower() != "manual"
+            and float(calib.get("threshold", 0.0)) > 0
+        ):
             eff_thr = float(calib["threshold"]) * thr_mult
         else:
-            eff_thr = float(eff.get("score_threshold", 0.50))
+            eff_thr = _param_float(eff, "score_threshold", 0.50)
 
         boxes, masks_b64, heatmap_b64, max_score = industrial_ops.extract_boxes_from_raw_heatmap(
             dist,
             w,
             h,
             threshold=eff_thr,
-            peak_window=int(eff.get("peak_window", 3) or 3),
+            peak_window=_param_int(eff, "peak_window", 3),
             box_source=str(eff.get("box_source", "mask")),
-            heat_ratio=float(eff.get("heat_ratio", 0.55) or 0.55),
-            min_area=int(eff.get("min_area", 120) or 120),
-            min_box_frac=float(eff.get("min_box_frac", 0.0002) or 0.0),
-            max_box_frac=float(eff.get("max_box_frac", 0.70) or 1.0),
-            nms_iou=float(eff.get("nms_iou", 0.40) or 0.0),
-            contain_thr=float(eff.get("contain_thr", 0.85) or 0.0),
-            max_boxes=int(eff.get("max_boxes", 10) or 10),
+            heat_ratio=_param_float(eff, "heat_ratio", 0.55),
+            min_area=_param_int(eff, "min_area", 120),
+            min_box_frac=_param_float(eff, "min_box_frac", 0.0002),
+            max_box_frac=_param_float(eff, "max_box_frac", 0.70),
+            nms_iou=_param_float(eff, "nms_iou", 0.40),
+            contain_thr=_param_float(eff, "contain_thr", 0.85),
+            max_boxes=_param_int(eff, "max_boxes", 10),
             default_label=str(eff.get("default_label", "defect")),
             source_model="anomalib",
         )
@@ -1750,15 +1795,7 @@ class AnomalibRunner:
             dist, boxes, masks_b64 = industrial_ops.invert_aligned_map_and_boxes(
                 dist, boxes, masks_b64, affine_m, w, h
             )
-            _, _, heatmap_b64, max_score = industrial_ops.extract_boxes_from_raw_heatmap(
-                dist,
-                w,
-                h,
-                threshold=eff_thr,
-                box_source="mask",
-                max_boxes=0,
-                source_model="anomalib",
-            )
+            heatmap_b64, max_score = industrial_ops.render_heatmap_png_b64(dist, w, h)
 
         raw_hm_b64, raw_hm_shape = industrial_ops.encode_raw_heatmap_b64(dist)
         res: dict[str, Any] = {
@@ -3212,7 +3249,7 @@ class SAM2Runner:
 
         drop_invalid = bool(eff.get("drop_invalid_mask", False))
         split_components = bool(eff.get("split_components", False))
-        min_area = int(eff.get("min_area", 40) or 40)
+        min_area = _param_int(eff, "min_area", 40)
 
         out_boxes: list[dict[str, Any]] = []
         masks_b64: list[str] = []
@@ -3722,7 +3759,7 @@ class SAM3Runner:
                     # Standard per-box refinement reusing the single encoded image state.
                     drop_invalid = bool(eff.get("drop_invalid_mask", False))
                     split_components = bool(eff.get("split_components", False))
-                    min_area = int(eff.get("min_area", 40) or 40)
+                    min_area = _param_int(eff, "min_area", 40)
                     for idx, box in enumerate(active_boxes):
                         if hasattr(self.processor, "reset_all_prompts"):
                             self.processor.reset_all_prompts(state)
@@ -3859,7 +3896,7 @@ class SAM3Runner:
                 # Performance fix: batch all bboxes into a single Ultralytics SAM predict call!
                 drop_invalid = bool(eff.get("drop_invalid_mask", False))
                 split_components = bool(eff.get("split_components", False))
-                min_area = int(eff.get("min_area", 40) or 40)
+                min_area = _param_int(eff, "min_area", 40)
                 res = self.model.predict(
                     source=bgr, bboxes=all_bboxes, device=self.device, verbose=False
                 )
@@ -3868,6 +3905,12 @@ class SAM3Runner:
                     if (res and getattr(res[0], "masks", None) is not None)
                     else []
                 )
+                b_data = getattr(res[0], "boxes", None) if res else None
+                confs = (
+                    b_data.conf.detach().cpu().numpy()
+                    if (b_data is not None and getattr(b_data, "conf", None) is not None)
+                    else None
+                )
                 for idx, box in enumerate(active_boxes):
                     mask_bin = None
                     if idx < len(m_data):
@@ -3875,7 +3918,9 @@ class SAM3Runner:
                             m_data[idx].astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR
                         )
                         mask_bin = (m_r > 0.5).astype(np.uint8)
-                    mask_score = float(box.get("score", 1.0))
+                    mask_score = (
+                        float(confs[idx]) if (confs is not None and idx < len(confs)) else 1.0
+                    )
                     if drop_invalid or split_components:
                         r_boxes, r_masks = industrial_ops.refine_sam_mask_boxes(
                             box,

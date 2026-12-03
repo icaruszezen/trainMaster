@@ -775,7 +775,7 @@ func compilePrelabel(
 	}
 
 	if len(nonPrelabelTypes) > 0 {
-		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含非预标注扩展节点（%s），当前智能预标注批量引擎暂仅支持内置 AI 预标注模型", strings.Join(nonPrelabelTypes, "、")))
+		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含非预标注扩展节点（%s），当前智能预标注批量引擎暂仅支持内置 AI 预标注模型与框后处理节点", strings.Join(nonPrelabelTypes, "、")))
 	}
 	if endCount != 1 {
 		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含 %d 个结束节点（智能预标注批量任务仅支持单终点的线性链路）", endCount))

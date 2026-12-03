@@ -271,7 +271,14 @@ export function ModelParamsEditor({
             <Select
               disabled={disabled}
               value={calMode}
-              onValueChange={(v) => set("calibration_mode", v)}
+              onValueChange={(v) => {
+                if (disabled) return
+                onChange({
+                  ...params,
+                  calibration_mode: v,
+                  auto_calibrate: v !== "manual",
+                })
+              }}
             >
               <SelectTrigger className="h-8 w-full min-w-0 text-xs">
                 <SelectValue />
@@ -391,7 +398,11 @@ export function ModelParamsEditor({
                 step={2}
                 fallback={3}
                 value={Number(params.aug_filter_kernel ?? 3)}
-                onChange={(v) => set("aug_filter_kernel", v % 2 === 0 ? v + 1 : v)}
+                onChange={(v) => {
+                  const clamped = Math.max(3, Math.min(15, Math.round(v)))
+                  const odd = clamped % 2 === 0 ? (clamped >= 15 ? 15 : clamped + 1) : clamped
+                  set("aug_filter_kernel", odd)
+                }}
               />
             </div>
           )}
@@ -1062,11 +1073,11 @@ export function ModelParamsEditor({
             />
           </div>
           <div className="grid gap-1.5">
-            <Label className="text-xs">嵌套包含去重 (contain_thr)</Label>
+            <Label className="text-xs">嵌套包含去重 (contain_thr · 0 关闭)</Label>
             <NumericParamInput
               disabled={disabled}
               step="0.05"
-              min={0.1}
+              min={0}
               max={1.0}
               fallback={0.75}
               value={Number(params.contain_thr ?? 0.75)}
@@ -1127,7 +1138,7 @@ export function ModelParamsEditor({
               disabled={disabled}
               step="0.05"
               min={0}
-              max={10}
+              max={1.0}
               fallback={0}
               value={Number(params.min_score ?? 0)}
               onChange={(v) => set("min_score", v)}
@@ -1139,9 +1150,9 @@ export function ModelParamsEditor({
               disabled={disabled}
               step="0.05"
               min={0}
-              max={100}
-              fallback={10}
-              value={Number(params.max_score ?? 10)}
+              max={1.0}
+              fallback={1.0}
+              value={Number(params.max_score ?? 1.0)}
               onChange={(v) => set("max_score", v)}
             />
           </div>
@@ -1447,8 +1458,8 @@ export function ModelParamsEditor({
                   step="0.05"
                   min={0.1}
                   max={0.99}
-                  fallback={0.65}
-                  value={Number(params.cloud_conf_threshold ?? 0.65)}
+                  fallback={0.7}
+                  value={Number(params.cloud_conf_threshold ?? 0.7)}
                   onChange={(v) => set("cloud_conf_threshold", v)}
                 />
               </div>

@@ -97,7 +97,11 @@ func DecodeRawHeatmap(data []byte) (RawHeatmap, error) {
 	}
 	vals := make([]float32, h*w)
 	for i := range vals {
-		vals[i] = math.Float32frombits(binary.LittleEndian.Uint32(payload[12+i*4 : 16+i*4]))
+		v := math.Float32frombits(binary.LittleEndian.Uint32(payload[12+i*4 : 16+i*4]))
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			v = 0
+		}
+		vals[i] = v
 	}
 	return RawHeatmap{Height: h, Width: w, Values: vals}, nil
 }
@@ -168,11 +172,11 @@ func boxIoU(a, b Box) float64 {
 	return inter / union
 }
 
-// FilterAndPostprocessBoxes runs deterministic filtering: rejected drop, label filters,
-// score range, pixel area & image-area fraction bounds, containment filtering, NMS, and max_boxes cap.
-func FilterAndPostprocessBoxes(boxes []Box, imgW, imgH int, opts BoxPostprocessOptions) (kept []Box, dropped []Box) {
+// filterAndPostprocessIndexed returns the original indices of kept and dropped boxes
+// so callers can map per-box metadata (such as deferred mask specs) without fragile float matching.
+func filterAndPostprocessIndexed(boxes []Box, imgW, imgH int, opts BoxPostprocessOptions) (keptIdx []int, droppedIdx []int) {
 	if len(boxes) == 0 {
-		return []Box{}, []Box{}
+		return nil, nil
 	}
 	imgArea := float64(max(0, imgW) * max(0, imgH))
 
@@ -189,52 +193,52 @@ func FilterAndPostprocessBoxes(boxes []Box, imgW, imgH int, opts BoxPostprocessO
 		}
 	}
 
-	candidates := make([]Box, 0, len(boxes))
-	dropped = make([]Box, 0)
+	candIdx := make([]int, 0, len(boxes))
+	droppedIdx = make([]int, 0)
 
-	for _, b := range boxes {
+	for i, b := range boxes {
 		if opts.DropRejected && b.Rejected {
-			dropped = append(dropped, b)
+			droppedIdx = append(droppedIdx, i)
 			continue
 		}
 		if opts.MinScore > 0 && b.Score < opts.MinScore {
-			dropped = append(dropped, b)
+			droppedIdx = append(droppedIdx, i)
 			continue
 		}
 		if opts.MaxScore > 0 && opts.MaxScore < 1.0 && b.Score > opts.MaxScore {
-			dropped = append(dropped, b)
+			droppedIdx = append(droppedIdx, i)
 			continue
 		}
 		lbl := strings.ToLower(strings.TrimSpace(b.Label))
 		if len(incSet) > 0 && !incSet[lbl] {
-			dropped = append(dropped, b)
+			droppedIdx = append(droppedIdx, i)
 			continue
 		}
 		if len(excSet) > 0 && excSet[lbl] {
-			dropped = append(dropped, b)
+			droppedIdx = append(droppedIdx, i)
 			continue
 		}
 		area := boxArea(b)
 		if area <= 0 {
-			dropped = append(dropped, b)
+			droppedIdx = append(droppedIdx, i)
 			continue
 		}
 		if opts.MinArea > 0 && area < opts.MinArea {
-			dropped = append(dropped, b)
+			droppedIdx = append(droppedIdx, i)
 			continue
 		}
 		if imgArea > 0 {
 			frac := area / imgArea
 			if opts.MinBoxFrac > 0 && frac < opts.MinBoxFrac {
-				dropped = append(dropped, b)
+				droppedIdx = append(droppedIdx, i)
 				continue
 			}
 			if opts.MaxBoxFrac > 0 && frac > opts.MaxBoxFrac {
-				dropped = append(dropped, b)
+				droppedIdx = append(droppedIdx, i)
 				continue
 			}
 		}
-		candidates = append(candidates, b)
+		candIdx = append(candIdx, i)
 	}
 
 	// Sort by peak anomaly score (if HeatStats present) else box Score descending.
@@ -244,76 +248,105 @@ func FilterAndPostprocessBoxes(boxes []Box, imgW, imgH int, opts BoxPostprocessO
 		}
 		return b.Score
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		si, sj := scoreOf(candidates[i]), scoreOf(candidates[j])
+	sort.SliceStable(candIdx, func(i, j int) bool {
+		bi, bj := boxes[candIdx[i]], boxes[candIdx[j]]
+		si, sj := scoreOf(bi), scoreOf(bj)
 		if si != sj {
 			return si > sj
 		}
-		return boxArea(candidates[i]) > boxArea(candidates[j])
+		return boxArea(bi) > boxArea(bj)
 	})
 
-	// Containment filtering: drop small box almost completely inside a larger box.
-	if opts.ContainThr > 0 && opts.ContainThr <= 1.0 && len(candidates) > 1 {
-		suppress := make([]bool, len(candidates))
-		for i := range candidates {
-			if suppress[i] {
+	// Containment filtering: iterate largest area first so a suppressed box never suppresses smaller boxes.
+	if opts.ContainThr > 0 && opts.ContainThr <= 1.0 && len(candIdx) > 1 {
+		areaOrder := make([]int, len(candIdx))
+		for pos := range areaOrder {
+			areaOrder[pos] = pos
+		}
+		sort.SliceStable(areaOrder, func(a, b int) bool {
+			pa, pb := areaOrder[a], areaOrder[b]
+			aa, ab := boxArea(boxes[candIdx[pa]]), boxArea(boxes[candIdx[pb]])
+			if aa != ab {
+				return aa > ab
+			}
+			return pa < pb
+		})
+		suppress := make([]bool, len(candIdx))
+		for aIdx, posI := range areaOrder {
+			if suppress[posI] {
 				continue
 			}
-			ai := boxArea(candidates[i])
-			for j := range candidates {
-				if i == j || suppress[j] {
+			boxI := boxes[candIdx[posI]]
+			for _, posJ := range areaOrder[aIdx+1:] {
+				if suppress[posJ] {
 					continue
 				}
-				aj := boxArea(candidates[j])
-				// Only drop strictly smaller (or equal area lower-ranked) box contained in larger box.
-				if aj > ai || (aj == ai && j < i) {
+				boxJ := boxes[candIdx[posJ]]
+				aj := boxArea(boxJ)
+				if aj <= 0 {
 					continue
 				}
-				inter := boxIntersection(candidates[i], candidates[j])
-				if aj > 0 && inter/aj >= opts.ContainThr {
-					suppress[j] = true
+				inter := boxIntersection(boxI, boxJ)
+				if inter/aj >= opts.ContainThr {
+					suppress[posJ] = true
 				}
 			}
 		}
-		next := make([]Box, 0, len(candidates))
-		for i, b := range candidates {
-			if suppress[i] {
-				dropped = append(dropped, b)
+		next := make([]int, 0, len(candIdx))
+		for pos, orig := range candIdx {
+			if suppress[pos] {
+				droppedIdx = append(droppedIdx, orig)
 			} else {
-				next = append(next, b)
+				next = append(next, orig)
 			}
 		}
-		candidates = next
+		candIdx = next
 	}
 
 	// Greedy NMS when nms_iou > 0.
-	if opts.NMSIoU > 0 && opts.NMSIoU < 1.0 && len(candidates) > 1 {
-		kept = make([]Box, 0, len(candidates))
-		for _, cand := range candidates {
+	if opts.NMSIoU > 0 && opts.NMSIoU < 1.0 && len(candIdx) > 1 {
+		keptIdx = make([]int, 0, len(candIdx))
+		for _, orig := range candIdx {
+			cand := boxes[orig]
 			overlapped := false
-			for _, k := range kept {
-				if boxIoU(cand, k) >= opts.NMSIoU {
+			for _, kOrig := range keptIdx {
+				if boxIoU(cand, boxes[kOrig]) >= opts.NMSIoU {
 					overlapped = true
 					break
 				}
 			}
 			if overlapped {
-				dropped = append(dropped, cand)
+				droppedIdx = append(droppedIdx, orig)
 			} else {
-				kept = append(kept, cand)
+				keptIdx = append(keptIdx, orig)
 			}
 		}
 	} else {
-		kept = candidates
+		keptIdx = candIdx
 	}
 
 	// Per-image cap.
-	if opts.MaxBoxes > 0 && len(kept) > opts.MaxBoxes {
-		dropped = append(dropped, kept[opts.MaxBoxes:]...)
-		kept = kept[:opts.MaxBoxes]
+	if opts.MaxBoxes > 0 && len(keptIdx) > opts.MaxBoxes {
+		droppedIdx = append(droppedIdx, keptIdx[opts.MaxBoxes:]...)
+		keptIdx = keptIdx[:opts.MaxBoxes]
 	}
-	if kept == nil {
-		kept = []Box{}
+	return keptIdx, droppedIdx
+}
+
+// FilterAndPostprocessBoxes runs deterministic filtering: rejected drop, label filters,
+// score range, pixel area & image-area fraction bounds, containment filtering, NMS, and max_boxes cap.
+func FilterAndPostprocessBoxes(boxes []Box, imgW, imgH int, opts BoxPostprocessOptions) (kept []Box, dropped []Box) {
+	if len(boxes) == 0 {
+		return []Box{}, []Box{}
+	}
+	keptIdx, droppedIdx := filterAndPostprocessIndexed(boxes, imgW, imgH, opts)
+	kept = make([]Box, len(keptIdx))
+	for i, orig := range keptIdx {
+		kept[i] = boxes[orig]
+	}
+	dropped = make([]Box, len(droppedIdx))
+	for i, orig := range droppedIdx {
+		dropped[i] = boxes[orig]
 	}
 	return kept, dropped
 }
@@ -323,14 +356,14 @@ func FilterAndPostprocessBoxes(boxes []Box, imgW, imgH int, opts BoxPostprocessO
 type HeatmapExtractOptions struct {
 	Threshold    float64
 	PeakWindow   int     // 3 or 5
-	HeatRatio    float64 // 0..1; smaller => larger box (0.01 ~ full component, 1.0 ~ peak only)
+	HeatRatio    float64 // 0..1; smaller => larger box (core_thr = max(thr, peak * heatRatio))
 	DefaultLabel string
 	SourceModel  string
 	Post         BoxPostprocessOptions
 }
 
 // ExtractBoxesFromRawHeatmap runs local peak detection + connected components +
-// heat-core shrink + RLE/PNG mask generation + deterministic post-processing in pure Go.
+// heat-core shrink + deterministic post-processing + deferred RLE/PNG mask generation in pure Go.
 func ExtractBoxesFromRawHeatmap(
 	hm RawHeatmap,
 	imgW, imgH int,
@@ -347,7 +380,7 @@ func ExtractBoxesFromRawHeatmap(
 	}
 	heatRatio := opts.HeatRatio
 	if heatRatio <= 0 {
-		heatRatio = 0.8
+		heatRatio = 0.55
 	}
 	if heatRatio > 1.0 {
 		heatRatio = 1.0
@@ -427,7 +460,8 @@ func ExtractBoxesFromRawHeatmap(
 			compID[start] = cid
 			queue = append(queue[:0], start)
 			cd := compData{
-				minVal: grid[start],
+				peakVal: grid[start],
+				minVal:  grid[start],
 			}
 			for len(queue) > 0 {
 				cur := queue[0]
@@ -471,30 +505,17 @@ func ExtractBoxesFromRawHeatmap(
 	scaleX := float64(imgW) / float64(workW)
 	scaleY := float64(imgH) / float64(workH)
 	pixelAreaScale := scaleX * scaleY
+	scoreDenom := math.Max(opts.Threshold*2.0, 1e-6)
 
-	type boxWithMask struct {
-		box     Box
-		maskPNG []byte
+	type candidateSpec struct {
+		box        Box
+		corePixels []int
 	}
-	rawOut := make([]boxWithMask, 0, len(comps))
+	cands := make([]candidateSpec, 0, len(comps))
 
 	for _, cd := range comps {
-		// Heat-core retention: keep top (1 - heatRatio) quantile?
-		// Per spec 4.2: "热核保留比例：按局部窗口内热值分位切分；比例越小框越大（1%≈整窗，100%≈仅峰值）".
-		// So quantile cut = heatRatio * 100 percentile of values in component (clamped so peak is always kept).
-		vals := make([]float32, len(cd.pixels))
-		for i, p := range cd.pixels {
-			vals[i] = grid[p]
-		}
-		sort.Slice(vals, func(i, j int) bool { return vals[i] < vals[j] })
-		qIdx := int(math.Floor(heatRatio * float64(len(vals)-1)))
-		if qIdx < 0 {
-			qIdx = 0
-		}
-		if qIdx >= len(vals) {
-			qIdx = len(vals) - 1
-		}
-		cut := vals[qIdx]
+		// Match Python Stage 3 heat-core threshold: keep pixels >= max(thr, peak * heatRatio).
+		coreThr := float32(math.Max(float64(thr), float64(cd.peakVal)*heatRatio))
 
 		minX, minY := workW, workH
 		maxX, maxY := -1, -1
@@ -505,7 +526,7 @@ func ExtractBoxesFromRawHeatmap(
 
 		for _, p := range cd.pixels {
 			v := grid[p]
-			if v < cut {
+			if v < coreThr {
 				continue
 			}
 			corePixels = append(corePixels, p)
@@ -542,37 +563,9 @@ func ExtractBoxesFromRawHeatmap(
 			continue
 		}
 
-		// Build full-resolution (or work-res scaled to full-res) binary mask for RLE & PNG.
-		maskBin := make([]uint8, imgW*imgH)
-		coreSet := make([]bool, workW*workH)
-		for _, p := range corePixels {
-			coreSet[p] = true
-		}
-		maskArea := 0
-		for iy := int(math.Floor(y1)); iy < int(math.Ceil(y2)) && iy < imgH; iy++ {
-			wy := min(workH-1, int(float64(iy)/scaleY))
-			rowOff := iy * imgW
-			wRow := wy * workW
-			for ix := int(math.Floor(x1)); ix < int(math.Ceil(x2)) && ix < imgW; ix++ {
-				wx := min(workW-1, int(float64(ix)/scaleX))
-				if coreSet[wRow+wx] {
-					maskBin[rowOff+ix] = 1
-					maskArea++
-				}
-			}
-		}
-		if maskArea == 0 {
-			maskArea = max(1, int(math.Round(float64(len(corePixels))*pixelAreaScale)))
-		}
-
-		// Confidence in [0,1]: smooth monotonic mapping relative to threshold while preserving raw peak in HeatStats.
-		conf := float64(coreMax)
-		if conf > 1.0 {
-			ratio := conf / math.Max(opts.Threshold, 1e-6)
-			conf = clampFloat(0.5+0.5*math.Tanh((ratio-1.0)*1.2), 0.05, 0.9999)
-		} else {
-			conf = clampFloat(conf, 0, 1)
-		}
+		// Monotonic [0,1] display confidence derived from threshold multiple (matching Python).
+		conf := clampFloat(float64(coreMax)/scoreDenom, 0, 1)
+		approxMaskArea := float64(max(1, int(math.Round(float64(len(corePixels))*pixelAreaScale))))
 
 		b := Box{
 			X1:          x1,
@@ -583,47 +576,79 @@ func ExtractBoxesFromRawHeatmap(
 			Score:       math.Round(conf*10000) / 10000,
 			SourceModel: srcModel,
 			Sources:     []string{srcModel},
-			MaskArea:    float64(maskArea),
+			MaskArea:    approxMaskArea,
 			MaskScore:   math.Round(conf*10000) / 10000,
-			MaskRLE:     EncodeMaskRLE(maskBin, imgW, imgH),
 			HeatStats: &HeatStats{
 				Min:  math.Round(float64(coreMin)*10000) / 10000,
 				Mean: math.Round((coreSum/float64(len(corePixels)))*10000) / 10000,
 				Max:  math.Round(float64(coreMax)*10000) / 10000,
 			},
 		}
-		pngBytes, _ := EncodeBinaryMaskPNG(maskBin, imgW, imgH)
-		rawOut = append(rawOut, boxWithMask{box: b, maskPNG: pngBytes})
+		cands = append(cands, candidateSpec{box: b, corePixels: corePixels})
 	}
 
-	rawBoxes := make([]Box, len(rawOut))
-	for i, item := range rawOut {
+	rawBoxes := make([]Box, len(cands))
+	for i, item := range cands {
 		rawBoxes[i] = item.box
 	}
-	keptBoxes, _ := FilterAndPostprocessBoxes(rawBoxes, imgW, imgH, opts.Post)
+	keptIdx, _ := filterAndPostprocessIndexed(rawBoxes, imgW, imgH, opts.Post)
 
-	// Align masks with keptBoxes by matching bbox coordinates.
-	keptMasks := make([][]byte, len(keptBoxes))
-	used := make([]bool, len(rawOut))
-	for ki, kb := range keptBoxes {
-		for ri, item := range rawOut {
-			if used[ri] {
-				continue
-			}
-			if item.box.X1 == kb.X1 && item.box.Y1 == kb.Y1 && item.box.X2 == kb.X2 && item.box.Y2 == kb.Y2 {
-				keptMasks[ki] = item.maskPNG
-				used[ri] = true
-				break
+	// Build full-resolution RLE & PNG masks ONLY for surviving boxes after post-processing.
+	keptBoxes := make([]Box, len(keptIdx))
+	keptMasks := make([][]byte, len(keptIdx))
+	coreSet := make([]bool, workW*workH)
+	for ki, origIdx := range keptIdx {
+		spec := cands[origIdx]
+		kb := spec.box
+		for _, p := range spec.corePixels {
+			coreSet[p] = true
+		}
+
+		maskBin := make([]uint8, imgW*imgH)
+		maskArea := 0
+		yStart := max(0, int(math.Floor(kb.Y1)))
+		yEnd := min(imgH, int(math.Ceil(kb.Y2)))
+		xStart := max(0, int(math.Floor(kb.X1)))
+		xEnd := min(imgW, int(math.Ceil(kb.X2)))
+		for iy := yStart; iy < yEnd; iy++ {
+			wy := min(workH-1, int(float64(iy)/scaleY))
+			rowOff := iy * imgW
+			wRow := wy * workW
+			for ix := xStart; ix < xEnd; ix++ {
+				wx := min(workW-1, int(float64(ix)/scaleX))
+				if coreSet[wRow+wx] {
+					maskBin[rowOff+ix] = 1
+					maskArea++
+				}
 			}
 		}
+		for _, p := range spec.corePixels {
+			coreSet[p] = false
+		}
+		if maskArea > 0 {
+			kb.MaskArea = float64(maskArea)
+		}
+		kb.MaskRLE = EncodeMaskRLE(maskBin, imgW, imgH)
+		pngBytes, _ := EncodeBinaryMaskPNG(maskBin, imgW, imgH)
+		keptBoxes[ki] = kb
+		keptMasks[ki] = pngBytes
 	}
 	return keptBoxes, keptMasks, nil
+}
+
+func sanitizeFloat32(v float32) float32 {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		return 0
+	}
+	return v
 }
 
 func upsampleBilinearFloat32(hm RawHeatmap, dstW, dstH int) []float32 {
 	out := make([]float32, dstW*dstH)
 	if hm.Width == dstW && hm.Height == dstH {
-		copy(out, hm.Values)
+		for i, v := range hm.Values {
+			out[i] = sanitizeFloat32(v)
+		}
 		return out
 	}
 	scaleX := float64(hm.Width) / float64(dstW)
@@ -657,10 +682,10 @@ func upsampleBilinearFloat32(hm RawHeatmap, dstW, dstH int) []float32 {
 				x1 = x0
 				fx = 0
 			}
-			v00 := hm.Values[row0+x0]
-			v10 := hm.Values[row0+x1]
-			v01 := hm.Values[row1+x0]
-			v11 := hm.Values[row1+x1]
+			v00 := sanitizeFloat32(hm.Values[row0+x0])
+			v10 := sanitizeFloat32(hm.Values[row0+x1])
+			v01 := sanitizeFloat32(hm.Values[row1+x0])
+			v11 := sanitizeFloat32(hm.Values[row1+x1])
 			top := v00 + (v10-v00)*fx
 			bot := v01 + (v11-v01)*fx
 			out[dstRow+x] = top + (bot-top)*fy
@@ -669,12 +694,13 @@ func upsampleBilinearFloat32(hm RawHeatmap, dstW, dstH int) []float32 {
 	return out
 }
 
-// EncodeMaskRLE encodes a row-major binary mask (0/1) into uncompressed COCO RLE (column-major runs).
+// EncodeMaskRLE encodes a row-major binary mask (0/1) into standard COCO LEB128
+// compressed RLE (column-major runs, compatible with pycocotools mask.decode).
 func EncodeMaskRLE(mask []uint8, w, h int) *MaskRLE {
 	if w <= 0 || h <= 0 || len(mask) < w*h {
 		return nil
 	}
-	var counts []string
+	var runs []int
 	prev := uint8(0)
 	run := 0
 	for x := 0; x < w; x++ {
@@ -686,17 +712,114 @@ func EncodeMaskRLE(mask []uint8, w, h int) *MaskRLE {
 			if v == prev {
 				run++
 			} else {
-				counts = append(counts, strconv.Itoa(run))
+				runs = append(runs, run)
 				run = 1
 				prev = v
 			}
 		}
 	}
-	counts = append(counts, strconv.Itoa(run))
+	runs = append(runs, run)
+
+	out := make([]byte, 0, len(runs)*2)
+	for i, cnt := range runs {
+		x := int64(cnt)
+		if i > 2 {
+			x -= int64(runs[i-2])
+		}
+		for {
+			c := x & 0x1f
+			x >>= 5
+			var more bool
+			if c&0x10 != 0 {
+				more = x != -1
+			} else {
+				more = x != 0
+			}
+			if more {
+				c |= 0x20
+			}
+			out = append(out, byte(c+48))
+			if !more {
+				break
+			}
+		}
+	}
 	return &MaskRLE{
 		Size:   [2]int{h, w},
-		Counts: strings.Join(counts, ","),
+		Counts: string(out),
 	}
+}
+
+// DecodeMaskRLE decodes a standard COCO LEB128 compressed RLE (or legacy comma-separated counts)
+// back into a row-major 0/1 binary mask of length h*w.
+func DecodeMaskRLE(rle *MaskRLE) ([]uint8, error) {
+	if rle == nil || rle.Size[0] <= 0 || rle.Size[1] <= 0 {
+		return nil, fmt.Errorf("invalid mask rle")
+	}
+	h, w := rle.Size[0], rle.Size[1]
+	total := h * w
+	var runs []int
+	if strings.Contains(rle.Counts, ",") {
+		for _, tok := range strings.Split(rle.Counts, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(tok))
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("invalid legacy rle count %q", tok)
+			}
+			runs = append(runs, n)
+		}
+	} else {
+		s := rle.Counts
+		p := 0
+		for p < len(s) {
+			var x int64
+			k := uint(0)
+			more := true
+			for more {
+				if p >= len(s) {
+					return nil, fmt.Errorf("truncated coco rle string")
+				}
+				c := int64(s[p]) - 48
+				if c < 0 {
+					return nil, fmt.Errorf("invalid coco rle byte %d", s[p])
+				}
+				x |= (c & 0x1f) << (5 * k)
+				more = (c & 0x20) != 0
+				p++
+				k++
+				if !more && (c&0x10) != 0 {
+					x |= -(int64(1) << (5 * k))
+				}
+			}
+			if len(runs) > 2 {
+				x += int64(runs[len(runs)-2])
+			}
+			if x < 0 {
+				return nil, fmt.Errorf("negative decoded rle run %d", x)
+			}
+			runs = append(runs, int(x))
+		}
+	}
+	mask := make([]uint8, total)
+	pos := 0
+	val := uint8(0)
+	for _, r := range runs {
+		if pos+r > total {
+			return nil, fmt.Errorf("rle run overflow (%d > %d)", pos+r, total)
+		}
+		if val == 1 {
+			for k := pos; k < pos+r; k++ {
+				col := k / h
+				row := k % h
+				mask[row*w+col] = 1
+			}
+		}
+		pos += r
+		val ^= 1
+	}
+	if pos != total {
+		return nil, fmt.Errorf("rle decoded length %d != %d", pos, total)
+	}
+	return mask, nil
 }
 
 // EncodeBinaryMaskPNG encodes a row-major 0/1 mask into a grayscale PNG (0/255).
@@ -730,9 +853,16 @@ func (s *Service) runBoxFilterStep(ctx context.Context, jobID int64, stepIdx int
 	step := j.Pipeline[stepIdx]
 	opts := BoxPostprocessOptionsFromParams(step.Params)
 
-	_, _ = s.db.Exec(ctx, `UPDATE prelabel_jobs SET status = 'running', current_step_index = $2,
+	if _, err := s.db.Exec(ctx, `UPDATE prelabel_jobs SET status = 'running', current_step_index = $2,
 			stage = 'postprocessing', started_at = coalesce(started_at, now()), updated_at = now()
-		WHERE id = $1 AND status IN ('queued', 'running')`, jobID, stepIdx)
+		WHERE id = $1 AND status IN ('queued', 'running')`, jobID, stepIdx); err != nil {
+		s.failJob(jobID, "更新后处理任务状态失败："+err.Error(), "")
+		return
+	}
+
+	var preDone int
+	_ = s.db.QueryRow(ctx, `SELECT count(*) FROM prelabel_job_images
+		WHERE job_id = $1 AND role = 'target' AND last_step_index >= $2`, jobID, stepIdx).Scan(&preDone)
 
 	rows, err := s.db.Query(ctx, `SELECT id, width, height, boxes
 		FROM prelabel_job_images
@@ -780,13 +910,16 @@ func (s *Service) runBoxFilterStep(ctx context.Context, jobID int64, stepIdx int
 			"boxes":         kept,
 			"dropped_count": len(dropped),
 		})
-		_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images
+		if _, err := s.db.Exec(ctx, `UPDATE prelabel_job_images
 			SET status = 'done', last_step_index = $2, error = '', boxes = $3,
 				step_outputs = jsonb_set(coalesce(step_outputs, '{}'::jsonb), ARRAY[$4], $5::jsonb, true),
 				updated_at = now()
 			WHERE id = $1 AND job_id = $6`,
-			it.id, stepIdx, kept, strconv.Itoa(stepIdx), stepSnap, jobID)
-		s.updateJobProgress(jobID, idx+1)
+			it.id, stepIdx, kept, strconv.Itoa(stepIdx), stepSnap, jobID); err != nil {
+			s.failJob(jobID, "写入后处理结果失败："+err.Error(), "")
+			return
+		}
+		s.updateJobProgress(jobID, preDone+idx+1)
 	}
 
 	summary := StepSummary{

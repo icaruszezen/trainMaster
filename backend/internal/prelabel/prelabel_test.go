@@ -384,7 +384,19 @@ func TestCallServicePredictAndMemoryBank(t *testing.T) {
 				}},
 			})
 		case "/memory-bank":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ok_count": 3})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"ok_count": 3,
+				"calibration": map[string]any{
+					"method":          "ok_p99",
+					"threshold":       0.42,
+					"ok_count":        3,
+					"ok_peak_p50":     0.18,
+					"ok_peak_p95":     0.33,
+					"ok_peak_p99":     0.38,
+					"ok_recheck_rate": 0.0,
+				},
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -430,11 +442,15 @@ func TestCallServicePredictAndMemoryBank(t *testing.T) {
 		t.Fatalf("unexpected predict response: %+v", resp)
 	}
 
-	if err := svc.callServiceMemoryBank(context.Background(), ms, "tm_pl_secret", [][]byte{pngBytes, pngBytes, pngBytes}); err != nil {
+	cal, err := svc.callServiceMemoryBank(context.Background(), ms, "tm_pl_secret", [][]byte{pngBytes, pngBytes, pngBytes})
+	if err != nil {
 		t.Fatalf("callServiceMemoryBank: %v", err)
 	}
 	if sawPath != "/memory-bank" {
 		t.Fatalf("unexpected memory bank path=%q", sawPath)
+	}
+	if cal == nil || cal.Method != "ok_p99" || cal.OKCount != 3 || cal.Threshold != 0.42 {
+		t.Fatalf("unexpected memory bank calibration: %+v", cal)
 	}
 }
 
