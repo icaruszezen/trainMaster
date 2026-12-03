@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  getNodeAccent,
+  getNodeIcon,
+  getNodeSpec,
+  nextMultiInputKey,
+} from "@/features/pipelines/catalog"
+import {
   autoLayoutGraph,
   buildGraphFromPrelabelSteps,
   connectNodesWithAutoBind,
@@ -106,11 +112,12 @@ describe("pipeline graph utilities", () => {
   })
 
   it("converts prelabel linear steps into a valid prelabel-compatible visual pipeline graph", () => {
+    const stepParams = { algorithm: "patchcore", score_threshold: 0.5, nested: { a: 1 } }
     const g = buildGraphFromPrelabelSteps(
       [
         {
           model: "anomalib",
-          params: { algorithm: "patchcore", score_threshold: 0.5 },
+          params: stepParams,
           service_id: 9,
         },
         {
@@ -120,10 +127,29 @@ describe("pipeline graph utilities", () => {
         {
           model: "sam3",
           params: { mask_mode: "largest", tighten_boxes: true },
+          node_id: 4,
+          device: "cuda:1",
         },
       ],
-      { hasInputBoxSource: false }
+      { hasInputBoxSource: false, targetDevice: "cuda:0" }
     )
+
+    // Mutating caller params must not mutate built graph.
+    stepParams.nested.a = 999
+    const anomNode = g.nodes.find((n) => n.type === "anomalib")!
+    expect((anomNode.params.nested as { a: number }).a).toBe(1)
+
+    // VLM preset_id must be moved out of node.params into binding.vlm_preset_id.
+    const vlmNode = g.nodes.find((n) => n.type === "vlm")!
+    expect(vlmNode.binding?.mode).toBe("vlm_preset")
+    expect(vlmNode.binding?.vlm_preset_id).toBe(3)
+    expect("preset_id" in vlmNode.params).toBe(false)
+
+    // Per-step node_id/device preserved on SAM3.
+    const samNode = g.nodes.find((n) => n.type === "sam3")!
+    expect(samNode.binding?.mode).toBe("node")
+    expect(samNode.binding?.node_id).toBe(4)
+    expect(samNode.binding?.device).toBe("cuda:1")
 
     const val = validateGraphClient(g)
     expect(val.valid).toBe(true)
@@ -131,8 +157,224 @@ describe("pipeline graph utilities", () => {
     expect(val.prelabel.steps).toHaveLength(3)
     expect(val.prelabel.steps[0].service_id).toBe(9)
     expect(val.prelabel.steps[1].params.preset_id).toBe(3)
+    expect(val.prelabel.steps[2].node_id).toBe(4)
+    expect(val.prelabel.steps[2].device).toBe("cuda:1")
+    expect(val.prelabel.default_target_node_id).toBe(4)
+    expect(val.prelabel.default_device).toBe("cuda:1")
     expect(val.prelabel.produces_heatmaps).toBe(true)
     expect(val.prelabel.produces_masks).toBe(true)
     expect(val.prelabel.uses_vlm).toBe(true)
+  })
+
+  it("autoLayoutGraph spaces 5+ parallel branches cleanly without vertical overlap", () => {
+    const start = createNode("start", { x: 0, y: 0 }, [])
+    const branches = [
+      createNode("dinov2", { x: 0, y: 0 }, [start]),
+      createNode("anomalib", { x: 0, y: 0 }, [start]),
+      createNode("groundingdino", { x: 0, y: 0 }, [start]),
+      createNode("yolo", { x: 0, y: 0 }, [start]),
+      createNode("locateanything", { x: 0, y: 0 }, [start]),
+    ]
+    // Ensure unique IDs
+    branches.forEach((b, i) => {
+      b.id = `branch_${i}`
+    })
+    const g: PipelineGraph = {
+      version: 1,
+      nodes: [start, ...branches],
+      edges: [
+        ...branches.map((b, i) => ({
+          id: `e_${i}`,
+          source: start.id,
+          source_handle: "out" as const,
+          target: b.id,
+          target_handle: "in" as const,
+        })),
+        // Defensive: self-loop should not break layout
+        {
+          id: "self_loop",
+          source: branches[0].id,
+          source_handle: "out" as const,
+          target: branches[0].id,
+          target_handle: "in" as const,
+        },
+      ],
+    }
+
+    const laidOut = autoLayoutGraph(g)
+    const ys = branches
+      .map((b) => laidOut.nodes.find((n) => n.id === b.id)!.position.y)
+      .sort((a, b) => a - b)
+    expect(ys[0]).toBeGreaterThanOrEqual(56)
+    for (let i = 1; i < ys.length; i++) {
+      expect(ys[i] - ys[i - 1]).toBeGreaterThanOrEqual(200)
+    }
+  })
+
+  it("connectNodesWithAutoBind avoids result_merge slot overwrites, respects static inputs, and avoids enabling disconnected start.ok_samples", () => {
+    const start = createNode("start", { x: 60, y: 180 }, [])
+    const gd1 = createNode("groundingdino", { x: 360, y: 80 }, [start])
+    const gd2 = createNode("groundingdino", { x: 360, y: 240 }, [start, gd1])
+    const gd3 = createNode("groundingdino", { x: 360, y: 400 }, [start, gd1, gd2])
+    const merge = createNode("result_merge", { x: 700, y: 200 }, [start, gd1, gd2, gd3])
+    // Simulate boxes_1 and boxes_3 bound, boxes_2 deleted
+    merge.inputs = {
+      boxes_1: { mode: "ref", source_node_id: gd1.id, source_output: "boxes" },
+      boxes_3: { mode: "ref", source_node_id: gd2.id, source_output: "boxes" },
+    }
+    let g: PipelineGraph = {
+      version: 1,
+      nodes: [start, gd1, gd2, gd3, merge],
+      edges: [
+        { id: "e1", source: start.id, source_handle: "out", target: gd1.id, target_handle: "in" },
+        { id: "e2", source: start.id, source_handle: "out", target: gd2.id, target_handle: "in" },
+        { id: "e3", source: start.id, source_handle: "out", target: gd3.id, target_handle: "in" },
+        { id: "e4", source: gd1.id, source_handle: "out", target: merge.id, target_handle: "in" },
+        { id: "e5", source: gd2.id, source_handle: "out", target: merge.id, target_handle: "in" },
+      ],
+    }
+
+    // Connecting gd3 must NOT overwrite boxes_3!
+    g = connectNodesWithAutoBind(g, gd3.id, "out", merge.id).graph
+    const updatedMerge = g.nodes.find((n) => n.id === merge.id)!
+    expect(updatedMerge.inputs.boxes_1?.source_node_id).toBe(gd1.id)
+    expect(updatedMerge.inputs.boxes_3?.source_node_id).toBe(gd2.id)
+    expect(Object.keys(updatedMerge.inputs)).toHaveLength(3)
+    expect(Object.values(updatedMerge.inputs).some((b) => b.source_node_id === gd3.id)).toBe(true)
+
+    // nextMultiInputKey picks the smallest unused slot without colliding with existing keys
+    expect(nextMultiInputKey(["boxes_1", "boxes_3", "boxes_10"], "boxes_")).toBe("boxes_2")
+    expect(nextMultiInputKey(["boxes_1", "boxes_2", "boxes_3"], "boxes_")).toBe("boxes_4")
+
+    // Disconnected node connecting to dinov2 must NOT enable start.ok_samples
+    const start2 = createNode("start", { x: 60, y: 180 }, [])
+    const stray = createNode("groundingdino", { x: 360, y: 180 }, [start2])
+    const dino = createNode("dinov2", { x: 660, y: 180 }, [start2, stray])
+    const g2: PipelineGraph = { version: 1, nodes: [start2, stray, dino], edges: [] }
+    const res2 = connectNodesWithAutoBind(g2, stray.id, "out", dino.id).graph
+    const startOk = res2.nodes
+      .find((n) => n.id === start2.id)!
+      .outputs?.find((o) => o.key === "ok_samples")
+    expect(startOk?.enabled).toBe(false)
+  })
+
+  it("matches backend validation & prelabel compilation rules for binding modes, cross-step boxes, if_else, and unknown node types", () => {
+    // 1. Binding mode "auto" strips stale service/node/device/preset_id; "node" normalizes "0" -> "cuda:0"
+    const start = createNode("start", { x: 60, y: 180 }, [])
+    const gd = createNode("groundingdino", { x: 360, y: 180 }, [start])
+    gd.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
+    gd.binding = { mode: "auto", service_id: 99, node_id: 88, device: "cuda:2" }
+
+    const sam = createNode("sam3", { x: 660, y: 180 }, [start, gd])
+    sam.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
+    sam.inputs.boxes = { mode: "ref", source_node_id: gd.id, source_output: "boxes" }
+    sam.binding = { mode: "node", service_id: 99, node_id: 5, device: "0" }
+
+    const vlm = createNode("vlm", { x: 960, y: 180 }, [start, gd, sam])
+    vlm.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
+    vlm.inputs.boxes = { mode: "ref", source_node_id: sam.id, source_output: "boxes" }
+    vlm.params = { ...vlm.params, preset_id: 999 }
+    vlm.binding = { mode: "auto", vlm_preset_id: 77, service_id: 99, node_id: 5, device: "cuda:0" }
+
+    const end = createNode("end", { x: 1260, y: 180 }, [start, gd, sam, vlm])
+    end.inputs.final_boxes = { mode: "ref", source_node_id: vlm.id, source_output: "boxes" }
+
+    const g: PipelineGraph = {
+      version: 1,
+      nodes: [start, gd, sam, vlm, end],
+      edges: [
+        { id: "e1", source: start.id, source_handle: "out", target: gd.id, target_handle: "in" },
+        { id: "e2", source: gd.id, source_handle: "out", target: sam.id, target_handle: "in" },
+        { id: "e3", source: sam.id, source_handle: "out", target: vlm.id, target_handle: "in" },
+        { id: "e4", source: vlm.id, source_handle: "out", target: end.id, target_handle: "in" },
+      ],
+    }
+
+    const val = validateGraphClient(g)
+    expect(val.valid).toBe(true)
+    expect(val.prelabel_compatible).toBe(true)
+    expect(val.prelabel.steps[0].service_id).toBeUndefined()
+    expect(val.prelabel.steps[0].node_id).toBeUndefined()
+    expect(val.prelabel.steps[1].service_id).toBeUndefined()
+    expect(val.prelabel.steps[1].node_id).toBe(5)
+    expect(val.prelabel.steps[1].device).toBe("cuda:0")
+    expect(val.prelabel.default_target_node_id).toBe(5)
+    expect(val.prelabel.default_device).toBe("cuda:0")
+    expect("preset_id" in val.prelabel.steps[2].params).toBe(false)
+    expect(val.prelabel.steps[2].service_id).toBeUndefined()
+
+    // 2. Step reading non-Start image (sam.mask_overlay) -> incompatible with prelabel
+    const gNonStartImg: PipelineGraph = JSON.parse(JSON.stringify(g))
+    const samOverlay = gNonStartImg.nodes[2].outputs.find((o) => o.key === "mask_overlay")
+    if (samOverlay) samOverlay.enabled = true
+    gNonStartImg.nodes[3].inputs.image = {
+      mode: "ref",
+      source_node_id: sam.id,
+      source_output: "mask_overlay",
+    }
+    const valNonStartImg = validateGraphClient(gNonStartImg)
+    expect(valNonStartImg.valid).toBe(true)
+    expect(valNonStartImg.prelabel_compatible).toBe(false)
+
+    // 3. Static on non-primitive, invalid device, box_filter min_score > max_score, if_else type mismatch
+    const badStart = createNode("start", { x: 60, y: 180 }, [])
+    badStart.outputs = [
+      { key: "image", label: "图", type: "text", enabled: true },
+      { key: "batch_id", label: "批次", type: "text", enabled: true },
+    ]
+    const badGd = createNode("groundingdino", { x: 360, y: 180 }, [badStart])
+    badGd.inputs.image = { mode: "static", static_value: "x" }
+    badGd.binding = { mode: "node", device: "tpu:0" }
+    const badBf = createNode("box_filter", { x: 660, y: 180 }, [badStart, badGd])
+    badBf.inputs.boxes = { mode: "ref", source_node_id: badGd.id, source_output: "boxes" }
+    badBf.params = { min_score: 0.9, max_score: 0.2 }
+    const badIf = createNode("if_else", { x: 960, y: 180 }, [badStart, badGd, badBf])
+    badIf.params = {
+      logical_operator: "xor",
+      conditions: [
+        { id: "c1", source_node_id: badStart.id, source_output: "batch_id", operator: "gt", value: "10" },
+        { id: "c2", source_node_id: badBf.id, source_output: "box_count", operator: "gte", value: "not-a-num" },
+      ],
+    }
+    const badEnd = createNode("end", { x: 1260, y: 180 }, [badStart, badGd, badBf, badIf])
+    badEnd.outputs = [{ key: "final_boxes", label: "输出", type: "boxes", enabled: false }]
+    const gBad: PipelineGraph = {
+      version: 1,
+      nodes: [badStart, badGd, badBf, badIf, badEnd],
+      edges: [
+        { id: "e1_ok", source: badStart.id, source_handle: "out", target: badGd.id, target_handle: "in" },
+        { id: "e1", source: badStart.id, source_handle: "true", target: badGd.id, target_handle: "bad" as "in" },
+        { id: "e2", source: badGd.id, source_handle: "out", target: badBf.id, target_handle: "in" },
+        { id: "e3", source: badBf.id, source_handle: "out", target: badIf.id, target_handle: "in" },
+        { id: "e4", source: badIf.id, source_handle: "true", target: badEnd.id, target_handle: "in" },
+      ],
+    }
+    const valBad = validateGraphClient(gBad)
+    const errCodes = new Set(valBad.errors.map((e) => e.code))
+    expect(errCodes.has("start_invalid_image_type")).toBe(true)
+    expect(errCodes.has("invalid_source_handle")).toBe(true)
+    expect(errCodes.has("invalid_target_handle")).toBe(true)
+    expect(errCodes.has("static_not_supported")).toBe(true)
+    expect(errCodes.has("invalid_device")).toBe(true)
+    expect(errCodes.has("invalid_param_range")).toBe(true)
+    expect(errCodes.has("ifelse_invalid_logic")).toBe(true)
+    expect(errCodes.has("ifelse_type_mismatch")).toBe(true)
+    expect(errCodes.has("ifelse_invalid_value")).toBe(true)
+    expect(valBad.warnings.some((w) => w.code === "end_no_outputs")).toBe(true)
+
+    // 4. Unknown node type does not crash catalog helpers or validator
+    const unknownType = "future_custom_node" as never
+    expect(getNodeSpec(unknownType).type).toBe(unknownType)
+    expect(getNodeAccent(unknownType)).toBeDefined()
+    expect(getNodeIcon(unknownType)).toBeDefined()
+    const valUnknown = validateGraphClient({
+      version: 1,
+      nodes: [
+        createNode("start", { x: 0, y: 0 }, []),
+        { id: "u1", type: unknownType, title: "Future", position: { x: 200, y: 0 }, inputs: {}, outputs: [], params: {} },
+      ],
+      edges: [],
+    })
+    expect(valUnknown.errors.some((e) => e.code === "unknown_node_type")).toBe(true)
   })
 })

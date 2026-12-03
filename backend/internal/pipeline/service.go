@@ -68,10 +68,10 @@ func (s *Service) Start(ctx context.Context) error {
 	return nil
 }
 
-// NodeCatalog returns the authoritative node & port-type catalog.
+// NodeCatalog returns a deep copy of the authoritative node & port-type catalog.
 func (s *Service) NodeCatalog() NodeCatalogResponse {
 	return NodeCatalogResponse{
-		Nodes:     slices.Clone(NodeCatalog),
+		Nodes:     CloneNodeCatalog(),
 		PortTypes: slices.Clone(PortTypeCatalog),
 	}
 }
@@ -137,6 +137,11 @@ func normalizeTags(raw []string) ([]string, error) {
 		if v == "" {
 			continue
 		}
+		for _, r := range v {
+			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+				return nil, newError(ErrInvalid, "标签不能包含换行或控制字符")
+			}
+		}
 		if utf8.RuneCountInString(v) > maxTagRunes {
 			return nil, newError(ErrInvalid, "单个标签不能超过 %d 个字符", maxTagRunes)
 		}
@@ -153,18 +158,21 @@ func normalizeTags(raw []string) ([]string, error) {
 	return out, nil
 }
 
-func inferCategory(raw string, val ValidationResult) string {
+func resolveCategory(raw string, val ValidationResult) (string, error) {
 	c := strings.TrimSpace(raw)
-	if ValidCategory(c) {
-		return c
+	if c != "" {
+		if !ValidCategory(c) {
+			return "", newError(ErrInvalid, "无效的模板分类：%s（支持 local、vlm、dag、custom）", c)
+		}
+		return c, nil
 	}
 	if !val.PrelabelCompatible {
-		return CategoryDAG
+		return CategoryDAG, nil
 	}
 	if val.Prelabel.UsesVLM {
-		return CategoryVLM
+		return CategoryVLM, nil
 	}
-	return CategoryLocal
+	return CategoryLocal, nil
 }
 
 func isUniqueTemplateNameError(err error) bool {
@@ -222,7 +230,7 @@ func scanTemplateRow(row pgx.Row) (Template, error) {
 func (s *Service) ListTemplates(ctx context.Context, q ListTemplatesQuery) ([]Template, error) {
 	search := strings.TrimSpace(q.Search)
 	cat := strings.TrimSpace(q.Category)
-	if cat == "all" {
+	if strings.EqualFold(cat, "all") {
 		cat = ""
 	}
 	rows, err := s.db.Query(ctx, `SELECT `+templateSelectCols+`
@@ -232,10 +240,8 @@ func (s *Service) ListTemplates(ctx context.Context, q ListTemplatesQuery) ([]Te
 			OR strpos(lower(description), lower($1)) > 0
 			OR EXISTS (SELECT 1 FROM unnest(tags) t WHERE strpos(lower(t), lower($1)) > 0))
 		  AND ($2 = '' OR category = $2)
-		  AND (NOT $3 OR prelabel_compatible = true)
-		  AND (NOT $4 OR is_valid = true)
 		ORDER BY is_builtin ASC, builtin_order ASC, updated_at DESC, id DESC`,
-		search, cat, q.CompatibleOnly, q.ValidOnly,
+		search, cat,
 	)
 	if err != nil {
 		return nil, err
@@ -247,6 +253,12 @@ func (s *Service) ListTemplates(ctx context.Context, q ListTemplatesQuery) ([]Te
 		tpl, err := scanTemplateRow(rows)
 		if err != nil {
 			return nil, err
+		}
+		if q.CompatibleOnly && !tpl.PrelabelCompatible {
+			continue
+		}
+		if q.ValidOnly && !tpl.IsValid {
+			continue
 		}
 		out = append(out, tpl)
 	}
@@ -288,7 +300,10 @@ func (s *Service) CreateTemplate(ctx context.Context, in CreateTemplateInput) (T
 	if err != nil {
 		return Template{}, err
 	}
-	category := inferCategory(in.Category, val)
+	category, err := resolveCategory(in.Category, val)
+	if err != nil {
+		return Template{}, err
+	}
 	modelKeys := ExtractModelKeys(graph, val.TopologicalOrder)
 	graphJSON, err := json.Marshal(graph)
 	if err != nil {
@@ -355,7 +370,10 @@ func (s *Service) UpdateTemplate(ctx context.Context, id int64, in UpdateTemplat
 	}
 	category := existing.Category
 	if in.Category != nil {
-		category = inferCategory(*in.Category, val)
+		category, err = resolveCategory(*in.Category, val)
+		if err != nil {
+			return Template{}, err
+		}
 	}
 	modelKeys := ExtractModelKeys(graph, val.TopologicalOrder)
 	graphJSON, err := json.Marshal(graph)
@@ -412,7 +430,13 @@ func (s *Service) CloneTemplate(ctx context.Context, id int64, in CloneTemplateI
 	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
-		name, err = s.pickUniqueName(ctx, src.Name+"（副本）")
+		const copySuffix = "（副本）"
+		maxPrefix := maxTemplateNameRunes - 12 - utf8.RuneCountInString(copySuffix)
+		prefix := src.Name
+		if utf8.RuneCountInString(prefix) > maxPrefix {
+			prefix = strings.TrimSpace(string([]rune(prefix)[:maxPrefix]))
+		}
+		name, err = s.pickUniqueName(ctx, prefix+copySuffix)
 		if err != nil {
 			return Template{}, err
 		}
@@ -451,12 +475,24 @@ func (s *Service) ExportTemplate(ctx context.Context, id int64) (ExportPayload, 
 // ImportTemplate creates a new custom template from an exported JSON payload.
 // If the imported name collides with an existing template, a unique suffix is picked automatically.
 func (s *Service) ImportTemplate(ctx context.Context, in ImportTemplateInput) (Template, error) {
+	if f := strings.TrimSpace(in.Format); f != "" && f != exportFormatID {
+		return Template{}, newError(ErrInvalid, "不支持的流水线导出格式：%s", f)
+	}
+	if in.Version != 0 && in.Version != exportFormatVersion {
+		return Template{}, newError(ErrInvalid, "不支持的流水线导出版本：%d", in.Version)
+	}
 	if len(in.Graph.Nodes) == 0 {
 		return Template{}, newError(ErrInvalid, "导入的流水线 JSON 不包含任何节点")
 	}
 	baseName := strings.TrimSpace(in.Name)
 	if baseName == "" {
 		baseName = "导入流水线模板"
+	} else {
+		for _, r := range baseName {
+			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+				return Template{}, newError(ErrInvalid, "模板名称不能包含换行或控制字符")
+			}
+		}
 	}
 	name, err := s.pickUniqueName(ctx, baseName)
 	if err != nil {
@@ -474,7 +510,10 @@ func (s *Service) ImportTemplate(ctx context.Context, in ImportTemplateInput) (T
 func (s *Service) pickUniqueName(ctx context.Context, base string) (string, error) {
 	base = strings.TrimSpace(base)
 	if utf8.RuneCountInString(base) > maxTemplateNameRunes-12 {
-		base = string([]rune(base)[:maxTemplateNameRunes-12])
+		base = strings.TrimSpace(string([]rune(base)[:maxTemplateNameRunes-12]))
+	}
+	if base == "" {
+		base = "流水线模板"
 	}
 	for i := 0; i < 100; i++ {
 		cand := base

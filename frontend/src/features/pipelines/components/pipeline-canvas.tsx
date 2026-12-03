@@ -6,7 +6,6 @@ import {
   useState,
   type DragEvent,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent,
 } from "react"
 import {
   AlertCircle,
@@ -23,9 +22,10 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
+  compareMultiInputKeys,
   getNodeAccent,
+  getNodeIcon,
   getNodeSpec,
-  NODE_ICONS,
   PORT_TYPE_DOT_CLASSES,
   PORT_TYPE_MAP,
 } from "@/features/pipelines/catalog"
@@ -74,6 +74,7 @@ type Props = {
   onSelectNode: (nodeId: string | null) => void
   onSelectEdge: (edgeId: string | null) => void
   onMoveNode: (nodeId: string, position: NodePosition, commit: boolean) => void
+  onCancelMoveNode?: () => void
   onConnectNodes: (
     sourceId: string,
     sourceHandle: string,
@@ -124,6 +125,7 @@ export function PipelineCanvas({
   onSelectNode,
   onSelectEdge,
   onMoveNode,
+  onCancelMoveNode,
   onConnectNodes,
   onDeleteEdge,
   onDeleteNode,
@@ -137,7 +139,14 @@ export function PipelineCanvas({
   const [pendingConn, setPendingConn] = useState<PendingConnection | null>(null)
   const [isPanning, setIsPanning] = useState(false)
 
-  // Dragging refs to avoid stale closures on window pointer events.
+  // Stable refs so global pointer listeners don't re-attach every frame.
+  const viewportRef = useRef<Viewport>(viewport)
+  const pendingConnRef = useRef<PendingConnection | null>(pendingConn)
+  const hoveredTargetNodeIdRef = useRef<string | null>(hoveredTargetNodeId)
+  const onMoveNodeRef = useRef(onMoveNode)
+  const onCancelMoveNodeRef = useRef(onCancelMoveNode)
+  const onConnectNodesRef = useRef(onConnectNodes)
+
   const panStateRef = useRef<{
     startClientX: number
     startClientY: number
@@ -158,6 +167,7 @@ export function PipelineCanvas({
     () => new Map(graph.nodes.map((n) => [n.id, n])),
     [graph.nodes]
   )
+  const nodeMapRef = useRef(nodeMap)
 
   const issuesByNode = useMemo(() => {
     const map = new Map<string, { errors: number; warnings: number }>()
@@ -181,12 +191,13 @@ export function PipelineCanvas({
     (clientX: number, clientY: number): NodePosition => {
       const rect = containerRef.current?.getBoundingClientRect()
       if (!rect) return { x: 0, y: 0 }
+      const vp = viewportRef.current
       return {
-        x: (clientX - rect.left - viewport.x) / viewport.zoom,
-        y: (clientY - rect.top - viewport.y) / viewport.zoom,
+        x: (clientX - rect.left - vp.x) / vp.zoom,
+        y: (clientY - rect.top - vp.y) / vp.zoom,
       }
     },
-    [viewport]
+    []
   )
 
   // Fit all nodes comfortably inside the canvas viewport.
@@ -215,37 +226,76 @@ export function PipelineCanvas({
     })
   }, [graph.nodes])
 
-  // Fit view on initial mount or explicit fitRequestNonce changes.
+  const fitViewRef = useRef(fitView)
+
+  useEffect(() => {
+    viewportRef.current = viewport
+    pendingConnRef.current = pendingConn
+    hoveredTargetNodeIdRef.current = hoveredTargetNodeId
+    onMoveNodeRef.current = onMoveNode
+    onCancelMoveNodeRef.current = onCancelMoveNode
+    onConnectNodesRef.current = onConnectNodes
+    nodeMapRef.current = nodeMap
+    fitViewRef.current = fitView
+  })
+
+  // Fit view once on initial mount when nodes are available.
   const initialFitDoneRef = useRef(false)
   useEffect(() => {
     if (!initialFitDoneRef.current && graph.nodes.length > 0) {
       initialFitDoneRef.current = true
-      const timer = requestAnimationFrame(() => fitView())
+      const timer = requestAnimationFrame(() => fitViewRef.current())
       return () => cancelAnimationFrame(timer)
     }
-  }, [graph.nodes.length, fitView])
+  }, [graph.nodes.length])
 
+  // Fit view ONLY when fitRequestNonce actually increments (never on routine node edits/drags!).
+  const lastFitNonceRef = useRef(0)
   useEffect(() => {
-    if (fitRequestNonce > 0) {
-      const timer = requestAnimationFrame(() => fitView())
+    if (fitRequestNonce > 0 && fitRequestNonce !== lastFitNonceRef.current) {
+      lastFitNonceRef.current = fitRequestNonce
+      const timer = requestAnimationFrame(() => fitViewRef.current())
       return () => cancelAnimationFrame(timer)
     }
-  }, [fitRequestNonce, fitView])
+  }, [fitRequestNonce])
 
   // Center viewport on a specific node (e.g. when user clicks a validation issue).
   useEffect(() => {
     if (!focusRequest) return
-    const target = nodeMap.get(focusRequest.nodeId)
+    const target = nodeMapRef.current.get(focusRequest.nodeId)
     const rect = containerRef.current?.getBoundingClientRect()
     if (!target || !rect) return
-    const z = Math.max(viewport.zoom, 0.85)
+    const z = Math.max(viewportRef.current.zoom, 0.85)
     setViewport({
       zoom: z,
       x: rect.width / 2 - (target.position.x + CANVAS_NODE_WIDTH / 2) * z,
       y: rect.height / 2 - (target.position.y + 90) * z,
     })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusRequest?.nonce])
+  }, [focusRequest])
+
+  // Non-passive wheel listener so zoom prevents page scroll without browser console warnings.
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const onWheel = (e: globalThis.WheelEvent) => {
+      e.preventDefault()
+      const rect = el.getBoundingClientRect()
+      const factor = e.deltaY < 0 ? 1.09 : 0.92
+      setViewport((vp) => {
+        const nextZoom = Math.max(0.32, Math.min(1.65, vp.zoom * factor))
+        const mx = e.clientX - rect.left
+        const my = e.clientY - rect.top
+        const ratio = nextZoom / vp.zoom
+        return {
+          zoom: nextZoom,
+          x: mx - (mx - vp.x) * ratio,
+          y: my - (my - vp.y) * ratio,
+        }
+      })
+    }
+    el.addEventListener("wheel", onWheel, { passive: false })
+    return () => el.removeEventListener("wheel", onWheel)
+  }, [])
 
   // Keyboard delete for selected edge or node (ignoring inputs/textareas).
   useEffect(() => {
@@ -271,8 +321,23 @@ export function PipelineCanvas({
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [readOnly, selectedEdgeId, selectedNodeId, nodeMap, onDeleteEdge, onDeleteNode])
 
-  // Window pointermove & pointerup for panning, node dragging, and wire drawing.
+  // Window pointermove / pointerup / pointercancel / blur for panning, node dragging, and wire drawing.
   useEffect(() => {
+    const resolveTargetNodeAt = (clientX: number, clientY: number): string | null => {
+      if (hoveredTargetNodeIdRef.current) return hoveredTargetNodeIdRef.current
+      if (typeof document.elementsFromPoint !== "function") return null
+      const els = document.elementsFromPoint(clientX, clientY)
+      for (const el of els) {
+        const nodeEl = (el as HTMLElement).closest?.("[data-node-id]") as HTMLElement | null
+        const nid = nodeEl?.dataset.nodeId
+        if (nid) {
+          const target = nodeMapRef.current.get(nid)
+          if (target && target.type !== "start") return nid
+        }
+      }
+      return null
+    }
+
     const onPointerMove = (e: PointerEvent) => {
       if (panStateRef.current) {
         const dx = e.clientX - panStateRef.current.startClientX
@@ -286,12 +351,14 @@ export function PipelineCanvas({
       }
       if (nodeDragRef.current) {
         const drag = nodeDragRef.current
-        const dx = (e.clientX - drag.startClientX) / viewport.zoom
-        const dy = (e.clientY - drag.startClientY) / viewport.zoom
-        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
-          drag.moved = true
+        const zoom = viewportRef.current.zoom
+        const dx = (e.clientX - drag.startClientX) / zoom
+        const dy = (e.clientY - drag.startClientY) / zoom
+        if (!drag.moved && Math.abs(dx) <= 2 && Math.abs(dy) <= 2) {
+          return
         }
-        onMoveNode(
+        drag.moved = true
+        onMoveNodeRef.current(
           drag.nodeId,
           {
             x: Math.round((drag.origX + dx) / 8) * 8,
@@ -301,7 +368,7 @@ export function PipelineCanvas({
         )
         return
       }
-      if (pendingConn) {
+      if (pendingConnRef.current) {
         const world = clientToWorld(e.clientX, e.clientY)
         setPendingConn((prev) =>
           prev ? { ...prev, curX: world.x, curY: world.y } : null
@@ -318,9 +385,10 @@ export function PipelineCanvas({
         const drag = nodeDragRef.current
         nodeDragRef.current = null
         if (drag.moved) {
-          const dx = (e.clientX - drag.startClientX) / viewport.zoom
-          const dy = (e.clientY - drag.startClientY) / viewport.zoom
-          onMoveNode(
+          const zoom = viewportRef.current.zoom
+          const dx = (e.clientX - drag.startClientX) / zoom
+          const dy = (e.clientY - drag.startClientY) / zoom
+          onMoveNodeRef.current(
             drag.nodeId,
             {
               x: Math.round((drag.origX + dx) / 8) * 8,
@@ -330,14 +398,30 @@ export function PipelineCanvas({
           )
         }
       }
-      if (pendingConn) {
-        if (hoveredTargetNodeId && hoveredTargetNodeId !== pendingConn.sourceId) {
-          onConnectNodes(
-            pendingConn.sourceId,
-            pendingConn.sourceHandle,
-            hoveredTargetNodeId
-          )
+      const conn = pendingConnRef.current
+      if (conn) {
+        const targetId = resolveTargetNodeAt(e.clientX, e.clientY)
+        if (targetId && targetId !== conn.sourceId) {
+          onConnectNodesRef.current(conn.sourceId, conn.sourceHandle, targetId)
         }
+        setPendingConn(null)
+        setHoveredTargetNodeId(null)
+      }
+    }
+
+    const onCancel = () => {
+      if (panStateRef.current) {
+        panStateRef.current = null
+        setIsPanning(false)
+      }
+      if (nodeDragRef.current) {
+        const wasMoved = nodeDragRef.current.moved
+        nodeDragRef.current = null
+        if (wasMoved) {
+          onCancelMoveNodeRef.current?.()
+        }
+      }
+      if (pendingConnRef.current) {
         setPendingConn(null)
         setHoveredTargetNodeId(null)
       }
@@ -345,18 +429,15 @@ export function PipelineCanvas({
 
     window.addEventListener("pointermove", onPointerMove)
     window.addEventListener("pointerup", onPointerUp)
+    window.addEventListener("pointercancel", onCancel)
+    window.addEventListener("blur", onCancel)
     return () => {
       window.removeEventListener("pointermove", onPointerMove)
       window.removeEventListener("pointerup", onPointerUp)
+      window.removeEventListener("pointercancel", onCancel)
+      window.removeEventListener("blur", onCancel)
     }
-  }, [
-    viewport.zoom,
-    pendingConn,
-    hoveredTargetNodeId,
-    clientToWorld,
-    onMoveNode,
-    onConnectNodes,
-  ])
+  }, [clientToWorld])
 
   const handleCanvasPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     // Only pan when pressing directly on the canvas background or middle button.
@@ -371,24 +452,6 @@ export function PipelineCanvas({
       }
       setIsPanning(true)
     }
-  }
-
-  const handleWheel = (e: WheelEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    const rect = containerRef.current?.getBoundingClientRect()
-    if (!rect) return
-    const factor = e.deltaY < 0 ? 1.09 : 0.92
-    setViewport((vp) => {
-      const nextZoom = Math.max(0.32, Math.min(1.65, vp.zoom * factor))
-      const mx = e.clientX - rect.left
-      const my = e.clientY - rect.top
-      const ratio = nextZoom / vp.zoom
-      return {
-        zoom: nextZoom,
-        x: mx - (mx - vp.x) * ratio,
-        y: my - (my - vp.y) * ratio,
-      }
-    })
   }
 
   const handleNodePointerDown = (
@@ -607,7 +670,6 @@ export function PipelineCanvas({
       ref={containerRef}
       data-canvas-bg="true"
       onPointerDown={handleCanvasPointerDown}
-      onWheel={handleWheel}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
       className={cn(
@@ -707,7 +769,7 @@ export function PipelineCanvas({
         {graph.nodes.map((node) => {
           const spec = getNodeSpec(node.type, catalog)
           const accent = getNodeAccent(node.type, catalog)
-          const Icon = NODE_ICONS[node.type]
+          const Icon = getNodeIcon(node.type)
           const isSelected = selectedNodeId === node.id
           const isDropTarget =
             pendingConn !== null &&
@@ -729,7 +791,7 @@ export function PipelineCanvas({
             for (const o of enabledOutputs) {
               const b = node.inputs?.[o.key]
               const srcNode =
-                b?.mode === "ref" && b.source_node_id
+                b?.mode === "ref" && b.source_node_id && b.source_output
                   ? nodeMap.get(b.source_node_id)
                   : undefined
               inputChips.push({
@@ -744,11 +806,20 @@ export function PipelineCanvas({
           } else if (node.type === "result_merge") {
             const keys = Object.keys(node.inputs ?? {})
               .filter((k) => k.startsWith("boxes_"))
-              .sort()
+              .sort((a, b) => compareMultiInputKeys(a, b, "boxes_"))
+            const boundSlotsCount = keys.filter((k) => {
+              const b = node.inputs[k]
+              return Boolean(
+                b?.mode === "ref" &&
+                  b.source_node_id &&
+                  b.source_output &&
+                  nodeMap.has(b.source_node_id)
+              )
+            }).length
             keys.forEach((k, idx) => {
               const b = node.inputs[k]
               const srcNode =
-                b?.mode === "ref" && b.source_node_id
+                b?.mode === "ref" && b.source_node_id && b.source_output
                   ? nodeMap.get(b.source_node_id)
                   : undefined
               inputChips.push({
@@ -757,14 +828,14 @@ export function PipelineCanvas({
                 sourceText: srcNode
                   ? `${srcNode.title}.${b?.source_output}`
                   : null,
-                missingRequired: idx < 2 && !srcNode,
+                missingRequired: boundSlotsCount < 2 && !srcNode,
               })
             })
           } else if (node.type !== "start" && node.type !== "if_else") {
             for (const inp of spec.inputs) {
               const b = node.inputs?.[inp.key]
               const srcNode =
-                b?.mode === "ref" && b.source_node_id
+                b?.mode === "ref" && b.source_node_id && b.source_output
                   ? nodeMap.get(b.source_node_id)
                   : undefined
               const hasStatic =
@@ -788,6 +859,7 @@ export function PipelineCanvas({
           return (
             <div
               key={node.id}
+              data-node-id={node.id}
               onPointerDown={(e) => handleNodePointerDown(e, node)}
               onPointerEnter={() => {
                 if (pendingConn && node.type !== "start" && pendingConn.sourceId !== node.id) {
@@ -903,7 +975,9 @@ export function PipelineCanvas({
                   </div>
                   <div className="truncate text-[10px] text-muted-foreground">
                     {spec.short_name}
-                    {node.type === "yolo" && node.binding?.warehouse_model_name
+                    {node.type === "yolo" &&
+                    node.binding?.mode === "warehouse_model" &&
+                    node.binding?.warehouse_model_name
                       ? ` · ${node.binding.warehouse_model_name}`
                       : ""}
                   </div>
@@ -911,7 +985,7 @@ export function PipelineCanvas({
 
                 {/* Validation / Runtime badges */}
                 <div className="flex shrink-0 items-center gap-1">
-                  {node.binding?.service_id && (
+                  {node.binding?.mode === "service" && node.binding?.service_id && (
                     <span
                       title="已绑定在线服务"
                       className="inline-flex size-5 items-center justify-center rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
@@ -919,14 +993,15 @@ export function PipelineCanvas({
                       <Radio className="size-3" />
                     </span>
                   )}
-                  {!node.binding?.service_id && node.binding?.node_id && (
-                    <span
-                      title="已指定算力节点"
-                      className="inline-flex size-5 items-center justify-center rounded bg-blue-500/15 text-blue-600 dark:text-blue-300"
-                    >
-                      <Cpu className="size-3" />
-                    </span>
-                  )}
+                  {node.binding?.mode === "node" &&
+                    (node.binding?.node_id || node.binding?.device) && (
+                      <span
+                        title="已指定算力节点 / 设备"
+                        className="inline-flex size-5 items-center justify-center rounded bg-blue-500/15 text-blue-600 dark:text-blue-300"
+                      >
+                        <Cpu className="size-3" />
+                      </span>
+                    )}
                   {counts && counts.errors > 0 && (
                     <span
                       title={`${counts.errors} 项配置错误`}
@@ -992,7 +1067,9 @@ export function PipelineCanvas({
                             "truncate font-mono text-[10px]",
                             chip.sourceText
                               ? "text-primary"
-                              : "text-destructive"
+                              : chip.missingRequired
+                                ? "text-destructive"
+                                : "text-muted-foreground"
                           )}
                         >
                           {chip.sourceText ? `← ${chip.sourceText}` : "未绑定"}
@@ -1040,7 +1117,10 @@ export function PipelineCanvas({
       </div>
 
       {/* Bottom-left Minimap */}
-      <div className="pointer-events-auto absolute bottom-3 left-3 hidden w-44 overflow-hidden rounded-lg border bg-card/90 p-1.5 shadow-sm backdrop-blur-xs md:block">
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        className="pointer-events-auto absolute bottom-3 left-3 hidden w-44 overflow-hidden rounded-lg border bg-card/90 p-1.5 shadow-sm backdrop-blur-xs md:block"
+      >
         <div className="mb-1 flex items-center justify-between px-1 text-[10px] text-muted-foreground">
           <span>缩略导览</span>
           <span className="tabular-nums">{graph.nodes.length} 节点</span>
@@ -1088,7 +1168,10 @@ export function PipelineCanvas({
       </div>
 
       {/* Bottom-center Floating Canvas Controls (Dify-style) */}
-      <div className="pointer-events-auto absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-xl border bg-card/95 px-2 py-1 shadow-md backdrop-blur-xs">
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        className="pointer-events-auto absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-xl border bg-card/95 px-2 py-1 shadow-md backdrop-blur-xs"
+      >
         <Button
           type="button"
           variant="ghost"

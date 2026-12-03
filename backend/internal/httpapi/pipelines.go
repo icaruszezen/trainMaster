@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -148,8 +150,19 @@ func (s *server) clonePipelineTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req pipeline.CloneTemplateInput
-	if r.Body != nil && r.ContentLength != 0 {
-		if !decodeJSON(w, r, &req) {
+	if r.Body != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBody))
+		err := dec.Decode(&req)
+		if err == nil && dec.More() {
+			err = errors.New("trailing data after the JSON value")
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				writeError(w, http.StatusRequestEntityTooLarge, codePayloadTooLarge, "请求内容过大")
+			} else {
+				badRequest(w, msgMalformedRequest)
+			}
 			return
 		}
 	}

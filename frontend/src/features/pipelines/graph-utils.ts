@@ -1,5 +1,18 @@
 import type { PrelabelModelKey } from "@/features/prelabel/api"
-import { getNodeSpec, PORT_TYPE_MAP } from "@/features/pipelines/catalog"
+import {
+  compareMultiInputKeys,
+  conditionOperatorNeedsValue,
+  defaultOperatorForPortType,
+  findNodeSpec,
+  getNodeSpec,
+  isBooleanConditionOperator,
+  isNumericConditionOperator,
+  isPrimitivePortType,
+  nextMultiInputKey,
+  normalizeDeviceSpecifier,
+  PORT_TYPE_MAP,
+  VALID_PORT_TYPES,
+} from "@/features/pipelines/catalog"
 import {
   isPrelabelModelType,
   type ConditionRule,
@@ -257,40 +270,14 @@ export function connectNodesWithAutoBind(
 
   const boundSlots: string[] = []
   const dstSpec = getNodeSpec(dst.type, catalog)
-  const avail = getAvailableUpstreamVars(next, dst.id)
-  const pickVar = (
-    portType: PipelinePortType,
-    preferredKeys: string[]
-  ): UpstreamVariableOption | undefined => {
-    // 1. Direct source node with preferred key
-    for (const pk of preferredKeys) {
-      const m = avail.find(
-        (v) =>
-          v.nodeId === sourceId &&
-          v.portType === portType &&
-          v.outputKey === pk
-      )
-      if (m) return m
-    }
-    // 2. Direct source node any matching type
-    const directAny = avail.find(
-      (v) => v.nodeId === sourceId && v.portType === portType
-    )
-    if (directAny) return directAny
-    // 3. Any upstream with preferred key (e.g. start.image / start.ok_samples)
-    for (const pk of preferredKeys) {
-      const m = avail.find(
-        (v) => v.portType === portType && v.outputKey === pk
-      )
-      if (m) return m
-    }
-    // 4. Nearest upstream of matching type
-    return avail.find((v) => v.portType === portType)
-  }
 
-  // Ensure start node auto-enables ok_samples if a DINOv2 / Anomalib connects to it.
+  // Ensure start node auto-enables ok_samples if a DINOv2 / Anomalib connects downstream from it.
   const startNode = next.nodes.find((n) => n.type === "start")
-  if (startNode && (dst.type === "dinov2" || dst.type === "anomalib")) {
+  if (
+    startNode &&
+    (dst.type === "dinov2" || dst.type === "anomalib") &&
+    buildAncestorDistances(next, dst.id).has(startNode.id)
+  ) {
     const okField = startNode.outputs.find((o) => o.key === "ok_samples")
     if (okField && !okField.enabled) {
       okField.enabled = true
@@ -302,6 +289,7 @@ export function connectNodesWithAutoBind(
     portType: PipelinePortType,
     preferredKeys: string[]
   ): UpstreamVariableOption | undefined => {
+    // 1. Direct source node with preferred key
     for (const pk of preferredKeys) {
       const m = refreshedAvail.find(
         (v) =>
@@ -311,22 +299,24 @@ export function connectNodesWithAutoBind(
       )
       if (m) return m
     }
+    // 2. Direct source node any matching type
     const directAny = refreshedAvail.find(
       (v) => v.nodeId === sourceId && v.portType === portType
     )
     if (directAny) return directAny
+    // 3. Any upstream with preferred key (e.g. start.image / start.ok_samples)
     for (const pk of preferredKeys) {
       const m = refreshedAvail.find(
         (v) => v.portType === portType && v.outputKey === pk
       )
       if (m) return m
     }
+    // 4. Nearest upstream of matching type
     return refreshedAvail.find((v) => v.portType === portType)
   }
 
   if (dst.type === "result_merge") {
-    const boxVar =
-      pickRefreshed("boxes", ["boxes"]) ?? pickVar("boxes", ["boxes"])
+    const boxVar = pickRefreshed("boxes", ["boxes"])
     if (boxVar) {
       const alreadyBound = Object.values(dst.inputs).some(
         (b) =>
@@ -337,11 +327,14 @@ export function connectNodesWithAutoBind(
       if (!alreadyBound) {
         const keys = Object.keys(dst.inputs)
           .filter((k) => k.startsWith("boxes_"))
-          .sort()
+          .sort((a, b) => compareMultiInputKeys(a, b, "boxes_"))
         const emptySlot = keys.find(
-          (k) => dst.inputs[k]?.mode !== "ref" || !dst.inputs[k]?.source_node_id
+          (k) =>
+            dst.inputs[k]?.mode !== "ref" ||
+            !dst.inputs[k]?.source_node_id ||
+            !dst.inputs[k]?.source_output
         )
-        const targetKey = emptySlot ?? `boxes_${keys.length + 1}`
+        const targetKey = emptySlot ?? nextMultiInputKey(keys, "boxes_")
         dst.inputs[targetKey] = {
           mode: "ref",
           source_node_id: boxVar.nodeId,
@@ -354,7 +347,7 @@ export function connectNodesWithAutoBind(
     for (const out of dst.outputs) {
       if (!out.enabled) continue
       const cur = dst.inputs[out.key]
-      if (cur && cur.mode === "ref" && cur.source_node_id) continue
+      if (cur && cur.mode === "ref" && cur.source_node_id && cur.source_output) continue
       const candidate = pickRefreshed(out.type, [out.key, "boxes", "masks", "heatmap", "verdicts"])
       if (candidate) {
         dst.inputs[out.key] = {
@@ -375,12 +368,13 @@ export function connectNodesWithAutoBind(
         pickRefreshed("boxes", ["boxes"]) ??
         refreshedAvail.find((v) => v.nodeId === sourceId)
       if (pref) {
+        const defaults = defaultOperatorForPortType(pref.portType)
         conds[0] = {
           ...conds[0],
           source_node_id: pref.nodeId,
           source_output: pref.outputKey,
-          operator: pref.portType === "boxes" ? "not_empty" : "gt",
-          value: pref.portType === "number" ? "0" : "",
+          operator: defaults.operator,
+          value: defaults.value,
         }
         dst.params.conditions = conds
         boundSlots.push("条件变量")
@@ -389,7 +383,13 @@ export function connectNodesWithAutoBind(
   } else {
     for (const inp of dstSpec.inputs) {
       const cur = dst.inputs[inp.key]
-      if (cur && cur.mode === "ref" && cur.source_node_id) continue
+      if (
+        cur &&
+        ((cur.mode === "ref" && cur.source_node_id && cur.source_output) ||
+          cur.mode === "static")
+      ) {
+        continue
+      }
       // Only auto-bind optional inputs if the direct source provides a matching key,
       // or always auto-bind required inputs from any reachable upstream.
       const preferredKeys =
@@ -487,6 +487,7 @@ export function autoLayoutGraph(graph: PipelineGraph): PipelineGraph {
     inDegree.set(n.id, 0)
   }
   for (const e of next.edges) {
+    if (e.source === e.target) continue
     if (!outEdges.has(e.source) || !inDegree.has(e.target)) continue
     outEdges.get(e.source)!.push(e)
     inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1)
@@ -497,7 +498,7 @@ export function autoLayoutGraph(graph: PipelineGraph): PipelineGraph {
   const queue: string[] = []
   for (const n of next.nodes) {
     if ((inDegree.get(n.id) ?? 0) === 0) {
-      layer.set(n.id, n.type === "start" ? 0 : 0)
+      layer.set(n.id, 0)
       queue.push(n.id)
     }
   }
@@ -542,10 +543,11 @@ export function autoLayoutGraph(graph: PipelineGraph): PipelineGraph {
     const colNodes = columns.get(colIdx)!
     colNodes.sort((a, b) => a.position.y - b.position.y || a.id.localeCompare(b.id))
     const totalH = (colNodes.length - 1) * rowSpacing
+    const startY = Math.max(56, centerY - totalH / 2)
     colNodes.forEach((n, idx) => {
       n.position = {
         x: Math.round(startX + colIdx * colSpacing),
-        y: Math.round(Math.max(56, centerY - totalH / 2 + idx * rowSpacing)),
+        y: Math.round(startY + idx * rowSpacing),
       }
     })
   }
@@ -581,39 +583,53 @@ export function validateGraphClient(
   const endNodes: PipelineNode[] = []
 
   for (const n of graph.nodes) {
-    if (!n.id) {
+    const id = n.id?.trim() ?? ""
+    if (!id) {
       addErr("empty_node_id", "存在缺少 ID 的节点")
       continue
     }
-    if (nodeMap.has(n.id)) {
-      addErr("duplicate_node_id", `存在重复的节点 ID：${n.id}`, {
-        node_id: n.id,
+    if (nodeMap.has(id)) {
+      addErr("duplicate_node_id", `存在重复的节点 ID：${id}`, {
+        node_id: id,
       })
       continue
     }
-    nodeMap.set(n.id, n)
+    if (!findNodeSpec(n.type, catalog)) {
+      addErr("unknown_node_type", `节点「${n.title || id}」使用了未知类型：${String(n.type)}`, {
+        node_id: id,
+      })
+    }
+    nodeMap.set(id, n)
     if (n.type === "start") startNodes.push(n)
     if (n.type === "end") endNodes.push(n)
 
     const outMap = new Map<string, NodeOutputField>()
     for (const o of n.outputs ?? []) {
-      if (!o.key?.trim()) {
+      const key = o.key?.trim() ?? ""
+      if (!key) {
         addErr("empty_output_key", `节点「${n.title}」存在未命名的输出字段`, {
-          node_id: n.id,
+          node_id: id,
         })
         continue
       }
-      if (outMap.has(o.key)) {
+      if (outMap.has(key)) {
         addErr(
           "duplicate_output_key",
-          `节点「${n.title}」的输出字段名重复：${o.key}`,
-          { node_id: n.id, port_key: o.key }
+          `节点「${n.title}」的输出字段名重复：${key}`,
+          { node_id: id, port_key: key }
         )
         continue
       }
-      outMap.set(o.key, o)
+      if (!VALID_PORT_TYPES.has(o.type)) {
+        addErr(
+          "invalid_port_type",
+          `节点「${n.title}」的输出字段 ${key} 数据类型无效：${String(o.type)}`,
+          { node_id: id, port_key: key }
+        )
+      }
+      outMap.set(key, { ...o, key })
     }
-    nodeOutputs.set(n.id, outMap)
+    nodeOutputs.set(id, outMap)
 
     if (n.type === "start") {
       const img = outMap.get("image")
@@ -621,7 +637,13 @@ export function validateGraphClient(
         addErr(
           "start_missing_image",
           "开始节点必须启用「目标图片 (image)」输入槽位",
-          { node_id: n.id, port_key: "image" }
+          { node_id: id, port_key: "image" }
+        )
+      } else if (img.type !== "image") {
+        addErr(
+          "start_invalid_image_type",
+          "开始节点的「目标图片 (image)」槽位类型必须为图片 (image)",
+          { node_id: id, port_key: "image" }
         )
       }
     }
@@ -643,9 +665,9 @@ export function validateGraphClient(
   const outEdges = new Map<string, PipelineEdge[]>()
   const inEdges = new Map<string, PipelineEdge[]>()
   const seenEdge = new Set<string>()
-  for (const n of graph.nodes) {
-    outEdges.set(n.id, [])
-    inEdges.set(n.id, [])
+  for (const id of nodeMap.keys()) {
+    outEdges.set(id, [])
+    inEdges.set(id, [])
   }
 
   for (const e of graph.edges) {
@@ -678,7 +700,39 @@ export function validateGraphClient(
       })
       continue
     }
-    const sig = `${e.source}|${e.source_handle}->${e.target}|${e.target_handle}`
+    const sh =
+      e.source_handle?.trim() || (src.type === "if_else" ? "true" : "out")
+    const th = e.target_handle?.trim() || "in"
+    let handleInvalid = false
+    if (src.type === "if_else") {
+      if (sh !== "true" && sh !== "false") {
+        addErr(
+          "invalid_branch_handle",
+          `条件分支节点「${src.title}」的连线出口必须是 IF 或 ELSE`,
+          { node_id: src.id, edge_id: e.id }
+        )
+        handleInvalid = true
+      }
+    } else if (sh !== "out") {
+      addErr(
+        "invalid_source_handle",
+        `节点「${src.title}」的连线出口标识无效：${sh}`,
+        { node_id: src.id, edge_id: e.id }
+      )
+      handleInvalid = true
+    }
+    if (th !== "in") {
+      addErr(
+        "invalid_target_handle",
+        `节点「${dst.title}」的连线入口标识无效：${th}`,
+        { node_id: dst.id, edge_id: e.id }
+      )
+      handleInvalid = true
+    }
+    if (handleInvalid) {
+      continue
+    }
+    const sig = `${e.source}|${sh}->${e.target}|${th}`
     if (seenEdge.has(sig)) {
       addWarn(
         "duplicate_edge",
@@ -688,8 +742,13 @@ export function validateGraphClient(
       continue
     }
     seenEdge.add(sig)
-    outEdges.get(e.source)!.push(e)
-    inEdges.get(e.target)!.push(e)
+    const normalizedEdge: PipelineEdge = {
+      ...e,
+      source_handle: sh,
+      target_handle: th,
+    }
+    outEdges.get(e.source)!.push(normalizedEdge)
+    inEdges.get(e.target)!.push(normalizedEdge)
   }
 
   // Kahn topological sort & cycle check.
@@ -723,14 +782,17 @@ export function validateGraphClient(
     }
   }
   if (topo.length !== nodeMap.size) {
-    for (const [id, d] of inDeg.entries()) {
-      if (d > 0) {
-        addErr(
-          "cycle_detected",
-          `流水线存在循环依赖（涉及节点「${nodeMap.get(id)?.title ?? id}」）`,
-          { node_id: id }
-        )
-      }
+    const cyclicIDs = sortByPos(
+      Array.from(inDeg.entries())
+        .filter(([, d]) => d > 0)
+        .map(([id]) => id)
+    )
+    for (const id of cyclicIDs) {
+      addErr(
+        "cycle_detected",
+        `流水线存在循环依赖（涉及节点「${nodeMap.get(id)?.title ?? id}」），请移除回环连线`,
+        { node_id: id }
+      )
     }
   }
 
@@ -788,9 +850,10 @@ export function validateGraphClient(
     b: InputBinding | undefined,
     required: boolean,
     slotLabel: string
-  ) => {
+  ): NodeOutputField | null => {
     const binding = b ?? { mode: "none" }
-    if (binding.mode === "none") {
+    const mode = binding.mode || "none"
+    if (mode === "none") {
       if (required) {
         addErr(
           "missing_required_input",
@@ -798,9 +861,17 @@ export function validateGraphClient(
           { node_id: n.id, port_key: portKey }
         )
       }
-      return
+      return null
     }
-    if (binding.mode === "static") {
+    if (mode === "static") {
+      if (n.type === "end" || (expectedType !== "" && !isPrimitivePortType(expectedType))) {
+        addErr(
+          "static_not_supported",
+          `节点「${n.title}」的输入「${slotLabel}」不支持静态值，请绑定上游输出变量`,
+          { node_id: n.id, port_key: portKey }
+        )
+        return null
+      }
       const empty =
         binding.static_value === undefined ||
         binding.static_value === null ||
@@ -812,43 +883,53 @@ export function validateGraphClient(
           { node_id: n.id, port_key: portKey }
         )
       }
-      return
+      return null
     }
-    if (!binding.source_node_id || !binding.source_output) {
-      if (required) {
+    if (mode !== "ref") {
+      addErr(
+        "invalid_binding_mode",
+        `节点「${n.title}」的输入「${slotLabel}」绑定模式无效：${String(mode)}`,
+        { node_id: n.id, port_key: portKey }
+      )
+      return null
+    }
+    const srcNodeId = binding.source_node_id?.trim() ?? ""
+    const srcOutKey = binding.source_output?.trim() ?? ""
+    if (!srcNodeId || !srcOutKey) {
+      if (required || srcNodeId !== "" || srcOutKey !== "") {
         addErr(
           "incomplete_input_binding",
-          `节点「${n.title}」的输入「${slotLabel}」未指定上游节点与输出字段`,
+          `节点「${n.title}」的输入「${slotLabel}」未完整指定上游节点与输出字段`,
           { node_id: n.id, port_key: portKey }
         )
       }
-      return
+      return null
     }
-    const srcNode = nodeMap.get(binding.source_node_id)
+    const srcNode = nodeMap.get(srcNodeId)
     if (!srcNode) {
       addErr(
         "missing_source_node",
         `节点「${n.title}」的输入「${slotLabel}」引用了不存在的节点`,
         { node_id: n.id, port_key: portKey }
       )
-      return
+      return null
     }
-    if (!ancestors.get(n.id)?.has(binding.source_node_id)) {
+    if (!ancestors.get(n.id)?.has(srcNodeId)) {
       addErr(
         "non_upstream_reference",
         `节点「${n.title}」的输入「${slotLabel}」引用了「${srcNode.title}」，但尚未建立上游连线路径`,
         { node_id: n.id, port_key: portKey }
       )
-      return
+      return null
     }
-    const srcOut = nodeOutputs.get(binding.source_node_id)?.get(binding.source_output)
+    const srcOut = nodeOutputs.get(srcNodeId)?.get(srcOutKey)
     if (!srcOut) {
       addErr(
         "missing_source_output",
         `节点「${n.title}」的输入「${slotLabel}」引用了「${srcNode.title}」不存在的输出字段`,
         { node_id: n.id, port_key: portKey }
       )
-      return
+      return null
     }
     if (!srcOut.enabled) {
       addErr(
@@ -856,7 +937,7 @@ export function validateGraphClient(
         `节点「${n.title}」的输入「${slotLabel}」引用的「${srcNode.title}.${srcOut.label}」已关闭`,
         { node_id: n.id, port_key: portKey }
       )
-      return
+      return null
     }
     if (expectedType && srcOut.type !== expectedType) {
       addErr(
@@ -864,47 +945,71 @@ export function validateGraphClient(
         `节点「${n.title}」的输入「${slotLabel}」期望 ${expectedType}，但「${srcNode.title}.${srcOut.label}」为 ${srcOut.type}`,
         { node_id: n.id, port_key: portKey }
       )
+      return null
     }
+    return srcOut
   }
 
+  const seenValidated = new Set<string>()
   for (const n of graph.nodes) {
-    const spec = getNodeSpec(n.type, catalog)
-    if (n.type !== "start" && startNodes.length > 0 && !reachableFromStart.has(n.id)) {
+    const id = n.id?.trim() ?? ""
+    if (!id || seenValidated.has(id)) continue
+    seenValidated.add(id)
+
+    const spec = findNodeSpec(n.type, catalog)
+    if (!spec) continue
+
+    if (n.type !== "start" && startNodes.length > 0 && !reachableFromStart.has(id)) {
       addWarn("unreachable_node", `节点「${n.title}」尚未从「开始」节点连入`, {
-        node_id: n.id,
+        node_id: id,
       })
     }
-    if (n.type !== "end" && endNodes.length > 0 && !canReachEnd.has(n.id)) {
+    if (n.type !== "end" && endNodes.length > 0 && !canReachEnd.has(id)) {
       addWarn("dead_end_node", `节点「${n.title}」尚未连接到任何「结束」节点`, {
-        node_id: n.id,
+        node_id: id,
       })
+    }
+
+    if (spec.is_local_model && n.binding?.mode === "node" && n.binding.device?.trim()) {
+      if (normalizeDeviceSpecifier(n.binding.device) === null) {
+        addErr(
+          "invalid_device",
+          `节点「${n.title}」指定的运行设备格式无效：${n.binding.device}（请使用 cuda:0、cuda:1 或 cpu）`,
+          { node_id: id }
+        )
+      }
     }
 
     if (n.type === "start") {
-      if ((outEdges.get(n.id) ?? []).length === 0) {
+      if ((outEdges.get(id) ?? []).length === 0) {
         addWarn("start_unconnected", "「开始」节点尚未连接下游节点", {
-          node_id: n.id,
+          node_id: id,
         })
       }
     } else if (n.type === "end") {
-      if ((n.outputs ?? []).length === 0) {
-        addWarn("end_no_outputs", `结束节点「${n.title}」尚未配置输出字段`, {
-          node_id: n.id,
-        })
-      }
+      let enabledCount = 0
       for (const o of n.outputs ?? []) {
-        if (!o.key || !o.enabled) continue
-        validateRef(n, o.key, o.type, n.inputs?.[o.key], true, o.label || o.key)
+        const key = o.key?.trim() ?? ""
+        if (!key || !o.enabled) continue
+        enabledCount++
+        validateRef(n, key, o.type, n.inputs?.[key], true, o.label || key)
+      }
+      if (enabledCount === 0) {
+        addWarn("end_no_outputs", `结束节点「${n.title}」尚未配置已启用的输出字段`, {
+          node_id: id,
+        })
       }
     } else if (n.type === "result_merge") {
       const prefix = spec.multi_input_prefix ?? "boxes_"
       const keys = Object.keys(n.inputs ?? {})
         .filter((k) => k.startsWith(prefix))
-        .sort()
+        .sort((a, b) => compareMultiInputKeys(a, b, prefix))
       let bound = 0
       keys.forEach((k, idx) => {
         const b = n.inputs[k]
-        if (b?.mode === "ref" && b.source_node_id) bound++
+        if (b?.mode === "ref" && b.source_node_id?.trim() && b.source_output?.trim()) {
+          bound++
+        }
         validateRef(n, k, "boxes", b, false, `检测框路 ${idx + 1}`)
       })
       const minIn = spec.min_multi_inputs ?? 2
@@ -912,27 +1017,40 @@ export function validateGraphClient(
         addErr(
           "merge_too_few_inputs",
           `多路结果合并节点「${n.title}」至少需要绑定 ${minIn} 路检测框输入（当前 ${bound} 路）`,
-          { node_id: n.id, port_key: "boxes_1" }
+          { node_id: id, port_key: "boxes_1" }
         )
       }
     } else if (n.type === "if_else") {
+      const rawLogic = n.params?.logical_operator
+      if (rawLogic !== undefined && rawLogic !== null) {
+        const logic = String(rawLogic).trim().toLowerCase()
+        if (logic !== "" && logic !== "and" && logic !== "or") {
+          addErr(
+            "ifelse_invalid_logic",
+            `条件分支节点「${n.title}」的逻辑组合方式无效：${logic}（仅支持 and / or）`,
+            { node_id: id }
+          )
+        }
+      }
       const conds = (
         Array.isArray(n.params?.conditions) ? n.params.conditions : []
       ) as ConditionRule[]
       if (conds.length === 0) {
         addErr("ifelse_no_conditions", `条件分支节点「${n.title}」至少需要配置 1 条判断条件`, {
-          node_id: n.id,
+          node_id: id,
         })
       }
       conds.forEach((c, idx) => {
-        if (!VALID_OPERATORS.has(c.operator)) {
+        const op = String(c.operator ?? "").trim()
+        const opValid = VALID_OPERATORS.has(op)
+        if (!opValid) {
           addErr(
             "ifelse_invalid_operator",
             `条件分支节点「${n.title}」第 ${idx + 1} 条规则运算符无效`,
-            { node_id: n.id }
+            { node_id: id }
           )
         }
-        validateRef(
+        const srcOut = validateRef(
           n,
           `cond_${idx + 1}`,
           "",
@@ -944,17 +1062,57 @@ export function validateGraphClient(
           true,
           `条件 ${idx + 1} 判断变量`
         )
+        if (opValid) {
+          const valStr =
+            c.value === undefined || c.value === null ? "" : String(c.value).trim()
+          if (isNumericConditionOperator(op)) {
+            if (srcOut && srcOut.type !== "number") {
+              addErr(
+                "ifelse_type_mismatch",
+                `条件分支节点「${n.title}」第 ${idx + 1} 条规则的数值比较运算符仅适用于数值类型变量`,
+                { node_id: id, port_key: `cond_${idx + 1}` }
+              )
+            }
+            if (valStr === "") {
+              addErr(
+                "ifelse_invalid_value",
+                `条件分支节点「${n.title}」第 ${idx + 1} 条规则缺少数值比较目标`,
+                { node_id: id, port_key: `cond_${idx + 1}` }
+              )
+            } else if (!Number.isFinite(Number(valStr))) {
+              addErr(
+                "ifelse_invalid_value",
+                `条件分支节点「${n.title}」第 ${idx + 1} 条规则比较值「${valStr}」不是有效数字`,
+                { node_id: id, port_key: `cond_${idx + 1}` }
+              )
+            }
+          } else if (isBooleanConditionOperator(op)) {
+            if (srcOut && srcOut.type !== "boolean") {
+              addErr(
+                "ifelse_type_mismatch",
+                `条件分支节点「${n.title}」第 ${idx + 1} 条规则的布尔运算符仅适用于布尔值类型变量`,
+                { node_id: id, port_key: `cond_${idx + 1}` }
+              )
+            }
+          } else if (conditionOperatorNeedsValue(op) && valStr === "") {
+            addErr(
+              "ifelse_empty_value",
+              `条件分支节点「${n.title}」第 ${idx + 1} 条规则缺少比较值`,
+              { node_id: id, port_key: `cond_${idx + 1}` }
+            )
+          }
+        }
       })
-      const outs = outEdges.get(n.id) ?? []
+      const outs = outEdges.get(id) ?? []
       const hasTrue = outs.some((e) => e.source_handle === "true")
       const hasFalse = outs.some((e) => e.source_handle === "false")
       if (!hasTrue && !hasFalse) {
         addWarn("ifelse_unconnected", `条件分支节点「${n.title}」尚未连接 IF 或 ELSE 分支`, {
-          node_id: n.id,
+          node_id: id,
         })
       } else if (!hasTrue || !hasFalse) {
         addWarn("ifelse_single_branch", `条件分支节点「${n.title}」仅连接了单侧分支`, {
-          node_id: n.id,
+          node_id: id,
         })
       }
     } else {
@@ -968,6 +1126,23 @@ export function validateGraphClient(
           inp.label
         )
       }
+      if (n.type === "box_filter") {
+        const minScore = Number(n.params?.min_score)
+        const maxScore = Number(n.params?.max_score)
+        if (
+          n.params?.min_score !== undefined &&
+          n.params?.max_score !== undefined &&
+          Number.isFinite(minScore) &&
+          Number.isFinite(maxScore) &&
+          minScore > maxScore
+        ) {
+          addErr(
+            "invalid_param_range",
+            `检测框过滤节点「${n.title}」的最低置信度 (${minScore.toFixed(2)}) 不能大于最高置信度 (${maxScore.toFixed(2)})`,
+            { node_id: id }
+          )
+        }
+      }
     }
   }
 
@@ -975,6 +1150,7 @@ export function validateGraphClient(
   const prelabel = compilePrelabelClient(
     graph,
     nodeMap,
+    nodeOutputs,
     outEdges,
     inEdges,
     valid,
@@ -994,6 +1170,7 @@ export function validateGraphClient(
 function compilePrelabelClient(
   graph: PipelineGraph,
   nodeMap: Map<string, PipelineNode>,
+  nodeOutputs: Map<string, Map<string, NodeOutputField>>,
   outEdges: Map<string, PipelineEdge[]>,
   inEdges: Map<string, PipelineEdge[]>,
   graphValid: boolean,
@@ -1087,26 +1264,48 @@ function compilePrelabelClient(
 
   const steps: PrelabelCompilation["steps"] = []
   chain.forEach((n, idx) => {
-    const params = { ...(n.params ?? {}) }
-    if (n.type === "vlm" && n.binding?.vlm_preset_id) {
-      params.preset_id = n.binding.vlm_preset_id
+    const spec = getNodeSpec(n.type, catalog)
+    const params = JSON.parse(JSON.stringify(n.params ?? {})) as Record<
+      string,
+      unknown
+    >
+    const bindingMode = n.binding?.mode ?? "auto"
+    if (n.type === "vlm") {
+      if (
+        bindingMode === "vlm_preset" &&
+        typeof n.binding?.vlm_preset_id === "number" &&
+        n.binding.vlm_preset_id > 0
+      ) {
+        params.preset_id = n.binding.vlm_preset_id
+      } else {
+        delete params.preset_id
+      }
     }
+
+    const imageBinding = n.inputs?.image
+    if (imageBinding?.mode === "ref" && imageBinding.source_node_id) {
+      if (imageBinding.source_node_id !== startNode!.id) {
+        comp.reasons.push(
+          `节点「${n.title}」的目标图片输入引用了中间节点产物，线性预标注引擎固定对原始目标图片执行推理`
+        )
+      }
+    }
+
     const boxBinding = n.inputs?.boxes
     if (boxBinding?.mode === "ref" && boxBinding.source_node_id) {
       if (idx === 0) {
-        if (
-          boxBinding.source_node_id === startNode!.id &&
-          boxBinding.source_output === "input_boxes"
-        ) {
-          comp.needs_input_boxes = true
-          comp.suggested_box_source = "dataset_base"
+        if (boxBinding.source_node_id === startNode!.id) {
+          const srcOut = nodeOutputs
+            .get(startNode!.id)
+            ?.get(boxBinding.source_output ?? "")
+          if (srcOut?.type === "boxes") {
+            comp.needs_input_boxes = true
+            comp.suggested_box_source = "dataset_base"
+          }
         }
-      } else if (
-        boxBinding.source_node_id !== chain[idx - 1].id &&
-        boxBinding.source_node_id !== startNode!.id
-      ) {
+      } else if (boxBinding.source_node_id !== chain[idx - 1].id) {
         comp.reasons.push(
-          `节点「${n.title}」的检测框输入跨步引用了非紧邻上游节点`
+          `节点「${n.title}」的检测框输入未连接紧邻上游节点「${chain[idx - 1].title}」，线性预标注引擎按顺序传递检测框`
         )
       }
     }
@@ -1122,14 +1321,38 @@ function compilePrelabelClient(
         comp.suggested_box_source = "dataset_base"
       }
     }
-    steps.push({
+
+    const step: PrelabelCompilation["steps"][number] = {
       step_index: idx,
       model: n.type as PrelabelModelKey,
       params,
-      ...(n.binding?.service_id ? { service_id: n.binding.service_id } : {}),
-      ...(n.binding?.node_id ? { node_id: n.binding.node_id } : {}),
-      ...(n.binding?.device ? { device: n.binding.device } : {}),
-    })
+    }
+    if (spec.is_local_model) {
+      if (
+        bindingMode === "service" &&
+        typeof n.binding?.service_id === "number" &&
+        n.binding.service_id > 0
+      ) {
+        step.service_id = n.binding.service_id
+      } else if (bindingMode === "node") {
+        if (typeof n.binding?.node_id === "number" && n.binding.node_id > 0) {
+          step.node_id = n.binding.node_id
+          if (!comp.default_target_node_id) {
+            comp.default_target_node_id = n.binding.node_id
+          }
+        }
+        if (n.binding?.device?.trim()) {
+          const normDev = normalizeDeviceSpecifier(n.binding.device)
+          if (normDev) {
+            step.device = normDev
+            if (!comp.default_device) {
+              comp.default_device = normDev
+            }
+          }
+        }
+      }
+    }
+    steps.push(step)
   })
 
   if (comp.reasons.length > 0) return comp
@@ -1146,7 +1369,9 @@ export function buildGraphFromPrelabelSteps(
   steps: {
     model: PrelabelModelKey
     params: Record<string, unknown>
-    service_id?: number
+    service_id?: number | null
+    node_id?: number | null
+    device?: string
   }[],
   options?: {
     hasInputBoxSource?: boolean
@@ -1188,7 +1413,11 @@ export function buildGraphFromPrelabelSteps(
       nodes,
       catalog
     )
-    node.params = { ...node.params, ...st.params }
+    const clonedParams = JSON.parse(JSON.stringify(st.params ?? {})) as Record<
+      string,
+      unknown
+    >
+    node.params = { ...node.params, ...clonedParams }
 
     // Bind image + required/relevant inputs cleanly.
     node.inputs.image = {
@@ -1218,19 +1447,25 @@ export function buildGraphFromPrelabelSteps(
         source_output: "ok_reference",
       }
       vlmNodeId = node.id
-      if (typeof st.params.preset_id === "number" && st.params.preset_id > 0) {
+      const pid = node.params.preset_id
+      delete node.params.preset_id
+      if (typeof pid === "number" && pid > 0) {
         node.binding = {
           mode: "vlm_preset",
-          vlm_preset_id: st.params.preset_id,
+          vlm_preset_id: pid,
         }
       }
     } else if (st.service_id && st.service_id > 0) {
       node.binding = { mode: "service", service_id: st.service_id }
-    } else if (options?.targetNodeId) {
-      node.binding = {
-        mode: "node",
-        node_id: options.targetNodeId,
-        device: options.targetDevice || "",
+    } else {
+      const resolvedNodeId = st.node_id ?? options?.targetNodeId ?? null
+      const resolvedDevice = (st.device ?? options?.targetDevice ?? "").trim()
+      if (resolvedNodeId || resolvedDevice) {
+        node.binding = {
+          mode: "node",
+          node_id: resolvedNodeId,
+          device: resolvedDevice,
+        }
       }
     }
     if (st.model === "sam3") {

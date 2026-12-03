@@ -3,7 +3,9 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/database/dbtest"
 )
@@ -271,5 +273,435 @@ func TestServiceCRUDCloneImportExport(t *testing.T) {
 	}
 	if err := svc.DeleteTemplate(ctx, imported.ID); err != nil {
 		t.Fatalf("DeleteTemplate imported: %v", err)
+	}
+}
+
+func hasIssueCode(issues []ValidationIssue, code string) bool {
+	for _, iss := range issues {
+		if iss.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCompilePrelabelRespectsBindingModeAndDataflow(t *testing.T) {
+	staleSvc := int64(99)
+	staleNode := int64(88)
+	stalePreset := int64(77)
+	validNode := int64(5)
+	validPreset := int64(3)
+
+	// 1. Mode "auto" strips stale service/node/device/vlm preset_id; mode "node" normalizes device and populates default target.
+	g := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{
+				ID: "gd", Type: NodeGroundingDINO, Title: "GDINO",
+				Inputs:  map[string]InputBinding{"image": ref("s", "image")},
+				Binding: NodeBinding{Mode: "auto", ServiceID: &staleSvc, NodeID: &staleNode, Device: "cuda:3"},
+			},
+			{
+				ID: "sam", Type: NodeSAM3, Title: "SAM3",
+				Inputs:  map[string]InputBinding{"image": ref("s", "image"), "boxes": ref("gd", "boxes")},
+				Binding: NodeBinding{Mode: "node", ServiceID: &staleSvc, NodeID: &validNode, Device: "0"},
+			},
+			{
+				ID: "vlm", Type: NodeVLM, Title: "VLM",
+				Inputs:  map[string]InputBinding{"image": ref("s", "image"), "boxes": ref("sam", "boxes")},
+				Params:  map[string]any{"preset_id": float64(999), "votes": 1},
+				Binding: NodeBinding{Mode: "auto", ServiceID: &staleSvc, NodeID: &staleNode, Device: "cuda:0", VLMPresetID: &stalePreset},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "final", Label: "Final", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"final": ref("vlm", "boxes")},
+			},
+		},
+		Edges: []Edge{
+			edge("e1", "s", HandleOut, "gd"),
+			edge("e2", "gd", HandleOut, "sam"),
+			edge("e3", "sam", HandleOut, "vlm"),
+			edge("e4", "vlm", HandleOut, "e"),
+		},
+	}
+	res := ValidateGraph(g)
+	if !res.Valid || !res.PrelabelCompatible {
+		t.Fatalf("expected valid & compatible, got valid=%v errors=%+v reasons=%v", res.Valid, res.Errors, res.Prelabel.Reasons)
+	}
+	if len(res.Prelabel.Steps) != 3 {
+		t.Fatalf("expected 3 steps, got %d", len(res.Prelabel.Steps))
+	}
+	st0, st1, st2 := res.Prelabel.Steps[0], res.Prelabel.Steps[1], res.Prelabel.Steps[2]
+	if st0.ServiceID != nil || st0.NodeID != nil || st0.Device != "" {
+		t.Errorf("auto mode step 0 leaked stale bindings: %+v", st0)
+	}
+	if st1.ServiceID != nil {
+		t.Errorf("node mode step 1 leaked stale service_id: %+v", st1)
+	}
+	if st1.NodeID == nil || *st1.NodeID != validNode || st1.Device != "cuda:0" {
+		t.Errorf("node mode step 1 expected node=%d device=cuda:0, got %+v", validNode, st1)
+	}
+	if res.Prelabel.DefaultTargetNode == nil || *res.Prelabel.DefaultTargetNode != validNode || res.Prelabel.DefaultDevice != "cuda:0" {
+		t.Errorf("expected default target node=%d device=cuda:0, got %+v", validNode, res.Prelabel)
+	}
+	if _, hasPreset := st2.Params["preset_id"]; hasPreset {
+		t.Errorf("vlm auto mode should strip stale preset_id, got %+v", st2.Params)
+	}
+	if st2.ServiceID != nil || st2.NodeID != nil || st2.Device != "" {
+		t.Errorf("vlm step should never carry local compute bindings: %+v", st2)
+	}
+
+	// Switch VLM to vlm_preset mode -> should set preset_id cleanly without local bindings.
+	g.Nodes[3].Binding = NodeBinding{Mode: "vlm_preset", ServiceID: &staleSvc, VLMPresetID: &validPreset}
+	resPreset := ValidateGraph(g)
+	if !resPreset.PrelabelCompatible || resPreset.Prelabel.Steps[2].Params["preset_id"] != validPreset {
+		t.Errorf("expected vlm preset_id=%d, got %+v", validPreset, resPreset.Prelabel)
+	}
+
+	// 2. Step i > 0 reading boxes from Start instead of previous step must NOT be prelabel compatible.
+	gCrossBox := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, true, false)},
+			{ID: "gd", Type: NodeGroundingDINO, Title: "GDINO", Inputs: map[string]InputBinding{"image": ref("s", "image")}},
+			{
+				ID: "sam", Type: NodeSAM3, Title: "SAM3",
+				Inputs: map[string]InputBinding{"image": ref("s", "image"), "boxes": ref("s", "input_boxes")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "final", Label: "Final", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"final": ref("sam", "boxes")},
+			},
+		},
+		Edges: []Edge{
+			edge("e1", "s", HandleOut, "gd"),
+			edge("e2", "gd", HandleOut, "sam"),
+			edge("e3", "sam", HandleOut, "e"),
+		},
+	}
+	resCross := ValidateGraph(gCrossBox)
+	if !resCross.Valid {
+		t.Fatalf("cross-box graph should be a valid DAG, errors=%+v", resCross.Errors)
+	}
+	if resCross.PrelabelCompatible {
+		t.Fatalf("expected step i>0 referencing start.input_boxes to be incompatible with linear prelabel")
+	}
+
+	// 3. Step reading image from non-Start node (sam3.mask_overlay) must NOT be prelabel compatible.
+	gNonStartImg := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{ID: "gd", Type: NodeGroundingDINO, Title: "GDINO", Inputs: map[string]InputBinding{"image": ref("s", "image")}},
+			{
+				ID: "sam", Type: NodeSAM3, Title: "SAM3",
+				Inputs: map[string]InputBinding{"image": ref("s", "image"), "boxes": ref("gd", "boxes")},
+				Outputs: []NodeOutputField{
+					{Key: "boxes", Label: "紧贴检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+					{Key: "masks", Label: "像素掩码", Type: PortMasks, Enabled: true, Builtin: true},
+					{Key: "mask_overlay", Label: "掩码叠加图", Type: PortImage, Enabled: true, Builtin: true},
+				},
+			},
+			{ID: "vlm", Type: NodeVLM, Title: "VLM", Inputs: map[string]InputBinding{"image": ref("sam", "mask_overlay"), "boxes": ref("sam", "boxes")}},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "final", Label: "Final", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"final": ref("vlm", "boxes")},
+			},
+		},
+		Edges: []Edge{
+			edge("e1", "s", HandleOut, "gd"),
+			edge("e2", "gd", HandleOut, "sam"),
+			edge("e3", "sam", HandleOut, "vlm"),
+			edge("e4", "vlm", HandleOut, "e"),
+		},
+	}
+	resNonStartImg := ValidateGraph(gNonStartImg)
+	if !resNonStartImg.Valid {
+		t.Fatalf("non-start image graph should be a valid DAG, errors=%+v", resNonStartImg.Errors)
+	}
+	if resNonStartImg.PrelabelCompatible {
+		t.Fatalf("expected non-start image binding to be incompatible with linear prelabel")
+	}
+
+	// 4. First step binding a custom Start PortBoxes output should set NeedsInputBoxes=true.
+	customStartOutputs := startOutputs(false, false, false, false)
+	customStartOutputs = append(customStartOutputs, NodeOutputField{
+		Key: "roi_boxes", Label: "ROI 框", Type: PortBoxes, Enabled: true,
+	})
+	gCustomBoxes := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: customStartOutputs},
+			{ID: "sam", Type: NodeSAM3, Title: "SAM3", Inputs: map[string]InputBinding{"image": ref("s", "image"), "boxes": ref("s", "roi_boxes")}},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "final", Label: "Final", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"final": ref("sam", "boxes")},
+			},
+		},
+		Edges: []Edge{
+			edge("e1", "s", HandleOut, "sam"),
+			edge("e2", "sam", HandleOut, "e"),
+		},
+	}
+	resCustomBoxes := ValidateGraph(gCustomBoxes)
+	if !resCustomBoxes.Valid || !resCustomBoxes.PrelabelCompatible || !resCustomBoxes.Prelabel.NeedsInputBoxes {
+		t.Fatalf("expected custom Start boxes output to set NeedsInputBoxes=true, got %+v", resCustomBoxes)
+	}
+}
+
+func TestValidateGraphEdgeCases(t *testing.T) {
+	// 1. Invalid start.image type, invalid handles, static on non-primitive & End, incomplete optional ref,
+	//    invalid device, invalid box_filter range, disabled End outputs.
+	g := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{
+				ID: "s", Type: NodeStart, Title: "Start",
+				Outputs: []NodeOutputField{
+					{Key: "image", Label: "图", Type: PortText, Enabled: true},
+				},
+			},
+			{
+				ID: "gd", Type: NodeGroundingDINO, Title: "GDINO",
+				Inputs: map[string]InputBinding{
+					"image":  {Mode: BindStatic, StaticValue: "not-an-image"},
+					"prompt": {Mode: BindRef, SourceNodeID: "s", SourceOutput: ""}, // half-filled optional ref
+				},
+				Binding: NodeBinding{Mode: "node", Device: "tpu:0"},
+			},
+			{
+				ID: "bf", Type: NodeBoxFilter, Title: "过滤",
+				Inputs: map[string]InputBinding{"boxes": ref("gd", "boxes")},
+				Params: map[string]any{"min_score": 0.9, "max_score": 0.2},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{
+					{Key: "o1", Label: "O1", Type: PortText, Enabled: false},
+				},
+				Inputs: map[string]InputBinding{
+					"o1": {Mode: BindStatic, StaticValue: "x"},
+				},
+			},
+		},
+		Edges: []Edge{
+			{ID: "e1", Source: "s", SourceHandle: "true", Target: "gd", TargetHandle: "bad_in"},
+			edge("e2", "gd", HandleOut, "bf"),
+			edge("e3", "bf", HandleOut, "e"),
+		},
+	}
+	res := ValidateGraph(g)
+	for _, want := range []string{
+		"start_invalid_image_type",
+		"invalid_source_handle",
+		"invalid_target_handle",
+		"static_not_supported",
+		"incomplete_input_binding",
+		"invalid_device",
+		"invalid_param_range",
+	} {
+		if !hasIssueCode(res.Errors, want) {
+			t.Errorf("expected error code %q, got errors=%+v", want, res.Errors)
+		}
+	}
+	if !hasIssueCode(res.Warnings, "end_no_outputs") {
+		t.Errorf("expected end_no_outputs warning when all End outputs are disabled, got warnings=%+v", res.Warnings)
+	}
+
+	// 2. result_merge: half-filled ref should NOT count toward >=2 inputs; numeric slot order boxes_1, boxes_2, boxes_10.
+	gMerge := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{ID: "a", Type: NodeGroundingDINO, Title: "A", Inputs: map[string]InputBinding{"image": ref("s", "image")}},
+			{
+				ID: "m", Type: NodeResultMerge, Title: "Merge",
+				Inputs: map[string]InputBinding{
+					"boxes_1":  ref("a", "boxes"),
+					"boxes_10": {Mode: BindRef, SourceNodeID: "a", SourceOutput: ""}, // incomplete
+				},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"out": ref("m", "boxes")},
+			},
+		},
+		Edges: []Edge{
+			edge("e1", "s", HandleOut, "a"),
+			edge("e2", "a", HandleOut, "m"),
+			edge("e3", "m", HandleOut, "e"),
+		},
+	}
+	resMerge := ValidateGraph(gMerge)
+	if !hasIssueCode(resMerge.Errors, "incomplete_input_binding") {
+		t.Errorf("expected incomplete_input_binding on result_merge, got %+v", resMerge.Errors)
+	}
+	if !hasIssueCode(resMerge.Errors, "merge_too_few_inputs") {
+		t.Errorf("expected merge_too_few_inputs when 2nd binding is incomplete, got %+v", resMerge.Errors)
+	}
+
+	// 3. if_else: numeric JSON condition value works; invalid logic / type mismatch / non-numeric / empty value caught.
+	startWithMeta := startOutputs(true, false, false, false)
+	startWithMeta = append(startWithMeta, NodeOutputField{Key: "batch_id", Label: "批次", Type: PortText, Enabled: true})
+	gIfOK := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startWithMeta},
+			{
+				ID: "dn", Type: NodeDINOv2, Title: "DINOv2",
+				Inputs: map[string]InputBinding{
+					"image":      ref("s", "image"),
+					"ok_samples": ref("s", "ok_samples"),
+				},
+			},
+			{
+				ID: "c", Type: NodeIfElse, Title: "条件",
+				Params: map[string]any{
+					"logical_operator": "and",
+					"conditions": []map[string]any{
+						{"id": "c1", "source_node_id": "dn", "source_output": "max_score", "operator": "gt", "value": 0.5},
+					},
+				},
+			},
+			{ID: "e1", Type: NodeEnd, Title: "End1", Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}}, Inputs: map[string]InputBinding{"out": ref("dn", "boxes")}},
+			{ID: "e2", Type: NodeEnd, Title: "End2", Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}}, Inputs: map[string]InputBinding{"out": ref("dn", "boxes")}},
+		},
+		Edges: []Edge{
+			edge("x1", "s", HandleOut, "dn"),
+			edge("x2", "dn", HandleOut, "c"),
+			edge("x3", "c", HandleTrue, "e1"),
+			edge("x4", "c", HandleFalse, "e2"),
+		},
+	}
+	resIfOK := ValidateGraph(gIfOK)
+	if !resIfOK.Valid {
+		t.Fatalf("numeric JSON condition value should pass validation, errors=%+v", resIfOK.Errors)
+	}
+
+	gIfBad := gIfOK
+	gIfBad.Nodes = append([]Node(nil), gIfOK.Nodes...)
+	gIfBad.Nodes[2].Params = map[string]any{
+		"logical_operator": "xor",
+		"conditions": []map[string]any{
+			{"id": "c1", "source_node_id": "s", "source_output": "batch_id", "operator": "gt", "value": "10"},
+			{"id": "c2", "source_node_id": "dn", "source_output": "max_score", "operator": "gte", "value": "not-a-num"},
+			{"id": "c3", "source_node_id": "s", "source_output": "batch_id", "operator": "eq", "value": ""},
+		},
+	}
+	resIfBad := ValidateGraph(gIfBad)
+	for _, want := range []string{"ifelse_invalid_logic", "ifelse_type_mismatch", "ifelse_invalid_value", "ifelse_empty_value"} {
+		if !hasIssueCode(resIfBad.Errors, want) {
+			t.Errorf("expected if_else error %q, got %+v", want, resIfBad.Errors)
+		}
+	}
+
+	// 4. Duplicate node IDs do not crash or emit redundant duplicate errors.
+	gDup := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{ID: "gd", Type: NodeGroundingDINO, Title: "GD1", Inputs: map[string]InputBinding{"image": ref("s", "image")}},
+			{ID: "gd", Type: NodeGroundingDINO, Title: "GD2", Inputs: map[string]InputBinding{"image": ref("s", "image")}},
+			{ID: "e", Type: NodeEnd, Title: "End", Outputs: []NodeOutputField{{Key: "o", Label: "O", Type: PortBoxes, Enabled: true}}, Inputs: map[string]InputBinding{"o": ref("gd", "boxes")}},
+		},
+		Edges: []Edge{edge("x1", "s", HandleOut, "gd"), edge("x2", "gd", HandleOut, "e")},
+	}
+	resDup := ValidateGraph(gDup)
+	if !hasIssueCode(resDup.Errors, "duplicate_node_id") {
+		t.Errorf("expected duplicate_node_id error, got %+v", resDup.Errors)
+	}
+}
+
+func TestNodeCatalogReturnsDeepCopy(t *testing.T) {
+	svc := NewService(Options{})
+	cat1 := svc.NodeCatalog()
+	cat1.Nodes[0].DefaultParams["mutated"] = true
+	if len(cat1.Nodes[0].Outputs) > 0 {
+		cat1.Nodes[0].Outputs[0].Label = "MUTATED"
+	}
+
+	cat2 := svc.NodeCatalog()
+	if _, exists := cat2.Nodes[0].DefaultParams["mutated"]; exists {
+		t.Fatalf("NodeCatalog leaked DefaultParams mutation across calls")
+	}
+	if len(cat2.Nodes[0].Outputs) > 0 && cat2.Nodes[0].Outputs[0].Label == "MUTATED" {
+		t.Fatalf("NodeCatalog leaked Outputs mutation across calls")
+	}
+}
+
+func TestServiceValidationAndLongCloneName(t *testing.T) {
+	db := dbtest.New(t)
+	svc := NewService(Options{DB: db.Pool})
+	ctx := context.Background()
+	if err := svc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Invalid category must be rejected instead of silently overwritten.
+	spec := BuiltinTemplateSpecs()[0]
+	if _, err := svc.CreateTemplate(ctx, CreateTemplateInput{
+		Name:     "非法分类模板",
+		Category: "not_a_category",
+		Graph:    spec.Graph,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for invalid category on create, got %v", err)
+	}
+
+	// Invalid format / version on ImportTemplate must be rejected.
+	if _, err := svc.ImportTemplate(ctx, ImportTemplateInput{
+		Format:  "some.other.format",
+		Version: 1,
+		Name:    "错误格式",
+		Graph:   spec.Graph,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for invalid import format, got %v", err)
+	}
+	if _, err := svc.ImportTemplate(ctx, ImportTemplateInput{
+		Format:  exportFormatID,
+		Version: 99,
+		Name:    "错误版本",
+		Graph:   spec.Graph,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for unsupported import version, got %v", err)
+	}
+
+	// Valid import with format & version succeeds.
+	longName := strings.Repeat("长", maxTemplateNameRunes)
+	created, err := svc.ImportTemplate(ctx, ImportTemplateInput{
+		Format:   exportFormatID,
+		Version:  exportFormatVersion,
+		Name:     longName,
+		Category: "local",
+		Graph:    spec.Graph,
+	})
+	if err != nil {
+		t.Fatalf("ImportTemplate valid: %v", err)
+	}
+
+	// Cloning a max-length template name keeps the "（副本）" suffix and stays <= maxTemplateNameRunes.
+	cloned, err := svc.CloneTemplate(ctx, created.ID, CloneTemplateInput{})
+	if err != nil {
+		t.Fatalf("CloneTemplate long name: %v", err)
+	}
+	if !strings.HasSuffix(cloned.Name, "（副本）") {
+		t.Errorf("expected cloned long name to retain copy suffix, got %q", cloned.Name)
+	}
+	if utf8.RuneCountInString(cloned.Name) > maxTemplateNameRunes {
+		t.Errorf("cloned name exceeded maxTemplateNameRunes: %d", utf8.RuneCountInString(cloned.Name))
+	}
+
+	// Case-insensitive "ALL" category filter works.
+	allList, err := svc.ListTemplates(ctx, ListTemplatesQuery{Category: "ALL"})
+	if err != nil {
+		t.Fatalf("ListTemplates ALL: %v", err)
+	}
+	if len(allList) < len(BuiltinTemplateSpecs())+2 {
+		t.Errorf("expected ListTemplates(ALL) to include builtins + created + cloned, got %d", len(allList))
 	}
 }

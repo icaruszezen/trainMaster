@@ -1,6 +1,12 @@
 package pipeline
 
-import "slices"
+import (
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
 
 // PortTypeCatalog lists all supported port data types with labels and accent hues.
 var PortTypeCatalog = []PortTypeMeta{
@@ -356,4 +362,72 @@ func ValidConditionOperator(op string) bool {
 		"gt", "gte", "lt", "lte", "eq", "neq",
 		"contains", "is_empty", "not_empty", "is_true", "is_false",
 	}, op)
+}
+
+// IsNumericConditionOperator reports whether op requires a numeric operand and comparison value.
+func IsNumericConditionOperator(op string) bool {
+	return slices.Contains([]string{"gt", "gte", "lt", "lte"}, op)
+}
+
+// IsBooleanConditionOperator reports whether op requires a boolean operand.
+func IsBooleanConditionOperator(op string) bool {
+	return op == "is_true" || op == "is_false"
+}
+
+// ConditionOperatorNeedsValue reports whether op requires a non-empty comparison value.
+func ConditionOperatorNeedsValue(op string) bool {
+	return slices.Contains([]string{"gt", "gte", "lt", "lte", "eq", "neq", "contains"}, op)
+}
+
+// IsPrimitivePortType reports whether t supports literal static value binding.
+func IsPrimitivePortType(t string) bool {
+	return t == PortText || t == PortNumber || t == PortBoolean
+}
+
+var cudaDeviceSpecRe = regexp.MustCompile(`^cuda:(\d+)$`)
+
+// NormalizeDeviceSpecifier validates and canonicalizes an optional device string
+// ("", "cpu", "0", "cuda:0", etc.), matching prelabel.normalizeServeDevice.
+func NormalizeDeviceSpecifier(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "", true
+	}
+	if s == "cpu" {
+		return "cpu", true
+	}
+	if idx, err := strconv.Atoi(s); err == nil {
+		if idx < 0 || idx > 64 {
+			return "", false
+		}
+		return fmt.Sprintf("cuda:%d", idx), true
+	}
+	if m := cudaDeviceSpecRe.FindStringSubmatch(s); m != nil {
+		idx, err := strconv.Atoi(m[1])
+		if err != nil || idx < 0 || idx > 64 {
+			return "", false
+		}
+		return fmt.Sprintf("cuda:%d", idx), true
+	}
+	return "", false
+}
+
+// CloneNodeCatalog returns a deep copy of NodeCatalog so callers cannot mutate package state.
+func CloneNodeCatalog() []NodeSpec {
+	out := make([]NodeSpec, len(NodeCatalog))
+	for i, spec := range NodeCatalog {
+		cp := spec
+		cp.Inputs = slices.Clone(spec.Inputs)
+		cp.Outputs = slices.Clone(spec.Outputs)
+		cp.OutputHandles = slices.Clone(spec.OutputHandles)
+		if spec.DefaultParams != nil {
+			params := make(map[string]any, len(spec.DefaultParams))
+			for k, v := range spec.DefaultParams {
+				params[k] = deepCopyAny(v)
+			}
+			cp.DefaultParams = params
+		}
+		out[i] = cp
+	}
+	return out
 }

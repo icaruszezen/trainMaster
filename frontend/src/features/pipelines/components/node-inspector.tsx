@@ -1,4 +1,4 @@
-import { useMemo } from "react"
+import { createElement, useMemo } from "react"
 import {
   AlertCircle,
   AlertTriangle,
@@ -34,12 +34,21 @@ import type {
   ServeNodeSummary,
   VLMPreset,
 } from "@/features/prelabel/api"
-import { ModelParamsEditor } from "@/features/prelabel/components/model-params-editor"
 import {
+  CommaListInput,
+  ModelParamsEditor,
+  NumericParamInput,
+} from "@/features/prelabel/components/model-params-editor"
+import {
+  compareMultiInputKeys,
   CONDITION_OPERATORS,
+  defaultOperatorForPortType,
   getNodeAccent,
+  getNodeIcon,
   getNodeSpec,
-  NODE_ICONS,
+  isBooleanConditionOperator,
+  isNumericConditionOperator,
+  nextMultiInputKey,
   PORT_TYPE_BADGE_CLASSES,
   PORT_TYPE_DOT_CLASSES,
   PORT_TYPE_MAP,
@@ -149,7 +158,6 @@ export function NodeInspector({
 
   const spec = getNodeSpec(node.type, catalog)
   const accent = getNodeAccent(node.type, catalog)
-  const Icon = NODE_ICONS[node.type]
 
   const patchNode = (updater: (prev: PipelineNode) => PipelineNode) => {
     if (readOnly) return
@@ -306,7 +314,7 @@ export function NodeInspector({
   const matchingServices = services.filter((s) => s.model === node.type)
   const onlineNodes = serveNodes.filter((n) => n.online)
   const selectedServeNode =
-    onlineNodes.find((n) => n.id === node.binding?.node_id) ?? null
+    serveNodes.find((n) => n.id === node.binding?.node_id) ?? null
 
   return (
     <aside className="flex h-full w-full flex-col border-l bg-card">
@@ -318,7 +326,7 @@ export function NodeInspector({
             accent.iconBox
           )}
         >
-          <Icon className="size-4" />
+          {createElement(getNodeIcon(node.type), { className: "size-4" })}
         </div>
         <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-semibold">
@@ -358,7 +366,7 @@ export function NodeInspector({
             variant="ghost"
             size="icon"
             className="size-7"
-            title="收起属性面板"
+            title="取消选中节点"
             onClick={onClose}
           >
             <X className="size-3.5" />
@@ -446,15 +454,18 @@ export function NodeInspector({
                   className="h-7 gap-1 px-2 text-[11px]"
                   onClick={() => {
                     patchNode((prev) => {
-                      const customIdx =
-                        prev.outputs.filter((o) => !o.builtin).length + 1
+                      const nextKey = nextMultiInputKey(
+                        prev.outputs.map((o) => o.key),
+                        "custom_input_"
+                      )
+                      const suffix = nextKey.slice("custom_input_".length)
                       return {
                         ...prev,
                         outputs: [
                           ...prev.outputs,
                           {
-                            key: `custom_input_${customIdx}`,
-                            label: `自定义输入 ${customIdx}`,
+                            key: nextKey,
+                            label: `自定义输入 ${suffix}`,
                             type: "text",
                             enabled: true,
                             builtin: false,
@@ -478,7 +489,7 @@ export function NodeInspector({
             <div className="grid gap-2">
               {node.outputs.map((field, idx) => (
                 <div
-                  key={`${field.key}-${idx}`}
+                  key={idx}
                   className="grid gap-2 rounded-lg border bg-muted/20 p-2.5"
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -533,7 +544,9 @@ export function NodeInspector({
                         value={field.key}
                         placeholder="变量 key"
                         onChange={(e) => {
-                          const val = e.target.value.replace(/\s+/g, "_")
+                          const val = e.target.value
+                            .replace(/\s+/g, "_")
+                            .replace(/::/g, "_")
                           patchNode((prev) => ({
                             ...prev,
                             outputs: prev.outputs.map((o, i) =>
@@ -631,15 +644,18 @@ export function NodeInspector({
                     className="h-7 gap-1 px-2 text-[11px]"
                     onClick={() => {
                       patchNode((prev) => {
-                        const idx = prev.outputs.length + 1
-                        const key = `output_${idx}`
+                        const key = nextMultiInputKey(
+                          prev.outputs.map((o) => o.key),
+                          "output_"
+                        )
+                        const suffix = key.slice("output_".length)
                         return {
                           ...prev,
                           outputs: [
                             ...prev.outputs,
                             {
                               key,
-                              label: `输出产物 ${idx}`,
+                              label: `输出产物 ${suffix}`,
                               type: "boxes",
                               enabled: true,
                             },
@@ -665,14 +681,14 @@ export function NodeInspector({
               ) : (
                 node.outputs.map((outField, idx) => (
                   <div
-                    key={`${outField.key}-${idx}`}
+                    key={idx}
                     className="grid gap-2 rounded-lg border bg-muted/20 p-2.5"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5">
                         <PortTypeBadge type={outField.type} />
                         <code className="text-[11px] text-muted-foreground">
-                          {outField.key}
+                          {outField.key || "(未命名)"}
                         </code>
                       </div>
                       {!readOnly && (
@@ -683,11 +699,15 @@ export function NodeInspector({
                           className="size-6 text-muted-foreground hover:text-destructive"
                           onClick={() => {
                             patchNode((prev) => {
+                              const nextOutputs = prev.outputs.filter((_, i) => i !== idx)
                               const nextInputs = { ...prev.inputs }
-                              delete nextInputs[outField.key]
+                              const stillUsed = nextOutputs.some((o) => o.key === outField.key)
+                              if (!stillUsed) {
+                                delete nextInputs[outField.key]
+                              }
                               return {
                                 ...prev,
-                                outputs: prev.outputs.filter((_, i) => i !== idx),
+                                outputs: nextOutputs,
                                 inputs: nextInputs,
                               }
                             })
@@ -704,13 +724,25 @@ export function NodeInspector({
                         value={outField.key}
                         placeholder="输出字段 key"
                         onChange={(e) => {
-                          const newKey = e.target.value.replace(/\s+/g, "_")
+                          const newKey = e.target.value
+                            .replace(/\s+/g, "_")
+                            .replace(/::/g, "_")
                           const oldKey = outField.key
                           patchNode((prev) => {
                             const nextInputs = { ...prev.inputs }
-                            if (oldKey !== newKey && nextInputs[oldKey]) {
-                              nextInputs[newKey] = nextInputs[oldKey]
-                              delete nextInputs[oldKey]
+                            const oldUsedElsewhere = prev.outputs.some(
+                              (o, i) => i !== idx && o.key === oldKey
+                            )
+                            const newUsedElsewhere = prev.outputs.some(
+                              (o, i) => i !== idx && o.key === newKey
+                            )
+                            if (oldKey !== newKey && oldKey && nextInputs[oldKey]) {
+                              if (newKey && !newUsedElsewhere) {
+                                nextInputs[newKey] = nextInputs[oldKey]
+                              }
+                              if (!oldUsedElsewhere) {
+                                delete nextInputs[oldKey]
+                              }
                             }
                             return {
                               ...prev,
@@ -801,7 +833,7 @@ export function NodeInspector({
                       const existingKeys = Object.keys(prev.inputs).filter((k) =>
                         k.startsWith("boxes_")
                       )
-                      const nextKey = `boxes_${existingKeys.length + 1}`
+                      const nextKey = nextMultiInputKey(existingKeys, "boxes_")
                       return {
                         ...prev,
                         inputs: { ...prev.inputs, [nextKey]: { mode: "none" } },
@@ -819,7 +851,7 @@ export function NodeInspector({
               <div className="grid gap-2.5">
                 {Object.keys(node.inputs)
                   .filter((k) => k.startsWith("boxes_"))
-                  .sort()
+                  .sort((a, b) => compareMultiInputKeys(a, b, "boxes_"))
                   .map((slotKey, idx) => (
                     <div
                       key={slotKey}
@@ -918,17 +950,36 @@ export function NodeInspector({
               </div>
 
               {/* 6 AI Prelabel models reuse ModelParamsEditor */}
-              {isPrelabelModelType(node.type) && (
-                <div className={cn(readOnly && "pointer-events-none opacity-80")}>
+              {isPrelabelModelType(node.type) && (() => {
+                const effectiveParams =
+                  node.type === "vlm"
+                    ? (() => {
+                        const p = { ...(node.params ?? {}) }
+                        if (
+                          node.binding?.mode === "vlm_preset" &&
+                          node.binding.vlm_preset_id
+                        ) {
+                          p.preset_id = node.binding.vlm_preset_id
+                        } else {
+                          delete p.preset_id
+                        }
+                        return p
+                      })()
+                    : node.params ?? {}
+                return (
                   <ModelParamsEditor
                     model={node.type}
-                    params={node.params ?? {}}
+                    params={effectiveParams}
                     vlmPresets={vlmPresets}
+                    compact
+                    disabled={readOnly}
                     onChange={(nextParams) => {
                       patchNode((prev) => {
                         const nextBinding = { ...(prev.binding ?? { mode: "auto" }) }
+                        const cleanedParams = { ...nextParams }
                         if (prev.type === "vlm") {
-                          const pid = nextParams.preset_id
+                          const pid = cleanedParams.preset_id
+                          delete cleanedParams.preset_id
                           if (typeof pid === "number" && pid > 0) {
                             nextBinding.mode = "vlm_preset"
                             nextBinding.vlm_preset_id = pid
@@ -939,162 +990,166 @@ export function NodeInspector({
                         }
                         return {
                           ...prev,
-                          params: nextParams,
+                          params: cleanedParams,
                           binding: nextBinding,
                         }
                       })
                     }}
                   />
-                </div>
-              )}
+                )
+              })()}
 
               {/* YOLO Warehouse Model Parameters */}
-              {node.type === "yolo" && (
-                <div className="grid gap-3">
-                  <div className="grid gap-1.5 rounded-lg border bg-indigo-500/5 p-2.5">
-                    <Label className="flex items-center gap-1.5 text-xs">
-                      <Boxes className="size-3.5 text-indigo-600" />
-                      绑定模型仓库权重（可选）
-                    </Label>
-                    <Select
-                      disabled={readOnly}
-                      value={
-                        node.binding?.warehouse_model_id
-                          ? String(node.binding.warehouse_model_id)
-                          : AUTO_SENTINEL
-                      }
-                      onValueChange={(v) => {
-                        if (v === AUTO_SENTINEL) {
-                          setBinding({
-                            mode: "auto",
-                            warehouse_model_id: null,
-                            warehouse_project_id: null,
-                            warehouse_model_name: "",
-                            warehouse_model_task: "",
-                          })
-                          return
-                        }
-                        const m = warehouseModels.find(
-                          (item) => String(item.id) === v
-                        )
-                        if (m) {
-                          setBinding({
-                            mode: "warehouse_model",
-                            warehouse_model_id: m.id,
-                            warehouse_project_id: m.project.id,
-                            warehouse_model_name: `${m.project.name} v${m.version} (${m.yolo_version})`,
-                            warehouse_model_task: m.task || m.info?.task || "",
-                          })
-                          // Automatically toggle masks output for segment models.
-                          if ((m.task || m.info?.task) === "segment") {
+              {node.type === "yolo" && (() => {
+                const boundModelId =
+                  node.binding?.mode === "warehouse_model" &&
+                  node.binding?.warehouse_model_id
+                    ? node.binding.warehouse_model_id
+                    : null
+                const matchedModel = boundModelId
+                  ? warehouseModels.find((m) => m.id === boundModelId) ?? null
+                  : null
+                const modelMissing = boundModelId !== null && !matchedModel
+                return (
+                  <div className="grid gap-3">
+                    <div className="grid gap-1.5 rounded-lg border bg-indigo-500/5 p-2.5">
+                      <Label className="flex items-center gap-1.5 text-xs">
+                        <Boxes className="size-3.5 text-indigo-600" />
+                        绑定模型仓库权重（可选）
+                      </Label>
+                      <Select
+                        disabled={readOnly}
+                        value={boundModelId ? String(boundModelId) : AUTO_SENTINEL}
+                        onValueChange={(v) => {
+                          if (v === AUTO_SENTINEL) {
+                            setBinding({
+                              mode: "auto",
+                              warehouse_model_id: null,
+                              warehouse_project_id: null,
+                              warehouse_model_name: "",
+                              warehouse_model_task: "",
+                            })
+                            return
+                          }
+                          const m = warehouseModels.find(
+                            (item) => String(item.id) === v
+                          )
+                          if (m) {
+                            const task = m.task || m.info?.task || ""
                             patchNode((prev) => ({
                               ...prev,
-                              outputs: prev.outputs.map((o) =>
-                                o.key === "masks" ? { ...o, enabled: true } : o
-                              ),
+                              binding: {
+                                ...(prev.binding ?? { mode: "auto" }),
+                                mode: "warehouse_model",
+                                warehouse_model_id: m.id,
+                                warehouse_project_id: m.project.id,
+                                warehouse_model_name: `${m.project.name} v${m.version} (${m.yolo_version})`,
+                                warehouse_model_task: task,
+                              },
+                              outputs:
+                                task === "segment"
+                                  ? prev.outputs.map((o) =>
+                                      o.key === "masks"
+                                        ? { ...o, enabled: true }
+                                        : o
+                                    )
+                                  : prev.outputs,
                             }))
                           }
-                        }
-                      }}
-                    >
-                      <SelectTrigger className="h-8 text-xs">
-                        <SelectValue placeholder="运行时再选择仓库模型" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value={AUTO_SENTINEL}>
-                          运行时选择（不固定模型版本）
-                        </SelectItem>
-                        {warehouseModels.map((m) => (
-                          <SelectItem key={m.id} value={String(m.id)}>
-                            {m.project.name} v{m.version} · {m.yolo_version} ·{" "}
-                            {m.task || "detect"}
+                        }}
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue placeholder="运行时再选择仓库模型" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value={AUTO_SENTINEL}>
+                            运行时选择（不固定模型版本）
                           </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                    {node.binding?.warehouse_model_id && (() => {
-                      const matched = warehouseModels.find(
-                        (m) => m.id === node.binding?.warehouse_model_id
-                      )
-                      return matched ? (
+                          {modelMissing && (
+                            <SelectItem value={String(boundModelId)}>
+                              {node.binding?.warehouse_model_name ||
+                                `模型 #${boundModelId}`}
+                              （已删除/不可用）
+                            </SelectItem>
+                          )}
+                          {warehouseModels.map((m) => (
+                            <SelectItem key={m.id} value={String(m.id)}>
+                              {m.project.name} v{m.version} · {m.yolo_version} ·{" "}
+                              {m.task || "detect"}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      {matchedModel && (
                         <div className="flex flex-wrap items-center gap-1 pt-1 text-[10px] text-muted-foreground">
                           <Badge variant="outline" className="h-4 px-1 text-[9px]">
-                            任务：{matched.task || "detect"}
+                            任务：{matchedModel.task || "detect"}
                           </Badge>
-                          {matched.info?.class_names?.length > 0 && (
+                          {matchedModel.info?.class_names?.length > 0 && (
                             <span className="truncate">
-                              类别：{matched.info.class_names.slice(0, 6).join("、")}
-                              {matched.info.class_names.length > 6 ? "…" : ""}
+                              类别：
+                              {matchedModel.info.class_names.slice(0, 6).join("、")}
+                              {matchedModel.info.class_names.length > 6 ? "…" : ""}
                             </span>
                           )}
                         </div>
-                      ) : null
-                    })()}
-                  </div>
+                      )}
+                    </div>
 
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div className="grid gap-1">
-                      <Label className="text-xs">置信度阈值 (conf)</Label>
-                      <Input
-                        disabled={readOnly}
-                        type="number"
-                        step="0.05"
-                        min="0.01"
-                        max="0.99"
-                        className="h-8 text-xs"
-                        value={Number(node.params?.conf ?? 0.25)}
-                        onChange={(e) =>
-                          setParam("conf", parseFloat(e.target.value) || 0.25)
-                        }
-                      />
-                    </div>
-                    <div className="grid gap-1">
-                      <Label className="text-xs">NMS IoU 阈值</Label>
-                      <Input
-                        disabled={readOnly}
-                        type="number"
-                        step="0.05"
-                        min="0.05"
-                        max="0.95"
-                        className="h-8 text-xs"
-                        value={Number(node.params?.iou ?? 0.45)}
-                        onChange={(e) =>
-                          setParam("iou", parseFloat(e.target.value) || 0.45)
-                        }
-                      />
-                    </div>
-                    <div className="grid gap-1">
-                      <Label className="text-xs">推理尺寸 (imgsz)</Label>
-                      <Input
-                        disabled={readOnly}
-                        type="number"
-                        step="32"
-                        min="128"
-                        max="2048"
-                        className="h-8 text-xs"
-                        value={Number(node.params?.imgsz ?? 640)}
-                        onChange={(e) =>
-                          setParam("imgsz", parseInt(e.target.value, 10) || 640)
-                        }
-                      />
-                    </div>
-                    <div className="grid gap-1">
-                      <Label className="text-xs">最大检出数 (max_det)</Label>
-                      <Input
-                        disabled={readOnly}
-                        type="number"
-                        min="1"
-                        max="1000"
-                        className="h-8 text-xs"
-                        value={Number(node.params?.max_det ?? 100)}
-                        onChange={(e) =>
-                          setParam("max_det", parseInt(e.target.value, 10) || 100)
-                        }
-                      />
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="grid gap-1">
+                        <Label className="text-xs">置信度阈值 (conf)</Label>
+                        <NumericParamInput
+                          disabled={readOnly}
+                          step="0.05"
+                          min={0.01}
+                          max={0.99}
+                          fallback={0.25}
+                          value={Number(node.params?.conf ?? 0.25)}
+                          onChange={(v) => setParam("conf", v)}
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label className="text-xs">NMS IoU 阈值</Label>
+                        <NumericParamInput
+                          disabled={readOnly}
+                          step="0.05"
+                          min={0.05}
+                          max={0.95}
+                          fallback={0.45}
+                          value={Number(node.params?.iou ?? 0.45)}
+                          onChange={(v) => setParam("iou", v)}
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label className="text-xs">推理尺寸 (imgsz)</Label>
+                        <NumericParamInput
+                          disabled={readOnly}
+                          integer
+                          step="32"
+                          min={128}
+                          max={2048}
+                          fallback={640}
+                          value={Number(node.params?.imgsz ?? 640)}
+                          onChange={(v) => setParam("imgsz", v)}
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label className="text-xs">最大检出数 (max_det)</Label>
+                        <NumericParamInput
+                          disabled={readOnly}
+                          integer
+                          min={1}
+                          max={1000}
+                          fallback={100}
+                          value={Number(node.params?.max_det ?? 100)}
+                          onChange={(v) => setParam("max_det", v)}
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
+                )
+              })()}
 
               {/* Box Filter Parameters */}
               {node.type === "box_filter" && (
@@ -1102,103 +1157,75 @@ export function NodeInspector({
                   <div className="grid grid-cols-2 gap-2.5">
                     <div className="grid gap-1">
                       <Label className="text-xs">最低置信度</Label>
-                      <Input
+                      <NumericParamInput
                         disabled={readOnly}
-                        type="number"
                         step="0.05"
-                        min="0"
-                        max="1"
-                        className="h-8 text-xs"
+                        min={0}
+                        max={1}
+                        fallback={0.3}
                         value={Number(node.params?.min_score ?? 0.3)}
-                        onChange={(e) =>
-                          setParam("min_score", parseFloat(e.target.value) || 0)
-                        }
+                        onChange={(v) => setParam("min_score", v)}
                       />
                     </div>
                     <div className="grid gap-1">
                       <Label className="text-xs">最高置信度</Label>
-                      <Input
+                      <NumericParamInput
                         disabled={readOnly}
-                        type="number"
                         step="0.05"
-                        min="0"
-                        max="1"
-                        className="h-8 text-xs"
+                        min={0}
+                        max={1}
+                        fallback={1}
                         value={Number(node.params?.max_score ?? 1.0)}
-                        onChange={(e) =>
-                          setParam("max_score", parseFloat(e.target.value) || 1)
-                        }
+                        onChange={(v) => setParam("max_score", v)}
                       />
                     </div>
                     <div className="grid gap-1">
                       <Label className="text-xs">最小框面积 (px²)</Label>
-                      <Input
+                      <NumericParamInput
                         disabled={readOnly}
-                        type="number"
-                        min="0"
-                        className="h-8 text-xs"
+                        integer
+                        min={0}
+                        fallback={0}
                         value={Number(node.params?.min_area ?? 0)}
-                        onChange={(e) =>
-                          setParam("min_area", parseInt(e.target.value, 10) || 0)
-                        }
+                        onChange={(v) => setParam("min_area", v)}
                       />
                     </div>
                     <div className="grid gap-1">
                       <Label className="text-xs">最大保留框数</Label>
-                      <Input
+                      <NumericParamInput
                         disabled={readOnly}
-                        type="number"
-                        min="1"
-                        max="500"
-                        className="h-8 text-xs"
+                        integer
+                        min={1}
+                        max={500}
+                        fallback={50}
                         value={Number(node.params?.max_boxes ?? 50)}
-                        onChange={(e) =>
-                          setParam("max_boxes", parseInt(e.target.value, 10) || 50)
-                        }
+                        onChange={(v) => setParam("max_boxes", v)}
                       />
                     </div>
                   </div>
                   <div className="grid gap-1">
                     <Label className="text-xs">仅保留类别（逗号分隔，留空不限）</Label>
-                    <Input
+                    <CommaListInput
                       disabled={readOnly}
-                      className="h-8 text-xs"
                       value={
                         Array.isArray(node.params?.include_labels)
-                          ? (node.params.include_labels as string[]).join(", ")
-                          : ""
+                          ? (node.params.include_labels as unknown[]).map((s) => String(s))
+                          : []
                       }
-                      onChange={(e) =>
-                        setParam(
-                          "include_labels",
-                          e.target.value
-                            .split(",")
-                            .map((s) => s.trim())
-                            .filter(Boolean)
-                        )
-                      }
+                      onChange={(next) => setParam("include_labels", next)}
                       placeholder="scratch, crack, dent"
                     />
                   </div>
                   <div className="grid gap-1">
                     <Label className="text-xs">排除类别（逗号分隔）</Label>
-                    <Input
+                    <CommaListInput
                       disabled={readOnly}
-                      className="h-8 text-xs"
                       value={
                         Array.isArray(node.params?.exclude_labels)
-                          ? (node.params.exclude_labels as string[]).join(", ")
-                          : ""
+                          ? (node.params.exclude_labels as unknown[]).map((s) => String(s))
+                          : []
                       }
-                      onChange={(e) =>
-                        setParam(
-                          "exclude_labels",
-                          e.target.value
-                            .split(",")
-                            .map((s) => s.trim())
-                            .filter(Boolean)
-                        )
-                      }
+                      onChange={(next) => setParam("exclude_labels", next)}
                       placeholder="reflection, dust"
                     />
                   </div>
@@ -1239,17 +1266,14 @@ export function NodeInspector({
                   <div className="grid grid-cols-2 gap-2.5">
                     <div className="grid gap-1">
                       <Label className="text-xs">合并 IoU 阈值</Label>
-                      <Input
+                      <NumericParamInput
                         disabled={readOnly}
-                        type="number"
                         step="0.05"
-                        min="0.1"
-                        max="0.95"
-                        className="h-8 text-xs"
+                        min={0.1}
+                        max={0.95}
+                        fallback={0.5}
                         value={Number(node.params?.iou_threshold ?? 0.5)}
-                        onChange={(e) =>
-                          setParam("iou_threshold", parseFloat(e.target.value) || 0.5)
-                        }
+                        onChange={(v) => setParam("iou_threshold", v)}
                       />
                     </div>
                     <div className="grid gap-1">
@@ -1341,16 +1365,40 @@ export function NodeInspector({
                               undefined,
                               false,
                               (b) => {
+                                const nextNodeId = b.source_node_id ?? ""
+                                const nextOutKey = b.source_output ?? ""
+                                const matchedVar = allUpstreamVars.find(
+                                  (v) =>
+                                    v.nodeId === nextNodeId &&
+                                    v.outputKey === nextOutKey
+                                )
                                 updateConds(
-                                  conds.map((item, i) =>
-                                    i === idx
-                                      ? {
-                                          ...item,
-                                          source_node_id: b.source_node_id ?? "",
-                                          source_output: b.source_output ?? "",
-                                        }
-                                      : item
-                                  )
+                                  conds.map((item, i) => {
+                                    if (i !== idx) return item
+                                    let nextOp = item.operator || "gt"
+                                    let nextVal = item.value ?? ""
+                                    if (matchedVar) {
+                                      const incompatible =
+                                        (isNumericConditionOperator(nextOp) &&
+                                          matchedVar.portType !== "number") ||
+                                        (isBooleanConditionOperator(nextOp) &&
+                                          matchedVar.portType !== "boolean")
+                                      if (incompatible) {
+                                        const defaults = defaultOperatorForPortType(
+                                          matchedVar.portType
+                                        )
+                                        nextOp = defaults.operator
+                                        nextVal = defaults.value
+                                      }
+                                    }
+                                    return {
+                                      ...item,
+                                      source_node_id: nextNodeId,
+                                      source_output: nextOutKey,
+                                      operator: nextOp,
+                                      value: nextVal,
+                                    }
+                                  })
                                 )
                               }
                             )}
@@ -1444,7 +1492,7 @@ export function NodeInspector({
               <div className="grid gap-1.5">
                 {node.outputs.map((outField, idx) => (
                   <div
-                    key={outField.key}
+                    key={`${outField.key}-${idx}`}
                     className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-2.5 py-2"
                   >
                     <div className="min-w-0">
@@ -1477,149 +1525,187 @@ export function NodeInspector({
             </div>
 
             {/* ========== OPTIONAL RUNTIME BINDING FOR LOCAL AI MODELS ========== */}
-            {spec.is_prelabel_model && spec.is_local_model && (
-              <>
-                <Separator />
-                <div className="grid gap-2.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold">
-                    <Radio className="size-3.5 text-emerald-600" />
-                    运行时算力 / 服务绑定（可选）
-                  </div>
-                  <p className="text-[11px] text-muted-foreground">
-                    默认「自动调度」：执行时自动复用兼容在线服务或排队分发至空闲算力节点；也可按需固定实例。
-                  </p>
-                  <Select
-                    disabled={readOnly}
-                    value={node.binding?.mode ?? "auto"}
-                    onValueChange={(mode) => {
-                      if (mode === "auto") {
-                        setBinding({
-                          mode: "auto",
-                          service_id: null,
-                          node_id: null,
-                          device: "",
-                        })
-                      } else if (mode === "service") {
-                        setBinding({
-                          mode: "service",
-                          node_id: null,
-                          device: "",
-                        })
-                      } else if (mode === "node") {
-                        setBinding({
-                          mode: "node",
-                          service_id: null,
-                        })
-                      }
-                    }}
-                  >
-                    <SelectTrigger className="h-8 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">
-                        自动调度 / 优先复用在线服务（推荐）
-                      </SelectItem>
-                      <SelectItem value="service">
-                        固定到已部署的模型在线服务 ({matchingServices.length})
-                      </SelectItem>
-                      <SelectItem value="node">
-                        指定算力节点与 GPU 设备 ({onlineNodes.length} 在线)
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
+            {spec.is_prelabel_model && spec.is_local_model && (() => {
+              const boundSvcId =
+                node.binding?.mode === "service" && node.binding.service_id
+                  ? node.binding.service_id
+                  : null
+              const svcMissing =
+                boundSvcId !== null &&
+                !matchingServices.some((s) => s.id === boundSvcId)
 
-                  {node.binding?.mode === "service" && (
+              const boundNodeId =
+                node.binding?.mode === "node" && node.binding.node_id
+                  ? node.binding.node_id
+                  : null
+              const nodeNotOnline =
+                boundNodeId !== null &&
+                !onlineNodes.some((n) => n.id === boundNodeId)
+
+              const boundDevice =
+                node.binding?.mode === "node" && node.binding.device
+                  ? node.binding.device
+                  : ""
+              const knownDevices = new Set<string>([
+                "cpu",
+                ...(selectedServeNode?.gpus ?? []).map((g) => `cuda:${g.index}`),
+              ])
+              const deviceCustom =
+                boundDevice !== "" && !knownDevices.has(boundDevice)
+
+              return (
+                <>
+                  <Separator />
+                  <div className="grid gap-2.5">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold">
+                      <Radio className="size-3.5 text-emerald-600" />
+                      运行时算力 / 服务绑定（可选）
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      默认「自动调度」：执行时自动复用兼容在线服务或排队分发至空闲算力节点；也可按需固定实例。
+                    </p>
                     <Select
                       disabled={readOnly}
-                      value={
-                        node.binding?.service_id
-                          ? String(node.binding.service_id)
-                          : AUTO_SENTINEL
-                      }
-                      onValueChange={(v) =>
-                        setBinding({
-                          mode: "service",
-                          service_id: v === AUTO_SENTINEL ? null : Number(v),
-                        })
-                      }
-                    >
-                      <SelectTrigger className="h-8 text-xs">
-                        <SelectValue placeholder="选择常驻模型在线服务…" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value={AUTO_SENTINEL}>未指定</SelectItem>
-                        {matchingServices.map((s) => (
-                          <SelectItem key={s.id} value={String(s.id)}>
-                            {s.name} ({s.node_name} · {s.device} ·{" "}
-                            {s.status === "running" ? "运行中" : s.status})
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  )}
-
-                  {node.binding?.mode === "node" && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <Select
-                        disabled={readOnly}
-                        value={
-                          node.binding?.node_id
-                            ? String(node.binding.node_id)
-                            : AUTO_SENTINEL
-                        }
-                        onValueChange={(v) =>
+                      value={node.binding?.mode ?? "auto"}
+                      onValueChange={(mode) => {
+                        if (mode === "auto") {
                           setBinding({
-                            mode: "node",
-                            node_id: v === AUTO_SENTINEL ? null : Number(v),
+                            mode: "auto",
+                            service_id: null,
+                            node_id: null,
                             device: "",
                           })
-                        }
-                      >
-                        <SelectTrigger className="h-8 text-xs">
-                          <SelectValue placeholder="选择节点…" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value={AUTO_SENTINEL}>任意在线节点</SelectItem>
-                          {onlineNodes.map((n) => (
-                            <SelectItem key={n.id} value={String(n.id)}>
-                              {n.name}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-
-                      <Select
-                        disabled={readOnly}
-                        value={node.binding?.device || AUTO_SENTINEL}
-                        onValueChange={(v) =>
+                        } else if (mode === "service") {
+                          setBinding({
+                            mode: "service",
+                            node_id: null,
+                            device: "",
+                          })
+                        } else if (mode === "node") {
                           setBinding({
                             mode: "node",
-                            device: v === AUTO_SENTINEL ? "" : v,
+                            service_id: null,
+                          })
+                        }
+                      }}
+                    >
+                      <SelectTrigger className="h-8 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="auto">
+                          自动调度 / 优先复用在线服务（推荐）
+                        </SelectItem>
+                        <SelectItem value="service">
+                          固定到已部署的模型在线服务 ({matchingServices.length})
+                        </SelectItem>
+                        <SelectItem value="node">
+                          指定算力节点与 GPU 设备 ({onlineNodes.length} 在线)
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+
+                    {node.binding?.mode === "service" && (
+                      <Select
+                        disabled={readOnly}
+                        value={boundSvcId ? String(boundSvcId) : AUTO_SENTINEL}
+                        onValueChange={(v) =>
+                          setBinding({
+                            mode: "service",
+                            service_id: v === AUTO_SENTINEL ? null : Number(v),
                           })
                         }
                       >
                         <SelectTrigger className="h-8 text-xs">
-                          <SelectValue placeholder="自动选卡" />
+                          <SelectValue placeholder="选择常驻模型在线服务…" />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value={AUTO_SENTINEL}>自动选择设备</SelectItem>
-                          {(selectedServeNode?.gpus ?? []).map((g) => (
-                            <SelectItem key={g.index} value={`cuda:${g.index}`}>
-                              <span className="inline-flex items-center gap-1">
-                                <Cpu className="size-3" />
-                                cuda:{g.index} ({g.name})
-                              </span>
+                          <SelectItem value={AUTO_SENTINEL}>未指定</SelectItem>
+                          {svcMissing && (
+                            <SelectItem value={String(boundSvcId)}>
+                              在线服务 #{boundSvcId}（已删除或不匹配）
+                            </SelectItem>
+                          )}
+                          {matchingServices.map((s) => (
+                            <SelectItem key={s.id} value={String(s.id)}>
+                              {s.name} ({s.node_name} · {s.device} ·{" "}
+                              {s.status === "running" ? "运行中" : s.status})
                             </SelectItem>
                           ))}
-                          <SelectItem value="cpu">cpu</SelectItem>
                         </SelectContent>
                       </Select>
-                    </div>
-                  )}
-                </div>
-              </>
-            )}
+                    )}
+
+                    {node.binding?.mode === "node" && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <Select
+                          disabled={readOnly}
+                          value={boundNodeId ? String(boundNodeId) : AUTO_SENTINEL}
+                          onValueChange={(v) =>
+                            setBinding({
+                              mode: "node",
+                              node_id: v === AUTO_SENTINEL ? null : Number(v),
+                              device: "",
+                            })
+                          }
+                        >
+                          <SelectTrigger className="h-8 text-xs">
+                            <SelectValue placeholder="选择节点…" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={AUTO_SENTINEL}>任意在线节点</SelectItem>
+                            {nodeNotOnline && (
+                              <SelectItem value={String(boundNodeId)}>
+                                {selectedServeNode?.name
+                                  ? `${selectedServeNode.name}（离线）`
+                                  : `节点 #${boundNodeId}（离线/已删除）`}
+                              </SelectItem>
+                            )}
+                            {onlineNodes.map((n) => (
+                              <SelectItem key={n.id} value={String(n.id)}>
+                                {n.name}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+
+                        <Select
+                          disabled={readOnly}
+                          value={boundDevice || AUTO_SENTINEL}
+                          onValueChange={(v) =>
+                            setBinding({
+                              mode: "node",
+                              device: v === AUTO_SENTINEL ? "" : v,
+                            })
+                          }
+                        >
+                          <SelectTrigger className="h-8 text-xs">
+                            <SelectValue placeholder="自动选卡" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={AUTO_SENTINEL}>自动选择设备</SelectItem>
+                            {deviceCustom && (
+                              <SelectItem value={boundDevice}>
+                                {boundDevice}（已配置）
+                              </SelectItem>
+                            )}
+                            {(selectedServeNode?.gpus ?? []).map((g) => (
+                              <SelectItem key={g.index} value={`cuda:${g.index}`}>
+                                <span className="inline-flex items-center gap-1">
+                                  <Cpu className="size-3" />
+                                  cuda:{g.index} ({g.name})
+                                </span>
+                              </SelectItem>
+                            ))}
+                            <SelectItem value="cpu">cpu</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )
+            })()}
           </>
         )}
       </div>

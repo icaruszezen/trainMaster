@@ -408,15 +408,16 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 
 		var pipelineTemplateID *int64
 		pipelineTemplateName := strings.TrimSpace(in.PipelineTemplateName)
+		if utf8.RuneCountInString(pipelineTemplateName) > maxJobNameRunes {
+			pipelineTemplateName = string([]rune(pipelineTemplateName)[:maxJobNameRunes])
+		}
 		if in.PipelineTemplateID != nil && *in.PipelineTemplateID > 0 {
 			var tid int64
 			var tname string
-			err := tx.QueryRow(ctx, `SELECT id, name FROM ai_pipeline_templates WHERE id = $1`, *in.PipelineTemplateID).Scan(&tid, &tname)
+			err := tx.QueryRow(ctx, `SELECT id, name FROM ai_pipeline_templates WHERE id = $1 FOR KEY SHARE`, *in.PipelineTemplateID).Scan(&tid, &tname)
 			if err == nil {
 				pipelineTemplateID = &tid
-				if pipelineTemplateName == "" {
-					pipelineTemplateName = tname
-				}
+				pipelineTemplateName = tname
 			} else if !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}

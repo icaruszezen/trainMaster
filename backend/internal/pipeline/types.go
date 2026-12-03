@@ -294,6 +294,8 @@ type ExportPayload struct {
 
 // ImportTemplateInput imports a template JSON envelope (optionally overriding name).
 type ImportTemplateInput struct {
+	Format      string   `json:"format,omitempty"`
+	Version     int      `json:"version,omitempty"`
 	Name        string   `json:"name,omitempty"`
 	Description string   `json:"description,omitempty"`
 	Category    string   `json:"category,omitempty"`

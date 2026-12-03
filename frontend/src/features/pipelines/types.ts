@@ -218,6 +218,8 @@ export type PipelineExportPayload = {
 }
 
 export type ImportPipelineTemplateInput = {
+  format?: string
+  version?: number
   name?: string
   description?: string
   category?: PipelineTemplateCategory

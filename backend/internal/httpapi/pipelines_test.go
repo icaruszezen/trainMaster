@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -96,6 +97,19 @@ func TestPipelineEndpointsCRUDAndImportExport(t *testing.T) {
 		t.Fatalf("decode clone: %v", err)
 	}
 
+	// Clone built-in template with chunked empty body (ContentLength == -1).
+	reqChunked := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/pipelines/"+strconv.FormatInt(builtin.ID, 10)+"/clone",
+		io.NopCloser(bytes.NewReader(nil)),
+	)
+	reqChunked.ContentLength = -1
+	recChunked := httptest.NewRecorder()
+	h.ServeHTTP(recChunked, reqChunked)
+	if recChunked.Code != http.StatusCreated {
+		t.Fatalf("POST clone chunked empty body status=%d body=%s", recChunked.Code, recChunked.Body.String())
+	}
+
 	// Export cloned template, then import it back.
 	recExp := httptest.NewRecorder()
 	h.ServeHTTP(recExp, httptest.NewRequest(http.MethodGet, "/api/v1/pipelines/"+strconv.FormatInt(cloned.ID, 10)+"/export", nil))
@@ -109,5 +123,20 @@ func TestPipelineEndpointsCRUDAndImportExport(t *testing.T) {
 	h.ServeHTTP(recImp, reqImp)
 	if recImp.Code != http.StatusCreated {
 		t.Fatalf("POST import status=%d body=%s", recImp.Code, recImp.Body.String())
+	}
+
+	// Import with invalid format must be rejected with 422.
+	badImpBody, _ := json.Marshal(map[string]any{
+		"format":  "unknown.format",
+		"version": 1,
+		"name":    "非法格式",
+		"graph":   cloned.Graph,
+	})
+	recBadImp := httptest.NewRecorder()
+	reqBadImp := httptest.NewRequest(http.MethodPost, "/api/v1/pipelines/import", bytes.NewReader(badImpBody))
+	reqBadImp.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(recBadImp, reqBadImp)
+	if recBadImp.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("POST import invalid format status=%d want 422 body=%s", recBadImp.Code, recBadImp.Body.String())
 	}
 }

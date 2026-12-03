@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router"
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
@@ -25,6 +25,7 @@ import {
   Star,
   Trash2,
   Workflow,
+  X,
   Zap,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -108,6 +109,8 @@ type DraftStep = {
   model: PrelabelModelKey
   params: Record<string, unknown>
   service_id?: number | null
+  node_id?: number | null
+  device?: string
 }
 
 let stepUidSeq = 1
@@ -158,7 +161,11 @@ export function NewPrelabelJobPage() {
   const [defaultSynced, setDefaultSynced] = useState<boolean>(
     Boolean(prefill?.prefillModel) || hasUrlPipelineTemplate
   )
-  const [urlTemplateApplied, setUrlTemplateApplied] = useState(false)
+  const [appliedUrlTemplateId, setAppliedUrlTemplateId] = useState<number | null>(null)
+  const [urlTemplateNotice, setUrlTemplateNotice] = useState<{
+    key: string
+    message: string
+  } | null>(null)
   const [selectedPipelineTemplate, setSelectedPipelineTemplate] = useState<{
     id: number
     name: string
@@ -239,9 +246,13 @@ export function NewPrelabelJobPage() {
     () => (servicesQ.data?.items ?? []).filter((s) => s.status === "running"),
     [servicesQ.data]
   )
-  const onlineNodes = useMemo(
-    () => (serveNodesQ.data?.items ?? []).filter((n) => n.online),
+  const allServeNodes = useMemo(
+    () => serveNodesQ.data?.items ?? [],
     [serveNodesQ.data]
+  )
+  const onlineNodes = useMemo(
+    () => allServeNodes.filter((n) => n.online),
+    [allServeNodes]
   )
   const selectedTargetNode = useMemo(
     () => onlineNodes.find((n) => n.id === targetNodeId) ?? null,
@@ -381,22 +392,44 @@ export function NewPrelabelJobPage() {
     }
   }
 
-  const applyPipelineTemplate = (tpl: PipelineTemplate) => {
+  const applyPipelineTemplate = (
+    tpl: PipelineTemplate,
+    opts?: { suppressToast?: boolean }
+  ): string | null => {
     const compiled = tpl.validation?.prelabel
     if (!compiled?.compatible || compiled.steps.length === 0) {
-      toast.error("该流水线模板暂不兼容线性预标注任务")
-      return
+      if (!opts?.suppressToast) {
+        toast.error("该流水线模板暂不兼容线性预标注任务")
+      }
+      return null
     }
     setUserTouchedPreset(true)
+    setDefaultSynced(true)
     setPresetKey("pipeline_template")
     setSelectedPipelineTemplate({ id: tpl.id, name: tpl.name })
+
+    let clearedStoppedService = false
     setPipeline(
-      compiled.steps.map((st) => ({
-        uid: nextUid(),
-        model: st.model,
-        params: { ...(st.params ?? {}) },
-        ...(st.service_id ? { service_id: st.service_id } : {}),
-      }))
+      compiled.steps.map((st) => {
+        let serviceId: number | null | undefined = st.service_id ?? undefined
+        if (serviceId && servicesQ.isSuccess) {
+          const running = runningServices.find(
+            (s) => s.id === serviceId && s.model === st.model
+          )
+          if (!running) {
+            serviceId = null
+            clearedStoppedService = true
+          }
+        }
+        return {
+          uid: nextUid(),
+          model: st.model,
+          params: JSON.parse(JSON.stringify(st.params ?? {})) as Record<string, unknown>,
+          ...(serviceId ? { service_id: serviceId } : {}),
+          ...(st.node_id ? { node_id: st.node_id } : {}),
+          ...(st.device ? { device: st.device } : {}),
+        }
+      })
     )
     if (compiled.needs_input_boxes) {
       setBoxSourceKind(
@@ -405,27 +438,58 @@ export function NewPrelabelJobPage() {
     } else {
       setBoxSourceKind("none")
     }
-    if (compiled.default_target_node_id) {
-      setTargetNodeId(compiled.default_target_node_id)
+    setTargetNodeId(compiled.default_target_node_id ?? null)
+    setTargetDevice(compiled.default_device ?? "")
+
+    const warnMsg = clearedStoppedService
+      ? "模板中部分步骤绑定的常驻服务当前未运行，已自动切换为智能调度"
+      : null
+    if (warnMsg && !opts?.suppressToast) {
+      toast.warning(warnMsg)
     }
-    if (compiled.default_device) {
-      setTargetDevice(compiled.default_device)
-    }
+    return warnMsg
   }
 
   if (
     hasUrlPipelineTemplate &&
-    !urlTemplateApplied &&
-    pipelineTemplatesQ.isSuccess
+    appliedUrlTemplateId !== urlPipelineTemplateId
   ) {
-    setUrlTemplateApplied(true)
-    const found = compatiblePipelineTemplates.find(
-      (t) => t.id === urlPipelineTemplateId
-    )
-    if (found) {
-      applyPipelineTemplate(found)
+    if (pipelineTemplatesQ.isError) {
+      setAppliedUrlTemplateId(urlPipelineTemplateId)
+      setUserTouchedPreset(false)
+      setDefaultSynced(false)
+      setUrlTemplateNotice({
+        key: `err-${urlPipelineTemplateId}`,
+        message: "加载流水线模板失败，已回退默认预标注预设",
+      })
+    } else if (pipelineTemplatesQ.isSuccess && !servicesQ.isPending) {
+      setAppliedUrlTemplateId(urlPipelineTemplateId)
+      const found = compatiblePipelineTemplates.find(
+        (t) => t.id === urlPipelineTemplateId
+      )
+      if (found) {
+        const warnMsg = applyPipelineTemplate(found, { suppressToast: true })
+        if (warnMsg) {
+          setUrlTemplateNotice({
+            key: `svc-${urlPipelineTemplateId}`,
+            message: warnMsg,
+          })
+        }
+      } else {
+        setUserTouchedPreset(false)
+        setDefaultSynced(false)
+        setUrlTemplateNotice({
+          key: `missing-${urlPipelineTemplateId}`,
+          message: `未找到兼容的流水线模板 #${urlPipelineTemplateId}，已使用默认预标注预设`,
+        })
+      }
     }
   }
+
+  useEffect(() => {
+    if (!urlTemplateNotice) return
+    toast.warning(urlTemplateNotice.message)
+  }, [urlTemplateNotice])
 
   const handleSaveAsPipelineTemplate = async () => {
     const tplName = saveTplName.trim()
@@ -444,6 +508,8 @@ export function NewPrelabelJobPage() {
           model: s.model,
           params: s.params,
           ...(s.service_id ? { service_id: s.service_id } : {}),
+          ...(s.node_id ? { node_id: s.node_id } : {}),
+          ...(s.device ? { device: s.device } : {}),
         })),
         {
           hasInputBoxSource: boxSourceKind !== "none",
@@ -544,6 +610,7 @@ export function NewPrelabelJobPage() {
   const addStep = (modelKey: PrelabelModelKey) => {
     const spec = models.find((m) => m.key === modelKey)
     setUserTouchedPreset(true)
+    setSelectedPipelineTemplate(null)
     setPresetKey("custom")
     setPipeline((prev) => [
       ...prev,
@@ -555,6 +622,7 @@ export function NewPrelabelJobPage() {
     const next = idx + dir
     if (next < 0 || next >= pipeline.length) return
     setUserTouchedPreset(true)
+    setSelectedPipelineTemplate(null)
     setPresetKey("custom")
     setPipeline((prev) => {
       const copy = [...prev]
@@ -566,6 +634,7 @@ export function NewPrelabelJobPage() {
 
   const removeStep = (idx: number) => {
     setUserTouchedPreset(true)
+    setSelectedPipelineTemplate(null)
     setPresetKey("custom")
     setPipeline((prev) => prev.filter((_, i) => i !== idx))
   }
@@ -625,6 +694,8 @@ export function NewPrelabelJobPage() {
           model: s.model,
           params: s.params,
           ...(s.service_id ? { service_id: s.service_id } : {}),
+          ...(s.node_id ? { node_id: s.node_id } : {}),
+          ...(s.device ? { device: s.device } : {}),
         })),
       })
       toast.success("预标注任务已创建并开始执行")
@@ -1087,6 +1158,9 @@ export function NewPrelabelJobPage() {
                 const boundSvc = st.service_id
                   ? matchingServices.find((s) => s.id === st.service_id) ?? null
                   : null
+                const stepNode = st.node_id
+                  ? allServeNodes.find((n) => n.id === st.node_id) ?? null
+                  : null
                 return (
                   <div key={st.uid} className="grid gap-3 rounded-lg border bg-card p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1121,6 +1195,63 @@ export function NewPrelabelJobPage() {
                             常驻：{boundSvc.name}（:{boundSvc.port}）
                           </Badge>
                         )}
+                        {st.service_id && !boundSvc && (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 border-amber-500/50 bg-amber-500/10 pr-1 text-[11px] text-amber-700 dark:text-amber-300"
+                          >
+                            <AlertTriangle className="size-3" />
+                            常驻服务 #{st.service_id} 未运行
+                            <button
+                              type="button"
+                              title="清除已失效的常驻服务绑定"
+                              onClick={() =>
+                                setPipeline((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, service_id: null } : item
+                                  )
+                                )
+                              }
+                              className="ml-0.5 rounded p-0.5 hover:bg-amber-500/20"
+                            >
+                              <X className="size-3" />
+                            </button>
+                          </Badge>
+                        )}
+                        {(st.node_id || st.device) && (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 border-sky-500/40 bg-sky-500/10 pr-1 text-[11px] text-sky-700 dark:text-sky-300"
+                          >
+                            <Cpu className="size-3" />
+                            {[
+                              st.node_id
+                                ? stepNode
+                                  ? `${stepNode.name}${stepNode.online ? "" : "（离线）"}`
+                                  : `节点 #${st.node_id}`
+                                : null,
+                              st.device || null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                            <button
+                              type="button"
+                              title="清除步骤级算力覆盖，改由全局调度"
+                              onClick={() =>
+                                setPipeline((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx
+                                      ? { ...item, node_id: null, device: "" }
+                                      : item
+                                  )
+                                )
+                              }
+                              className="ml-0.5 rounded p-0.5 hover:bg-sky-500/20"
+                            >
+                              <X className="size-3" />
+                            </button>
+                          </Badge>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {spec?.execution !== "server" && matchingServices.length > 0 && (
@@ -1150,6 +1281,11 @@ export function NewPrelabelJobPage() {
                                   ? "跟随全局（自动优先复用常驻）"
                                   : "跟随全局调度"}
                               </SelectItem>
+                              {st.service_id && !boundSvc && (
+                                <SelectItem value={String(st.service_id)}>
+                                  ⚠️ 常驻服务 #{st.service_id}（未运行）
+                                </SelectItem>
+                              )}
                               {matchingServices.map((svc) => (
                                 <SelectItem key={svc.id} value={String(svc.id)}>
                                   ⚡ {svc.name}（{svc.node_name} · {svc.actual_device || svc.device} · :
@@ -1268,6 +1404,16 @@ export function NewPrelabelJobPage() {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="auto">自动调度任意在线节点</SelectItem>
+                      {targetNodeId && !selectedTargetNode && (() => {
+                        const offlineNode = allServeNodes.find(
+                          (n) => n.id === targetNodeId
+                        )
+                        return (
+                          <SelectItem value={String(targetNodeId)}>
+                            ⚠️ {offlineNode ? offlineNode.name : `节点 #${targetNodeId}`}（离线或已移除）
+                          </SelectItem>
+                        )
+                      })()}
                       {onlineNodes.map((n) => (
                         <SelectItem key={n.id} value={String(n.id)}>
                           {n.name}（{n.gpus.length > 0 ? `${n.gpus.length} 块 GPU` : "CPU"}）
@@ -1280,7 +1426,7 @@ export function NewPrelabelJobPage() {
                 <div className="grid gap-1.5">
                   <Label className="text-xs">按需执行指定显卡 / 设备</Label>
                   <Select
-                    disabled={!selectedTargetNode}
+                    disabled={!selectedTargetNode && !targetDevice}
                     value={targetDevice || "auto"}
                     onValueChange={(v) => setTargetDevice(v === "auto" ? "" : v)}
                   >
@@ -1295,6 +1441,15 @@ export function NewPrelabelJobPage() {
                       <SelectItem value="auto">
                         自动选卡（优先避开常驻服务占用卡）
                       </SelectItem>
+                      {targetDevice &&
+                        targetDevice !== "cpu" &&
+                        !(selectedTargetNode?.gpus ?? []).some(
+                          (g) => `cuda:${g.index}` === targetDevice
+                        ) && (
+                          <SelectItem value={targetDevice}>
+                            {targetDevice}（模板指定）
+                          </SelectItem>
+                        )}
                       {selectedTargetNode?.gpus.map((g) => (
                         <SelectItem key={g.index} value={`cuda:${g.index}`}>
                           GPU #{g.index} · {g.name}
@@ -1304,7 +1459,7 @@ export function NewPrelabelJobPage() {
                           {g.services.length > 0 ? ` · 已有 ${g.services.length} 服务` : ""}
                         </SelectItem>
                       ))}
-                      {selectedTargetNode && (
+                      {(selectedTargetNode || targetDevice === "cpu") && (
                         <SelectItem value="cpu">CPU</SelectItem>
                       )}
                     </SelectContent>

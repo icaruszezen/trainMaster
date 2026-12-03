@@ -11,6 +11,7 @@ import {
   ScanSearch,
   Scissors,
   Sparkles,
+  Workflow,
   type LucideIcon,
 } from "lucide-react"
 
@@ -567,12 +568,44 @@ export const NODE_SPEC_MAP: Record<PipelineNodeType, NodeSpec> =
     NodeSpec
   >
 
+const UNKNOWN_NODE_SPEC: NodeSpec = {
+  type: "start",
+  name: "未知节点",
+  short_name: "未知节点",
+  category: "control",
+  description: "未识别的节点类型",
+  accent_color: "slate",
+  inputs: [],
+  outputs: [],
+  output_handles: ["out"],
+  default_params: {},
+}
+
+export function findNodeSpec(
+  type: string,
+  catalog?: NodeSpec[]
+): NodeSpec | undefined {
+  const fromCatalog = catalog?.find((s) => s.type === type)
+  if (fromCatalog) return fromCatalog
+  return (NODE_SPEC_MAP as Record<string, NodeSpec | undefined>)[type]
+}
+
 export function getNodeSpec(
   type: PipelineNodeType,
   catalog?: NodeSpec[]
 ): NodeSpec {
-  const fromCatalog = catalog?.find((s) => s.type === type)
-  return fromCatalog ?? NODE_SPEC_MAP[type]
+  return (
+    findNodeSpec(type, catalog) ?? {
+      ...UNKNOWN_NODE_SPEC,
+      type,
+      name: String(type || "未知节点"),
+      short_name: String(type || "未知节点"),
+    }
+  )
+}
+
+export function getNodeIcon(type: PipelineNodeType): LucideIcon {
+  return (NODE_ICONS as Record<string, LucideIcon | undefined>)[type] ?? Workflow
 }
 
 export function getNodeAccent(
@@ -581,6 +614,54 @@ export function getNodeAccent(
 ): NodeAccentStyles {
   const spec = getNodeSpec(type, catalog)
   return NODE_ACCENT_STYLES[spec.accent_color] ?? NODE_ACCENT_STYLES.slate
+}
+
+export const VALID_PORT_TYPES = new Set<string>(PORT_TYPES.map((p) => p.type))
+
+export function isPrimitivePortType(t: string): boolean {
+  return t === "text" || t === "number" || t === "boolean"
+}
+
+export function normalizeDeviceSpecifier(raw: string): string | null {
+  const s = raw.trim().toLowerCase()
+  if (s === "") return ""
+  if (s === "cpu") return "cpu"
+  if (/^\d+$/.test(s)) {
+    const idx = Number(s)
+    return idx >= 0 && idx <= 64 ? `cuda:${idx}` : null
+  }
+  const m = /^cuda:(\d+)$/.exec(s)
+  if (m) {
+    const idx = Number(m[1])
+    return idx >= 0 && idx <= 64 ? `cuda:${idx}` : null
+  }
+  return null
+}
+
+export function compareMultiInputKeys(
+  a: string,
+  b: string,
+  prefix = "boxes_"
+): number {
+  const sa = a.startsWith(prefix) ? a.slice(prefix.length) : a
+  const sb = b.startsWith(prefix) ? b.slice(prefix.length) : b
+  if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+    const diff = Number(sa) - Number(sb)
+    if (diff !== 0) return diff
+  }
+  return a.localeCompare(b)
+}
+
+export function nextMultiInputKey(
+  existingKeys: string[],
+  prefix = "boxes_"
+): string {
+  const used = new Set(existingKeys)
+  for (let i = 1; i < 1000; i++) {
+    const cand = `${prefix}${i}`
+    if (!used.has(cand)) return cand
+  }
+  return `${prefix}${existingKeys.length + 1}`
 }
 
 export const CONDITION_OPERATORS: { value: string; label: string; needsValue: boolean }[] = [
@@ -596,3 +677,31 @@ export const CONDITION_OPERATORS: { value: string; label: string; needsValue: bo
   { value: "is_true", label: "为真 (true)", needsValue: false },
   { value: "is_false", label: "为假 (false)", needsValue: false },
 ]
+
+export function isNumericConditionOperator(op: string): boolean {
+  return op === "gt" || op === "gte" || op === "lt" || op === "lte"
+}
+
+export function isBooleanConditionOperator(op: string): boolean {
+  return op === "is_true" || op === "is_false"
+}
+
+export function conditionOperatorNeedsValue(op: string): boolean {
+  return (
+    op === "gt" ||
+    op === "gte" ||
+    op === "lt" ||
+    op === "lte" ||
+    op === "eq" ||
+    op === "neq" ||
+    op === "contains"
+  )
+}
+
+export function defaultOperatorForPortType(
+  portType: PipelinePortType
+): { operator: string; value: string } {
+  if (portType === "number") return { operator: "gt", value: "0" }
+  if (portType === "boolean") return { operator: "is_true", value: "" }
+  return { operator: "not_empty", value: "" }
+}
