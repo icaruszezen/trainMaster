@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// InvokeModel executes a standalone call to any of the 6 models on one image.
+// InvokeModel executes a standalone call to any of the 11 models on one image.
 //   - For VLM ("vlm"): runs directly on the Go server and returns the completed Invocation immediately.
 //   - For local vision models: if a running resident service is pinned (or auto-matched when prefer_service
 //     is enabled and no explicit node/device override was requested), calls the service HTTP port directly
@@ -39,10 +39,14 @@ func (s *Service) InvokeModel(ctx context.Context, modelKey string, in InvokeInp
 		return Invocation{}, &Error{Kind: ErrInvalid, Message: "请提供 dataset_id + image_id 或 image_b64"}
 	}
 	if StepRequiresInputBoxes(modelKey, in.Params) && len(in.Boxes) == 0 && len(in.Points) == 0 {
-		if modelKey == ModelSAM3 {
+		switch modelKey {
+		case ModelSAM3:
 			return Invocation{}, &Error{Kind: ErrInvalid, Message: "SAM 3 在框提示模式下至少需要提供一个候选框（或切换 prompt_mode 为 text 使用概念文本提示直接分割）"}
+		case ModelYOLOE26:
+			return Invocation{}, &Error{Kind: ErrInvalid, Message: "YOLOE-26 在视觉范例（visual）模式下至少需要提供一个示例框（boxes 或 exemplar_boxes）"}
+		default:
+			return Invocation{}, &Error{Kind: ErrInvalid, Message: "SAM 2.1 单图调用至少需要提供一个候选框（boxes）或点位（points）"}
 		}
-		return Invocation{}, &Error{Kind: ErrInvalid, Message: "SAM 2.1 单图调用至少需要提供一个候选框（boxes）或点位（points）"}
 	}
 
 	// Resolve optional target service before OK-sample check (a running DINOv2/Anomalib service with a pre-built memory bank does not need caller OK images).
@@ -178,7 +182,7 @@ func (s *Service) invokeViaResidentService(
 	// Only attach per-request OK images when caller supplied a different OK source than the service's pre-bound memory bank.
 	var okImagesBytes [][]byte
 	spec, _ := FindModelSpec(svc.Model)
-	if spec.NeedsOKSamples {
+	if spec.NeedsOKSamples || svc.Model == ModelMuSc {
 		needPerReqOK := false
 		if len(in.OKImageIDs) > 0 {
 			needPerReqOK = true

@@ -38,6 +38,9 @@ import {
   presetProducesHeatmaps,
   presetUsesVLM,
   resolvePresetSteps,
+  stepNeedsInputBoxes,
+  stepNeedsOKSamples,
+  stepUsesBatchMode,
 } from "@/features/prelabel/preset-helpers"
 import {
   reviewModelText,
@@ -322,6 +325,49 @@ describe("prelabel preset helpers and heatmap formatting", () => {
     expect(parseHeatmapOpacity("0")).toBe(0)
     expect(parseHeatmapOpacity("0.75")).toBe(0.75)
     expect(parseHeatmapOpacity("1")).toBe(1)
+  })
+
+  it("evaluates mode-aware OK sample, input box, batch scheduling, and YOLOE-26 class array injection", () => {
+    expect(stepNeedsOKSamples("dinov2", { method: "subspacead", batch_zero_shot: true })).toBe(false)
+    expect(stepNeedsOKSamples("dinov2", { method: "memory_bank", batch_zero_shot: true })).toBe(true)
+    expect(stepNeedsOKSamples("anomalib", { algorithm: "winclip" })).toBe(false)
+    expect(stepNeedsOKSamples("anomalib", { algorithm: "patchcore" })).toBe(true)
+    expect(stepNeedsOKSamples("musc", {})).toBe(false)
+
+    expect(stepUsesBatchMode("musc", {})).toBe(true)
+    expect(stepUsesBatchMode("dinov2", { method: "subspacead", batch_zero_shot: true })).toBe(true)
+    expect(stepUsesBatchMode("dinov2", { method: "memory_bank", batch_zero_shot: true })).toBe(false)
+    expect(stepUsesBatchMode("llmdet", {})).toBe(false)
+
+    expect(stepNeedsInputBoxes("yoloe26", { prompt_mode: "visual" })).toBe(true)
+    expect(
+      stepNeedsInputBoxes("yoloe26", {
+        prompt_mode: "visual",
+        exemplar_boxes: [{ x1: 0, y1: 0, x2: 10, y2: 10 }],
+      })
+    ).toBe(false)
+    expect(stepNeedsInputBoxes("yoloe26", { prompt_mode: "text" })).toBe(false)
+    expect(stepNeedsInputBoxes("sam3", { prompt_mode: "text" })).toBe(false)
+    expect(
+      stepNeedsInputBoxes("sam3", {
+        prompt_mode: "exemplar",
+        exemplar_boxes: [[0, 0, 10, 10]],
+      })
+    ).toBe(false)
+
+    const yoloePreset: WorkflowPreset = {
+      key: "yoloe26_local",
+      name: "YOLOE-26",
+      badge: "实时",
+      category: "local",
+      description: "",
+      needs_ok_samples: false,
+      uses_vlm: false,
+      produces_heatmaps: false,
+      steps: [{ model: "yoloe26", title: "YOLOE-26", params: { prompt_mode: "text" } }],
+    }
+    const resolved = resolvePresetSteps(yoloePreset, [], ["scratch", "dent"])
+    expect(resolved[0].params.classes).toEqual(["scratch", "dent"])
   })
 })
 

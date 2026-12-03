@@ -79,7 +79,7 @@ export function resolvePresetSteps(
         if (st.model === "groundingdino" || st.model === "llmdet") {
           injected.caption = projectClasses.join(" . ")
         } else if (st.model === "yoloe26" && (st.params.prompt_mode ?? "text") === "text") {
-          injected.classes = projectClasses.join(", ")
+          injected.classes = [...projectClasses]
         } else if (st.model === "wevisone" && !st.params.query) {
           injected.query = projectClasses.join(", ")
         } else if (
@@ -113,6 +113,18 @@ export function modelProducesMasks(model: PrelabelModelKey): boolean {
   )
 }
 
+export function stepUsesBatchMode(
+  model: PrelabelModelKey,
+  params?: Record<string, unknown>
+): boolean {
+  if (model === "musc") return true
+  if (model === "dinov2") {
+    const method = String(params?.method ?? "subspacead").toLowerCase()
+    return method !== "memory_bank" && Boolean(params?.batch_zero_shot)
+  }
+  return false
+}
+
 export function stepNeedsOKSamples(
   model: PrelabelModelKey,
   params?: Record<string, unknown>
@@ -121,7 +133,8 @@ export function stepNeedsOKSamples(
     return String(params?.algorithm ?? "patchcore").toLowerCase() !== "winclip"
   }
   if (model === "dinov2") {
-    return !params?.batch_zero_shot
+    const method = String(params?.method ?? "subspacead").toLowerCase()
+    return method === "memory_bank" || !params?.batch_zero_shot
   }
   return false
 }
@@ -132,7 +145,27 @@ export function stepNeedsInputBoxes(
 ): boolean {
   if (model === "sam2") return true
   if (model === "sam3") {
-    return String(params?.prompt_mode ?? "box").toLowerCase() !== "text"
+    const mode = String(params?.prompt_mode ?? "box").toLowerCase()
+    if (mode === "text") return false
+    if (
+      mode === "exemplar" &&
+      Array.isArray(params?.exemplar_boxes) &&
+      params.exemplar_boxes.length > 0
+    ) {
+      return false
+    }
+    return true
+  }
+  if (model === "yoloe26") {
+    const mode = String(params?.prompt_mode ?? "text").toLowerCase()
+    if (mode !== "visual") return false
+    if (
+      Array.isArray(params?.exemplar_boxes) &&
+      params.exemplar_boxes.length > 0
+    ) {
+      return false
+    }
+    return true
   }
   return false
 }

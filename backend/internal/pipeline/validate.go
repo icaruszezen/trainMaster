@@ -593,18 +593,22 @@ func ValidateGraph(raw Graph) ValidationResult {
 					b = InputBinding{Mode: BindNone}
 				}
 				req := inp.Required
-				if n.Type == NodeDINOv2 && inp.Key == "ok_samples" {
-					req = prelabel.StepRequiresOKSamples(NodeDINOv2, n.Params)
+				if (n.Type == NodeDINOv2 || n.Type == NodeAnomalib) && inp.Key == "ok_samples" {
+					req = prelabel.StepRequiresOKSamples(n.Type, n.Params)
 				}
 				if n.Type == NodeSAM3 && inp.Key == "boxes" {
+					pm := strings.ToLower(strings.TrimSpace(stringParam(n.Params, "prompt_mode", "box")))
 					ptsB := n.Inputs["points"]
 					hasPts := ptsB.Mode == BindRef && ptsB.SourceNodeID != "" && ptsB.SourceOutput != ""
-					req = prelabel.StepRequiresInputBoxes(NodeSAM3, n.Params) && !hasPts
+					req = prelabel.StepRequiresInputBoxes(NodeSAM3, n.Params) && !(pm == "point" && hasPts)
 				}
 				if n.Type == NodeSAM2 && inp.Key == "boxes" {
 					ptsB := n.Inputs["points"]
 					hasPts := ptsB.Mode == BindRef && ptsB.SourceNodeID != "" && ptsB.SourceOutput != ""
 					req = !hasPts
+				}
+				if n.Type == NodeYOLOE26 && inp.Key == "boxes" {
+					req = prelabel.StepRequiresInputBoxes(NodeYOLOE26, n.Params)
 				}
 				validateRef(n, inp.Key, inp.Type, b, req, inp.Label)
 			}
@@ -687,6 +691,20 @@ func compareMultiInputKeys(a, b, prefix string) int {
 		return cmp.Compare(na, nb)
 	}
 	return cmp.Compare(a, b)
+}
+
+func stringParam(params map[string]any, key, def string) string {
+	if params == nil {
+		return def
+	}
+	v, ok := params[key]
+	if !ok || v == nil {
+		return def
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprintf("%v", v)
 }
 
 func floatParam(params map[string]any, key string) (float64, bool) {
@@ -849,6 +867,17 @@ func compilePrelabel(
 				}
 			} else if b.SourceNodeID != chain[i-1].ID {
 				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的检测框输入未连接紧邻上游节点「%s」，线性预标注引擎按顺序传递检测框", n.Title, chain[i-1].Title))
+			}
+		}
+
+		// Verify points binding aligns with linear step semantics.
+		if p, ok := n.Inputs["points"]; ok && p.Mode == BindRef && p.SourceNodeID != "" {
+			if i == 0 {
+				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」在首步绑定了点位输入，线性预标注引擎不支持从开始节点导入外部点位", n.Title))
+			} else if p.SourceNodeID != chain[i-1].ID {
+				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的点位输入未连接紧邻上游节点「%s」，线性预标注引擎按顺序传递点位", n.Title, chain[i-1].Title))
+			} else if n.Type == NodeSAM2 {
+				params["use_points"] = true
 			}
 		}
 

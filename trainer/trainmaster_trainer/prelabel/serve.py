@@ -110,7 +110,7 @@ def _render_docs_html(info: dict[str, Any]) -> str:
     port = int(info.get("port") or 0)
     auth_enabled = bool(info.get("auth_enabled"))
     auth_hdr = " \\\n  -H 'Authorization: Bearer <API_KEY>'" if auth_enabled else ""
-    needs_ok = model in ("dinov2", "anomalib")
+    needs_ok = model in ("dinov2", "anomalib", "musc")
     ok_section = ""
     if needs_ok:
         ok_section = f"""

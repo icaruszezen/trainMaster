@@ -624,19 +624,188 @@ def test_prelabel_step_task_batch_mode_for_musc_and_subspacead(tmp_path: Path) -
 def test_locate_prompts_and_anomalib_algorithms() -> None:
     assert (
         worker.LocateAnythingRunner._build_official_prompt("detect", ["scratch", "dent"], "")
-        == "Detect: scratch</c>dent"
+        == "Locate all the instances that matches the following description: scratch</c>dent."
+    )
+    assert (
+        worker.LocateAnythingRunner._build_official_prompt("ground", [], "broken pin")
+        == "Locate all the instances that match the following description: broken pin."
     )
     assert (
         worker.LocateAnythingRunner._build_official_prompt("point", [], "pinhole")
-        == "Point to: pinhole"
+        == "Point to: pinhole."
     )
     assert (
         worker.LocateAnythingRunner._build_official_prompt("detect_text", [], "")
         == "Detect all the text in box format."
     )
+    assert (
+        worker.WeVisOneRunner._build_prompt("detection", "scratch, dent")
+        == "Locate all the instances that match the following description: scratch. dent."
+    )
+    assert worker.WeVisOneRunner._build_prompt("point", "pinhole") == "point to: pinhole"
+    assert (
+        worker.WeVisOneRunner._build_prompt("segmentation", "crack")
+        == "Locate the instances that match the following description and provide the alpha mattes: crack"
+    )
     for alg in ("patchcore", "anomalydino", "dinomaly", "anomalyvfm", "winclip", "cfa"):
         assert worker.AnomalibRunner._normalize_algorithm(alg) == alg
     assert worker.AnomalibRunner._normalize_algorithm("unknown_alg") == "patchcore"
+
+
+def test_split_labels_postprocess_and_parsers() -> None:
+    # Chinese separators + decimal preservation.
+    assert worker._split_labels("划痕，污渍、3.5mm 裂纹; 油污") == [
+        "划痕",
+        "污渍",
+        "3.5mm 裂纹",
+        "油污",
+    ]
+
+    # _postprocess_grounded_od with MMGroundingDino signature (no input_ids, no text_threshold).
+    seen_mm: dict[str, Any] = {}
+
+    class _MMProc:
+        def post_process_grounded_object_detection(
+            self,
+            outputs: Any,
+            *,
+            threshold: float = 0.25,
+            target_sizes: Any = None,
+            text_labels: Any = None,
+        ) -> list[dict[str, Any]]:
+            seen_mm.update(threshold=threshold, target_sizes=target_sizes, text_labels=text_labels)
+            return [{"boxes": [], "scores": [], "labels": [0]}]
+
+    res_mm = worker._postprocess_grounded_od(
+        _MMProc(),
+        outputs=object(),
+        input_ids="ignored",
+        box_threshold=0.35,
+        text_threshold=0.25,
+        target_sizes=[(480, 640)],
+        text_labels=[["scratch", "dent"]],
+    )
+    assert res_mm["labels"] == [0]
+    assert seen_mm["threshold"] == 0.35
+    assert seen_mm["text_labels"] == [["scratch", "dent"]]
+    assert worker._resolve_grounded_label(0, ["scratch", "dent"], "defect") == "scratch"
+    assert worker._resolve_grounded_label(1, ["scratch", "dent"], "defect") == "dent"
+    assert worker._resolve_grounded_label("crack", ["scratch"], "defect") == "crack"
+
+    # WeVisOne <ref> + <OBJ> + multi-box + <point> parsing.
+    wevis_text = (
+        "<ref>scratch</ref><box><100><200><500><600><OBJ>,<600><200><900><600><OBJ></box> "
+        "<ref>pin</ref><point><250><500>,<750><500></point>"
+    )
+    w_boxes, w_pts = worker._parse_wevisone_output(wevis_text, 1000, 500, default_label="defect")
+    assert len(w_boxes) == 2
+    assert (
+        w_boxes[0]["label"] == "scratch" and w_boxes[0]["x1"] == 100.0 and w_boxes[0]["y2"] == 300.0
+    )
+    assert (
+        w_boxes[1]["label"] == "scratch" and w_boxes[1]["x1"] == 600.0 and w_boxes[1]["x2"] == 900.0
+    )
+    assert w_pts == [[250.0, 250.0], [750.0, 250.0]]
+
+    # JSON 0-1000 scaling on 640x480 image (with prose [1] citation and inverted coords).
+    prose_json = (
+        '参考图[1]检测到如下目标：{"bbox_2d": [500, 600, 100, 200], "label": "dent", "score": 0.82}'
+    )
+    j_boxes, _ = worker._parse_locate_output(prose_json, 640, 480, default_label="defect")
+    assert len(j_boxes) == 1
+    assert j_boxes[0]["x1"] == 64.0 and j_boxes[0]["y1"] == 96.0
+    assert j_boxes[0]["x2"] == 320.0 and j_boxes[0]["y2"] == 288.0
+    assert j_boxes[0]["label"] == "dent"
+
+    # Exemplar normalization supports both dicts and [x1, y1, x2, y2] arrays.
+    ex = worker._normalize_box_exemplars(
+        [{"x1": 50, "y1": 60, "x2": 10, "y2": 20, "label": "scratch"}, [10, 20, 80, 90]],
+        default_label="object",
+    )
+    assert len(ex) == 2
+    assert ex[0] == {"x1": 10.0, "y1": 20.0, "x2": 50.0, "y2": 60.0, "label": "scratch"}
+    assert ex[1] == {"x1": 10.0, "y1": 20.0, "x2": 80.0, "y2": 90.0, "label": "object"}
+
+
+def test_batch_rebalance_registry_fallback_and_serve_docs(tmp_path: Path) -> None:
+    from trainmaster_trainer.prelabel import serve as prelabel_serve
+
+    # 1. Trailing-1 batch chunk rebalance: 5 items with batch_size=4 -> 3 + 2 (no size-1 orphan chunk).
+    models_dir = tmp_path / "data" / "prelabel" / "models"
+    (models_dir / "dinov2_vitb14_timm").mkdir(parents=True)
+    (models_dir / "dinov2_vitb14_timm" / "model.safetensors").write_bytes(b"weights")
+    client = _DummyClient(
+        pages=[
+            {
+                "items": [
+                    {
+                        "id": 300 + i,
+                        "file_name": f"img_{i}.jpg",
+                        "url": f"/img/{300 + i}",
+                        "boxes": [],
+                    }
+                    for i in range(5)
+                ],
+                "remaining": 5,
+            },
+            {"items": [], "remaining": 0},
+        ]
+    )
+    task = {
+        "kind": prelabel.KIND_STEP,
+        "id": 19,
+        "step_index": 0,
+        "model": "musc",
+        "params": {"batch_size": 4},
+        "ok_images": [],
+        "images_url": "/api/v1/compute/agent/prelabel/jobs/19/steps/0/images",
+        "weights_url": "/api/v1/compute/agent/prelabel/weights/musc",
+        "progress_url": "/api/v1/compute/agent/prelabel/jobs/19/steps/0/progress",
+        "results_url": "/api/v1/compute/agent/prelabel/jobs/19/steps/0/results",
+        "complete_url": "/api/v1/compute/agent/prelabel/jobs/19/steps/0/complete",
+        "fail_url": "/api/v1/compute/agent/prelabel/jobs/19/steps/0/fail",
+    }
+    runner = prelabel_tasks.PrelabelStepTask(
+        task,
+        client=client,  # type: ignore[arg-type]
+        node_key="nk-rebalance",
+        state_dir=tmp_path / "state-rebalance",
+        data_dir=tmp_path / "data",
+        command=_fake_worker_script(tmp_path),
+    )
+    assert runner.run() == "succeeded"
+    results_posts = [p for path, p in client.posts if path.endswith("/results")]
+    assert [p["results"][0]["meta"]["batch_size"] for p in results_posts] == [3, 2]
+
+    # 2. Registry _path_ready rejects empty weight directories and probe_capabilities checks fallback venvs.
+    empty_dir = tmp_path / "models_check" / "llmdet"
+    empty_dir.mkdir(parents=True)
+    assert registry._path_ready(empty_dir, is_dir=True) is False
+    (empty_dir / "config.json").write_bytes(b"{}")
+    assert registry._path_ready(empty_dir, is_dir=True) is True
+
+    venvs = tmp_path / "venvs"
+    vlm_py = venvs / "prelabel-vlm" / "bin" / "python"
+    core_py = venvs / "prelabel-core" / "bin" / "python"
+    vlm_py.parent.mkdir(parents=True)
+    core_py.parent.mkdir(parents=True)
+    vlm_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    core_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    def probe_only_core(py: str, mods: tuple[str, ...]) -> list[str]:
+        return [] if py == str(core_py) else list(mods)
+
+    caps = registry.probe_capabilities(
+        tmp_path / "models_check", venvs_dir=venvs, module_probe=probe_only_core
+    )
+    assert caps["wevisone"]["runtime_ready"] is True
+    assert caps["wevisone"]["venv_path"] == str(core_py)
+
+    # 3. Serve docs HTML renders /memory-bank documentation for MuSc.
+    docs_html = prelabel_serve._render_docs_html(
+        {"model": "musc", "name": "MuSc-0", "device": "cuda:0", "port": 18100}
+    )
+    assert "/memory-bank" in docs_html
 
 
 def test_subspacead_and_musc_math_kernels() -> None:

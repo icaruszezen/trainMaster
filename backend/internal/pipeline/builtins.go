@@ -249,6 +249,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 					Outputs: []NodeOutputField{
 						{Key: "boxes", Label: "审核后检测框", Type: PortBoxes, Enabled: true, Builtin: true},
 						{Key: "verdicts", Label: "逐框审核结论", Type: PortVerdict, Enabled: true, Builtin: true},
+						{Key: "points", Label: "目标点位", Type: PortPoints, Enabled: false, Builtin: true},
 						{Key: "image_verdict", Label: "整图 OK/NG 判定", Type: PortVerdict, Enabled: false, Builtin: true},
 					},
 					Params: map[string]any{
@@ -334,6 +335,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 					Outputs: []NodeOutputField{
 						{Key: "boxes", Label: "审核后检测框", Type: PortBoxes, Enabled: true, Builtin: true},
 						{Key: "verdicts", Label: "逐框审核结论", Type: PortVerdict, Enabled: true, Builtin: true},
+						{Key: "points", Label: "目标点位", Type: PortPoints, Enabled: false, Builtin: true},
 						{Key: "image_verdict", Label: "整图 OK/NG 判定", Type: PortVerdict, Enabled: false, Builtin: true},
 					},
 					Params: map[string]any{
@@ -440,6 +442,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 					Outputs: []NodeOutputField{
 						{Key: "boxes", Label: "审核后检测框", Type: PortBoxes, Enabled: true, Builtin: true},
 						{Key: "verdicts", Label: "逐框审核结论", Type: PortVerdict, Enabled: true, Builtin: true},
+						{Key: "points", Label: "目标点位", Type: PortPoints, Enabled: false, Builtin: true},
 						{Key: "image_verdict", Label: "整图 OK/NG 判定", Type: PortVerdict, Enabled: false, Builtin: true},
 					},
 					Params: map[string]any{"votes": 2, "workers": 4, "drop_rejected": true, "whole_image_mode": false, "hint": "综合多模型候选框做最终真假缺陷复核。"},
@@ -531,6 +534,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 					Outputs: []NodeOutputField{
 						{Key: "boxes", Label: "审核后检测框", Type: PortBoxes, Enabled: true, Builtin: true},
 						{Key: "verdicts", Label: "逐框审核结论", Type: PortVerdict, Enabled: true, Builtin: true},
+						{Key: "points", Label: "目标点位", Type: PortPoints, Enabled: false, Builtin: true},
 						{Key: "image_verdict", Label: "整图 OK/NG 判定", Type: PortVerdict, Enabled: false, Builtin: true},
 					},
 					Params: map[string]any{"votes": 2, "workers": 4, "drop_rejected": true, "whole_image_mode": false, "hint": "复核 YOLO 检出的疑似缺陷框，剔除误报。"},
@@ -612,7 +616,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 					Outputs: []NodeOutputField{
 						{Key: "boxes", Label: "检测框列表", Type: PortBoxes, Enabled: true, Builtin: true},
 					},
-					Params: map[string]any{"caption": "defect . scratch . dent . stain", "box_threshold": 0.30, "text_threshold": 0.25, "max_boxes": 20},
+					Params: map[string]any{"caption": "defect . scratch . dent . stain", "box_threshold": 0.30, "text_threshold": 0.25, "max_boxes": 25},
 				},
 				{
 					ID: "sam2_1", Type: NodeSAM2, Title: "SAM 2.1 像素分割",
@@ -626,7 +630,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 						{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: true, Builtin: true},
 						{Key: "mask_overlay", Label: "掩码叠加图", Type: PortImage, Enabled: false, Builtin: true},
 					},
-					Params: map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+					Params: map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true, "use_points": true},
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
@@ -776,7 +780,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 						{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, Enabled: true, Builtin: true},
 						{Key: "max_score", Label: "最高异常分", Type: PortNumber, Enabled: true, Builtin: true},
 					},
-					Params: map[string]any{"r_list": []int{1, 3, 5}, "batch_size": 16, "score_threshold": 0.50, "min_area": 120, "max_boxes": 3, "default_label": "defect"},
+					Params: map[string]any{"r_list": []int{1, 3, 5}, "batch_size": 16, "score_threshold": 0.45, "min_area": 120, "max_boxes": 3, "default_label": "defect"},
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
@@ -843,7 +847,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 						{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: true, Builtin: true},
 						{Key: "mask_overlay", Label: "掩码叠加图", Type: PortImage, Enabled: false, Builtin: true},
 					},
-					Params: map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+					Params: map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true, "use_points": true},
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",

@@ -201,7 +201,11 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
       return
     }
     if (needsBoxesNow && manualBoxes.length === 0) {
-      toast.error("请先在右侧图片上拖动画出至少一个候选框")
+      toast.error(
+        selectedModel === "yoloe26"
+          ? "请先在右侧图片上拖动画出至少一个视觉示例框"
+          : "请先在右侧图片上拖动画出至少一个候选框"
+      )
       return
     }
     setRunning(true)
@@ -794,6 +798,27 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                   ))}
                 </div>
               )}
+
+              {invocation.result &&
+                Array.isArray(invocation.result.points) &&
+                invocation.result.points.length > 0 && (
+                  <div className="grid gap-1.5">
+                    <div className="font-medium">
+                      输出目标点位（{invocation.result.points.length}）
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {invocation.result.points.map((pt, i) => (
+                        <Badge
+                          key={i}
+                          variant="outline"
+                          className="border-cyan-500/40 bg-cyan-500/10 font-mono text-[11px] text-cyan-700 dark:text-cyan-300"
+                        >
+                          #{i + 1} ({Math.round(pt[0])}, {Math.round(pt[1])})
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
             </div>
           )}
         </CardContent>

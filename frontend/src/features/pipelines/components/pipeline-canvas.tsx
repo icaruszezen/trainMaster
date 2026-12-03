@@ -29,7 +29,10 @@ import {
   PORT_TYPE_DOT_CLASSES,
   PORT_TYPE_MAP,
 } from "@/features/pipelines/catalog"
-import { describeEdgeDataFlows } from "@/features/pipelines/graph-utils"
+import {
+  describeEdgeDataFlows,
+  isNodeInputRequired,
+} from "@/features/pipelines/graph-utils"
 import type {
   NodePosition,
   NodeSpec,
@@ -842,7 +845,8 @@ export function PipelineCanvas({
                 b?.mode === "static" &&
                 b.static_value !== undefined &&
                 String(b.static_value).trim() !== ""
-              if (!inp.required && !srcNode && !hasStatic) continue
+              const required = isNodeInputRequired(node, inp)
+              if (!required && !srcNode && !hasStatic) continue
               inputChips.push({
                 key: inp.key,
                 label: inp.label,
@@ -851,7 +855,7 @@ export function PipelineCanvas({
                   : hasStatic
                     ? `静态值`
                     : null,
-                missingRequired: Boolean(inp.required) && !srcNode && !hasStatic,
+                missingRequired: required && !srcNode && !hasStatic,
               })
             }
           }

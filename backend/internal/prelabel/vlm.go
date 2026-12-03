@@ -31,8 +31,10 @@ const vlmPanelSize = 384
 const vlmDirectMaxSide = 1280
 
 var (
-	thinkTagRe   = regexp.MustCompile(`(?is)<think>.*?</think>`)
-	thoughtTagRe = regexp.MustCompile(`(?is)<thought>.*?</thought>`)
+	thinkTagRe         = regexp.MustCompile(`(?is)<think>.*?</think>`)
+	thoughtTagRe       = regexp.MustCompile(`(?is)<thought>.*?</thought>`)
+	unclosedThinkEndRe = regexp.MustCompile(`(?is)^.*</think>`)
+	unclosedThoughtRe  = regexp.MustCompile(`(?is)^.*</thought>`)
 )
 
 // stripThinkBlocks removes <think>...</think> and <thought>...</thought> reasoning
@@ -40,13 +42,9 @@ var (
 func stripThinkBlocks(raw string) string {
 	s := thinkTagRe.ReplaceAllString(raw, "")
 	s = thoughtTagRe.ReplaceAllString(s, "")
-	// Handle occasional unclosed opening tag before final JSON if a provider trimmed the closing tag.
-	if idx := strings.LastIndex(strings.ToLower(s), "</think>"); idx >= 0 {
-		s = s[idx+len("</think>"):]
-	}
-	if idx := strings.LastIndex(strings.ToLower(s), "</thought>"); idx >= 0 {
-		s = s[idx+len("</thought>"):]
-	}
+	// Handle occasional unclosed opening tag before final JSON if a provider trimmed the opening tag.
+	s = unclosedThinkEndRe.ReplaceAllString(s, "")
+	s = unclosedThoughtRe.ReplaceAllString(s, "")
 	return strings.TrimSpace(s)
 }
 
@@ -62,25 +60,33 @@ func decodeImageBytes(data []byte) (image.Image, error) {
 // encodeProportionalJPEG encodes img preserving exact aspect ratio (no letterbox padding)
 // scaled down if max(w,h) > maxSide, so normalized [0,1000] / [0,1] coordinates map linearly to original pixels.
 func encodeProportionalJPEG(img image.Image, maxSide int) ([]byte, error) {
+	data, _, _, err := encodeProportionalJPEGWithSize(img, maxSide)
+	return data, err
+}
+
+// encodeProportionalJPEGWithSize encodes img proportionally and also returns the actual
+// encoded (sentW, sentH) pixel dimensions so callers can accurately rescale pixel-space VLM outputs.
+func encodeProportionalJPEGWithSize(img image.Image, maxSide int) ([]byte, int, int, error) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
-		return nil, fmt.Errorf("图片尺寸无效")
+		return nil, 0, 0, fmt.Errorf("图片尺寸无效")
 	}
 	target := img
+	sentW, sentH := w, h
 	if maxSide > 0 && (w > maxSide || h > maxSide) {
 		scale := math.Min(float64(maxSide)/float64(w), float64(maxSide)/float64(h))
-		nw := max(1, int(math.Round(float64(w)*scale)))
-		nh := max(1, int(math.Round(float64(h)*scale)))
-		dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+		sentW = max(1, int(math.Round(float64(w)*scale)))
+		sentH = max(1, int(math.Round(float64(h)*scale)))
+		dst := image.NewRGBA(image.Rect(0, 0, sentW, sentH))
 		xdraw.BiLinear.Scale(dst, dst.Bounds(), img, b, xdraw.Over, nil)
 		target = dst
 	}
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, target, &jpeg.Options{Quality: 90}); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
-	return buf.Bytes(), nil
+	return buf.Bytes(), sentW, sentH, nil
 }
 
 // buildReviewPanel builds a JPEG image for VLM inspection:
@@ -361,7 +367,7 @@ func (s *Service) detectWithVLM(
 	if maxBoxes <= 0 {
 		maxBoxes = 20
 	}
-	targetJPEG, err := encodeProportionalJPEG(targetImg, vlmDirectMaxSide)
+	targetJPEG, sentW, sentH, err := encodeProportionalJPEGWithSize(targetImg, vlmDirectMaxSide)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -374,11 +380,11 @@ func (s *Service) detectWithVLM(
 		}
 	}
 	prompt := buildDirectDetectPrompt(mode, hasRef, detectPrompt, hint, allowedLabels, maxBoxes)
-	reply, err := s.callVLMAPIMulti(ctx, cfg, prompt, imgsB64, 1536)
+	reply, err := s.callVLMAPIMulti(ctx, cfg, prompt, imgsB64, 4096)
 	if err != nil {
 		return nil, nil, err
 	}
-	return parseVLMDetectJSON(reply, w, h, coordFormat, cfg.Model, allowedLabels, maxBoxes)
+	return parseVLMDetectJSONWithSentSize(reply, w, h, sentW, sentH, coordFormat, cfg.Model, allowedLabels, maxBoxes)
 }
 
 func buildDirectDetectPrompt(mode string, hasRef bool, detectPrompt, hint string, allowedLabels []string, maxBoxes int) string {
@@ -502,7 +508,7 @@ func (s *Service) voteVLMBoxMulti(ctx context.Context, cfg VLMRuntimeConfig, ima
 	}
 	results := make([]rawVLMVerdict, 0, votes)
 	for i := 0; i < votes; i++ {
-		reply, err := s.callVLMAPIMulti(ctx, cfg, prompt, imgsB64, 768)
+		reply, err := s.callVLMAPIMulti(ctx, cfg, prompt, imgsB64, 2048)
 		if err != nil {
 			return VLMBoxVerdict{}, err
 		}
@@ -644,9 +650,56 @@ func toFloatSlice(raw any) ([]float64, bool) {
 	return out, true
 }
 
+// extractFirstJSONValue finds the first valid JSON array/object embedded in prose
+// (avoiding failures when prose contains bracketed citations like "[1]" before the actual JSON).
+func extractFirstJSONValue(text string) (any, bool) {
+	var best any
+	found := false
+	for i := 0; i < len(text); i++ {
+		if text[i] != '[' && text[i] != '{' {
+			continue
+		}
+		dec := json.NewDecoder(strings.NewReader(text[i:]))
+		var cand any
+		if err := dec.Decode(&cand); err != nil {
+			continue
+		}
+		switch v := cand.(type) {
+		case []any:
+			if len(v) == 0 {
+				if !found {
+					best = v
+					found = true
+				}
+				continue
+			}
+			if _, ok := v[0].(map[string]any); ok {
+				return v, true
+			}
+			if !found {
+				best = v
+				found = true
+			}
+		case map[string]any:
+			return v, true
+		}
+	}
+	return best, found
+}
+
 func parseVLMDetectJSON(
 	reply string,
 	width, height int,
+	coordFormat, modelName string,
+	allowedLabels []string,
+	maxBoxes int,
+) ([]Box, [][2]float64, error) {
+	return parseVLMDetectJSONWithSentSize(reply, width, height, width, height, coordFormat, modelName, allowedLabels, maxBoxes)
+}
+
+func parseVLMDetectJSONWithSentSize(
+	reply string,
+	width, height, sentW, sentH int,
 	coordFormat, modelName string,
 	allowedLabels []string,
 	maxBoxes int,
@@ -656,22 +709,19 @@ func parseVLMDetectJSON(
 	if lower == "" || lower == "[]" || lower == "none" || lower == "null" || lower == "无" || lower == "无缺陷" {
 		return []Box{}, nil, nil
 	}
+	if sentW <= 0 {
+		sentW = width
+	}
+	if sentH <= 0 {
+		sentH = height
+	}
 
-	// Extract outermost JSON array or object.
+	// Extract first valid JSON array or object (handling prose or bracket citations before JSON).
 	var payload any
 	if err := json.Unmarshal([]byte(text), &payload); err != nil {
-		arrStart, arrEnd := strings.IndexByte(text, '['), strings.LastIndexByte(text, ']')
-		objStart, objEnd := strings.IndexByte(text, '{'), strings.LastIndexByte(text, '}')
-		extracted := ""
-		switch {
-		case arrStart >= 0 && arrEnd > arrStart && (objStart < 0 || arrStart < objStart):
-			extracted = text[arrStart : arrEnd+1]
-		case objStart >= 0 && objEnd > objStart:
-			extracted = text[objStart : objEnd+1]
-		case arrStart >= 0 && arrEnd > arrStart:
-			extracted = text[arrStart : arrEnd+1]
-		}
-		if extracted == "" || json.Unmarshal([]byte(extracted), &payload) != nil {
+		var ok bool
+		payload, ok = extractFirstJSONValue(text)
+		if !ok {
 			return nil, nil, fmt.Errorf("VLM 定位输出不是合法 JSON：%s", truncateString(reply, 200))
 		}
 	}
@@ -708,16 +758,31 @@ func parseVLMDetectJSON(
 	}
 	isGemma := strings.Contains(strings.ToLower(modelName), "gemma") || strings.Contains(strings.ToLower(modelName), "gemini")
 
+	rescaleFromSent := func(x, y float64) (float64, float64) {
+		if sentW > 0 && sentH > 0 && (sentW != width || sentH != height) {
+			return x * float64(width) / float64(sentW), y * float64(height) / float64(sentH)
+		}
+		return x, y
+	}
+
 	scalePair := func(x, y float64, maxVal float64) (float64, float64) {
-		switch {
-		case maxVal <= 1.001 && cf != "pixel":
-			return x * float64(width), y * float64(height)
-		case cf == "pixel":
-			return x, y
-		case maxVal <= 1000.5 && (cf == "auto" || cf == "xyxy_1000" || cf == "yxyx_1000"):
-			return x * float64(width) / 1000.0, y * float64(height) / 1000.0
-		default:
-			return x, y
+		switch cf {
+		case "pixel":
+			return rescaleFromSent(x, y)
+		case "xyxy_1000", "yxyx_1000":
+			if maxVal <= 1000.5 {
+				return x * float64(width) / 1000.0, y * float64(height) / 1000.0
+			}
+			return rescaleFromSent(x, y)
+		default: // "auto"
+			switch {
+			case maxVal <= 1.001:
+				return x * float64(width), y * float64(height)
+			case maxVal <= 1000.5:
+				return x * float64(width) / 1000.0, y * float64(height) / 1000.0
+			default:
+				return rescaleFromSent(x, y)
+			}
 		}
 	}
 
@@ -957,8 +1022,10 @@ func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, pro
 
 	var parsed struct {
 		Choices []struct {
-			Message struct {
-				Content any `json:"content"`
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          any    `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -968,9 +1035,11 @@ func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, pro
 	if len(parsed.Choices) == 0 {
 		return "", fmt.Errorf("VLM 响应中没有 choices 内容")
 	}
-	switch v := parsed.Choices[0].Message.Content.(type) {
+	choice := parsed.Choices[0]
+	var textOut string
+	switch v := choice.Message.Content.(type) {
 	case string:
-		return strings.TrimSpace(v), nil
+		textOut = strings.TrimSpace(v)
 	case []any:
 		var sb strings.Builder
 		for _, item := range v {
@@ -980,10 +1049,19 @@ func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, pro
 				}
 			}
 		}
-		return strings.TrimSpace(sb.String()), nil
+		textOut = strings.TrimSpace(sb.String())
+	case nil:
+		if choice.FinishReason == "length" || strings.TrimSpace(choice.Message.ReasoningContent) != "" {
+			return "", fmt.Errorf("VLM 思考过程耗尽输出长度（finish_reason=%s），未产出最终 JSON，请换用非思考模式或精简提示词", choice.FinishReason)
+		}
+		return "", fmt.Errorf("VLM 响应内容为空")
 	default:
 		return "", fmt.Errorf("无法识别 VLM 响应内容格式")
 	}
+	if textOut == "" && (choice.FinishReason == "length" || strings.TrimSpace(choice.Message.ReasoningContent) != "") {
+		return "", fmt.Errorf("VLM 思考过程耗尽输出长度（finish_reason=%s），未产出最终 JSON，请换用非思考模式或精简提示词", choice.FinishReason)
+	}
+	return textOut, nil
 }
 
 // TestVLM checks connectivity to a saved preset or ad-hoc VLM endpoint.

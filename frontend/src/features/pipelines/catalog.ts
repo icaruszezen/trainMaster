@@ -441,7 +441,7 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
     ],
     default_params: {
       prompt_mode: "text",
-      classes: "defect, scratch, dent, stain",
+      classes: ["defect", "scratch", "dent", "stain"],
       conf: 0.25,
       iou: 0.5,
       max_boxes: 30,
@@ -470,7 +470,7 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
     ],
     default_params: {
       task: "detection",
-      query: "defect, scratch, dent",
+      query: "defect, scratch, dent, stain",
       max_boxes: 30,
       tighten_boxes: true,
       mask_threshold: 0.5,
@@ -551,6 +551,7 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
       { key: "image", label: "目标图片", type: "image", required: true },
       { key: "boxes", label: "上游检测框（box/exemplar 模式必填）", type: "boxes", required: false },
       { key: "points", label: "上游点位（point 模式）", type: "points", required: false },
+      { key: "prompt", label: "概念文本提示", type: "text", required: false },
     ],
     outputs: [
       { key: "boxes", label: "精修检测框", type: "boxes", default_enabled: true },
@@ -594,7 +595,7 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
       workers: 4,
       multi_image: false,
       coord_format: "auto",
-      detect_prompt: "",
+      detect_prompt: "请定位图中所有表面缺陷、划痕、凹坑、缺口或异物污渍",
       max_boxes: 20,
       hint: "正常边缘应完整光滑；边缘缺口、裂纹、划痕、凹坑、明显污渍算缺陷，正常反光和均匀纹理不算缺陷。",
       whole_image_mode: false,

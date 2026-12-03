@@ -31,6 +31,7 @@ import {
   type PipelineNode,
   type PipelineNodeType,
   type PipelinePortType,
+  type PortSpec,
   type PrelabelCompilation,
   type ValidationIssue,
   type ValidationResult,
@@ -1124,24 +1125,7 @@ export function validateGraphClient(
       }
     } else {
       for (const inp of spec.inputs) {
-        let isRequired = Boolean(inp.required)
-        // Mode-aware required overrides matching backend/internal/pipeline/validate.go.
-        if (n.type === "dinov2" && inp.key === "ok_samples") {
-          isRequired = stepNeedsOKSamples("dinov2", n.params)
-        } else if (n.type === "anomalib" && inp.key === "ok_samples") {
-          isRequired = stepNeedsOKSamples("anomalib", n.params)
-        } else if (n.type === "sam3" && inp.key === "boxes") {
-          const pm = String(n.params?.prompt_mode ?? "box").toLowerCase()
-          const hasPoints = Boolean(
-            n.inputs?.points?.mode === "ref" && n.inputs.points.source_node_id
-          )
-          isRequired = pm !== "text" && !(pm === "point" && hasPoints)
-        } else if (n.type === "sam2" && inp.key === "boxes") {
-          const hasPoints = Boolean(
-            n.inputs?.points?.mode === "ref" && n.inputs.points.source_node_id
-          )
-          isRequired = !hasPoints
-        }
+        const isRequired = isNodeInputRequired(n, inp)
         validateRef(
           n,
           inp.key,
@@ -1190,6 +1174,36 @@ export function validateGraphClient(
     prelabel_compatible: prelabel.compatible,
     prelabel,
   }
+}
+
+export function isNodeInputRequired(
+  node: Pick<PipelineNode, "type" | "params" | "inputs">,
+  inp: Pick<PortSpec, "key" | "required">
+): boolean {
+  let isRequired = Boolean(inp.required)
+  // Mode-aware required overrides matching backend/internal/pipeline/validate.go.
+  if (node.type === "dinov2" && inp.key === "ok_samples") {
+    isRequired = stepNeedsOKSamples("dinov2", node.params)
+  } else if (node.type === "anomalib" && inp.key === "ok_samples") {
+    isRequired = stepNeedsOKSamples("anomalib", node.params)
+  } else if (node.type === "sam3" && inp.key === "boxes") {
+    const pm = String(node.params?.prompt_mode ?? "box").toLowerCase()
+    const pts = node.inputs?.points
+    const hasPoints = Boolean(
+      pts?.mode === "ref" && pts.source_node_id && pts.source_output
+    )
+    isRequired =
+      stepNeedsInputBoxes("sam3", node.params) && !(pm === "point" && hasPoints)
+  } else if (node.type === "sam2" && inp.key === "boxes") {
+    const pts = node.inputs?.points
+    const hasPoints = Boolean(
+      pts?.mode === "ref" && pts.source_node_id && pts.source_output
+    )
+    isRequired = !hasPoints
+  } else if (node.type === "yoloe26" && inp.key === "boxes") {
+    isRequired = stepNeedsInputBoxes("yoloe26", node.params)
+  }
+  return isRequired
 }
 
 function compilePrelabelClient(
@@ -1334,6 +1348,22 @@ function compilePrelabelClient(
         )
       }
     }
+
+    const pointsBinding = n.inputs?.points
+    if (pointsBinding?.mode === "ref" && pointsBinding.source_node_id) {
+      if (idx === 0) {
+        comp.reasons.push(
+          `节点「${n.title}」在首步绑定了点位输入，线性预标注引擎不支持从开始节点导入外部点位`
+        )
+      } else if (pointsBinding.source_node_id !== chain[idx - 1].id) {
+        comp.reasons.push(
+          `节点「${n.title}」的点位输入未连接紧邻上游节点「${chain[idx - 1].title}」，线性预标注引擎按顺序传递点位`
+        )
+      } else if (n.type === "sam2") {
+        params.use_points = true
+      }
+    }
+
     const modelKey = n.type as PrelabelModelKey
     if (stepNeedsOKSamples(modelKey, params)) {
       comp.needs_ok_samples = true

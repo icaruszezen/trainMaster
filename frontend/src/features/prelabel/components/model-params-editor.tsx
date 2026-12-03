@@ -175,7 +175,14 @@ export function ModelParamsEditor({
             <Select
               disabled={disabled}
               value={method}
-              onValueChange={(v) => set("method", v)}
+              onValueChange={(v) => {
+                if (disabled) return
+                if (v === "memory_bank") {
+                  onChange({ ...params, method: v, batch_zero_shot: false })
+                } else {
+                  set("method", v)
+                }
+              }}
             >
               <SelectTrigger className="h-8 w-full min-w-0 text-xs">
                 <SelectValue />
@@ -517,11 +524,19 @@ export function ModelParamsEditor({
           {promptMode === "text" && (
             <div className={cn("grid gap-1.5", compact ? "col-span-2" : "sm:col-span-2 lg:col-span-3")}>
               <Label className="text-xs">目标类别列表（逗号分隔）</Label>
-              <Input
+              <CommaListInput
                 disabled={disabled}
-                className="h-8 text-xs"
-                value={String(params.classes ?? "defect, scratch, dent, stain")}
-                onChange={(e) => set("classes", e.target.value)}
+                value={
+                  Array.isArray(params.classes)
+                    ? params.classes.map(String)
+                    : typeof params.classes === "string"
+                      ? params.classes
+                          .split(/[,，\n]+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean)
+                      : ["defect", "scratch", "dent", "stain"]
+                }
+                onChange={(next) => set("classes", next)}
                 placeholder="defect, scratch, dent, crack"
               />
             </div>

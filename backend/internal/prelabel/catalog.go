@@ -97,7 +97,7 @@ var ModelCatalog = []ModelSpec{
 		DefaultParams: map[string]any{
 			"r_list":          []int{1, 3, 5},
 			"batch_size":      16,
-			"score_threshold": 0.50,
+			"score_threshold": 0.45,
 			"min_area":        120,
 			"max_boxes":       3,
 			"default_label":   "defect",
@@ -120,7 +120,6 @@ var ModelCatalog = []ModelSpec{
 				Description: "LLMDet-Tiny HuggingFace 权重目录（亦兼容 llmdet_base / llmdet_large）",
 				ApproxSize:  "690 MB",
 				HFRepo:      "iSEE-Laboratory/llmdet_tiny",
-				MSRepo:      "fushh7/LLMDet",
 			},
 		},
 		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download iSEE-Laboratory/llmdet_tiny --local-dir /data/prelabel/models/llmdet",
@@ -128,7 +127,7 @@ var ModelCatalog = []ModelSpec{
 			"caption":        "defect . scratch . dent . stain",
 			"box_threshold":  0.30,
 			"text_threshold": 0.25,
-			"max_boxes":      20,
+			"max_boxes":      25,
 		},
 	},
 	{
@@ -231,7 +230,7 @@ var ModelCatalog = []ModelSpec{
 				Description: "WeVisOne-VL-4B（或 2B）HuggingFace 权重目录",
 				ApproxSize:  "8.2 GB",
 				HFRepo:      "tencent/WeVisOne-VL-4B",
-				MSRepo:      "tencent/WeVisOne-VL-4B",
+				MSRepo:      "tencent-community/WeVisOne-VL-4B",
 			},
 		},
 		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download tencent/WeVisOne-VL-4B --local-dir /data/prelabel/models/wevisone",
@@ -299,7 +298,7 @@ var ModelCatalog = []ModelSpec{
 			"mask_mode":            "largest",
 			"confidence_threshold": 0.50,
 			"tighten_boxes":        true,
-			"use_points":           false,
+			"use_points":           true,
 		},
 	},
 	{
@@ -737,10 +736,33 @@ func ModelProducesHeatmaps(key string) bool {
 	return false
 }
 
+func hasNonEmptySliceParam(params map[string]any, key string) bool {
+	if params == nil {
+		return false
+	}
+	raw, ok := params[key]
+	if !ok || raw == nil {
+		return false
+	}
+	switch v := raw.(type) {
+	case []any:
+		return len(v) > 0
+	case []Box:
+		return len(v) > 0
+	case [][]float64:
+		return len(v) > 0
+	case []map[string]any:
+		return len(v) > 0
+	default:
+		return false
+	}
+}
+
 // StepRequiresInputBoxes reports whether a step running as step 0 (without upstream boxes)
 // requires an explicit input_box_source (or manual boxes in single-image invoke).
 // SAM 2.1 requires boxes (unless points are provided); SAM 3 requires boxes ONLY in box/exemplar
-// mode without inline exemplar_boxes, and does NOT require boxes in PCS "text" mode.
+// mode without inline exemplar_boxes, and does NOT require boxes in PCS "text" mode;
+// YOLOE-26 requires boxes ONLY in "visual" (SAVPE) mode without inline exemplar_boxes.
 func StepRequiresInputBoxes(model string, params map[string]any) bool {
 	switch model {
 	case ModelSAM2:
@@ -751,32 +773,50 @@ func StepRequiresInputBoxes(model string, params map[string]any) bool {
 		if mode == "text" || (mode == "" && textPrompt != "") {
 			return false
 		}
-		if mode == "exemplar" {
-			if raw, ok := params["exemplar_boxes"]; ok && raw != nil {
-				if arr, ok := raw.([]any); ok && len(arr) > 0 {
-					return false
-				}
-			}
+		if mode == "exemplar" && hasNonEmptySliceParam(params, "exemplar_boxes") {
+			return false
 		}
 		return true
+	case ModelYOLOE26:
+		mode := strings.ToLower(strings.TrimSpace(strParam(params, "prompt_mode", "text")))
+		if mode == "visual" && !hasNonEmptySliceParam(params, "exemplar_boxes") {
+			return true
+		}
+		return false
 	default:
 		return false
 	}
 }
 
+// StepUsesBatchMode reports whether a step relies on cross-image batch mutual scoring / zero-shot PCA
+// and therefore must execute via the trainer batch queue rather than auto-binding to a single-image service.
+func StepUsesBatchMode(model string, params map[string]any) bool {
+	if model == ModelMuSc {
+		return true
+	}
+	if model == ModelDINOv2 {
+		method := strings.ToLower(strings.TrimSpace(strParam(params, "method", "subspacead")))
+		return method != "memory_bank" && boolParam(params, "batch_zero_shot", false)
+	}
+	return false
+}
+
 // StepRequiresOKSamples reports whether a step requires OK positive samples.
-// DINOv2 with batch_zero_shot=true (SubspaceAD batch PCA) and MuSc require zero OK samples.
+// DINOv2 with batch_zero_shot=true (SubspaceAD batch PCA), Anomalib WinCLIP, and MuSc require zero OK samples.
 func StepRequiresOKSamples(model string, params map[string]any) bool {
 	spec, ok := FindModelSpec(model)
 	if !ok || !spec.NeedsOKSamples {
 		return false
 	}
-	if model == ModelDINOv2 && boolParam(params, "batch_zero_shot", false) {
-		return false
+	if model == ModelDINOv2 {
+		method := strings.ToLower(strings.TrimSpace(strParam(params, "method", "subspacead")))
+		if method != "memory_bank" && boolParam(params, "batch_zero_shot", false) {
+			return false
+		}
 	}
 	if model == ModelAnomalib {
 		alg := strings.ToLower(strings.TrimSpace(strParam(params, "algorithm", "patchcore")))
-		if alg == "winclip" && strings.TrimSpace(strParam(params, "text_prompt", "")) != "" {
+		if alg == "winclip" {
 			return false
 		}
 	}

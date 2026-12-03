@@ -567,3 +567,128 @@ func TestProbeWeightsOptionalAndAlternatives(t *testing.T) {
 		t.Fatalf("expected YOLOE-26 ready with optional weights absent, got ready=%v files=%+v", readyY, filesY)
 	}
 }
+
+func TestStepRequiresBatchAndCatalogFixes(t *testing.T) {
+	// 1. Catalog repos & aligned defaults.
+	if spec, ok := FindModelSpec(ModelLLMDet); !ok || spec.Weights[0].MSRepo != "" {
+		t.Fatalf("LLMDet should not reference incompatible MMDetection ModelScope repo, got %+v", spec)
+	} else if spec.DefaultParams["max_boxes"] != 25 {
+		t.Fatalf("LLMDet default max_boxes = %v, want 25", spec.DefaultParams["max_boxes"])
+	}
+	if spec, ok := FindModelSpec(ModelWeVisOne); !ok || spec.Weights[0].MSRepo != "tencent-community/WeVisOne-VL-4B" {
+		t.Fatalf("WeVisOne MSRepo = %+v, want tencent-community/WeVisOne-VL-4B", spec)
+	}
+	if spec, ok := FindModelSpec(ModelMuSc); !ok || spec.DefaultParams["score_threshold"] != 0.45 {
+		t.Fatalf("MuSc default score_threshold = %v, want 0.45", spec.DefaultParams["score_threshold"])
+	}
+	if spec, ok := FindModelSpec(ModelSAM2); !ok || spec.DefaultParams["use_points"] != true {
+		t.Fatalf("SAM 2.1 default use_points = %v, want true", spec.DefaultParams["use_points"])
+	}
+
+	// 2. Mode-aware OK sample requirements.
+	if StepRequiresOKSamples(ModelAnomalib, map[string]any{"algorithm": "winclip"}) {
+		t.Fatal("Anomalib WinCLIP should not require OK samples")
+	}
+	if !StepRequiresOKSamples(ModelAnomalib, map[string]any{"algorithm": "patchcore"}) {
+		t.Fatal("Anomalib PatchCore should require OK samples")
+	}
+	if !StepRequiresOKSamples(ModelDINOv2, map[string]any{"method": "memory_bank", "batch_zero_shot": true}) {
+		t.Fatal("DINOv2 memory_bank must still require OK samples even if batch_zero_shot=true")
+	}
+
+	// 3. Batch-mode scheduling detection.
+	if !StepUsesBatchMode(ModelMuSc, nil) {
+		t.Fatal("MuSc should always use batch mode")
+	}
+	if !StepUsesBatchMode(ModelDINOv2, map[string]any{"method": "subspacead", "batch_zero_shot": true}) {
+		t.Fatal("DINOv2 SubspaceAD batch_zero_shot=true should use batch mode")
+	}
+	if StepUsesBatchMode(ModelDINOv2, map[string]any{"method": "memory_bank", "batch_zero_shot": true}) {
+		t.Fatal("DINOv2 memory_bank should NOT use batch zero-shot mode")
+	}
+	if StepUsesBatchMode(ModelLLMDet, nil) {
+		t.Fatal("LLMDet should not use batch mode")
+	}
+
+	// 4. Mode-aware input box requirements (YOLOE-26 visual & SAM 3 exemplar).
+	if !StepRequiresInputBoxes(ModelYOLOE26, map[string]any{"prompt_mode": "visual"}) {
+		t.Fatal("YOLOE-26 visual mode without inline exemplar_boxes should require input boxes")
+	}
+	if StepRequiresInputBoxes(ModelYOLOE26, map[string]any{
+		"prompt_mode":    "visual",
+		"exemplar_boxes": []Box{{X1: 1, Y1: 2, X2: 10, Y2: 20}},
+	}) {
+		t.Fatal("YOLOE-26 visual mode with inline []Box exemplar_boxes should not require upstream boxes")
+	}
+	if StepRequiresInputBoxes(ModelYOLOE26, map[string]any{"prompt_mode": "text"}) {
+		t.Fatal("YOLOE-26 text mode should not require input boxes")
+	}
+	if _, err := normalizeInputBoxSourceForStep(InputBoxSource{Kind: BoxSourceNone}, PipelineStep{
+		Model:  ModelYOLOE26,
+		Params: map[string]any{"prompt_mode": "visual"},
+	}); err == nil {
+		t.Fatal("expected YOLOE-26 visual mode with none box source to fail validation")
+	}
+}
+
+func TestVLMDetectRescalingAndEdgeCases(t *testing.T) {
+	// 1. Pixel-space coordinates returned on a resized large image (4000x3000 sent as 1280x960) rescale cleanly.
+	pixelRaw := `{"boxes": [{"label": "dent", "bbox_2d": [640, 480, 1280, 960], "confidence": 0.9}]}`
+	boxes, _, err := parseVLMDetectJSONWithSentSize(pixelRaw, 4000, 3000, 1280, 960, "pixel", "gpt-4o", nil, 20)
+	if err != nil || len(boxes) != 1 {
+		t.Fatalf("parseVLMDetectJSONWithSentSize pixel: err=%v boxes=%+v", err, boxes)
+	}
+	if boxes[0].X1 != 2000 || boxes[0].Y1 != 1500 || boxes[0].X2 != 4000 || boxes[0].Y2 != 3000 {
+		t.Fatalf("expected rescaled [2000,1500,4000,3000], got %+v", boxes[0])
+	}
+
+	// 2. Explicit xyxy_1000 must NOT mis-scale tiny [0,0,1,1] box as 0..1 normalized floats.
+	tinyRaw := `{"boxes": [{"label": "dot", "bbox_2d": [0, 0, 1, 1]}]}`
+	tinyBoxes, _, err := parseVLMDetectJSON(tinyRaw, 2000, 1000, "xyxy_1000", "Qwen/Qwen3-VL", nil, 20)
+	if err != nil || len(tinyBoxes) != 1 {
+		t.Fatalf("parseVLMDetectJSON tiny xyxy_1000: err=%v boxes=%+v", err, tinyBoxes)
+	}
+	if tinyBoxes[0].X2 != 2 || tinyBoxes[0].Y2 != 1 {
+		t.Fatalf("expected [0,0,2,1] for xyxy_1000 [0,0,1,1], got %+v", tinyBoxes[0])
+	}
+
+	// 3. Prose containing bracketed citation [1] before JSON array parses cleanly.
+	proseRaw := `参考图[1]对比结果如下：[{"label": "crack", "bbox_2d": [100, 200, 500, 600], "confidence": 0.85}]`
+	pBoxes, _, err := parseVLMDetectJSON(proseRaw, 1000, 500, "auto", "Qwen/Qwen3.5-27B", nil, 20)
+	if err != nil || len(pBoxes) != 1 || pBoxes[0].X1 != 100 || pBoxes[0].Y2 != 300 {
+		t.Fatalf("expected prose+JSON parse success, got err=%v boxes=%+v", err, pBoxes)
+	}
+
+	// 4. UTF-8 safe stripThinkBlocks with unclosed </think> after multi-byte Chinese text.
+	stripped := stripThinkBlocks("推理过程：检测完成</THINK>{\"is_defect\": false}")
+	if stripped != `{"is_defect": false}` {
+		t.Fatalf("stripThinkBlocks UTF-8 unclosed tag got %q", stripped)
+	}
+
+	// 5. Thinking VLM empty content + reasoning_content + finish_reason=length returns clear diagnostic error.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "length",
+				"message": map[string]any{
+					"content":           "",
+					"reasoning_content": "长思考链耗尽了 max_tokens...",
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+	svc := &Service{httpClient: srv.Client()}
+	cfg := VLMRuntimeConfig{
+		Protocol:       ProtocolOpenAI,
+		APIBase:        srv.URL,
+		APIKey:         "k",
+		Model:          "Qwen/Qwen3-VL-Thinking",
+		TimeoutSeconds: 10,
+	}
+	_, err = svc.callVLMAPIMulti(context.Background(), cfg, "detect defect", nil, 2048)
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("finish_reason=length")) {
+		t.Fatalf("expected actionable finish_reason=length diagnostic error, got %v", err)
+	}
+}

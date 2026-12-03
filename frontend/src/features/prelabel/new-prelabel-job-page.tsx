@@ -98,6 +98,7 @@ import {
   resolvePresetSteps,
   stepNeedsInputBoxes,
   stepNeedsOKSamples,
+  stepUsesBatchMode,
 } from "@/features/prelabel/preset-helpers"
 import { projectClassesQuery, projectsQuery } from "@/features/projects/api"
 import { reviewsQuery } from "@/features/reviews/api"
@@ -603,7 +604,7 @@ export function NewPrelabelJobPage() {
       if (modelKey === "groundingdino" || modelKey === "llmdet") {
         injected.caption = projectClasses.join(" . ")
       } else if (modelKey === "yoloe26") {
-        injected.classes = projectClasses.join(", ")
+        injected.classes = [...projectClasses]
       } else if (modelKey === "wevisone") {
         injected.query = projectClasses.join(", ")
       }
@@ -1291,7 +1292,9 @@ export function NewPrelabelJobPage() {
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value="auto">
-                                {preferService && !stepNeedsOKSamples(st.model, st.params)
+                                {preferService &&
+                                !stepNeedsOKSamples(st.model, st.params) &&
+                                !stepUsesBatchMode(st.model, st.params)
                                   ? "跟随全局（自动优先复用常驻）"
                                   : "跟随全局调度"}
                               </SelectItem>

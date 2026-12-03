@@ -108,7 +108,7 @@ type PortSpec struct {
 	Description    string `json:"description,omitempty"`
 }
 
-// NodeSpec describes one of the 12 supported pipeline node types.
+// NodeSpec describes one of the 17 supported pipeline node types.
 type NodeSpec struct {
 	Type                 string         `json:"type"`
 	Name                 string         `json:"name"`

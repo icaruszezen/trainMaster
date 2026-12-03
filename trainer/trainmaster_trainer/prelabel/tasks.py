@@ -108,12 +108,17 @@ def _sync_weights_if_needed(
     spec = MODEL_SPECS.get(model_key)
     if spec is None:
         return models_dir
+    cache_dir = state_dir / "prelabel-models"
     ready, _ = check_weights_present(models_dir, spec)
-    if ready:
+    if ready and models_dir != cache_dir:
+        return models_dir
+    if ready and all(
+        any((models_dir / rel).exists() for rel in (req.path, *req.alternatives))
+        for req in spec.weight_paths
+    ):
         return models_dir
 
     # Remote trainer node fallback: sync weights from platform /weights/{model} endpoint into state_dir/prelabel-models.
-    cache_dir = state_dir / "prelabel-models"
     try:
         listing = client.get(weights_url, headers={"X-Node-Key": node_key}, timeout=30.0)
     except Exception as exc:
@@ -445,9 +450,12 @@ class PrelabelStepTask:
                 last_flush = time.monotonic()
 
             use_batch_mode = model_key == "musc" or (
-                model_key == "dinov2" and bool(params.get("batch_zero_shot")) and not ok_paths
+                model_key == "dinov2"
+                and str(params.get("method", "subspacead")).strip().lower() != "memory_bank"
+                and bool(params.get("batch_zero_shot"))
+                and not ok_paths
             )
-            chunk_size = max(2, min(64, int(params.get("batch_size", 16))))
+            chunk_size = max(2, min(64, int(params.get("batch_size") or 16)))
 
             try:
                 after = 0
@@ -464,10 +472,20 @@ class PrelabelStepTask:
                     if not items:
                         break
                     if use_batch_mode:
-                        for offset in range(0, len(items), chunk_size):
+                        chunks = [
+                            items[offset : offset + chunk_size]
+                            for offset in range(0, len(items), chunk_size)
+                        ]
+                        # Avoid a degenerate 1-image trailing chunk (which breaks MuSc / zero-shot PCA
+                        # cross-image mutual scoring) by rebalancing the final two chunks when possible.
+                        if len(chunks) >= 2 and len(chunks[-1]) == 1 and chunk_size >= 3:
+                            merged = chunks[-2] + chunks[-1]
+                            mid = (len(merged) + 1) // 2
+                            chunks[-2] = merged[:mid]
+                            chunks[-1] = merged[mid:]
+                        for chunk in chunks:
                             if self._cancel.is_set():
                                 raise TaskFailed("训练节点正在停止，预标注已中断", retryable=True)
-                            chunk = items[offset : offset + chunk_size]
                             req_items: list[dict[str, Any]] = []
                             local_files: list[Path] = []
                             failed_early: list[dict[str, Any]] = []
@@ -800,22 +818,27 @@ class PrelabelWeightDownloadTask:
             self._progress("downloading", f"正在下载 {rel}...")
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_suffix(dest.suffix + ".part")
-            with (
-                urllib.request.urlopen(dl_url, timeout=600) as resp,
-                open(tmp, "wb") as out,
-            ):
-                total = int(resp.headers.get("Content-Length") or 0)
-                got = 0
-                last_rep = time.monotonic()
-                while chunk := resp.read(1 << 20):
-                    if self._cancel.is_set():
-                        raise TaskFailed("下载已取消", retryable=True)
-                    out.write(chunk)
-                    got += len(chunk)
-                    if time.monotonic() - last_rep >= 3.0:
-                        self._progress("downloading", f"正在下载 {rel}", got, total)
-                        last_rep = time.monotonic()
-            tmp.replace(dest)
+            try:
+                with (
+                    urllib.request.urlopen(dl_url, timeout=600) as resp,
+                    open(tmp, "wb") as out,
+                ):
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    got = 0
+                    last_rep = time.monotonic()
+                    while chunk := resp.read(1 << 20):
+                        if self._cancel.is_set():
+                            raise TaskFailed("下载已取消", retryable=True)
+                        out.write(chunk)
+                        got += len(chunk)
+                        if time.monotonic() - last_rep >= 3.0:
+                            self._progress("downloading", f"正在下载 {rel}", got, total)
+                            last_rep = time.monotonic()
+                tmp.replace(dest)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+                raise
             return
 
         prefer_hf = source in ("mirror", "official") or not ms_repo

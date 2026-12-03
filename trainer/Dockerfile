@@ -70,10 +70,10 @@ RUN set -eu; \
       /opt/trainmaster-trainer/venvs/prelabel-locate/bin/python -m pip install --index-url "${PIP_INDEX_URL}" -r requirements-prelabel-locate.txt; \
       python -m venv --system-site-packages /opt/trainmaster-trainer/venvs/prelabel-anomalib; \
       /opt/trainmaster-trainer/venvs/prelabel-anomalib/bin/python -m pip install --index-url "${PIP_INDEX_URL}" -r requirements-prelabel-anomalib.txt || \
-        echo "warning: anomalib venv installation skipped (requires torch >= 2.10 on this variant)"; \
+        { rm -rf /opt/trainmaster-trainer/venvs/prelabel-anomalib; echo "warning: anomalib venv installation skipped (requires torch >= 2.10 on this variant)"; }; \
       python -m venv --system-site-packages /opt/trainmaster-trainer/venvs/prelabel-vlm; \
       /opt/trainmaster-trainer/venvs/prelabel-vlm/bin/python -m pip install --index-url "${PIP_INDEX_URL}" -r requirements-prelabel-vlm.txt || \
-        echo "warning: prelabel-vlm venv installation skipped (wevisone will fall back to prelabel-core)"; \
+        { rm -rf /opt/trainmaster-trainer/venvs/prelabel-vlm; echo "warning: prelabel-vlm venv installation skipped (wevisone will fall back to prelabel-core)"; }; \
     fi
 
 # ---- 3. 训练节点程序 ----

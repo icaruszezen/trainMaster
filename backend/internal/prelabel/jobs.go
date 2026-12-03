@@ -96,10 +96,14 @@ func normalizeInputBoxSourceForStep(in InputBoxSource, firstStep PipelineStep) (
 		return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "已有框来源只能是 none、dataset_base、dataset_version 或 review"}
 	}
 	if StepRequiresInputBoxes(firstStep.Model, firstStep.Params) && kind == BoxSourceNone {
-		if firstStep.Model == ModelSAM3 {
+		switch firstStep.Model {
+		case ModelSAM3:
 			return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "SAM 3 在框提示模式下单独运行时，必须指定已有候选框来源（或将 prompt_mode 切换为 text 使用概念文本直接分割）"}
+		case ModelYOLOE26:
+			return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "YOLOE-26 在视觉范例（visual）模式下单独运行时，必须指定已有候选框来源（或提供 exemplar_boxes 参数）"}
+		default:
+			return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "单独运行 SAM 2.1 时，必须指定已有候选框来源（数据集基础标注、审图版本或已有审图任务）"}
 		}
-		return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "单独运行 SAM 2.1 时，必须指定已有候选框来源（数据集基础标注、审图版本或已有审图任务）"}
 	}
 	if kind == BoxSourceReview && in.ReviewID <= 0 {
 		return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "请选择一个已有的审图任务作为候选框来源"}
@@ -266,8 +270,9 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 			serviceBindings[key] = svc.ID
 		} else if preferSvc && st.NodeID == nil && st.Device == "" && targetNodeID == nil && targetDevice == "" {
 			spec, _ := FindModelSpec(st.Model)
-			// Auto-reuse running services for stateless local models to eliminate cold-start latency.
-			if !spec.NeedsOKSamples {
+			// Auto-reuse running services for stateless single-image local models to eliminate cold-start latency.
+			// Skip cross-image batch models (MuSc / SubspaceAD batch_zero_shot) which require trainer batch execution.
+			if !spec.NeedsOKSamples && !StepUsesBatchMode(st.Model, st.Params) {
 				if svc, _, err := s.findMatchingRunningService(ctx, st.Model, 0); err == nil && svc != nil {
 					v := svc.ID
 					st.ServiceID = &v
@@ -1193,7 +1198,7 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		}
 	}
 
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, boxes
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, boxes, step_outputs
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2
 		ORDER BY position`, jobID, stepIdx)
@@ -1204,11 +1209,23 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 	type workItem struct {
 		id, datasetID, imageID int64
 		boxes                  []Box
+		points                 [][2]float64
 	}
 	items := []workItem{}
 	for rows.Next() {
 		var w workItem
-		if rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.boxes) == nil {
+		var stepOuts map[string]json.RawMessage
+		if rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.boxes, &stepOuts) == nil {
+			if stepIdx > 0 && len(stepOuts) > 0 {
+				if rawPrev, ok := stepOuts[strconv.Itoa(stepIdx-1)]; ok && len(rawPrev) > 0 {
+					var prevSnap struct {
+						Points [][2]float64 `json:"points"`
+					}
+					if json.Unmarshal(rawPrev, &prevSnap) == nil && len(prevSnap.Points) > 0 {
+						w.points = prevSnap.Points
+					}
+				}
+			}
 			items = append(items, w)
 		}
 	}
@@ -1242,7 +1259,7 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		}
 		inputBoxesTotal += len(activeIn)
 
-		resp, cerr := s.callServicePredict(ctx, svc, apiKey, imgBytes, activeIn, step.Params, perReqOKBytes)
+		resp, cerr := s.callServicePredictWithPoints(ctx, svc, apiKey, imgBytes, activeIn, it.points, step.Params, perReqOKBytes)
 		if cerr != nil {
 			_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET status = 'failed', last_step_index = $2, error = $3, updated_at = now() WHERE id = $1`,
 				it.id, stepIdx, truncateString(cerr.Error(), maxErrorRunes))

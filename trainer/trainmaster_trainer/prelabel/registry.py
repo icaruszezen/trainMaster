@@ -207,7 +207,9 @@ def _probe_modules_in_python(python_exe: str, modules: tuple[str, ...]) -> list[
 
 def _path_ready(target: Path, is_dir: bool) -> bool:
     if is_dir:
-        return target.is_dir() and any(target.rglob("*"))
+        return target.is_dir() and any(
+            p.is_file() and p.stat().st_size > 0 for p in target.rglob("*")
+        )
     return target.is_file() and target.stat().st_size > 0
 
 
@@ -227,6 +229,29 @@ def check_weights_present(models_dir: Path, spec: LocalModelSpec) -> tuple[bool,
 _check_weights_present = check_weights_present
 
 
+def _iter_candidate_pythons(
+    spec: LocalModelSpec,
+    *,
+    venvs_dir: Path | None = None,
+    fallback: str | None = None,
+) -> list[str]:
+    base = venvs_dir or resolve_venvs_dir()
+    found: list[str] = []
+    for venv_name in (spec.venv, *spec.fallback_venvs):
+        for cand in (
+            base / venv_name / "bin" / "python",
+            base / venv_name / "Scripts" / "python.exe",
+        ):
+            if cand.is_file():
+                s = str(cand)
+                if s not in found:
+                    found.append(s)
+    fb = fallback or sys.executable
+    if fb not in found:
+        found.append(fb)
+    return found
+
+
 def probe_capabilities(
     models_dir: Path,
     *,
@@ -237,8 +262,16 @@ def probe_capabilities(
     probe_fn = module_probe or _probe_modules_in_python
     result: dict[str, dict[str, Any]] = {}
     for key, spec in MODEL_SPECS.items():
-        py_exe = resolve_python_for_model(key, venvs_dir=venvs_dir)
+        candidates = _iter_candidate_pythons(spec, venvs_dir=venvs_dir)
+        py_exe = candidates[0]
         missing_mods = probe_fn(py_exe, spec.required_modules)
+        if missing_mods and len(candidates) > 1:
+            for alt_py in candidates[1:]:
+                alt_missing = probe_fn(alt_py, spec.required_modules)
+                if not alt_missing:
+                    py_exe = alt_py
+                    missing_mods = []
+                    break
         weights_ok, missing_weights = check_weights_present(models_dir, spec)
         runtime_ok = len(missing_mods) == 0
         reason = ""

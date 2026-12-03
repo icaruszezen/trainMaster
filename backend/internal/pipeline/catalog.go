@@ -120,7 +120,7 @@ var NodeCatalog = []NodeSpec{
 		DefaultParams: map[string]any{
 			"r_list":          []int{1, 3, 5},
 			"batch_size":      16,
-			"score_threshold": 0.50,
+			"score_threshold": 0.45,
 			"min_area":        120,
 			"max_boxes":       3,
 			"default_label":   "defect",
@@ -147,7 +147,7 @@ var NodeCatalog = []NodeSpec{
 			"caption":        "defect . scratch . dent . stain",
 			"box_threshold":  0.30,
 			"text_threshold": 0.25,
-			"max_boxes":      20,
+			"max_boxes":      25,
 		},
 	},
 	{
@@ -285,7 +285,7 @@ var NodeCatalog = []NodeSpec{
 			"mask_mode":            "largest",
 			"confidence_threshold": 0.50,
 			"tighten_boxes":        true,
-			"use_points":           false,
+			"use_points":           true,
 		},
 	},
 	{

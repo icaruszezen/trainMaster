@@ -73,6 +73,31 @@ def _pick_device(requested: str | None = None) -> str:
         return "cpu"
 
 
+def _pick_cuda_dtype(device: str) -> Any:
+    """Choose bfloat16 on Ampere+ CUDA GPUs, float16 on older CUDA GPUs (Turing/Volta), float32 on CPU."""
+    import torch
+
+    if not device.startswith("cuda"):
+        return torch.float32
+    is_bf16 = getattr(torch.cuda, "is_bf16_supported", None)
+    if callable(is_bf16):
+        with contextlib.suppress(Exception):
+            if is_bf16():
+                return torch.bfloat16
+    return torch.float16
+
+
+def _amp_context(device: str, dtype: Any | None = None) -> Any:
+    import torch
+
+    if not device.startswith("cuda"):
+        return contextlib.nullcontext()
+    use_dtype = dtype if dtype is not None else _pick_cuda_dtype(device)
+    if use_dtype == torch.float32:
+        return contextlib.nullcontext()
+    return torch.autocast("cuda", dtype=use_dtype)
+
+
 def _merge_params(base: dict[str, Any], override: dict[str, Any] | None) -> dict[str, Any]:
     if not override:
         return dict(base)
@@ -257,7 +282,10 @@ def _split_labels(raw: Any, default: str = "defect") -> list[str]:
         items = [str(x).strip() for x in raw if str(x).strip()]
     else:
         text = str(raw or "").strip()
-        items = [p.strip() for p in re.split(r"[,\n;；.。]+", text) if p.strip()]
+        # Split on commas (ASCII/Chinese), ideographic comma, semicolons, newlines, or non-decimal periods.
+        items = [
+            p.strip() for p in re.split(r"(?:[,\n;；，、。]|(?<!\d)\.(?!\d))+", text) if p.strip()
+        ]
     return items or [default]
 
 
@@ -269,19 +297,39 @@ def _postprocess_grounded_od(
     box_threshold: float,
     text_threshold: float,
     target_sizes: list[tuple[int, int]],
+    text_labels: list[list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Call HF post_process_grounded_object_detection across transformers 4.49–5.x signatures."""
+    """Call HF post_process_grounded_object_detection across transformers 4.49–5.x & MMGroundingDino signatures."""
     fn = processor.post_process_grounded_object_detection
     sig = inspect.signature(fn)
+    params = sig.parameters
     kwargs: dict[str, Any] = {
-        "text_threshold": text_threshold,
         "target_sizes": target_sizes,
     }
-    if "threshold" in sig.parameters:
+    if "input_ids" in params and input_ids is not None:
+        kwargs["input_ids"] = input_ids
+    if "text_labels" in params and text_labels is not None:
+        kwargs["text_labels"] = text_labels
+    if "text_threshold" in params:
+        kwargs["text_threshold"] = text_threshold
+    if "threshold" in params:
         kwargs["threshold"] = box_threshold
-    else:
+    elif "box_threshold" in params:
         kwargs["box_threshold"] = box_threshold
-    return fn(outputs, input_ids, **kwargs)[0]
+    return fn(outputs, **kwargs)[0]
+
+
+def _resolve_grounded_label(raw_label: Any, candidates: list[str], default: str) -> str:
+    """Resolve string or integer/tensor label IDs returned by HF grounded-OD post-processors."""
+    if hasattr(raw_label, "item"):
+        with contextlib.suppress(Exception):
+            raw_label = raw_label.item()
+    if isinstance(raw_label, int) and not isinstance(raw_label, bool):
+        if 0 <= raw_label < len(candidates):
+            return candidates[raw_label]
+        return default
+    text = str(raw_label).strip()
+    return text or default
 
 
 # ---------------------------------------------------------------------------
@@ -577,15 +625,24 @@ class DINOv2Runner:
             self.model = timm.create_model(
                 timm_name, pretrained=False, num_classes=0, img_size=self.img_size
             )
-        except Exception:
+        except Exception as exc:
+            fallback_ckpt = models_dir / "dinov2_vits14_pretrain.pth"
+            if not fallback_ckpt.is_file():
+                raise RuntimeError(
+                    f"当前 timm 不支持骨干 {timm_name}（{exc}），且回退权重 {fallback_ckpt} 不存在"
+                ) from exc
+            log.warning(
+                "timm 创建 %s 失败（%s），自动回退至 dinov2_vits14_pretrain.pth", timm_name, exc
+            )
+            ckpt = fallback_ckpt
+            self.patch_size = 14
+            self.img_size = max(224, (self.img_size // 14) * 14)
             self.model = timm.create_model(
                 "vit_small_patch14_dinov2.lvd142m",
                 pretrained=False,
                 num_classes=0,
-                img_size=(self.img_size // 14) * 14,
+                img_size=self.img_size,
             )
-            self.patch_size = 14
-            self.img_size = (self.img_size // 14) * 14
 
         state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
         if isinstance(state, dict) and "state_dict" in state:
@@ -733,18 +790,24 @@ class DINOv2Runner:
         eff = _merge_params(self.params, params)
         if not items:
             return []
-        if self.subspace is not None or not bool(eff.get("batch_zero_shot", False)):
-            return [
-                {
-                    **self.infer(
+        method = str(eff.get("method", "subspacead")).strip().lower()
+        if (
+            self.subspace is not None
+            or method == "memory_bank"
+            or not bool(eff.get("batch_zero_shot", False))
+        ):
+            per_item_results: list[dict[str, Any]] = []
+            for it in items:
+                try:
+                    out = self.infer(
                         str(it["path"]),
                         it.get("boxes") or [],
                         params=_merge_params(eff, it.get("params")),
-                    ),
-                    "id": it.get("id"),
-                }
-                for it in items
-            ]
+                    )
+                    per_item_results.append({**out, "id": it.get("id")})
+                except Exception as exc:
+                    per_item_results.append({"id": it.get("id"), "ok": False, "error": str(exc)})
+            return per_item_results
 
         extracted: list[tuple[dict[str, Any], int, int, Any, int] | tuple[dict[str, Any], str]] = []
         all_patches: list[Any] = []
@@ -833,22 +896,51 @@ class MuScRunner:
         grid = self.img_size // 14
         n_patches = grid * grid
         with torch.no_grad():
+            patches = None
+            cls_tok = None
             if hasattr(self.model, "get_intermediate_layers"):
                 try:
-                    layers = self.model.get_intermediate_layers(tensor, n=[5, 8, 11], reshape=False)
-                    stacked = torch.stack(
-                        [F.normalize(layer[:, -n_patches:, :].float(), dim=-1) for layer in layers],
-                        dim=0,
+                    raw_layers = self.model.get_intermediate_layers(
+                        tensor, n=[5, 8, 11], reshape=False, return_prefix_tokens=True
                     )
-                    patches = F.normalize(stacked.mean(dim=0).squeeze(0), dim=-1)
+                    patch_list = []
+                    last_prefix = None
+                    for item in raw_layers:
+                        if isinstance(item, tuple) and len(item) >= 2:
+                            patch_tok, prefix_tok = item[0], item[1]
+                            patch_list.append(
+                                F.normalize(patch_tok[:, -n_patches:, :].float(), dim=-1)
+                            )
+                            last_prefix = prefix_tok
+                        else:
+                            patch_list.append(F.normalize(item[:, -n_patches:, :].float(), dim=-1))
+                    if patch_list:
+                        patches = F.normalize(
+                            torch.stack(patch_list, dim=0).mean(dim=0).squeeze(0), dim=-1
+                        )
+                    if last_prefix is not None:
+                        cls_tok = F.normalize(last_prefix[:, 0, :].squeeze(0).float(), dim=-1)
                 except Exception:
-                    feats = self.model.forward_features(tensor)
-                    patches = F.normalize(feats[:, -n_patches:, :].squeeze(0).float(), dim=-1)
-            else:
+                    try:
+                        layers = self.model.get_intermediate_layers(
+                            tensor, n=[5, 8, 11], reshape=False
+                        )
+                        stacked = torch.stack(
+                            [
+                                F.normalize(layer[:, -n_patches:, :].float(), dim=-1)
+                                for layer in layers
+                            ],
+                            dim=0,
+                        )
+                        patches = F.normalize(stacked.mean(dim=0).squeeze(0), dim=-1)
+                    except Exception:
+                        patches = None
+            if patches is None or cls_tok is None:
                 feats = self.model.forward_features(tensor)
-                patches = F.normalize(feats[:, -n_patches:, :].squeeze(0).float(), dim=-1)
-            full_feats = self.model.forward_features(tensor)
-            cls_tok = F.normalize(full_feats[:, 0, :].squeeze(0).float(), dim=-1)
+                if patches is None:
+                    patches = F.normalize(feats[:, -n_patches:, :].squeeze(0).float(), dim=-1)
+                if cls_tok is None:
+                    cls_tok = F.normalize(feats[:, 0, :].squeeze(0).float(), dim=-1)
         return (
             patches.reshape(grid, grid, -1).cpu().numpy(),
             cls_tok.cpu().numpy(),
@@ -1097,6 +1189,31 @@ class AnomalibRunner:
             patches = F.normalize(feats[:, -n_patches:, :].squeeze(0).float(), dim=-1)
         return patches, grid
 
+    def _extract_single_and_multi(self, bgr: Any) -> tuple[Any, Any, int]:
+        import torch
+        import torch.nn.functional as F
+
+        tensor = _preprocess_imagenet_tensor(bgr, self.img_size, self.device)
+        grid = self.img_size // 14
+        n_patches = grid * grid
+        with torch.no_grad():
+            if hasattr(self.model, "get_intermediate_layers"):
+                try:
+                    layers = self.model.get_intermediate_layers(tensor, n=[3, 7, 11], reshape=False)
+                    parts = [
+                        F.normalize(layer[:, -n_patches:, :].squeeze(0).float(), dim=-1)
+                        for layer in layers
+                    ]
+                    if parts:
+                        p_single = parts[-1]
+                        p_multi = F.normalize(torch.stack(parts, dim=0).mean(dim=0), dim=-1)
+                        return p_single, p_multi, grid
+                except Exception:
+                    pass
+            feats = self.model.forward_features(tensor)
+            patches = F.normalize(feats[:, -n_patches:, :].squeeze(0).float(), dim=-1)
+        return patches, patches, grid
+
     def _fit_all_structures(self, ok_paths: list[str]) -> dict[str, Any]:
         import cv2
         import numpy as np
@@ -1110,8 +1227,7 @@ class AnomalibRunner:
         for p in ok_paths:
             try:
                 bgr = _read_bgr(p)
-                p_single, grid = self._extract_tokens(bgr, multi_layer=False)
-                p_multi, _ = self._extract_tokens(bgr, multi_layer=True)
+                p_single, p_multi, grid = self._extract_single_and_multi(bgr)
                 p_single_np = p_single.cpu().numpy()
                 single_banks.append(p_single_np)
                 multi_banks.append(p_multi.cpu().numpy())
@@ -1382,12 +1498,19 @@ class LLMDetRunner:
         post = _postprocess_grounded_od(
             self.processor,
             outputs,
-            inputs.input_ids,
+            inputs.get("input_ids"),
             box_threshold=box_thresh,
             text_threshold=text_thresh,
             target_sizes=[(h, w)],
+            text_labels=[labels],
         )
-        out_labels = post.get("text_labels") or post.get("labels") or []
+        out_labels = post.get("text_labels")
+        if out_labels is None:
+            out_labels = post.get("labels")
+        if out_labels is None:
+            out_labels = []
+        if hasattr(out_labels, "tolist"):
+            out_labels = out_labels.tolist()
         boxes: list[dict[str, Any]] = []
         for xyxy, score, label in zip(
             post["boxes"].tolist(), post["scores"].tolist(), out_labels, strict=False
@@ -1399,7 +1522,7 @@ class LLMDetRunner:
                     "y1": round(max(0.0, min(float(h), y1)), 2),
                     "x2": round(max(0.0, min(float(w), x2)), 2),
                     "y2": round(max(0.0, min(float(h), y2)), 2),
-                    "label": str(label).strip() or labels[0],
+                    "label": _resolve_grounded_label(label, labels, labels[0]),
                     "score": round(float(score), 4),
                     "source_model": "llmdet",
                 }
@@ -1500,6 +1623,7 @@ class GroundingDINORunner:
         h, w = int(bgr.shape[0]), int(bgr.shape[1])
         pil = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
+        caption_labels = _split_labels(eff.get("caption"), default="defect")
         caption = str(eff.get("caption") or "defect").strip().lower()
         if not caption.endswith("."):
             caption += "."
@@ -1515,12 +1639,19 @@ class GroundingDINORunner:
             post = _postprocess_grounded_od(
                 self.processor,
                 outputs,
-                inputs.input_ids,
+                inputs.get("input_ids"),
                 box_threshold=box_thresh,
                 text_threshold=text_thresh,
                 target_sizes=[(h, w)],
+                text_labels=[caption_labels],
             )
-            labels = post.get("text_labels") or post.get("labels") or []
+            labels = post.get("text_labels")
+            if labels is None:
+                labels = post.get("labels")
+            if labels is None:
+                labels = []
+            if hasattr(labels, "tolist"):
+                labels = labels.tolist()
             for xyxy, score, label in zip(
                 post["boxes"].tolist(), post["scores"].tolist(), labels, strict=False
             ):
@@ -1531,7 +1662,7 @@ class GroundingDINORunner:
                         "y1": round(max(0.0, min(float(h), y1)), 2),
                         "x2": round(max(0.0, min(float(w), x2)), 2),
                         "y2": round(max(0.0, min(float(h), y2)), 2),
-                        "label": str(label).strip() or "object",
+                        "label": _resolve_grounded_label(label, caption_labels, "object"),
                         "score": round(float(score), 4),
                         "source_model": "groundingdino",
                     }
@@ -1583,6 +1714,44 @@ class GroundingDINORunner:
 # 6. YOLOE-26（Ultralytics 8.4 原生实时开放词表检测+分割：文本 / SAVPE 视觉提示 / Prompt-Free）
 
 
+def _normalize_box_exemplars(raw_boxes: Any, default_label: str = "object") -> list[dict[str, Any]]:
+    """Normalize exemplar boxes from either list[dict] or list[[x1, y1, x2, y2]]."""
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw_boxes, list):
+        return out
+    for idx, item in enumerate(raw_boxes):
+        if isinstance(item, dict):
+            if not all(k in item for k in ("x1", "y1", "x2", "y2")):
+                continue
+            x1, y1, x2, y2 = (
+                float(item["x1"]),
+                float(item["y1"]),
+                float(item["x2"]),
+                float(item["y2"]),
+            )
+            lbl = str(item.get("label") or "").strip() or (
+                default_label if default_label else f"exemplar_{idx}"
+            )
+        elif isinstance(item, (list, tuple)) and len(item) >= 4:
+            x1, y1, x2, y2 = (
+                float(item[0]),
+                float(item[1]),
+                float(item[2]),
+                float(item[3]),
+            )
+            lbl = default_label if default_label else f"exemplar_{idx}"
+        else:
+            continue
+        if x1 > x2:
+            x1, x2 = x2, x1
+        if y1 > y2:
+            y1, y2 = y2, y1
+        if x2 - x1 <= 0 or y2 - y1 <= 0:
+            continue
+        out.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "label": lbl})
+    return out
+
+
 class YOLOE26Runner:
     def __init__(
         self,
@@ -1607,23 +1776,40 @@ class YOLOE26Runner:
         self._active_ckpt: Path | None = None
         self.model: Any = None
         self._last_classes: tuple[str, ...] | None = None
+        self._last_prompt_mode: str | None = None
 
         prompt_mode = str(params.get("prompt_mode", "text")).strip().lower()
         self._ensure_model(prompt_mode)
 
     def _ensure_model(self, prompt_mode: str) -> None:
-        want = (
-            self.pf_ckpt
-            if (prompt_mode == "prompt_free" and self.pf_ckpt.is_file())
-            else self.main_ckpt
-        )
-        if not want.is_file():
+        if prompt_mode == "prompt_free":
+            if not self.pf_ckpt.is_file():
+                raise RuntimeError(
+                    f"YOLOE-26 Prompt-Free 模式需要专用权重文件：{self.pf_ckpt}（请在模型管理中下载完整 YOLOE-26 权重）"
+                )
             want = self.pf_ckpt
-        if self.model is not None and self._active_ckpt == want:
+        else:
+            if not self.main_ckpt.is_file():
+                raise RuntimeError(
+                    f"YOLOE-26 {prompt_mode} 模式需要基础权重文件：{self.main_ckpt}（不支持回退到 prompt-free 权重）"
+                )
+            want = self.main_ckpt
+
+        if self.model is None or self._active_ckpt != want:
+            self.model = self._cls(str(want))
+            self._active_ckpt = want
+            self._last_classes = None
+            self._last_prompt_mode = prompt_mode
             return
-        self.model = self._cls(str(want))
-        self._active_ckpt = want
-        self._last_classes = None
+
+        # Ultralytics caches model.predictor across predict() calls; switching between
+        # visual (YOLOEVPSegPredictor) and text/prompt_free modes must reset predictor state.
+        if self._last_prompt_mode != prompt_mode:
+            if hasattr(self.model, "predictor"):
+                self.model.predictor = None
+            if prompt_mode == "text":
+                self._last_classes = None
+            self._last_prompt_mode = prompt_mode
 
     def _apply_text_classes(self, classes: list[str]) -> None:
         key = tuple(classes)
@@ -1664,18 +1850,25 @@ class YOLOE26Runner:
 
         if prompt_mode == "visual":
             conf = float(eff.get("conf", 0.05))
-            exemplars = list(input_boxes or eff.get("exemplar_boxes") or [])
+            exemplars = _normalize_box_exemplars(
+                list(input_boxes or eff.get("exemplar_boxes") or []), default_label=""
+            )
             if not exemplars:
                 return {"ok": True, "width": w, "height": h, "boxes": [], "masks_b64": []}
             bboxes = np.array(
-                [
-                    [float(b["x1"]), float(b["y1"]), float(b["x2"]), float(b["y2"])]
-                    for b in exemplars
-                ],
+                [[b["x1"], b["y1"], b["x2"], b["y2"]] for b in exemplars],
                 dtype=np.float32,
             )
-            cls_ids = np.arange(len(exemplars), dtype=np.int32)
-            label_map = {i: str(b.get("label") or f"exemplar_{i}") for i, b in enumerate(exemplars)}
+            # Group exemplars sharing the same label under one SAVPE class id.
+            label_to_id: dict[str, int] = {}
+            cls_id_list: list[int] = []
+            for b in exemplars:
+                lbl = b["label"]
+                if lbl not in label_to_id:
+                    label_to_id[lbl] = len(label_to_id)
+                cls_id_list.append(label_to_id[lbl])
+            cls_ids = np.array(cls_id_list, dtype=np.int32)
+            label_map = {cid: lbl for lbl, cid in label_to_id.items()}
             vp_kwargs: dict[str, Any] = {
                 "source": bgr,
                 "visual_prompts": {"bboxes": bboxes, "cls": cls_ids},
@@ -1807,6 +2000,12 @@ def _parse_wevisone_output(
 
 
 class WeVisOneRunner:
+    _TASK_ALIASES = {
+        "detect": "detection",
+        "segment": "segmentation",
+        "refer": "referring",
+    }
+
     def __init__(
         self,
         models_dir: Path,
@@ -1825,60 +2024,98 @@ class WeVisOneRunner:
         self.backend = "transformers"
         self.processor: Any = None
         self.model: Any = None
-        dtype = torch.bfloat16 if self.device.startswith("cuda") else torch.float32
+        self.dtype = _pick_cuda_dtype(self.device)
+        dtype_str = (
+            "bfloat16"
+            if self.dtype == torch.bfloat16
+            else ("float16" if self.dtype == torch.float16 else "float32")
+        )
 
-        # Prefer official wevisone_vl package if installed; otherwise load via HuggingFace AutoModel.
+        # Prefer official wevisone_vl package (WeVisOneVL engine); keep compat fallback.
         try:
             import wevisone_vl
 
-            if hasattr(wevisone_vl, "WeVisOnePipeline"):
-                self.model = wevisone_vl.WeVisOnePipeline.from_pretrained(
-                    str(model_dir), device=self.device, torch_dtype=dtype
+            if hasattr(wevisone_vl, "WeVisOneVL"):
+                self.model = wevisone_vl.WeVisOneVL(
+                    str(model_dir),
+                    backend="transformers",
+                    device=self.device,
+                    dtype=dtype_str,
                 )
                 self.backend = "wevisone_vl"
+                return
+            if hasattr(wevisone_vl, "WeVisOnePipeline"):
+                self.model = wevisone_vl.WeVisOnePipeline.from_pretrained(
+                    str(model_dir), device=self.device, torch_dtype=self.dtype
+                )
+                self.backend = "wevisone_pipeline"
                 return
         except ImportError:
             pass
 
-        from transformers import AutoModel, AutoProcessor
+        from transformers import AutoProcessor
 
         self.processor = AutoProcessor.from_pretrained(
             str(model_dir), local_files_only=True, trust_remote_code=True
         )
-        try:
-            self.model = AutoModel.from_pretrained(
-                str(model_dir),
-                local_files_only=True,
-                trust_remote_code=True,
-                torch_dtype=dtype,
-            ).to(self.device)
-        except Exception:
+        loaders: list[Any] = []
+        with contextlib.suppress(ImportError):
+            from transformers import AutoModelForImageTextToText
+
+            loaders.append(AutoModelForImageTextToText)
+        with contextlib.suppress(ImportError):
             from transformers import AutoModelForVision2Seq
 
-            self.model = AutoModelForVision2Seq.from_pretrained(
-                str(model_dir),
-                local_files_only=True,
-                trust_remote_code=True,
-                torch_dtype=dtype,
-            ).to(self.device)
+            loaders.append(AutoModelForVision2Seq)
+        from transformers import AutoModel
+
+        loaders.append(AutoModel)
+
+        last_exc: Exception | None = None
+        for loader in loaders:
+            try:
+                self.model = loader.from_pretrained(
+                    str(model_dir),
+                    local_files_only=True,
+                    trust_remote_code=True,
+                    torch_dtype=self.dtype,
+                ).to(self.device)
+                break
+            except Exception as exc:
+                last_exc = exc
+        if self.model is None:
+            raise RuntimeError(f"加载 WeVisOne-VL-4B 模型失败：{last_exc}") from last_exc
         self.model.eval()
 
-    @staticmethod
-    def _build_prompt(task: str, query: str) -> str:
-        q = query.strip() or "defect"
-        if task == "referring":
-            return f"Locate the referred target: {q}. Return None if absent."
-        if task == "segmentation":
-            return f"Segment all instances of: {q}. Return None if absent."
-        if task == "matting":
-            return f"Matte the foreground object: {q}."
-        if task == "point":
-            return f"Point to all instances of: {q}. Return None if absent."
-        if task == "count_box":
-            return f"Count and localize all instances of: {q} with bounding boxes."
-        if task == "ocr":
-            return "Detect and recognize all text regions in bounding box format."
-        return f"Detect all instances of: {q}. Return bounding boxes in JSON or None if absent."
+    @classmethod
+    def _normalize_task(cls, task: str) -> str:
+        t = (task or "detection").strip().lower()
+        return cls._TASK_ALIASES.get(t, t)
+
+    @classmethod
+    def _build_prompt(cls, task: str, query: str) -> str:
+        """Build prompts aligned with official Tencent/WeVisOne-VL prompts.py templates."""
+        t = cls._normalize_task(task)
+        labels = _split_labels(query, default="defect")
+        phrase = query.strip() or "defect"
+        if t == "referring":
+            return f"Locate the instances that match the following description: {phrase}"
+        if t in ("segmentation", "matting"):
+            return (
+                "Locate the instances that match the following description "
+                f"and provide the alpha mattes: {phrase}"
+            )
+        if t == "point":
+            return "point to: " + ". ".join(labels)
+        if t == "count_box":
+            return f"How many {phrase} in the image? Please count them with boxes."
+        if t == "ocr":
+            return "detect all the word in the box format"
+        return (
+            "Locate all the instances that match the following description: "
+            + ". ".join(labels)
+            + "."
+        )
 
     def infer(
         self,
@@ -1899,8 +2136,10 @@ class WeVisOneRunner:
         h, w = int(bgr.shape[0]), int(bgr.shape[1])
         pil = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
-        task = str(eff.get("task", "detection")).strip().lower()
+        task = self._normalize_task(str(eff.get("task", "detection")))
         query = str(eff.get("query") or eff.get("caption") or "defect").strip()
+        labels = _split_labels(query, default="defect")
+        default_lbl = labels[0]
         max_boxes = int(eff.get("max_boxes", 30))
         tighten = bool(eff.get("tighten_boxes", True))
         mask_thresh = float(eff.get("mask_threshold", 0.5))
@@ -1910,15 +2149,69 @@ class WeVisOneRunner:
         out_points: list[list[float]] = []
 
         if self.backend == "wevisone_vl":
+            # Official prompts._labels splits strings only on newlines, so pass list[str]
+            # for multi-label tasks ('detection', 'point').
+            query_arg: Any = labels if task in ("detection", "point") else query
+            pred = self.model.predict(
+                pil,
+                task=task,
+                query=query_arg,
+                decode_matting=(task in ("segmentation", "matting")),
+            )
+            response_text = str(getattr(pred, "response", "") or "")
+            parsed_boxes, out_points = (
+                _parse_wevisone_output(response_text, w, h, default_label=default_lbl)
+                if response_text
+                else ([], [])
+            )
+            res_boxes = list(getattr(pred, "boxes", None) or [])
+            res_masks = list(getattr(pred, "masks", None) or [])
+            if res_boxes:
+                # Official InferenceResult.boxes are normalized [0, 1] xyxy aligned with masks.
+                for idx, rb in enumerate(res_boxes):
+                    if isinstance(rb, dict):
+                        boxes.append({**rb, "source_model": "wevisone"})
+                    elif isinstance(rb, (list, tuple)) and len(rb) >= 4:
+                        v1, v2, v3, v4 = (float(rb[0]), float(rb[1]), float(rb[2]), float(rb[3]))
+                        max_v = max(v1, v2, v3, v4)
+                        x1 = _scale_coord(v1, w, max_v)
+                        y1 = _scale_coord(v2, h, max_v)
+                        x2 = _scale_coord(v3, w, max_v)
+                        y2 = _scale_coord(v4, h, max_v)
+                        if x1 > x2:
+                            x1, x2 = x2, x1
+                        if y1 > y2:
+                            y1, y2 = y2, y1
+                        lbl = parsed_boxes[idx]["label"] if idx < len(parsed_boxes) else default_lbl
+                        boxes.append(
+                            {
+                                "x1": round(max(0.0, min(float(w), x1)), 2),
+                                "y1": round(max(0.0, min(float(h), y1)), 2),
+                                "x2": round(max(0.0, min(float(w), x2)), 2),
+                                "y2": round(max(0.0, min(float(h), y2)), 2),
+                                "label": lbl,
+                                "score": 0.9,
+                                "source_model": "wevisone",
+                            }
+                        )
+            else:
+                boxes = parsed_boxes
+            for m in res_masks:
+                raw_masks.append(np.asarray(m))
+        elif self.backend == "wevisone_pipeline":
             pred = self.model(pil, task=task, query=query)
             if isinstance(pred, dict):
+                parsed_boxes: list[dict[str, Any]] = []
                 if pred.get("text"):
-                    boxes, out_points = _parse_wevisone_output(
-                        str(pred["text"]), w, h, default_label=query or "defect"
+                    parsed_boxes, out_points = _parse_wevisone_output(
+                        str(pred["text"]), w, h, default_label=default_lbl
                     )
-                for b in pred.get("boxes") or []:
-                    if isinstance(b, dict):
-                        boxes.append({**b, "source_model": "wevisone"})
+                explicit_boxes = [
+                    {**b, "source_model": "wevisone"}
+                    for b in (pred.get("boxes") or [])
+                    if isinstance(b, dict)
+                ]
+                boxes = explicit_boxes if explicit_boxes else parsed_boxes
                 for m in pred.get("masks") or []:
                     raw_masks.append(np.asarray(m))
         else:
@@ -1930,7 +2223,14 @@ class WeVisOneRunner:
                 messages, tokenize=False, add_generation_prompt=True
             )
             inputs = self.processor(text=[text], images=[pil], return_tensors="pt").to(self.device)
-            with torch.no_grad():
+            if (
+                self.device.startswith("cuda")
+                and "pixel_values" in inputs
+                and hasattr(inputs["pixel_values"], "is_floating_point")
+                and inputs["pixel_values"].is_floating_point()
+            ):
+                inputs["pixel_values"] = inputs["pixel_values"].to(self.dtype)
+            with torch.no_grad(), _amp_context(self.device, self.dtype):
                 if task in ("segmentation", "matting") and hasattr(self.model, "predict_masks"):
                     pred_out = self.model.predict_masks(**inputs)
                     if isinstance(pred_out, dict):
@@ -1947,11 +2247,12 @@ class WeVisOneRunner:
                 else:
                     gen = self.model.generate(**inputs, max_new_tokens=1024, do_sample=False)
                     trimmed = gen[:, inputs["input_ids"].shape[1] :]
-                    decoded = self.processor.batch_decode(trimmed, skip_special_tokens=True)[0]
+                    # Preserve special tokens (<box>, </box>, <0>..<1000>, <OBJ>) required for coordinate parsing!
+                    decoded = self.processor.batch_decode(
+                        trimmed, skip_special_tokens=False, clean_up_tokenization_spaces=False
+                    )[0]
             if decoded:
-                boxes, out_points = _parse_wevisone_output(
-                    decoded, w, h, default_label=_split_labels(query)[0]
-                )
+                boxes, out_points = _parse_wevisone_output(decoded, w, h, default_label=default_lbl)
 
         overlay = bgr.copy()
         masks_b64: list[str] = []
@@ -1971,7 +2272,7 @@ class WeVisOneRunner:
                     "y1": float(int(ys.min())),
                     "x2": float(int(xs.max()) + 1),
                     "y2": float(int(ys.max()) + 1),
-                    "label": _split_labels(query)[0],
+                    "label": default_lbl,
                     "score": 0.9,
                     "source_model": "wevisone",
                 }
@@ -2011,6 +2312,7 @@ class WeVisOneRunner:
         else:
             boxes = boxes[: max(1, max_boxes)]
 
+        out_points = out_points[: max(1, max_boxes)]
         resp: dict[str, Any] = {
             "ok": True,
             "width": w,
@@ -2037,6 +2339,29 @@ def _scale_coord(val: float, limit: int, max_v: float) -> float:
     return val
 
 
+def _extract_tag_label(prefix: str) -> str:
+    """Extract optional category label immediately preceding a <box>/<point> tag."""
+    if not prefix:
+        return ""
+    ref_m = re.search(r"<(?:ref|c)>(.*?)</(?:ref|c)>\s*[:：]?\s*$", prefix, re.S | re.I)
+    if ref_m:
+        lbl = re.sub(r"\s+", " ", ref_m.group(1)).strip()
+        if lbl:
+            return lbl
+    # Strip any preceding tags (e.g. closing </c>) and inspect only the trailing clause.
+    tail = re.sub(r"<[^>]+>", " ", prefix)
+    tail = re.split(r"[\n,;；]+", tail)[-1].strip()
+    m = re.search(r"([A-Za-z0-9_\-\u4e00-\u9fff ]{1,40})\s*[:：]?\s*$", tail)
+    if not m:
+        return ""
+    raw_lbl = m.group(1).strip()
+    if raw_lbl.lower() in ("box", "boxes", "point", "points", "object", "detect", "none", "null"):
+        return ""
+    if len(raw_lbl.split()) > 6:
+        return ""
+    return raw_lbl
+
+
 def _parse_locate_output(
     text: str,
     width: int,
@@ -2045,103 +2370,145 @@ def _parse_locate_output(
     default_label: str,
     source_model: str = "locateanything",
 ) -> tuple[list[dict[str, Any]], list[list[float]]]:
-    """解析 LocateAnything-3B 官方 <box><x1><y1><x2><y2></box> / <box><x><y></box> 及 JSON 框/点位输出。"""
+    """解析 LocateAnything-3B / WeVisOne-VL 官方 <box>/<point> 标签与 JSON 框/点位输出。"""
     boxes: list[dict[str, Any]] = []
     points: list[list[float]] = []
 
-    # 1. Official LocateAnything-3B tag format:
-    #    [optional label:] <box><120><240><500><600></box> or <box><120><240></box>
-    tag_pattern = re.compile(
-        r"(?:([A-Za-z0-9_\-\u4e00-\u9fff ]{1,40})\s*[:：]?\s*)?"
-        r"<box>\s*<([0-9.]+)>\s*<([0-9.]+)>"
-        r"(?:\s*<([0-9.]+)>\s*<([0-9.]+)>)?\s*</box>",
-        re.I,
-    )
-    for m in tag_pattern.finditer(text):
-        raw_lbl = (m.group(1) or "").strip()
-        # Strip structural boilerplate prefixes if matched.
-        if raw_lbl.lower() in ("box", "boxes", "point", "points", "object", "detect"):
-            raw_lbl = ""
-        lbl = raw_lbl or default_label
-        v1, v2 = float(m.group(2)), float(m.group(3))
-        if m.group(4) is not None and m.group(5) is not None:
-            v3, v4 = float(m.group(4)), float(m.group(5))
-            max_v = max(v1, v2, v3, v4)
-            x1 = _scale_coord(v1, width, max_v)
-            y1 = _scale_coord(v2, height, max_v)
-            x2 = _scale_coord(v3, width, max_v)
-            y2 = _scale_coord(v4, height, max_v)
-            if x1 > x2:
-                x1, x2 = x2, x1
-            if y1 > y2:
-                y1, y2 = y2, y1
-            boxes.append(
-                {
-                    "x1": round(max(0.0, min(float(width), x1)), 2),
-                    "y1": round(max(0.0, min(float(height), y1)), 2),
-                    "x2": round(max(0.0, min(float(width), x2)), 2),
-                    "y2": round(max(0.0, min(float(height), y2)), 2),
-                    "label": lbl,
-                    "score": 0.9,
-                    "source_model": source_model,
-                }
-            )
-        else:
-            max_v = max(v1, v2)
-            px = _scale_coord(v1, width, max_v)
-            py = _scale_coord(v2, height, max_v)
-            points.append(
-                [
-                    round(max(0.0, min(float(width), px)), 2),
-                    round(max(0.0, min(float(height), py)), 2),
-                ]
-            )
+    # 1. Official LocateAnything-3B & WeVisOne-VL tag formats:
+    #    [optional label / <ref>label</ref> / <c>label</c>] <box><x1><y1><x2><y2>[<OBJ>]</box>
+    #    or multi-group <box><x1><y1><x2><y2>,<x1><y1><x2><y2></box>
+    #    or point tags <box><x><y></box> / <point><x><y></point>
+    tag_block_re = re.compile(r"<(box|point)>(.*?)</\1>", re.S | re.I)
+    num_re = re.compile(r"<([0-9]+(?:\.[0-9]+)?)>")
+    prev_end = 0
+    for m in tag_block_re.finditer(text):
+        tag_kind = m.group(1).lower()
+        body = m.group(2)
+        prefix = text[prev_end : m.start()]
+        prev_end = m.end()
+        lbl = _extract_tag_label(prefix) or default_label
 
-    if boxes or points:
-        return boxes, points
-
-    # 2. JSON array / object fallback (0-1, 0-1000, or pixel coordinates).
-    match = re.search(r"(\[.*\]|\{.*\})", text, re.S)
-    if match:
-        with contextlib.suppress(Exception):
-            parsed = json.loads(match.group(1))
-            items = (
-                parsed
-                if isinstance(parsed, list)
-                else parsed.get("boxes", parsed.get("objects", parsed.get("points", [])))
-            )
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                bbox = it.get("bbox_2d") or it.get("box_2d") or it.get("bbox") or it.get("box")
-                if isinstance(bbox, list) and len(bbox) == 4:
-                    x1, y1, x2, y2 = (float(v) for v in bbox)
-                    max_v = max(x1, y1, x2, y2)
-                    if max_v <= 1.0:
-                        x1, x2 = x1 * width, x2 * width
-                        y1, y2 = y1 * height, y2 * height
-                    elif max_v <= 1000.0 and (width > 1000 or height > 1000):
-                        x1, x2 = x1 / 1000.0 * width, x2 / 1000.0 * width
-                        y1, y2 = y1 / 1000.0 * height, y2 / 1000.0 * height
+        chunks = re.split(r"(?:[,;]|<OBJ>)+", body, flags=re.I)
+        for chunk in chunks:
+            nums = [float(x) for x in num_re.findall(chunk)]
+            if not nums:
+                continue
+            if tag_kind == "point" or len(nums) == 2:
+                # Emit one or more (x, y) points.
+                pair_count = len(nums) // 2
+                for i in range(pair_count):
+                    v1, v2 = nums[2 * i], nums[2 * i + 1]
+                    max_v = max(v1, v2)
+                    px = _scale_coord(v1, width, max_v)
+                    py = _scale_coord(v2, height, max_v)
+                    points.append(
+                        [
+                            round(max(0.0, min(float(width), px)), 2),
+                            round(max(0.0, min(float(height), py)), 2),
+                        ]
+                    )
+            elif len(nums) >= 4:
+                quad_count = len(nums) // 4
+                for i in range(quad_count):
+                    v1, v2, v3, v4 = (
+                        nums[4 * i],
+                        nums[4 * i + 1],
+                        nums[4 * i + 2],
+                        nums[4 * i + 3],
+                    )
+                    max_v = max(v1, v2, v3, v4)
+                    x1 = _scale_coord(v1, width, max_v)
+                    y1 = _scale_coord(v2, height, max_v)
+                    x2 = _scale_coord(v3, width, max_v)
+                    y2 = _scale_coord(v4, height, max_v)
+                    if x1 > x2:
+                        x1, x2 = x2, x1
+                    if y1 > y2:
+                        y1, y2 = y2, y1
                     boxes.append(
                         {
                             "x1": round(max(0.0, min(float(width), x1)), 2),
                             "y1": round(max(0.0, min(float(height), y1)), 2),
                             "x2": round(max(0.0, min(float(width), x2)), 2),
                             "y2": round(max(0.0, min(float(height), y2)), 2),
-                            "label": str(it.get("label") or it.get("category") or default_label),
-                            "score": round(float(it.get("score", it.get("confidence", 0.9))), 4),
+                            "label": lbl,
+                            "score": 0.9,
                             "source_model": source_model,
                         }
                     )
-                pt = it.get("point_2d") or it.get("point")
-                if isinstance(pt, list) and len(pt) == 2:
-                    px, py = float(pt[0]), float(pt[1])
-                    if max(px, py) <= 1.0:
-                        px, py = px * width, py * height
-                    elif max(px, py) <= 1000.0 and (width > 1000 or height > 1000):
-                        px, py = px / 1000.0 * width, py / 1000.0 * height
-                    points.append([round(px, 2), round(py, 2)])
+
+    if boxes or points:
+        return boxes, points
+
+    # 2. JSON array / object fallback (0-1, 0-1000, or pixel coordinates).
+    dec = json.JSONDecoder()
+    pos = 0
+    while pos < len(text):
+        idx_b = text.find("[", pos)
+        idx_o = text.find("{", pos)
+        starts = [i for i in (idx_b, idx_o) if i >= 0]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            parsed, end = dec.raw_decode(text, start)
+        except Exception:
+            pos = start + 1
+            continue
+        pos = max(end, start + 1)
+
+        items: list[Any] = []
+        if isinstance(parsed, list):
+            items = parsed
+        elif isinstance(parsed, dict):
+            if any(k in parsed for k in ("bbox_2d", "box_2d", "bbox", "box", "point_2d", "point")):
+                items = [parsed]
+            else:
+                for key in ("boxes", "objects", "detections", "results", "items", "points"):
+                    val = parsed.get(key)
+                    if isinstance(val, list):
+                        items.extend(val)
+
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            bbox = it.get("bbox_2d") or it.get("box_2d") or it.get("bbox") or it.get("box")
+            if isinstance(bbox, list) and len(bbox) == 4:
+                v1, v2, v3, v4 = (float(v) for v in bbox)
+                max_v = max(v1, v2, v3, v4)
+                x1 = _scale_coord(v1, width, max_v)
+                y1 = _scale_coord(v2, height, max_v)
+                x2 = _scale_coord(v3, width, max_v)
+                y2 = _scale_coord(v4, height, max_v)
+                if x1 > x2:
+                    x1, x2 = x2, x1
+                if y1 > y2:
+                    y1, y2 = y2, y1
+                boxes.append(
+                    {
+                        "x1": round(max(0.0, min(float(width), x1)), 2),
+                        "y1": round(max(0.0, min(float(height), y1)), 2),
+                        "x2": round(max(0.0, min(float(width), x2)), 2),
+                        "y2": round(max(0.0, min(float(height), y2)), 2),
+                        "label": str(it.get("label") or it.get("category") or default_label),
+                        "score": round(float(it.get("score", it.get("confidence", 0.9))), 4),
+                        "source_model": source_model,
+                    }
+                )
+            pt = it.get("point_2d") or it.get("point")
+            if isinstance(pt, list) and len(pt) == 2:
+                v1, v2 = float(pt[0]), float(pt[1])
+                max_v = max(v1, v2)
+                px = _scale_coord(v1, width, max_v)
+                py = _scale_coord(v2, height, max_v)
+                points.append(
+                    [
+                        round(max(0.0, min(float(width), px)), 2),
+                        round(max(0.0, min(float(height), py)), 2),
+                    ]
+                )
+        if boxes or points:
+            break
     return boxes, points
 
 
@@ -2153,7 +2520,6 @@ class LocateAnythingRunner:
         *,
         device: str | None = None,
     ) -> None:
-        import torch
         from transformers import AutoModel, AutoProcessor, AutoTokenizer
 
         self.device = _pick_device(device)
@@ -2169,38 +2535,52 @@ class LocateAnythingRunner:
             self.tokenizer = AutoTokenizer.from_pretrained(
                 str(model_dir), local_files_only=True, trust_remote_code=True
             )
-        dtype = torch.bfloat16 if self.device.startswith("cuda") else torch.float32
-        try:
-            self.model = AutoModel.from_pretrained(
-                str(model_dir),
-                local_files_only=True,
-                trust_remote_code=True,
-                torch_dtype=dtype,
-            ).to(self.device)
-        except Exception:
+        self.dtype = _pick_cuda_dtype(self.device)
+        loaders: list[Any] = [AutoModel]
+        with contextlib.suppress(ImportError):
+            from transformers import AutoModelForImageTextToText
+
+            loaders.append(AutoModelForImageTextToText)
+        with contextlib.suppress(ImportError):
             from transformers import AutoModelForVision2Seq
 
-            self.model = AutoModelForVision2Seq.from_pretrained(
-                str(model_dir),
-                local_files_only=True,
-                trust_remote_code=True,
-                torch_dtype=dtype,
-            ).to(self.device)
+            loaders.append(AutoModelForVision2Seq)
+
+        self.model: Any = None
+        last_exc: Exception | None = None
+        for loader in loaders:
+            try:
+                self.model = loader.from_pretrained(
+                    str(model_dir),
+                    local_files_only=True,
+                    trust_remote_code=True,
+                    torch_dtype=self.dtype,
+                ).to(self.device)
+                break
+            except Exception as exc:
+                last_exc = exc
+        if self.model is None:
+            raise RuntimeError(f"加载 LocateAnything-3B 模型失败：{last_exc}") from last_exc
         self.model.eval()
 
     @staticmethod
     def _build_official_prompt(mode: str, categories: list[str], phrase: str) -> str:
+        """Build official NVIDIA LocateAnything-3B LocateAnythingWorker prompt templates."""
         if mode == "detect_text":
             return "Detect all the text in box format."
         if mode == "point":
             target = phrase or ", ".join(categories) or "defect"
-            return f"Point to: {target}"
+            return f"Point to: {target}."
         if mode == "ground":
             target = phrase or ", ".join(categories) or "defect"
-            return f"Locate: {target}"
+            return f"Locate all the instances that match the following description: {target}."
         # Official open-vocab detection prompt using `</c>` category separator.
         cats = categories if categories else ([phrase] if phrase else ["defect"])
-        return "Detect: " + "</c>".join(cats)
+        return (
+            "Locate all the instances that matches the following description: "
+            + "</c>".join(cats)
+            + "."
+        )
 
     def infer(
         self,
@@ -2247,26 +2627,67 @@ class LocateAnythingRunner:
             )
 
         images_arg: list[Any] = [pil]
-        with contextlib.suppress(ImportError):
-            from qwen_vl_utils import process_vision_info
+        if hasattr(self.processor, "process_vision_info"):
+            with contextlib.suppress(Exception):
+                vision_out = self.processor.process_vision_info(messages)
+                image_inputs = vision_out[0] if isinstance(vision_out, tuple) else vision_out
+                if image_inputs:
+                    images_arg = image_inputs
+        else:
+            with contextlib.suppress(ImportError, Exception):
+                from qwen_vl_utils import process_vision_info
 
-            image_inputs, _ = process_vision_info(messages)
-            if image_inputs:
-                images_arg = image_inputs
+                image_inputs, _ = process_vision_info(messages)
+                if image_inputs:
+                    images_arg = image_inputs
 
         inputs = self.processor(text=[text], images=images_arg, return_tensors="pt").to(self.device)
-        gen_kwargs: dict[str, Any] = {"max_new_tokens": 1024, "do_sample": False}
+        if (
+            self.device.startswith("cuda")
+            and "pixel_values" in inputs
+            and hasattr(inputs["pixel_values"], "is_floating_point")
+            and inputs["pixel_values"].is_floating_point()
+        ):
+            inputs["pixel_values"] = inputs["pixel_values"].to(self.dtype)
+
+        gen_kwargs: dict[str, Any] = {}
         gen_sig = inspect.signature(self.model.generate)
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_sig.parameters.values()
+        )
+        if has_var_kw or "max_new_tokens" in gen_sig.parameters:
+            gen_kwargs["max_new_tokens"] = 1024
+        if has_var_kw or "do_sample" in gen_sig.parameters:
+            gen_kwargs["do_sample"] = False
+        if "tokenizer" in gen_sig.parameters and self.tokenizer is not None:
+            gen_kwargs["tokenizer"] = self.tokenizer
         if "generation_mode" in gen_sig.parameters:
             gen_kwargs["generation_mode"] = generation_mode
         if "threshold" in gen_sig.parameters and eff.get("threshold") is not None:
             gen_kwargs["threshold"] = float(eff["threshold"])
 
-        with torch.no_grad():
+        with torch.no_grad(), _amp_context(self.device, self.dtype):
             gen = self.model.generate(**inputs, **gen_kwargs)
-        trimmed = gen[:, inputs["input_ids"].shape[1] :]
-        decoder = self.tokenizer or self.processor
-        decoded = decoder.batch_decode(trimmed, skip_special_tokens=False)[0]
+
+        # Official NVIDIA AutoModel.generate returns str or (answer_str, history, stats),
+        # while standard HF Vision2Seq models return a 2D token-ID tensor.
+        if isinstance(gen, str):
+            decoded = gen
+        elif isinstance(gen, tuple) and gen and isinstance(gen[0], str):
+            decoded = gen[0]
+        else:
+            seq = gen[0] if isinstance(gen, tuple) else gen
+            input_len = int(inputs["input_ids"].shape[1]) if "input_ids" in inputs else 0
+            trimmed = (
+                seq[:, input_len:]
+                if getattr(seq, "ndim", 0) >= 2 and seq.shape[1] > input_len
+                else seq
+            )
+            decoder = self.tokenizer or self.processor
+            decoded = decoder.batch_decode(
+                trimmed, skip_special_tokens=False, clean_up_tokenization_spaces=False
+            )[0]
+
         boxes, out_points = _parse_locate_output(
             decoded, w, h, default_label=phrase or (categories[0] if categories else "object")
         )
@@ -2275,7 +2696,7 @@ class LocateAnythingRunner:
             "width": w,
             "height": h,
             "boxes": boxes[: max(1, max_boxes)],
-            "points": out_points,
+            "points": out_points[: max(1, max_boxes)],
         }
 
 
@@ -2291,7 +2712,6 @@ class SAM2Runner:
         *,
         device: str | None = None,
     ) -> None:
-        import torch
         from transformers import Sam2Model, Sam2Processor
 
         self.device = _pick_device(device)
@@ -2300,11 +2720,24 @@ class SAM2Runner:
         if not model_dir.is_dir():
             raise RuntimeError(f"缺少 SAM 2.1 权重目录：{model_dir}")
         self.processor = Sam2Processor.from_pretrained(str(model_dir), local_files_only=True)
-        dtype = torch.bfloat16 if self.device.startswith("cuda") else torch.float32
+        self.dtype = _pick_cuda_dtype(self.device)
         self.model = Sam2Model.from_pretrained(
-            str(model_dir), local_files_only=True, torch_dtype=dtype
+            str(model_dir), local_files_only=True, torch_dtype=self.dtype
         ).to(self.device)
         self.model.eval()
+
+    @staticmethod
+    def _binarize_mask(mask_np: Any) -> Any:
+        import numpy as np
+
+        arr = np.asarray(mask_np)
+        if arr.dtype == np.bool_:
+            return arr.astype(np.uint8)
+        if arr.size == 0:
+            return np.zeros_like(arr, dtype=np.uint8)
+        # Raw logits can be negative or > 1.0; probabilities lie in [0, 1].
+        thresh = 0.0 if (float(np.min(arr)) < 0.0 or float(np.max(arr)) > 1.0) else 0.5
+        return (arr > thresh).astype(np.uint8)
 
     def _select_mask(
         self, masks_np: Any, scores_np: Any, mask_mode: str, conf_thresh: float
@@ -2312,18 +2745,34 @@ class SAM2Runner:
         import numpy as np
 
         if masks_np.ndim == 2:
-            return (masks_np > 0.5).astype(np.uint8), float(scores_np[0]) if len(scores_np) else 1.0
+            return self._binarize_mask(masks_np), float(scores_np[0]) if len(scores_np) else 1.0
+        bin_masks = np.stack([self._binarize_mask(m) for m in masks_np], axis=0)
         if mask_mode == "union":
-            sel = masks_np[scores_np >= conf_thresh]
+            sel = bin_masks[scores_np >= conf_thresh]
             if len(sel) == 0:
-                sel = masks_np[:1]
-            return np.any(sel > 0.5, axis=0).astype(np.uint8), float(np.max(scores_np))
+                sel = bin_masks[:1]
+            return np.any(sel > 0, axis=0).astype(np.uint8), float(np.max(scores_np))
         if mask_mode == "best":
             idx = int(np.argmax(scores_np))
-            return (masks_np[idx] > 0.5).astype(np.uint8), float(scores_np[idx])
-        areas = [int(np.sum(m > 0.5)) for m in masks_np]
+            return bin_masks[idx], float(scores_np[idx])
+        areas = [int(np.sum(m > 0)) for m in bin_masks]
         idx = int(np.argmax(areas))
-        return (masks_np[idx] > 0.5).astype(np.uint8), float(scores_np[idx])
+        return bin_masks[idx], float(scores_np[idx])
+
+    def _filter_forward_inputs(self, raw_inputs: dict[str, Any]) -> dict[str, Any]:
+        """Exclude processor metadata keys not accepted by Sam2Model.forward."""
+        excluded = {"original_sizes", "reshaped_input_sizes"}
+        filtered = {k: v for k, v in raw_inputs.items() if k not in excluded}
+        try:
+            sig = inspect.signature(self.model.forward)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if not has_var_kw:
+                filtered = {k: v for k, v in filtered.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            pass
+        return filtered
 
     def infer(
         self,
@@ -2384,18 +2833,32 @@ class SAM2Runner:
             ]
 
         inputs = self.processor(**proc_kwargs).to(self.device)
-        with torch.no_grad():
+        if (
+            self.device.startswith("cuda")
+            and "pixel_values" in inputs
+            and hasattr(inputs["pixel_values"], "is_floating_point")
+            and inputs["pixel_values"].is_floating_point()
+        ):
+            inputs["pixel_values"] = inputs["pixel_values"].to(self.dtype)
+
+        with torch.no_grad(), _amp_context(self.device, self.dtype):
             if hasattr(self.model, "get_image_embeddings") and "pixel_values" in inputs:
                 img_emb = self.model.get_image_embeddings(inputs["pixel_values"])
-                call_inputs = {k: v for k, v in inputs.items() if k != "pixel_values"}
+                call_inputs = self._filter_forward_inputs(
+                    {k: v for k, v in inputs.items() if k != "pixel_values"}
+                )
                 call_inputs["image_embeddings"] = img_emb
                 outputs = self.model(**call_inputs, multimask_output=True)
             else:
-                outputs = self.model(**inputs, multimask_output=True)
+                call_inputs = self._filter_forward_inputs(dict(inputs.items()))
+                outputs = self.model(**call_inputs, multimask_output=True)
 
+        orig_sizes = inputs["original_sizes"]
+        if hasattr(orig_sizes, "cpu"):
+            orig_sizes = orig_sizes.cpu()
         post_masks = self.processor.post_process_masks(
             outputs.pred_masks.detach().float().cpu(),
-            inputs["original_sizes"].cpu(),
+            orig_sizes,
         )[0]
         scores_all = (
             outputs.iou_scores.detach().float().cpu().numpy()[0]
@@ -2460,6 +2923,7 @@ class SAM3Runner:
         self.backend = ""
         self.model: Any = None
         self.processor: Any = None
+        self._semantic_predictor: Any = None
 
         try:
             from sam3.model.sam3_image_processor import Sam3Processor
@@ -2483,6 +2947,23 @@ class SAM3Runner:
             self.backend = "ultralytics_sam"
         except Exception as exc:
             raise RuntimeError(f"加载 SAM 3 失败：{exc}") from exc
+
+    def _get_semantic_predictor(self, conf_thresh: float) -> Any:
+        """Lazily create and cache Ultralytics SAM3SemanticPredictor to avoid reloading 3GB weights per image."""
+        if self._semantic_predictor is None:
+            from ultralytics.models.sam import SAM3SemanticPredictor
+
+            self._semantic_predictor = SAM3SemanticPredictor(
+                overrides={
+                    "model": str(self.ckpt),
+                    "conf": conf_thresh,
+                    "device": self.device,
+                    "verbose": False,
+                }
+            )
+        elif hasattr(self._semantic_predictor, "args"):
+            self._semantic_predictor.args.conf = conf_thresh
+        return self._semantic_predictor
 
     def _extract_sam3_masks(self, out: dict[str, Any]) -> tuple[Any, Any]:
         import numpy as np
@@ -2531,12 +3012,7 @@ class SAM3Runner:
         overlay = bgr.copy()
 
         if self.backend == "sam3":
-            amp_ctx = (
-                torch.autocast("cuda", dtype=torch.bfloat16)
-                if self.device.startswith("cuda")
-                else contextlib.nullcontext()
-            )
-            with torch.no_grad(), amp_ctx:
+            with torch.no_grad(), _amp_context(self.device):
                 # Encode image ONCE across all text concepts.
                 state = self.processor.set_image(pil)
                 for concept in prompts:
@@ -2577,23 +3053,14 @@ class SAM3Runner:
                         )
                         masks_b64.append(m_b64)
                         out_boxes.append(nb)
-                        if len(out_boxes) >= max_boxes:
+                        if len(out_boxes) >= max(1, max_boxes):
                             break
-                    if len(out_boxes) >= max_boxes:
+                    if len(out_boxes) >= max(1, max_boxes):
                         break
         else:
-            # Ultralytics SAM3SemanticPredictor fallback for text concept prompts.
+            # Cached Ultralytics SAM3SemanticPredictor fallback for text concept prompts.
             try:
-                from ultralytics.models.sam import SAM3SemanticPredictor
-
-                predictor = SAM3SemanticPredictor(
-                    overrides={
-                        "model": str(self.ckpt),
-                        "conf": conf_thresh,
-                        "device": self.device,
-                        "verbose": False,
-                    }
-                )
+                predictor = self._get_semantic_predictor(conf_thresh)
                 predictor.set_image(bgr)
                 res = predictor(text=prompts)
             except Exception as exc:
@@ -2606,24 +3073,47 @@ class SAM3Runner:
                 b_data = getattr(res[0], "boxes", None)
                 confs = (
                     b_data.conf.detach().cpu().numpy()
-                    if b_data is not None
+                    if (b_data is not None and getattr(b_data, "conf", None) is not None)
                     else np.ones(len(m_data))
                 )
-                for idx, m in enumerate(m_data[: max(1, max_boxes)]):
+                cls_arr = (
+                    b_data.cls.detach().cpu().numpy().astype(int)
+                    if (b_data is not None and getattr(b_data, "cls", None) is not None)
+                    else None
+                )
+                names = getattr(res[0], "names", None) or {}
+                order = (
+                    np.argsort(confs)[::-1] if len(confs) == len(m_data) else np.arange(len(m_data))
+                )
+                for idx in order:
+                    if len(out_boxes) >= max(1, max_boxes):
+                        break
+                    score = float(confs[idx]) if idx < len(confs) else 0.9
+                    if score < conf_thresh:
+                        continue
                     m_resized = cv2.resize(
-                        m.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR
+                        m_data[idx].astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR
                     )
                     mask_bin = (m_resized > 0.5).astype(np.uint8)
                     ys, xs = np.where(mask_bin > 0)
                     if len(xs) == 0:
                         continue
-                    score = float(confs[idx]) if idx < len(confs) else 0.9
+                    cid = int(cls_arr[idx]) if (cls_arr is not None and idx < len(cls_arr)) else 0
+                    lbl = (
+                        prompts[cid]
+                        if 0 <= cid < len(prompts)
+                        else (
+                            str(names.get(cid))
+                            if isinstance(names, dict) and cid in names
+                            else prompts[0]
+                        )
+                    )
                     base_box = {
                         "x1": float(int(xs.min())),
                         "y1": float(int(ys.min())),
                         "x2": float(int(xs.max()) + 1),
                         "y2": float(int(ys.max()) + 1),
-                        "label": prompts[0],
+                        "label": lbl,
                         "score": round(score, 4),
                         "source_model": "sam3",
                     }
@@ -2675,6 +3165,7 @@ class SAM3Runner:
         tighten = bool(eff.get("tighten_boxes", True))
         mask_mode = str(eff.get("mask_mode", "largest"))
         conf_thresh = float(eff.get("confidence_threshold", 0.50))
+        max_boxes = int(eff.get("max_boxes", 30))
 
         # Point prompt mode: accept explicit points or fall back to centers of input_boxes.
         if prompt_mode == "point":
@@ -2693,12 +3184,7 @@ class SAM3Runner:
             masks_b64: list[str] = []
             overlay = bgr.copy()
             if self.backend == "sam3":
-                amp_ctx = (
-                    torch.autocast("cuda", dtype=torch.bfloat16)
-                    if self.device.startswith("cuda")
-                    else contextlib.nullcontext()
-                )
-                with torch.no_grad(), amp_ctx:
+                with torch.no_grad(), _amp_context(self.device):
                     state = self.processor.set_image(pil)
                     for idx, pt in enumerate(pts):
                         if hasattr(self.processor, "reset_all_prompts"):
@@ -2796,7 +3282,13 @@ class SAM3Runner:
                 "mask_overlay_b64": _encode_png_b64(overlay),
             }
 
-        if not input_boxes:
+        # In exemplar mode, also accept inline params.exemplar_boxes when input_boxes is empty.
+        active_boxes = list(input_boxes or [])
+        if prompt_mode == "exemplar" and not active_boxes:
+            active_boxes = _normalize_box_exemplars(
+                eff.get("exemplar_boxes"), default_label="object"
+            )
+        if not active_boxes:
             return {"ok": True, "width": w, "height": h, "boxes": [], "masks_b64": []}
 
         out_boxes = []
@@ -2804,12 +3296,7 @@ class SAM3Runner:
         overlay = bgr.copy()
 
         if self.backend == "sam3":
-            amp_ctx = (
-                torch.autocast("cuda", dtype=torch.bfloat16)
-                if self.device.startswith("cuda")
-                else contextlib.nullcontext()
-            )
-            with torch.no_grad(), amp_ctx:
+            with torch.no_grad(), _amp_context(self.device):
                 # Performance fix: hoist set_image(pil) OUTSIDE the per-box loop!
                 state = self.processor.set_image(pil)
                 if prompt_mode == "exemplar":
@@ -2817,7 +3304,7 @@ class SAM3Runner:
                     if hasattr(self.processor, "reset_all_prompts"):
                         self.processor.reset_all_prompts(state)
                     out: dict[str, Any] = {}
-                    for box in input_boxes:
+                    for box in active_boxes:
                         x1, y1 = float(box.get("x1", 0)), float(box.get("y1", 0))
                         x2, y2 = float(box.get("x2", w)), float(box.get("y2", h))
                         cx = ((x1 + x2) / 2.0) / max(w, 1)
@@ -2829,8 +3316,10 @@ class SAM3Runner:
                         )
                     masks_np, scores_np = self._extract_sam3_masks(out)
                     if masks_np is not None:
-                        lbl = str(input_boxes[0].get("label") or "object")
+                        lbl = str(active_boxes[0].get("label") or "object")
                         for idx in np.argsort(scores_np)[::-1]:
+                            if len(out_boxes) >= max(1, max_boxes):
+                                break
                             if float(scores_np[idx]) < conf_thresh:
                                 continue
                             mask_bin = (masks_np[idx] > 0.5).astype(np.uint8)
@@ -2864,7 +3353,7 @@ class SAM3Runner:
                             out_boxes.append(nb)
                 else:
                     # Standard per-box refinement reusing the single encoded image state.
-                    for idx, box in enumerate(input_boxes):
+                    for idx, box in enumerate(active_boxes):
                         if hasattr(self.processor, "reset_all_prompts"):
                             self.processor.reset_all_prompts(state)
                         x1, y1 = float(box.get("x1", 0)), float(box.get("y1", 0))
@@ -2908,7 +3397,6 @@ class SAM3Runner:
                         masks_b64.append(m_b64)
                         out_boxes.append(nb)
         else:
-            # Performance fix: batch all bboxes into a single Ultralytics SAM predict call!
             all_bboxes = [
                 [
                     float(b.get("x1", 0)),
@@ -2916,35 +3404,97 @@ class SAM3Runner:
                     float(b.get("x2", w)),
                     float(b.get("y2", h)),
                 ]
-                for b in input_boxes
+                for b in active_boxes
             ]
-            res = self.model.predict(
-                source=bgr, bboxes=all_bboxes, device=self.device, verbose=False
-            )
-            m_data = (
-                res[0].masks.data.detach().cpu().numpy()
-                if (res and getattr(res[0], "masks", None) is not None)
-                else []
-            )
-            for idx, box in enumerate(input_boxes):
-                mask_bin = None
-                if idx < len(m_data):
-                    m_r = cv2.resize(
-                        m_data[idx].astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR
+            if prompt_mode == "exemplar":
+                # Use cached SAM3SemanticPredictor for visual exemplar PCS when available.
+                try:
+                    predictor = self._get_semantic_predictor(conf_thresh)
+                    predictor.set_image(bgr)
+                    res = predictor(bboxes=all_bboxes, labels=[1] * len(all_bboxes))
+                except Exception as exc:
+                    raise RuntimeError(
+                        "SAM 3 范例概念分割（exemplar）需要官方 sam3 包"
+                        f"或支持 SAM3SemanticPredictor 的 ultralytics：{exc}"
+                    ) from exc
+
+                if res and getattr(res[0], "masks", None) is not None:
+                    m_data = res[0].masks.data.detach().cpu().numpy()
+                    b_data = getattr(res[0], "boxes", None)
+                    confs = (
+                        b_data.conf.detach().cpu().numpy()
+                        if (b_data is not None and getattr(b_data, "conf", None) is not None)
+                        else np.ones(len(m_data))
                     )
-                    mask_bin = (m_r > 0.5).astype(np.uint8)
-                nb, m_b64 = _attach_mask_to_box(
-                    box,
-                    mask_bin,
-                    w,
-                    h,
-                    mask_score=float(box.get("score", 1.0)),
-                    tighten=tighten,
-                    overlay=overlay,
-                    color_idx=idx,
+                    lbl = str(active_boxes[0].get("label") or "object")
+                    order = (
+                        np.argsort(confs)[::-1]
+                        if len(confs) == len(m_data)
+                        else np.arange(len(m_data))
+                    )
+                    for idx in order:
+                        if len(out_boxes) >= max(1, max_boxes):
+                            break
+                        score = float(confs[idx]) if idx < len(confs) else 0.9
+                        if score < conf_thresh:
+                            continue
+                        m_r = cv2.resize(
+                            m_data[idx].astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR
+                        )
+                        mask_bin = (m_r > 0.5).astype(np.uint8)
+                        ys, xs = np.where(mask_bin > 0)
+                        if len(xs) == 0:
+                            continue
+                        base_box = {
+                            "x1": float(int(xs.min())),
+                            "y1": float(int(ys.min())),
+                            "x2": float(int(xs.max()) + 1),
+                            "y2": float(int(ys.max()) + 1),
+                            "label": lbl,
+                            "score": round(score, 4),
+                            "source_model": "sam3",
+                        }
+                        nb, m_b64 = _attach_mask_to_box(
+                            base_box,
+                            mask_bin,
+                            w,
+                            h,
+                            mask_score=score,
+                            tighten=tighten,
+                            overlay=overlay,
+                            color_idx=len(out_boxes),
+                        )
+                        masks_b64.append(m_b64)
+                        out_boxes.append(nb)
+            else:
+                # Performance fix: batch all bboxes into a single Ultralytics SAM predict call!
+                res = self.model.predict(
+                    source=bgr, bboxes=all_bboxes, device=self.device, verbose=False
                 )
-                masks_b64.append(m_b64)
-                out_boxes.append(nb)
+                m_data = (
+                    res[0].masks.data.detach().cpu().numpy()
+                    if (res and getattr(res[0], "masks", None) is not None)
+                    else []
+                )
+                for idx, box in enumerate(active_boxes):
+                    mask_bin = None
+                    if idx < len(m_data):
+                        m_r = cv2.resize(
+                            m_data[idx].astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR
+                        )
+                        mask_bin = (m_r > 0.5).astype(np.uint8)
+                    nb, m_b64 = _attach_mask_to_box(
+                        box,
+                        mask_bin,
+                        w,
+                        h,
+                        mask_score=float(box.get("score", 1.0)),
+                        tighten=tighten,
+                        overlay=overlay,
+                        color_idx=idx,
+                    )
+                    masks_b64.append(m_b64)
+                    out_boxes.append(nb)
 
         return {
             "ok": True,
