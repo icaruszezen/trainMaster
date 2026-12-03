@@ -32,18 +32,27 @@ func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 }
 
 func TestCatalogAndPresets(t *testing.T) {
-	if len(ModelCatalog) != 6 {
-		t.Fatalf("ModelCatalog has %d entries, want 6", len(ModelCatalog))
+	if len(ModelCatalog) != 11 {
+		t.Fatalf("ModelCatalog has %d entries, want 11", len(ModelCatalog))
 	}
-	for _, key := range []string{ModelDINOv2, ModelGroundingDINO, ModelSAM3, ModelVLM, ModelLocateAnything, ModelAnomalib} {
+	allModels := []string{
+		ModelDINOv2, ModelAnomalib, ModelMuSc,
+		ModelLLMDet, ModelGroundingDINO, ModelYOLOE26, ModelWeVisOne, ModelLocateAnything,
+		ModelSAM2, ModelSAM3, ModelVLM,
+	}
+	for _, key := range allModels {
 		spec, ok := FindModelSpec(key)
 		if !ok {
 			t.Errorf("missing model %q in catalog", key)
 			continue
 		}
-		wantHeatmap := key == ModelDINOv2 || key == ModelAnomalib
+		wantHeatmap := key == ModelDINOv2 || key == ModelAnomalib || key == ModelMuSc
 		if spec.ProducesHeatmaps != wantHeatmap {
 			t.Errorf("model %q ProducesHeatmaps=%v want %v", key, spec.ProducesHeatmaps, wantHeatmap)
+		}
+		wantMasks := key == ModelSAM2 || key == ModelSAM3 || key == ModelYOLOE26 || key == ModelWeVisOne
+		if ModelProducesMasks(key) != wantMasks {
+			t.Errorf("model %q ModelProducesMasks=%v want %v", key, ModelProducesMasks(key), wantMasks)
 		}
 	}
 	var localCount, vlmCount, localHeatmapCount int
@@ -85,14 +94,14 @@ func TestCatalogAndPresets(t *testing.T) {
 			t.Errorf("preset %q normalized len=%d want %d", preset.Key, len(norm), len(preset.Steps))
 		}
 	}
-	if localCount < 4 {
-		t.Errorf("expected at least 4 pure-local (non-VLM) presets, got %d", localCount)
+	if localCount < 8 {
+		t.Errorf("expected at least 8 pure-local (non-VLM) presets, got %d", localCount)
 	}
-	if localHeatmapCount < 2 {
-		t.Errorf("expected at least 2 pure-local heatmap presets (DINOv2 + Anomalib), got %d", localHeatmapCount)
+	if localHeatmapCount < 3 {
+		t.Errorf("expected at least 3 pure-local heatmap presets (DINOv2 + Anomalib + MuSc), got %d", localHeatmapCount)
 	}
-	if vlmCount < 3 {
-		t.Errorf("expected at least 3 VLM presets, got %d", vlmCount)
+	if vlmCount < 4 {
+		t.Errorf("expected at least 4 VLM presets, got %d", vlmCount)
 	}
 }
 
@@ -115,14 +124,35 @@ func TestNormalizeInputBoxSource(t *testing.T) {
 	if _, err := normalizeInputBoxSource(InputBoxSource{Kind: BoxSourceNone}, ModelSAM3); err == nil {
 		t.Fatal("expected SAM 3 with box source none to fail validation")
 	}
+	if _, err := normalizeInputBoxSource(InputBoxSource{Kind: BoxSourceNone}, ModelSAM2); err == nil {
+		t.Fatal("expected SAM 2.1 with box source none to fail validation")
+	}
+	if _, err := normalizeInputBoxSourceForStep(InputBoxSource{Kind: BoxSourceNone}, PipelineStep{
+		Model:  ModelSAM3,
+		Params: map[string]any{"prompt_mode": "text", "text_prompt": "scratch"},
+	}); err != nil {
+		t.Fatalf("SAM 3 PCS text mode with box source none should succeed: %v", err)
+	}
 	if _, err := normalizeInputBoxSource(InputBoxSource{Kind: BoxSourceDatasetBase}, ModelSAM3); err != nil {
 		t.Fatalf("SAM 3 with dataset_base should succeed: %v", err)
+	}
+	if _, err := normalizeInputBoxSource(InputBoxSource{Kind: BoxSourceDatasetBase}, ModelSAM2); err != nil {
+		t.Fatalf("SAM 2.1 with dataset_base should succeed: %v", err)
 	}
 	if _, err := normalizeInputBoxSource(InputBoxSource{Kind: BoxSourceNone}, ModelVLM); err != nil {
 		t.Fatalf("VLM whole-image mode with none should succeed: %v", err)
 	}
 	if _, err := normalizeInputBoxSource(InputBoxSource{Kind: BoxSourceReview, ReviewID: 0}, ModelVLM); err == nil {
 		t.Fatal("expected BoxSourceReview without review_id to fail")
+	}
+	if StepRequiresOKSamples(ModelDINOv2, map[string]any{"batch_zero_shot": true}) {
+		t.Fatal("DINOv2 SubspaceAD batch_zero_shot=true should not require OK samples")
+	}
+	if !StepRequiresOKSamples(ModelDINOv2, nil) {
+		t.Fatal("DINOv2 default mode should require OK samples")
+	}
+	if StepRequiresOKSamples(ModelMuSc, nil) {
+		t.Fatal("MuSc should never require OK samples")
 	}
 }
 
@@ -405,5 +435,260 @@ func TestCallServicePredictAndMemoryBank(t *testing.T) {
 	}
 	if sawPath != "/memory-bank" {
 		t.Fatalf("unexpected memory bank path=%q", sawPath)
+	}
+}
+
+func TestStripThinkBlocksAndVLMDirectDetect(t *testing.T) {
+	// 1. stripThinkBlocks handles <think> and <thought> wrappers.
+	raw := `<think>先观察右下角，疑似有划痕</think>{"is_defect": true, "type": "划痕", "reason": "清晰划痕", "severity": "high", "confidence": 0.91}`
+	v, err := parseVLMVerdictJSON(raw)
+	if err != nil {
+		t.Fatalf("parseVLMVerdictJSON with <think>: %v", err)
+	}
+	if !v.IsDefect || v.Type != "划痕" {
+		t.Fatalf("unexpected verdict after stripping <think>: %+v", v)
+	}
+
+	rawThought := "<thought>thinking step...</thought>\n```json\n{\"boxes\": [{\"label\": \"crack\", \"bbox_2d\": [100, 200, 400, 600], \"confidence\": 0.88}]}\n```"
+	boxes, pts, err := parseVLMDetectJSON(rawThought, 1000, 500, "auto", "Qwen/Qwen3.5-27B", nil, 20)
+	if err != nil {
+		t.Fatalf("parseVLMDetectJSON auto 0-1000: %v", err)
+	}
+	if len(pts) != 0 || len(boxes) != 1 {
+		t.Fatalf("expected 1 box, 0 points, got boxes=%+v pts=%+v", boxes, pts)
+	}
+	if boxes[0].X1 != 100 || boxes[0].Y1 != 100 || boxes[0].X2 != 400 || boxes[0].Y2 != 300 || boxes[0].Label != "crack" {
+		t.Fatalf("unexpected scaled 0-1000 box: %+v", boxes[0])
+	}
+
+	// 2. Gemma 4 yxyx_1000 format: [ymin, xmin, ymax, xmax]
+	gemmaRaw := `{"boxes": [{"label": "stain", "box_2d": [200, 100, 600, 400]}]}`
+	gBoxes, _, err := parseVLMDetectJSON(gemmaRaw, 1000, 500, "yxyx_1000", "google/gemma-4-26b-a4b-it", nil, 20)
+	if err != nil {
+		t.Fatalf("parseVLMDetectJSON yxyx_1000: %v", err)
+	}
+	if len(gBoxes) != 1 || gBoxes[0].X1 != 100 || gBoxes[0].Y1 != 100 || gBoxes[0].X2 != 400 || gBoxes[0].Y2 != 300 {
+		t.Fatalf("unexpected Gemma yxyx_1000 box: %+v", gBoxes)
+	}
+
+	// 3. Point mode converts points to pixels without fabricating synthetic boxes.
+	ptRaw := `<think>定位孔洞</think>{"points": [{"label": "pinhole", "point": [500, 500], "confidence": 0.9}]}`
+	pBoxes, pPts, err := parseVLMDetectJSON(ptRaw, 200, 100, "auto", "Qwen/Qwen3.5-27B", nil, 20)
+	if err != nil {
+		t.Fatalf("parseVLMDetectJSON point: %v", err)
+	}
+	if len(pPts) != 1 || pPts[0][0] != 100 || pPts[0][1] != 50 || len(pBoxes) != 0 {
+		t.Fatalf("unexpected point result: boxes=%+v pts=%+v", pBoxes, pPts)
+	}
+
+	// 4. End-to-end detectWithVLM HTTP mock + multi-image review HTTP mock.
+	var sawImages int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if msgs, ok := payload["messages"].([]any); ok && len(msgs) > 0 {
+			if m0, ok := msgs[0].(map[string]any); ok {
+				if content, ok := m0["content"].([]any); ok {
+					count := 0
+					for _, part := range content {
+						if pm, ok := part.(map[string]any); ok && pm["type"] == "image_url" {
+							count++
+						}
+					}
+					sawImages = count
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"content": `<think>reasoning</think>{"boxes": [{"label": "划痕", "bbox_2d": [100, 100, 500, 500], "confidence": 0.92}], "is_defect": true, "type": "划痕", "reason": "ok", "confidence": 0.92}`,
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	svc := &Service{httpClient: srv.Client()}
+	cfg := VLMRuntimeConfig{
+		Protocol:       ProtocolOpenAI,
+		APIBase:        srv.URL,
+		APIKey:         "k",
+		Model:          "Qwen/Qwen3.5-27B",
+		Votes:          1,
+		TimeoutSeconds: 10,
+	}
+	imgBytes := makeTestPNG(t, 200, 100, color.RGBA{R: 128, G: 128, B: 128, A: 255})
+	img, _ := decodeImageBytes(imgBytes)
+
+	detBoxes, _, err := svc.detectWithVLM(context.Background(), cfg, img, img, "detect", "划痕", "", "auto", []string{"划痕"}, 10)
+	if err != nil {
+		t.Fatalf("detectWithVLM: %v", err)
+	}
+	if len(detBoxes) != 1 || sawImages != 2 {
+		t.Fatalf("expected 1 box and 2 multi-images (target+ref), got boxes=%d sawImages=%d", len(detBoxes), sawImages)
+	}
+
+	verdict, err := svc.reviewBoxWithVLMOpts(context.Background(), cfg, img, img, Box{X1: 20, Y1: 20, X2: 80, Y2: 80}, "", []string{"划痕"}, true)
+	if err != nil || !verdict.IsDefect || sawImages != 3 {
+		t.Fatalf("multi_image review expected 3 separate images and defect verdict, got err=%v verdict=%+v sawImages=%d", err, verdict, sawImages)
+	}
+}
+
+func TestProbeWeightsOptionalAndAlternatives(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. SAM 3 becomes ready with alternative sam3.1_multiplex.pt weight.
+	sam3Spec, _ := FindModelSpec(ModelSAM3)
+	altPath := filepath.Join(dir, "sam3", "sam3.1_multiplex.pt")
+	if err := os.MkdirAll(filepath.Dir(altPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(altPath, []byte("sam31"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ready, files := probeWeights(dir, sam3Spec)
+	if !ready || len(files) != 1 || !files[0].Present {
+		t.Fatalf("expected SAM 3 ready via sam3.1_multiplex.pt alternative, got ready=%v files=%+v", ready, files)
+	}
+
+	// 2. YOLOE-26 becomes ready with ONLY the primary yoloe-26s-seg.pt (optional weights missing).
+	yoloeSpec, _ := FindModelSpec(ModelYOLOE26)
+	yoloePath := filepath.Join(dir, "yoloe26", "yoloe-26s-seg.pt")
+	if err := os.MkdirAll(filepath.Dir(yoloePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(yoloePath, []byte("yoloe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	readyY, filesY := probeWeights(dir, yoloeSpec)
+	if !readyY || len(filesY) != 3 || !filesY[0].Present || filesY[1].Present || !filesY[1].Optional {
+		t.Fatalf("expected YOLOE-26 ready with optional weights absent, got ready=%v files=%+v", readyY, filesY)
+	}
+}
+
+func TestStepRequiresBatchAndCatalogFixes(t *testing.T) {
+	// 1. Catalog repos & aligned defaults.
+	if spec, ok := FindModelSpec(ModelLLMDet); !ok || spec.Weights[0].MSRepo != "" {
+		t.Fatalf("LLMDet should not reference incompatible MMDetection ModelScope repo, got %+v", spec)
+	} else if spec.DefaultParams["max_boxes"] != 25 {
+		t.Fatalf("LLMDet default max_boxes = %v, want 25", spec.DefaultParams["max_boxes"])
+	}
+	if spec, ok := FindModelSpec(ModelWeVisOne); !ok || spec.Weights[0].MSRepo != "tencent-community/WeVisOne-VL-4B" {
+		t.Fatalf("WeVisOne MSRepo = %+v, want tencent-community/WeVisOne-VL-4B", spec)
+	}
+	if spec, ok := FindModelSpec(ModelMuSc); !ok || spec.DefaultParams["score_threshold"] != 0.45 {
+		t.Fatalf("MuSc default score_threshold = %v, want 0.45", spec.DefaultParams["score_threshold"])
+	}
+	if spec, ok := FindModelSpec(ModelSAM2); !ok || spec.DefaultParams["use_points"] != true {
+		t.Fatalf("SAM 2.1 default use_points = %v, want true", spec.DefaultParams["use_points"])
+	}
+
+	// 2. Mode-aware OK sample requirements.
+	if StepRequiresOKSamples(ModelAnomalib, map[string]any{"algorithm": "winclip"}) {
+		t.Fatal("Anomalib WinCLIP should not require OK samples")
+	}
+	if !StepRequiresOKSamples(ModelAnomalib, map[string]any{"algorithm": "patchcore"}) {
+		t.Fatal("Anomalib PatchCore should require OK samples")
+	}
+	if !StepRequiresOKSamples(ModelDINOv2, map[string]any{"method": "memory_bank", "batch_zero_shot": true}) {
+		t.Fatal("DINOv2 memory_bank must still require OK samples even if batch_zero_shot=true")
+	}
+
+	// 3. Batch-mode scheduling detection.
+	if !StepUsesBatchMode(ModelMuSc, nil) {
+		t.Fatal("MuSc should always use batch mode")
+	}
+	if !StepUsesBatchMode(ModelDINOv2, map[string]any{"method": "subspacead", "batch_zero_shot": true}) {
+		t.Fatal("DINOv2 SubspaceAD batch_zero_shot=true should use batch mode")
+	}
+	if StepUsesBatchMode(ModelDINOv2, map[string]any{"method": "memory_bank", "batch_zero_shot": true}) {
+		t.Fatal("DINOv2 memory_bank should NOT use batch zero-shot mode")
+	}
+	if StepUsesBatchMode(ModelLLMDet, nil) {
+		t.Fatal("LLMDet should not use batch mode")
+	}
+
+	// 4. Mode-aware input box requirements (YOLOE-26 visual & SAM 3 exemplar).
+	if !StepRequiresInputBoxes(ModelYOLOE26, map[string]any{"prompt_mode": "visual"}) {
+		t.Fatal("YOLOE-26 visual mode without inline exemplar_boxes should require input boxes")
+	}
+	if StepRequiresInputBoxes(ModelYOLOE26, map[string]any{
+		"prompt_mode":    "visual",
+		"exemplar_boxes": []Box{{X1: 1, Y1: 2, X2: 10, Y2: 20}},
+	}) {
+		t.Fatal("YOLOE-26 visual mode with inline []Box exemplar_boxes should not require upstream boxes")
+	}
+	if StepRequiresInputBoxes(ModelYOLOE26, map[string]any{"prompt_mode": "text"}) {
+		t.Fatal("YOLOE-26 text mode should not require input boxes")
+	}
+	if _, err := normalizeInputBoxSourceForStep(InputBoxSource{Kind: BoxSourceNone}, PipelineStep{
+		Model:  ModelYOLOE26,
+		Params: map[string]any{"prompt_mode": "visual"},
+	}); err == nil {
+		t.Fatal("expected YOLOE-26 visual mode with none box source to fail validation")
+	}
+}
+
+func TestVLMDetectRescalingAndEdgeCases(t *testing.T) {
+	// 1. Pixel-space coordinates returned on a resized large image (4000x3000 sent as 1280x960) rescale cleanly.
+	pixelRaw := `{"boxes": [{"label": "dent", "bbox_2d": [640, 480, 1280, 960], "confidence": 0.9}]}`
+	boxes, _, err := parseVLMDetectJSONWithSentSize(pixelRaw, 4000, 3000, 1280, 960, "pixel", "gpt-4o", nil, 20)
+	if err != nil || len(boxes) != 1 {
+		t.Fatalf("parseVLMDetectJSONWithSentSize pixel: err=%v boxes=%+v", err, boxes)
+	}
+	if boxes[0].X1 != 2000 || boxes[0].Y1 != 1500 || boxes[0].X2 != 4000 || boxes[0].Y2 != 3000 {
+		t.Fatalf("expected rescaled [2000,1500,4000,3000], got %+v", boxes[0])
+	}
+
+	// 2. Explicit xyxy_1000 must NOT mis-scale tiny [0,0,1,1] box as 0..1 normalized floats.
+	tinyRaw := `{"boxes": [{"label": "dot", "bbox_2d": [0, 0, 1, 1]}]}`
+	tinyBoxes, _, err := parseVLMDetectJSON(tinyRaw, 2000, 1000, "xyxy_1000", "Qwen/Qwen3-VL", nil, 20)
+	if err != nil || len(tinyBoxes) != 1 {
+		t.Fatalf("parseVLMDetectJSON tiny xyxy_1000: err=%v boxes=%+v", err, tinyBoxes)
+	}
+	if tinyBoxes[0].X2 != 2 || tinyBoxes[0].Y2 != 1 {
+		t.Fatalf("expected [0,0,2,1] for xyxy_1000 [0,0,1,1], got %+v", tinyBoxes[0])
+	}
+
+	// 3. Prose containing bracketed citation [1] before JSON array parses cleanly.
+	proseRaw := `参考图[1]对比结果如下：[{"label": "crack", "bbox_2d": [100, 200, 500, 600], "confidence": 0.85}]`
+	pBoxes, _, err := parseVLMDetectJSON(proseRaw, 1000, 500, "auto", "Qwen/Qwen3.5-27B", nil, 20)
+	if err != nil || len(pBoxes) != 1 || pBoxes[0].X1 != 100 || pBoxes[0].Y2 != 300 {
+		t.Fatalf("expected prose+JSON parse success, got err=%v boxes=%+v", err, pBoxes)
+	}
+
+	// 4. UTF-8 safe stripThinkBlocks with unclosed </think> after multi-byte Chinese text.
+	stripped := stripThinkBlocks("推理过程：检测完成</THINK>{\"is_defect\": false}")
+	if stripped != `{"is_defect": false}` {
+		t.Fatalf("stripThinkBlocks UTF-8 unclosed tag got %q", stripped)
+	}
+
+	// 5. Thinking VLM empty content + reasoning_content + finish_reason=length returns clear diagnostic error.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "length",
+				"message": map[string]any{
+					"content":           "",
+					"reasoning_content": "长思考链耗尽了 max_tokens...",
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+	svc := &Service{httpClient: srv.Client()}
+	cfg := VLMRuntimeConfig{
+		Protocol:       ProtocolOpenAI,
+		APIBase:        srv.URL,
+		APIKey:         "k",
+		Model:          "Qwen/Qwen3-VL-Thinking",
+		TimeoutSeconds: 10,
+	}
+	_, err = svc.callVLMAPIMulti(context.Background(), cfg, "detect defect", nil, 2048)
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("finish_reason=length")) {
+		t.Fatalf("expected actionable finish_reason=length diagnostic error, got %v", err)
 	}
 }

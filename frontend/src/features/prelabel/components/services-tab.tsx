@@ -406,14 +406,18 @@ export function ServicesTab({
                           {svc.avg_latency_ms > 0 ? `${Math.round(svc.avg_latency_ms)} ms` : "—"}
                         </strong>
                       </span>
-                      {(svc.model === "dinov2" || svc.model === "anomalib") && (
+                      {(svc.model === "dinov2" ||
+                        svc.model === "anomalib" ||
+                        svc.model === "musc") && (
                         <span className="inline-flex items-center gap-1">
                           <Database className="size-3.5" />
-                          OK 记忆库：
+                          {svc.model === "musc" ? "参考样本库：" : "OK 记忆库："}
                           <strong className="text-foreground">
                             {svc.memory_bank_size > 0
                               ? `${svc.memory_bank_size} 张${svc.ok_dataset_name ? ` (${svc.ok_dataset_name})` : ""}`
-                              : "未加载（待调用 /memory-bank）"}
+                              : svc.model === "musc"
+                                ? "零 OK 模式（可选上传参考图）"
+                                : "未加载（待调用 /memory-bank）"}
                           </strong>
                         </span>
                       )}

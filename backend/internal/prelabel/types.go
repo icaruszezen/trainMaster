@@ -15,11 +15,16 @@ const (
 // Supported model identifiers.
 const (
 	ModelDINOv2         = "dinov2"
+	ModelAnomalib       = "anomalib"
+	ModelMuSc           = "musc"
+	ModelLLMDet         = "llmdet"
 	ModelGroundingDINO  = "groundingdino"
+	ModelYOLOE26        = "yoloe26"
+	ModelWeVisOne       = "wevisone"
+	ModelLocateAnything = "locateanything"
+	ModelSAM2           = "sam2"
 	ModelSAM3           = "sam3"
 	ModelVLM            = "vlm"
-	ModelLocateAnything = "locateanything"
-	ModelAnomalib       = "anomalib"
 )
 
 // Job and invocation statuses.
@@ -45,7 +50,7 @@ const (
 	ImageFailed  = "failed"
 )
 
-// Input box sources when a standalone downstream step (VLM or SAM 3) starts
+// Input box sources when a standalone downstream step (VLM, SAM 2.1, or SAM 3 box mode) starts
 // without an upstream detector.
 const (
 	BoxSourceNone           = "none"
@@ -60,15 +65,17 @@ const (
 	ProtocolAnthropic = "anthropic"
 )
 
-// WeightFileSpec defines one required weight file or directory under /data/prelabel/models/.
+// WeightFileSpec defines one required (or optional) weight file or directory under /data/prelabel/models/.
 type WeightFileSpec struct {
-	Path        string `json:"path"`        // relative to models root, e.g. "dinov2_vits14_pretrain.pth" or "sam3/sam3.pt"
-	IsDir       bool   `json:"is_dir"`      // true when a non-empty directory is expected (e.g. bert-base-uncased)
-	Description string `json:"description"` // human-readable Chinese note
-	ApproxSize  string `json:"approx_size"` // e.g. "85 MB"
-	DownloadURL string `json:"download_url,omitempty"`
-	HFRepo      string `json:"hf_repo,omitempty"`
-	MSRepo      string `json:"ms_repo,omitempty"`
+	Path         string   `json:"path"`                   // relative to models root, e.g. "dinov2_vits14_pretrain.pth" or "sam3/sam3.pt"
+	IsDir        bool     `json:"is_dir"`                 // true when a non-empty directory is expected (e.g. bert-base-uncased)
+	Optional     bool     `json:"optional,omitempty"`     // true when this file unlocks extra modes without blocking base readiness
+	Alternatives []string `json:"alternatives,omitempty"` // acceptable alternative relative paths (e.g. sam3/sam3.1_multiplex.pt)
+	Description  string   `json:"description"`            // human-readable Chinese note
+	ApproxSize   string   `json:"approx_size"`            // e.g. "85 MB"
+	DownloadURL  string   `json:"download_url,omitempty"`
+	HFRepo       string   `json:"hf_repo,omitempty"`
+	MSRepo       string   `json:"ms_repo,omitempty"`
 }
 
 // WeightFileStatus reports local presence and size of one weight entry.
@@ -78,20 +85,21 @@ type WeightFileStatus struct {
 	SizeBytes int64 `json:"size_bytes"`
 }
 
-// ModelSpec describes one of the 6 supported pre-annotation models.
+// ModelSpec describes one of the 11 supported pre-annotation models.
 type ModelSpec struct {
 	Key                  string           `json:"key"`
 	Name                 string           `json:"name"`
 	Category             string           `json:"category"` // "anomaly", "detection", "review", "segmentation"
 	Description          string           `json:"description"`
 	Execution            string           `json:"execution"` // "trainer" or "server"
-	Venv                 string           `json:"venv"`      // "prelabel-core", "prelabel-locate", "prelabel-anomalib", ""
+	Venv                 string           `json:"venv"`      // "prelabel-core", "prelabel-locate", "prelabel-anomalib", "prelabel-vlm", ""
 	License              string           `json:"license"`
 	CommercialRestricted bool             `json:"commercial_restricted"`
 	LicenseWarning       string           `json:"license_warning,omitempty"`
 	NeedsOKSamples       bool             `json:"needs_ok_samples"`
 	NeedsInputBoxes      bool             `json:"needs_input_boxes"`
 	SupportsWholeImage   bool             `json:"supports_whole_image"`
+	SupportsBatchMode    bool             `json:"supports_batch_mode,omitempty"`
 	ProducesBoxes        bool             `json:"produces_boxes"`
 	ProducesMasks        bool             `json:"produces_masks"`
 	ProducesHeatmaps     bool             `json:"produces_heatmaps"`
@@ -469,6 +477,7 @@ type InvokeInput struct {
 	ReferenceImageID int64          `json:"reference_image_id,omitempty"`
 	ReferenceB64     string         `json:"reference_b64,omitempty"`
 	Boxes            []Box          `json:"boxes,omitempty"`
+	Points           [][2]float64   `json:"points,omitempty"`
 	Params           map[string]any `json:"params,omitempty"`
 	WaitSeconds      int            `json:"wait_seconds,omitempty"`   // 0..120; synchronous wait for trainer result
 	ServiceID        *int64         `json:"service_id,omitempty"`     // explicitly route to this running resident service
@@ -577,16 +586,17 @@ type NodeCapabilitiesInput struct {
 
 // StepTaskImage describes an image sent to the training node during a prelabel_step.
 type StepTaskImage struct {
-	ID        int64  `json:"id"` // prelabel_job_images.id
-	DatasetID int64  `json:"dataset_id"`
-	ImageID   int64  `json:"image_id"`
-	RelPath   string `json:"rel_path"`
-	FileName  string `json:"file_name"`
-	Role      string `json:"role"`
-	Width     *int   `json:"width"`
-	Height    *int   `json:"height"`
-	Boxes     []Box  `json:"boxes,omitempty"`
-	URL       string `json:"url"`
+	ID        int64        `json:"id"` // prelabel_job_images.id
+	DatasetID int64        `json:"dataset_id"`
+	ImageID   int64        `json:"image_id"`
+	RelPath   string       `json:"rel_path"`
+	FileName  string       `json:"file_name"`
+	Role      string       `json:"role"`
+	Width     *int         `json:"width"`
+	Height    *int         `json:"height"`
+	Boxes     []Box        `json:"boxes,omitempty"`
+	Points    [][2]float64 `json:"points,omitempty"`
+	URL       string       `json:"url"`
 }
 
 // StepTask is handed to a training node when it claims a prelabel_step task.
@@ -617,15 +627,16 @@ type StepTaskImagesPage struct {
 
 // StepResultItem is one target image's output uploaded by the training node.
 type StepResultItem struct {
-	ID         int64    `json:"id"` // prelabel_job_images.id
-	OK         bool     `json:"ok"`
-	Width      int      `json:"width,omitempty"`
-	Height     int      `json:"height,omitempty"`
-	Boxes      []Box    `json:"boxes"`
-	MasksB64   []string `json:"masks_b64,omitempty"`   // aligned with Boxes when model == sam3
-	HeatmapB64 string   `json:"heatmap_b64,omitempty"` // optional PNG heatmap from DINOv2 / Anomalib
-	MaxScore   *float64 `json:"max_score,omitempty"`
-	Error      string   `json:"error,omitempty"`
+	ID         int64        `json:"id"` // prelabel_job_images.id
+	OK         bool         `json:"ok"`
+	Width      int          `json:"width,omitempty"`
+	Height     int          `json:"height,omitempty"`
+	Boxes      []Box        `json:"boxes"`
+	Points     [][2]float64 `json:"points,omitempty"`
+	MasksB64   []string     `json:"masks_b64,omitempty"`   // aligned with Boxes for mask-producing models (SAM 2.1/3, YOLOE-26, WeVisOne-VL)
+	HeatmapB64 string       `json:"heatmap_b64,omitempty"` // optional PNG heatmap from DINOv2 / Anomalib / MuSc
+	MaxScore   *float64     `json:"max_score,omitempty"`
+	Error      string       `json:"error,omitempty"`
 }
 
 // StepResultsReceipt acknowledges a batch of step results.
@@ -646,6 +657,7 @@ type InvokeTask struct {
 	ImageB64     string          `json:"image_b64,omitempty"`
 	OKImages     []StepTaskImage `json:"ok_images,omitempty"`
 	Boxes        []Box           `json:"boxes,omitempty"`
+	Points       [][2]float64    `json:"points,omitempty"`
 	WeightsURL   string          `json:"weights_url"`
 	LeaseSeconds int             `json:"lease_seconds"`
 	CompleteURL  string          `json:"complete_url"`

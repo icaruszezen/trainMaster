@@ -1,0 +1,8 @@
+# WeVisOne-VL 等本地多模态像素/定位大模型独立虚拟环境（prelabel-vlm，复用基础镜像 PyTorch）：
+# 若节点未单独安装该 venv，运行时会自动回退至 prelabel-core。
+transformers>=4.55,<6
+accelerate>=1.0.0
+qwen-vl-utils>=0.0.10
+safetensors>=0.4.5
+huggingface_hub>=0.27.0
+modelscope>=1.22.0

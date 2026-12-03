@@ -96,6 +96,9 @@ import {
   presetProducesHeatmaps,
   presetUsesVLM,
   resolvePresetSteps,
+  stepNeedsInputBoxes,
+  stepNeedsOKSamples,
+  stepUsesBatchMode,
 } from "@/features/prelabel/preset-helpers"
 import { projectClassesQuery, projectsQuery } from "@/features/projects/api"
 import { reviewsQuery } from "@/features/reviews/api"
@@ -201,7 +204,9 @@ export function NewPrelabelJobPage() {
     ]
   })
   const [boxSourceKind, setBoxSourceKind] = useState<PrelabelBoxSourceKind>(
-    prefill?.prefillModel === "sam3" || prefill?.prefillModel === "vlm"
+    prefill?.prefillModel &&
+      (stepNeedsInputBoxes(prefill.prefillModel, prefill.prefillParams) ||
+        prefill.prefillModel === "vlm")
       ? "dataset_base"
       : "none"
   )
@@ -339,17 +344,23 @@ export function NewPrelabelJobPage() {
       return !img || !okDatasetIds.includes(img.dataset_id)
     }).length
 
-  const firstModel = pipeline[0]?.model
-  const firstNeedsBoxes = firstModel === "sam3" || firstModel === "vlm"
+  const firstStep = pipeline[0]
+  const firstModel = firstStep?.model
+  const firstNeedsBoxes = Boolean(
+    firstStep &&
+      (stepNeedsInputBoxes(firstStep.model, firstStep.params) ||
+        (firstStep.model === "vlm" &&
+          String(firstStep.params.mode ?? "review") === "review"))
+  )
   const pipelineUsesVLM = pipeline.some((s) => s.model === "vlm")
   const pipelineProducesHeatmaps = pipeline.some((s) =>
     modelProducesHeatmaps(s.model)
   )
-  const pipelineHasAnomalyModel = pipeline.some(
-    (s) => s.model === "dinov2" || s.model === "anomalib"
+  const pipelineHasAnomalyModel = pipeline.some((s) =>
+    modelProducesHeatmaps(s.model)
   )
   const pipelineNeedsOK = pipeline.some((s) => {
-    if (s.model !== "dinov2" && s.model !== "anomalib") return false
+    if (!stepNeedsOKSamples(s.model, s.params)) return false
     if (s.service_id) {
       const svc = runningServices.find((x) => x.id === s.service_id)
       if (svc && svc.memory_bank_size > 0) return false
@@ -588,19 +599,25 @@ export function NewPrelabelJobPage() {
     setUserTouchedPreset(true)
     setSelectedPipelineTemplate(null)
     setPresetKey("single_model")
+    const injected: Record<string, unknown> = {}
+    if (projectClasses.length > 0) {
+      if (modelKey === "groundingdino" || modelKey === "llmdet") {
+        injected.caption = projectClasses.join(" . ")
+      } else if (modelKey === "yoloe26") {
+        injected.classes = [...projectClasses]
+      } else if (modelKey === "wevisone") {
+        injected.query = projectClasses.join(", ")
+      }
+    }
+    const nextParams = { ...(spec?.default_params ?? {}), ...injected }
     setPipeline([
       {
         uid: nextUid(),
         model: modelKey,
-        params: {
-          ...(spec?.default_params ?? {}),
-          ...(modelKey === "groundingdino" && projectClasses.length > 0
-            ? { caption: projectClasses.join(" . ") }
-            : {}),
-        },
+        params: nextParams,
       },
     ])
-    if (modelKey === "sam3" || modelKey === "vlm") {
+    if (stepNeedsInputBoxes(modelKey, nextParams) || modelKey === "vlm") {
       setBoxSourceKind("dataset_base")
     } else {
       setBoxSourceKind("none")
@@ -1276,8 +1293,8 @@ export function NewPrelabelJobPage() {
                             <SelectContent>
                               <SelectItem value="auto">
                                 {preferService &&
-                                st.model !== "dinov2" &&
-                                st.model !== "anomalib"
+                                !stepNeedsOKSamples(st.model, st.params) &&
+                                !stepUsesBatchMode(st.model, st.params)
                                   ? "跟随全局（自动优先复用常驻）"
                                   : "跟随全局调度"}
                               </SelectItem>
@@ -1615,8 +1632,8 @@ export function NewPrelabelJobPage() {
             </CardContent>
           </Card>
 
-          {/* 当首步为 VLM / SAM 3 时选择已有框来源 */}
-          {firstNeedsBoxes && (
+          {/* 当首步为 VLM / SAM 2.1 / SAM 3（框模式）时选择已有框来源 */}
+          {firstNeedsBoxes && firstModel && (
             <Card className="border-primary/30 bg-primary/5">
               <CardHeader className="pb-2">
                 <CardTitle className="text-sm">

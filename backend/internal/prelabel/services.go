@@ -485,7 +485,7 @@ func (s *Service) RevealServiceAPIKey(ctx context.Context, id int64) (ModelServi
 func (s *Service) validateModelReadyForNode(ctx context.Context, modelKey string, nodeID int64) (ModelSpec, error) {
 	spec, ok := FindModelSpec(modelKey)
 	if !ok || !IsLocalModel(modelKey) {
-		return ModelSpec{}, newError(ErrInvalid, "仅支持部署 5 个本地视觉预标注模型（不支持 %s）", modelKey)
+		return ModelSpec{}, newError(ErrInvalid, "仅支持部署本地视觉预标注模型（不支持 %s）", modelKey)
 	}
 	platformReady, _ := probeWeights(s.modelsDir(), spec)
 	var capsRaw []byte

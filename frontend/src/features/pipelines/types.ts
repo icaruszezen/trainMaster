@@ -8,8 +8,13 @@ export type PipelineNodeType =
   | "end"
   | "dinov2"
   | "anomalib"
+  | "musc"
+  | "llmdet"
   | "groundingdino"
+  | "yoloe26"
+  | "wevisone"
   | "locateanything"
+  | "sam2"
   | "sam3"
   | "vlm"
   | "yolo"
@@ -239,8 +244,13 @@ export function isPrelabelModelType(t: PipelineNodeType): t is PrelabelModelKey 
   return (
     t === "dinov2" ||
     t === "anomalib" ||
+    t === "musc" ||
+    t === "llmdet" ||
     t === "groundingdino" ||
+    t === "yoloe26" ||
+    t === "wevisone" ||
     t === "locateanything" ||
+    t === "sam2" ||
     t === "sam3" ||
     t === "vlm"
   )

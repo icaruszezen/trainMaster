@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// InvokeModel executes a standalone call to any of the 6 models on one image.
+// InvokeModel executes a standalone call to any of the 11 models on one image.
 //   - For VLM ("vlm"): runs directly on the Go server and returns the completed Invocation immediately.
 //   - For local vision models: if a running resident service is pinned (or auto-matched when prefer_service
 //     is enabled and no explicit node/device override was requested), calls the service HTTP port directly
@@ -38,8 +38,15 @@ func (s *Service) InvokeModel(ctx context.Context, modelKey string, in InvokeInp
 	if in.ImageB64 == "" && (in.DatasetID <= 0 || in.ImageID <= 0) {
 		return Invocation{}, &Error{Kind: ErrInvalid, Message: "请提供 dataset_id + image_id 或 image_b64"}
 	}
-	if spec.NeedsInputBoxes && len(in.Boxes) == 0 {
-		return Invocation{}, &Error{Kind: ErrInvalid, Message: "SAM 3 单图调用至少需要提供一个候选框（boxes）"}
+	if StepRequiresInputBoxes(modelKey, in.Params) && len(in.Boxes) == 0 && len(in.Points) == 0 {
+		switch modelKey {
+		case ModelSAM3:
+			return Invocation{}, &Error{Kind: ErrInvalid, Message: "SAM 3 在框提示模式下至少需要提供一个候选框（或切换 prompt_mode 为 text 使用概念文本提示直接分割）"}
+		case ModelYOLOE26:
+			return Invocation{}, &Error{Kind: ErrInvalid, Message: "YOLOE-26 在视觉范例（visual）模式下至少需要提供一个示例框（boxes 或 exemplar_boxes）"}
+		default:
+			return Invocation{}, &Error{Kind: ErrInvalid, Message: "SAM 2.1 单图调用至少需要提供一个候选框（boxes）或点位（points）"}
+		}
 	}
 
 	// Resolve optional target service before OK-sample check (a running DINOv2/Anomalib service with a pre-built memory bank does not need caller OK images).
@@ -71,8 +78,8 @@ func (s *Service) InvokeModel(ctx context.Context, modelKey string, in InvokeInp
 
 	hasOKInput := in.OKDatasetID > 0 || len(in.OKImageIDs) > 0
 	svcHasMemoryBank := targetSvc != nil && targetSvc.MemoryBankSize > 0
-	if spec.NeedsOKSamples && !hasOKInput && !svcHasMemoryBank {
-		return Invocation{}, &Error{Kind: ErrInvalid, Message: "异常检测模型（DINOv2 / Anomalib）单图调用需要提供 ok_dataset_id 或 ok_image_ids 正样本（或选择已加载记忆库的常驻服务）"}
+	if StepRequiresOKSamples(modelKey, in.Params) && !hasOKInput && !svcHasMemoryBank {
+		return Invocation{}, &Error{Kind: ErrInvalid, Message: "异常检测模型（DINOv2 / Anomalib）单图调用需要提供 ok_dataset_id 或 ok_image_ids 正样本（或选择已加载记忆库的常驻服务，或改用零 OK 的 MuSc）"}
 	}
 
 	var targetDevice string
@@ -175,7 +182,7 @@ func (s *Service) invokeViaResidentService(
 	// Only attach per-request OK images when caller supplied a different OK source than the service's pre-bound memory bank.
 	var okImagesBytes [][]byte
 	spec, _ := FindModelSpec(svc.Model)
-	if spec.NeedsOKSamples {
+	if spec.NeedsOKSamples || svc.Model == ModelMuSc {
 		needPerReqOK := false
 		if len(in.OKImageIDs) > 0 {
 			needPerReqOK = true
@@ -200,7 +207,7 @@ func (s *Service) invokeViaResidentService(
 		}
 	}
 
-	resp, callErr := s.callServicePredict(ctx, svc, apiKey, imgBytes, in.Boxes, in.Params, okImagesBytes)
+	resp, callErr := s.callServicePredictWithPoints(ctx, svc, apiKey, imgBytes, in.Boxes, in.Points, in.Params, okImagesBytes)
 	if callErr != nil && !explicit {
 		return Invocation{}, true, callErr
 	}
@@ -293,6 +300,11 @@ func (s *Service) invokeVLMDirect(ctx context.Context, in, reqSnap InvokeInput) 
 		}
 	}
 
+	vlmMode := strings.ToLower(strings.TrimSpace(strParam(in.Params, "mode", "review")))
+	detectPrompt := strParam(in.Params, "detect_prompt", "")
+	coordFormat := strParam(in.Params, "coord_format", "auto")
+	multiImage := boolParam(in.Params, "multi_image", false)
+	maxBoxes := intParam(in.Params, "max_boxes", 20)
 	hint := strParam(in.Params, "hint", "")
 	allowedLabels := strSliceParam(in.Params, "allowed_labels")
 	wholeImageMode := boolParam(in.Params, "whole_image_mode", len(in.Boxes) == 0)
@@ -310,35 +322,53 @@ func (s *Service) invokeVLMDirect(ctx context.Context, in, reqSnap InvokeInput) 
 		Height: tb.Dy(),
 		Boxes:  []Box{},
 		Device: "server",
-		Meta:   map[string]any{"vlm_model": cfg.Model, "votes": cfg.Votes},
+		Meta:   map[string]any{"vlm_model": cfg.Model, "votes": cfg.Votes, "mode": vlmMode},
 	}
 
 	var callErr error
-	if len(in.Boxes) == 0 || wholeImageMode {
-		v, verr := s.reviewWholeImageWithVLM(ctx, cfg, targetImg, refImg, hint, allowedLabels)
+	switch vlmMode {
+	case "detect", "ground", "point":
+		boxes, pts, derr := s.detectWithVLM(ctx, cfg, targetImg, refImg, vlmMode, detectPrompt, hint, coordFormat, allowedLabels, maxBoxes)
+		if derr != nil {
+			callErr = derr
+		} else {
+			res.Boxes = boxes
+			res.Points = pts
+		}
+	case "whole_image":
+		v, verr := s.reviewWholeImageWithVLMOpts(ctx, cfg, targetImg, refImg, hint, allowedLabels, multiImage)
 		if verr != nil {
 			callErr = verr
 		} else {
 			res.ImageVerdict = &v
 		}
-	} else {
-		for _, b := range in.Boxes {
-			v, verr := s.reviewBoxWithVLM(ctx, cfg, targetImg, refImg, b, hint, allowedLabels)
+	default:
+		if len(in.Boxes) == 0 || wholeImageMode {
+			v, verr := s.reviewWholeImageWithVLMOpts(ctx, cfg, targetImg, refImg, hint, allowedLabels, multiImage)
 			if verr != nil {
 				callErr = verr
-				break
-			}
-			nb := b
-			vcp := v
-			nb.VLM = &vcp
-			if v.IsDefect {
-				nb.Label = v.Type
-				nb.Score = v.Confidence
-				nb.Rejected = false
 			} else {
-				nb.Rejected = true
+				res.ImageVerdict = &v
 			}
-			res.Boxes = append(res.Boxes, nb)
+		} else {
+			for _, b := range in.Boxes {
+				v, verr := s.reviewBoxWithVLMOpts(ctx, cfg, targetImg, refImg, b, hint, allowedLabels, multiImage)
+				if verr != nil {
+					callErr = verr
+					break
+				}
+				nb := b
+				vcp := v
+				nb.VLM = &vcp
+				if v.IsDefect {
+					nb.Label = v.Type
+					nb.Score = v.Confidence
+					nb.Rejected = false
+				} else {
+					nb.Rejected = true
+				}
+				res.Boxes = append(res.Boxes, nb)
+			}
 		}
 	}
 	res.ElapsedSeconds = time.Since(started).Seconds()

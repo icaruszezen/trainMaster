@@ -20,11 +20,20 @@ DEFAULT_VENVS_DIR = Path("/opt/trainmaster-trainer/venvs")
 
 
 @dataclass(frozen=True)
+class WeightRequirement:
+    path: str
+    is_dir: bool = False
+    optional: bool = False
+    alternatives: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class LocalModelSpec:
     key: str
     venv: str
     required_modules: tuple[str, ...]
-    weight_paths: tuple[tuple[str, bool], ...]  # (relative_path, is_dir)
+    weight_paths: tuple[WeightRequirement, ...]
+    fallback_venvs: tuple[str, ...] = ()
 
 
 MODEL_SPECS: dict[str, LocalModelSpec] = {
@@ -32,34 +41,74 @@ MODEL_SPECS: dict[str, LocalModelSpec] = {
         key="dinov2",
         venv="prelabel-core",
         required_modules=("torch", "timm", "cv2", "numpy"),
-        weight_paths=(("dinov2_vits14_pretrain.pth", False),),
+        weight_paths=(WeightRequirement("dinov2_vits14_pretrain.pth"),),
+    ),
+    "anomalib": LocalModelSpec(
+        key="anomalib",
+        venv="prelabel-anomalib",
+        required_modules=("torch", "anomalib", "timm", "cv2", "numpy"),
+        weight_paths=(WeightRequirement("dinov2_vitb14_timm", is_dir=True),),
+    ),
+    "musc": LocalModelSpec(
+        key="musc",
+        venv="prelabel-core",
+        required_modules=("torch", "timm", "cv2", "numpy"),
+        weight_paths=(WeightRequirement("dinov2_vitb14_timm", is_dir=True),),
+    ),
+    "llmdet": LocalModelSpec(
+        key="llmdet",
+        venv="prelabel-core",
+        required_modules=("torch", "transformers", "PIL", "numpy"),
+        weight_paths=(WeightRequirement("llmdet", is_dir=True),),
     ),
     "groundingdino": LocalModelSpec(
         key="groundingdino",
         venv="prelabel-core",
         required_modules=("torch", "transformers", "cv2", "numpy"),
         weight_paths=(
-            ("groundingdino_swint_ogc.pth", False),
-            ("bert-base-uncased", True),
+            WeightRequirement("groundingdino_swint_ogc.pth"),
+            WeightRequirement("bert-base-uncased", is_dir=True),
         ),
     ),
-    "sam3": LocalModelSpec(
-        key="sam3",
+    "yoloe26": LocalModelSpec(
+        key="yoloe26",
         venv="prelabel-core",
-        required_modules=("torch", "cv2", "numpy"),
-        weight_paths=(("sam3/sam3.pt", False),),
+        required_modules=("torch", "ultralytics", "cv2", "numpy"),
+        weight_paths=(
+            WeightRequirement("yoloe26/yoloe-26s-seg.pt"),
+            WeightRequirement("yoloe26/mobileclip2_b.ts", optional=True),
+            WeightRequirement("yoloe26/yoloe-26s-seg-pf.pt", optional=True),
+        ),
+    ),
+    "wevisone": LocalModelSpec(
+        key="wevisone",
+        venv="prelabel-vlm",
+        fallback_venvs=("prelabel-core",),
+        required_modules=("torch", "transformers", "PIL", "numpy"),
+        weight_paths=(WeightRequirement("wevisone", is_dir=True),),
     ),
     "locateanything": LocalModelSpec(
         key="locateanything",
         venv="prelabel-locate",
         required_modules=("torch", "transformers", "PIL", "numpy"),
-        weight_paths=(("locateanything", True),),
+        weight_paths=(WeightRequirement("locateanything", is_dir=True),),
     ),
-    "anomalib": LocalModelSpec(
-        key="anomalib",
-        venv="prelabel-anomalib",
-        required_modules=("torch", "anomalib", "timm", "cv2", "numpy"),
-        weight_paths=(("dinov2_vitb14_timm", True),),
+    "sam2": LocalModelSpec(
+        key="sam2",
+        venv="prelabel-core",
+        required_modules=("torch", "transformers", "cv2", "numpy"),
+        weight_paths=(WeightRequirement("sam2", is_dir=True),),
+    ),
+    "sam3": LocalModelSpec(
+        key="sam3",
+        venv="prelabel-core",
+        required_modules=("torch", "cv2", "numpy"),
+        weight_paths=(
+            WeightRequirement(
+                "sam3/sam3.pt",
+                alternatives=("sam3/sam3.1_multiplex.pt",),
+            ),
+        ),
     ),
 }
 
@@ -97,17 +146,18 @@ def resolve_python_for_model(
     venvs_dir: Path | None = None,
     fallback: str | None = None,
 ) -> str:
-    """定位执行该模型子进程所使用的 Python 解释器（优先使用容器内隔离 venv，不存在时回退到当前解释器）。"""
+    """定位执行该模型子进程所使用的 Python 解释器（优先使用容器内隔离 venv，不存在时回退到备选 venv 或当前解释器）。"""
     spec = MODEL_SPECS.get(model_key)
     base = venvs_dir or resolve_venvs_dir()
     if spec is not None:
-        candidates = (
-            base / spec.venv / "bin" / "python",
-            base / spec.venv / "Scripts" / "python.exe",
-        )
-        for cand in candidates:
-            if cand.is_file():
-                return str(cand)
+        for venv_name in (spec.venv, *spec.fallback_venvs):
+            candidates = (
+                base / venv_name / "bin" / "python",
+                base / venv_name / "Scripts" / "python.exe",
+            )
+            for cand in candidates:
+                if cand.is_file():
+                    return str(cand)
     return fallback or sys.executable
 
 
@@ -155,17 +205,51 @@ def _probe_modules_in_python(python_exe: str, modules: tuple[str, ...]) -> list[
     return list(modules)
 
 
-def _check_weights_present(models_dir: Path, spec: LocalModelSpec) -> tuple[bool, list[str]]:
+def _path_ready(target: Path, is_dir: bool) -> bool:
+    if is_dir:
+        return target.is_dir() and any(
+            p.is_file() and p.stat().st_size > 0 for p in target.rglob("*")
+        )
+    return target.is_file() and target.stat().st_size > 0
+
+
+def check_weights_present(models_dir: Path, spec: LocalModelSpec) -> tuple[bool, list[str]]:
+    """检查模型所需权重是否就绪（支持可选权重与替代权重路径）。"""
     missing: list[str] = []
-    for rel, is_dir in spec.weight_paths:
-        target = models_dir / rel
-        if is_dir:
-            if not target.is_dir() or not any(target.rglob("*")):
-                missing.append(rel)
-        else:
-            if not target.is_file() or target.stat().st_size <= 0:
-                missing.append(rel)
+    for req in spec.weight_paths:
+        if req.optional:
+            continue
+        candidates = (req.path, *req.alternatives)
+        if not any(_path_ready(models_dir / rel, req.is_dir) for rel in candidates):
+            missing.append(req.path)
     return len(missing) == 0, missing
+
+
+# Backward-compatible alias for internal callers/tests.
+_check_weights_present = check_weights_present
+
+
+def _iter_candidate_pythons(
+    spec: LocalModelSpec,
+    *,
+    venvs_dir: Path | None = None,
+    fallback: str | None = None,
+) -> list[str]:
+    base = venvs_dir or resolve_venvs_dir()
+    found: list[str] = []
+    for venv_name in (spec.venv, *spec.fallback_venvs):
+        for cand in (
+            base / venv_name / "bin" / "python",
+            base / venv_name / "Scripts" / "python.exe",
+        ):
+            if cand.is_file():
+                s = str(cand)
+                if s not in found:
+                    found.append(s)
+    fb = fallback or sys.executable
+    if fb not in found:
+        found.append(fb)
+    return found
 
 
 def probe_capabilities(
@@ -174,13 +258,21 @@ def probe_capabilities(
     venvs_dir: Path | None = None,
     module_probe: Any = None,
 ) -> dict[str, dict[str, Any]]:
-    """探测本机 5 个预标注模型的运行环境与本地权重就绪状态。"""
+    """探测本机所有本地预标注模型的运行环境与本地权重就绪状态。"""
     probe_fn = module_probe or _probe_modules_in_python
     result: dict[str, dict[str, Any]] = {}
     for key, spec in MODEL_SPECS.items():
-        py_exe = resolve_python_for_model(key, venvs_dir=venvs_dir)
+        candidates = _iter_candidate_pythons(spec, venvs_dir=venvs_dir)
+        py_exe = candidates[0]
         missing_mods = probe_fn(py_exe, spec.required_modules)
-        weights_ok, missing_weights = _check_weights_present(models_dir, spec)
+        if missing_mods and len(candidates) > 1:
+            for alt_py in candidates[1:]:
+                alt_missing = probe_fn(alt_py, spec.required_modules)
+                if not alt_missing:
+                    py_exe = alt_py
+                    missing_mods = []
+                    break
+        weights_ok, missing_weights = check_weights_present(models_dir, spec)
         runtime_ok = len(missing_mods) == 0
         reason = ""
         if not runtime_ok:

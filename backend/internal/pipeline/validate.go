@@ -592,7 +592,25 @@ func ValidateGraph(raw Graph) ValidationResult {
 				if !exists {
 					b = InputBinding{Mode: BindNone}
 				}
-				validateRef(n, inp.Key, inp.Type, b, inp.Required, inp.Label)
+				req := inp.Required
+				if (n.Type == NodeDINOv2 || n.Type == NodeAnomalib) && inp.Key == "ok_samples" {
+					req = prelabel.StepRequiresOKSamples(n.Type, n.Params)
+				}
+				if n.Type == NodeSAM3 && inp.Key == "boxes" {
+					pm := strings.ToLower(strings.TrimSpace(stringParam(n.Params, "prompt_mode", "box")))
+					ptsB := n.Inputs["points"]
+					hasPts := ptsB.Mode == BindRef && ptsB.SourceNodeID != "" && ptsB.SourceOutput != ""
+					req = prelabel.StepRequiresInputBoxes(NodeSAM3, n.Params) && !(pm == "point" && hasPts)
+				}
+				if n.Type == NodeSAM2 && inp.Key == "boxes" {
+					ptsB := n.Inputs["points"]
+					hasPts := ptsB.Mode == BindRef && ptsB.SourceNodeID != "" && ptsB.SourceOutput != ""
+					req = !hasPts
+				}
+				if n.Type == NodeYOLOE26 && inp.Key == "boxes" {
+					req = prelabel.StepRequiresInputBoxes(NodeYOLOE26, n.Params)
+				}
+				validateRef(n, inp.Key, inp.Type, b, req, inp.Label)
 			}
 			if n.Type == NodeBoxFilter {
 				minScore, okMin := floatParam(n.Params, "min_score")
@@ -675,6 +693,20 @@ func compareMultiInputKeys(a, b, prefix string) int {
 	return cmp.Compare(a, b)
 }
 
+func stringParam(params map[string]any, key, def string) string {
+	if params == nil {
+		return def
+	}
+	v, ok := params[key]
+	if !ok || v == nil {
+		return def
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprintf("%v", v)
+}
+
 func floatParam(params map[string]any, key string) (float64, bool) {
 	v, ok := params[key]
 	if !ok || v == nil {
@@ -738,7 +770,7 @@ func compilePrelabel(
 	}
 
 	if len(nonPrelabelTypes) > 0 {
-		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含非预标注扩展节点（%s），当前智能预标注批量引擎暂仅支持 6 大 AI 模型", strings.Join(nonPrelabelTypes, "、")))
+		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含非预标注扩展节点（%s），当前智能预标注批量引擎暂仅支持内置 AI 预标注模型", strings.Join(nonPrelabelTypes, "、")))
 	}
 	if endCount != 1 {
 		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含 %d 个结束节点（智能预标注批量任务仅支持单终点的线性链路）", endCount))
@@ -838,19 +870,32 @@ func compilePrelabel(
 			}
 		}
 
-		if n.Type == NodeDINOv2 || n.Type == NodeAnomalib {
+		// Verify points binding aligns with linear step semantics.
+		if p, ok := n.Inputs["points"]; ok && p.Mode == BindRef && p.SourceNodeID != "" {
+			if i == 0 {
+				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」在首步绑定了点位输入，线性预标注引擎不支持从开始节点导入外部点位", n.Title))
+			} else if p.SourceNodeID != chain[i-1].ID {
+				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的点位输入未连接紧邻上游节点「%s」，线性预标注引擎按顺序传递点位", n.Title, chain[i-1].Title))
+			} else if n.Type == NodeSAM2 {
+				params["use_points"] = true
+			}
+		}
+
+		if prelabel.StepRequiresOKSamples(n.Type, params) {
 			comp.NeedsOKSamples = true
+		}
+		if prelabel.ModelProducesHeatmaps(n.Type) {
 			comp.ProducesHeatmaps = true
 		}
 		if n.Type == NodeVLM {
 			comp.UsesVLM = true
 		}
-		if n.Type == NodeSAM3 {
+		if prelabel.ModelProducesMasks(n.Type) {
 			comp.ProducesMasks = true
-			if i == 0 {
-				comp.NeedsInputBoxes = true
-				comp.SuggestedBoxSrc = prelabel.BoxSourceDatasetBase
-			}
+		}
+		if i == 0 && prelabel.StepRequiresInputBoxes(n.Type, params) {
+			comp.NeedsInputBoxes = true
+			comp.SuggestedBoxSrc = prelabel.BoxSourceDatasetBase
 		}
 
 		step := prelabel.PipelineStep{

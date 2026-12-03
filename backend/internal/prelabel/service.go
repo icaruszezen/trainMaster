@@ -236,7 +236,7 @@ func (s *Service) ReportCapabilities(ctx context.Context, nodeID int64, in NodeC
 	return err
 }
 
-// ListModels returns the 6 models with live weight presence, active download, VLM preset count, and online node readiness.
+// ListModels returns the 11 models with live weight presence, active download, VLM preset count, and online node readiness.
 func (s *Service) ListModels(ctx context.Context) ([]ModelStatus, error) {
 	mdir := s.modelsDir()
 

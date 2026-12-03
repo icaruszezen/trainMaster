@@ -96,6 +96,7 @@ func (s *Service) ProxyServiceRequest(ctx context.Context, w http.ResponseWriter
 type servedPredictPayload struct {
 	ImageB64    string         `json:"image_b64"`
 	Boxes       []Box          `json:"boxes,omitempty"`
+	Points      [][2]float64   `json:"points,omitempty"`
 	Params      map[string]any `json:"params,omitempty"`
 	OKImagesB64 []string       `json:"ok_images_b64,omitempty"`
 }
@@ -127,6 +128,19 @@ func (s *Service) callServicePredict(
 	params map[string]any,
 	okImagesBytes [][]byte,
 ) (servedPredictResponse, error) {
+	return s.callServicePredictWithPoints(ctx, svc, apiKey, imageBytes, boxes, nil, params, okImagesBytes)
+}
+
+func (s *Service) callServicePredictWithPoints(
+	ctx context.Context,
+	svc ModelService,
+	apiKey string,
+	imageBytes []byte,
+	boxes []Box,
+	points [][2]float64,
+	params map[string]any,
+	okImagesBytes [][]byte,
+) (servedPredictResponse, error) {
 	base, err := serviceInternalBaseURL(svc)
 	if err != nil {
 		return servedPredictResponse{}, err
@@ -134,6 +148,7 @@ func (s *Service) callServicePredict(
 	payload := servedPredictPayload{
 		ImageB64: base64.StdEncoding.EncodeToString(imageBytes),
 		Boxes:    boxes,
+		Points:   points,
 		Params:   params,
 	}
 	if len(okImagesBytes) > 0 {

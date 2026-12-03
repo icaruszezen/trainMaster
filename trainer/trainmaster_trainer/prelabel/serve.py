@@ -110,7 +110,7 @@ def _render_docs_html(info: dict[str, Any]) -> str:
     port = int(info.get("port") or 0)
     auth_enabled = bool(info.get("auth_enabled"))
     auth_hdr = " \\\n  -H 'Authorization: Bearer <API_KEY>'" if auth_enabled else ""
-    needs_ok = model in ("dinov2", "anomalib")
+    needs_ok = model in ("dinov2", "anomalib", "musc")
     ok_section = ""
     if needs_ok:
         ok_section = f"""
@@ -761,7 +761,7 @@ class ServedModelInstance:
             "POST /predict",
             "POST /v1/predict",
         ]
-        if self.model in ("dinov2", "anomalib"):
+        if self.model in ("dinov2", "anomalib", "musc"):
             endpoints.extend(["POST /memory-bank", "DELETE /memory-bank"])
         return {
             "id": self.id,
@@ -782,6 +782,7 @@ class ServedModelInstance:
 
         img_bytes: bytes | None = None
         boxes: list[dict[str, Any]] = []
+        points: list[list[float]] = []
         params: dict[str, Any] = {}
         ok_bytes_list: list[bytes] = []
 
@@ -801,6 +802,10 @@ class ServedModelInstance:
                     parsed_b = json.loads(fields["boxes"][0])
                     if isinstance(parsed_b, list):
                         boxes = parsed_b
+                if fields.get("points") and fields["points"][0].strip():
+                    parsed_pt = json.loads(fields["points"][0])
+                    if isinstance(parsed_pt, list):
+                        points = parsed_pt
                 for key in ("ok_files", "ok_images", "ok_file"):
                     for _, raw in files.get(key) or []:
                         if raw:
@@ -816,6 +821,8 @@ class ServedModelInstance:
                     params = data["params"]
                 if isinstance(data.get("boxes"), list):
                     boxes = data["boxes"]
+                if isinstance(data.get("points"), list):
+                    points = data["points"]
                 if isinstance(data.get("ok_images_b64"), list):
                     for item in data["ok_images_b64"]:
                         if isinstance(item, str) and item.strip():
@@ -853,6 +860,7 @@ class ServedModelInstance:
                     boxes,
                     params=params or None,
                     ok_paths=ok_paths or None,
+                    points=points or None,
                 )
 
             elapsed = max(0.0, self._clock() - started)
@@ -888,7 +896,7 @@ class ServedModelInstance:
             shutil.rmtree(req_dir, ignore_errors=True)
 
     def handle_memory_bank_set(self, content_type: str, body: bytes) -> tuple[int, dict[str, Any]]:
-        if self.model not in ("dinov2", "anomalib"):
+        if self.model not in ("dinov2", "anomalib", "musc"):
             return HTTPStatus.BAD_REQUEST, {
                 "ok": False,
                 "error": f"模型 {self.model} 不需要 OK 特征记忆库",
@@ -951,7 +959,7 @@ class ServedModelInstance:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)}
 
     def handle_memory_bank_clear(self) -> tuple[int, dict[str, Any]]:
-        if self.model not in ("dinov2", "anomalib"):
+        if self.model not in ("dinov2", "anomalib", "musc"):
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"模型 {self.model} 不支持记忆库"}
         self._last_activity_mono = self._clock()
         try:

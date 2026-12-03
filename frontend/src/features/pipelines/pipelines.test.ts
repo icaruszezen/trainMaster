@@ -13,6 +13,7 @@ import {
   createBlankGraph,
   createNode,
   describeEdgeDataFlows,
+  isNodeInputRequired,
   validateGraphClient,
 } from "@/features/pipelines/graph-utils"
 import type { PipelineGraph } from "@/features/pipelines/types"
@@ -376,5 +377,128 @@ describe("pipeline graph utilities", () => {
       edges: [],
     })
     expect(valUnknown.errors.some((e) => e.code === "unknown_node_type")).toBe(true)
+  })
+
+  it("compiles new 2026 models (LLMDet + SAM 2.1, MuSc zero-OK, SAM 3 PCS text, SubspaceAD zero-shot)", () => {
+    const llmdetSam2 = buildGraphFromPrelabelSteps([
+      { model: "llmdet", params: { caption: "scratch . dent" } },
+      { model: "sam2", params: { tighten_boxes: true } },
+    ])
+    const v1 = validateGraphClient(llmdetSam2)
+    expect(v1.valid).toBe(true)
+    expect(v1.prelabel_compatible).toBe(true)
+    expect(v1.prelabel.needs_ok_samples).toBe(false)
+    expect(v1.prelabel.produces_masks).toBe(true)
+    expect(v1.prelabel.steps.map((s) => s.model)).toEqual(["llmdet", "sam2"])
+
+    const muscGraph = buildGraphFromPrelabelSteps([
+      { model: "musc", params: { batch_size: 16 } },
+    ])
+    const v2 = validateGraphClient(muscGraph)
+    expect(v2.valid).toBe(true)
+    expect(v2.prelabel_compatible).toBe(true)
+    expect(v2.prelabel.needs_ok_samples).toBe(false)
+    expect(v2.prelabel.produces_heatmaps).toBe(true)
+
+    const sam3Pcs = buildGraphFromPrelabelSteps([
+      { model: "sam3", params: { prompt_mode: "text", text_prompt: "scratch" } },
+    ])
+    const v3 = validateGraphClient(sam3Pcs)
+    expect(v3.valid).toBe(true)
+    expect(v3.prelabel_compatible).toBe(true)
+    expect(v3.prelabel.needs_input_boxes).toBe(false)
+    expect(v3.prelabel.produces_masks).toBe(true)
+
+    const subspaceZeroShot = buildGraphFromPrelabelSteps([
+      { model: "dinov2", params: { method: "subspacead", batch_zero_shot: true } },
+    ])
+    const v4 = validateGraphClient(subspaceZeroShot)
+    expect(v4.valid).toBe(true)
+    expect(v4.prelabel_compatible).toBe(true)
+    expect(v4.prelabel.needs_ok_samples).toBe(false)
+    expect(v4.prelabel.produces_heatmaps).toBe(true)
+  })
+
+  it("evaluates mode-aware isNodeInputRequired and validates linear points alignment", () => {
+    const start = createNode("start", { x: 60, y: 180 }, [])
+
+    // 1. Anomalib WinCLIP vs PatchCore & DINOv2 memory_bank vs SubspaceAD zero-shot
+    const anom = createNode("anomalib", { x: 360, y: 180 }, [start])
+    const anomOkSlot = getNodeSpec("anomalib").inputs.find((i) => i.key === "ok_samples")!
+    expect(isNodeInputRequired(anom, anomOkSlot)).toBe(true)
+    anom.params = { ...anom.params, algorithm: "winclip" }
+    expect(isNodeInputRequired(anom, anomOkSlot)).toBe(false)
+
+    const dino = createNode("dinov2", { x: 360, y: 180 }, [start])
+    const dinoOkSlot = getNodeSpec("dinov2").inputs.find((i) => i.key === "ok_samples")!
+    dino.params = { method: "subspacead", batch_zero_shot: true }
+    expect(isNodeInputRequired(dino, dinoOkSlot)).toBe(false)
+    dino.params = { method: "memory_bank", batch_zero_shot: true }
+    expect(isNodeInputRequired(dino, dinoOkSlot)).toBe(true)
+
+    // 2. SAM 3 box mode vs point mode & YOLOE-26 visual mode
+    const sam3 = createNode("sam3", { x: 660, y: 180 }, [start])
+    const sam3BoxSlot = getNodeSpec("sam3").inputs.find((i) => i.key === "boxes")!
+    sam3.inputs.points = { mode: "ref", source_node_id: "vlm_1", source_output: "points" }
+    sam3.params = { prompt_mode: "box" }
+    expect(isNodeInputRequired(sam3, sam3BoxSlot)).toBe(true)
+    sam3.params = { prompt_mode: "point" }
+    expect(isNodeInputRequired(sam3, sam3BoxSlot)).toBe(false)
+    sam3.params = { prompt_mode: "text" }
+    expect(isNodeInputRequired(sam3, sam3BoxSlot)).toBe(false)
+
+    const yoloe = createNode("yoloe26", { x: 360, y: 180 }, [start])
+    const yoloeBoxSlot = getNodeSpec("yoloe26").inputs.find((i) => i.key === "boxes")!
+    yoloe.params = { prompt_mode: "text" }
+    expect(isNodeInputRequired(yoloe, yoloeBoxSlot)).toBe(false)
+    yoloe.params = { prompt_mode: "visual" }
+    expect(isNodeInputRequired(yoloe, yoloeBoxSlot)).toBe(true)
+
+    // 3. Linear points compilation: VLM(point) -> SAM2(points) compatible & forces use_points=true;
+    //    non-adjacent points binding rejected for linear prelabel.
+    const vlm = createNode("vlm", { x: 360, y: 180 }, [start])
+    vlm.params = { ...vlm.params, task: "point", detect_prompt: "pinhole" }
+    vlm.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
+    vlm.outputs = vlm.outputs.map((o) => (o.key === "points" ? { ...o, enabled: true } : o))
+
+    const sam2 = createNode("sam2", { x: 660, y: 180 }, [start, vlm])
+    sam2.params = { ...sam2.params, use_points: false }
+    sam2.inputs = {
+      image: { mode: "ref", source_node_id: start.id, source_output: "image" },
+      points: { mode: "ref", source_node_id: vlm.id, source_output: "points" },
+    }
+    const end = createNode("end", { x: 960, y: 180 }, [start, vlm, sam2])
+    end.inputs.final_boxes = { mode: "ref", source_node_id: sam2.id, source_output: "boxes" }
+
+    const gPoints: PipelineGraph = {
+      version: 1,
+      nodes: [start, vlm, sam2, end],
+      edges: [
+        { id: "e1", source: start.id, source_handle: "out", target: vlm.id, target_handle: "in" },
+        { id: "e2", source: vlm.id, source_handle: "out", target: sam2.id, target_handle: "in" },
+        { id: "e3", source: sam2.id, source_handle: "out", target: end.id, target_handle: "in" },
+      ],
+    }
+    const resPts = validateGraphClient(gPoints)
+    expect(resPts.valid).toBe(true)
+    expect(resPts.prelabel_compatible).toBe(true)
+    expect(resPts.prelabel.steps[1].params.use_points).toBe(true)
+
+    // Non-adjacent points: VLM -> LLMDet -> SAM2(points from VLM)
+    const ld = createNode("llmdet", { x: 510, y: 180 }, [start, vlm])
+    ld.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
+    const gNonAdj: PipelineGraph = {
+      version: 1,
+      nodes: [start, vlm, ld, sam2, end],
+      edges: [
+        { id: "e1", source: start.id, source_handle: "out", target: vlm.id, target_handle: "in" },
+        { id: "e2", source: vlm.id, source_handle: "out", target: ld.id, target_handle: "in" },
+        { id: "e3", source: ld.id, source_handle: "out", target: sam2.id, target_handle: "in" },
+        { id: "e4", source: sam2.id, source_handle: "out", target: end.id, target_handle: "in" },
+      ],
+    }
+    const resNonAdj = validateGraphClient(gNonAdj)
+    expect(resNonAdj.valid).toBe(true)
+    expect(resNonAdj.prelabel_compatible).toBe(false)
   })
 })

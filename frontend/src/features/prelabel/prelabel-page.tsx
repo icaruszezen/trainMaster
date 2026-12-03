@@ -185,12 +185,12 @@ export function PrelabelHubPage() {
             <Sparkles className="size-5 text-primary" />
             <h1 className="text-2xl font-semibold tracking-tight">智能预标注</h1>
             <Badge variant="secondary" className="text-xs">
-              6 模型协同 · 单图试跑 · 自动生成审图
+              11 模型协同 · 单图试跑 · 自动生成审图
             </Badge>
           </div>
           <p className="text-sm text-muted-foreground">
-            支持 DINOv2、GroundingDINO、SAM 3、LLM / VLM 审核、LocateAnything-3B 与
-            Anomalib 单图试跑调参，或自由编排推荐流程自动生成「模型审图」任务。
+            支持 SubspaceAD / DINOv2、Anomalib、MuSc、LLMDet、GroundingDINO、YOLOE-26、WeVisOne-VL、LocateAnything-3B、SAM
+            2.1、SAM 3 PCS 与多模态 VLM 定位/审核单图试跑调参，或自由编排推荐流程自动生成「模型审图」任务。
           </p>
         </div>
 

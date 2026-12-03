@@ -12,8 +12,8 @@ import (
 
 func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 	specs := BuiltinTemplateSpecs()
-	if len(specs) < 7 {
-		t.Fatalf("expected at least 7 built-in templates, got %d", len(specs))
+	if len(specs) < 12 {
+		t.Fatalf("expected at least 12 built-in templates, got %d", len(specs))
 	}
 	expectedCompatible := map[string]bool{
 		"builtin_dinov2_local":          true,
@@ -21,6 +21,11 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 		"builtin_groundingdino_local":   true,
 		"builtin_dinov2_vlm_sam3":       true,
 		"builtin_open_vocab_vlm":        true,
+		"builtin_llmdet_sam2_apache":    true,
+		"builtin_wevisone_allinone":     true,
+		"builtin_yoloe26_realtime":      true,
+		"builtin_musc_zero_ok":          true,
+		"builtin_vlm_direct_sam2":       true,
 		"builtin_parallel_ensemble_dag": false,
 		"builtin_yolo_branch_dag":       false,
 	}
@@ -40,6 +45,217 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 		if wantCompat && len(res.Prelabel.Steps) == 0 {
 			t.Errorf("compatible built-in template %q produced 0 prelabel steps", spec.Key)
 		}
+	}
+}
+
+func TestModeAwareNodeValidation(t *testing.T) {
+	// 1. SAM 3 PCS text mode valid without boxes input.
+	sam3Text := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{
+				ID: "sam3", Type: NodeSAM3, Title: "SAM 3 PCS",
+				Params: map[string]any{"prompt_mode": "text", "text_prompt": "scratch"},
+				Inputs: map[string]InputBinding{"image": ref("s", "image")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "masks", Label: "Masks", Type: PortMasks, Enabled: true}},
+				Inputs:  map[string]InputBinding{"masks": ref("sam3", "masks")},
+			},
+		},
+		Edges: []Edge{edge("e1", "s", HandleOut, "sam3"), edge("e2", "sam3", HandleOut, "e")},
+	}
+	res := ValidateGraph(sam3Text)
+	if !res.Valid || !res.PrelabelCompatible || res.Prelabel.NeedsInputBoxes {
+		t.Fatalf("SAM 3 PCS text graph should be valid & not need input boxes, got valid=%v errors=%+v prelabel=%+v", res.Valid, res.Errors, res.Prelabel)
+	}
+
+	// 2. DINOv2 SubspaceAD batch_zero_shot=true valid without ok_samples input.
+	dinoZeroShot := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{
+				ID: "d", Type: NodeDINOv2, Title: "SubspaceAD",
+				Params: map[string]any{"method": "subspacead", "batch_zero_shot": true},
+				Inputs: map[string]InputBinding{"image": ref("s", "image")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"out": ref("d", "boxes")},
+			},
+		},
+		Edges: []Edge{edge("e1", "s", HandleOut, "d"), edge("e2", "d", HandleOut, "e")},
+	}
+	res2 := ValidateGraph(dinoZeroShot)
+	if !res2.Valid || !res2.PrelabelCompatible || res2.Prelabel.NeedsOKSamples || !res2.Prelabel.ProducesHeatmaps {
+		t.Fatalf("DINOv2 SubspaceAD zero-shot should be valid without OK samples, got valid=%v errors=%+v prelabel=%+v", res2.Valid, res2.Errors, res2.Prelabel)
+	}
+
+	// 3. DINOv2 memory_bank MUST still require ok_samples even when batch_zero_shot=true.
+	dinoMemBank := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{
+				ID: "d", Type: NodeDINOv2, Title: "DINOv2 MemoryBank",
+				Params: map[string]any{"method": "memory_bank", "batch_zero_shot": true},
+				Inputs: map[string]InputBinding{"image": ref("s", "image")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"out": ref("d", "boxes")},
+			},
+		},
+		Edges: []Edge{edge("e1", "s", HandleOut, "d"), edge("e2", "d", HandleOut, "e")},
+	}
+	resMem := ValidateGraph(dinoMemBank)
+	if resMem.Valid || !hasIssueCode(resMem.Errors, "missing_required_input") {
+		t.Fatalf("DINOv2 memory_bank without ok_samples must fail validation, got valid=%v errors=%+v", resMem.Valid, resMem.Errors)
+	}
+
+	// 4. Anomalib WinCLIP works without ok_samples; PatchCore requires ok_samples.
+	anomalibWinCLIP := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{
+				ID: "a", Type: NodeAnomalib, Title: "Anomalib WinCLIP",
+				Params: map[string]any{"algorithm": "winclip"},
+				Inputs: map[string]InputBinding{"image": ref("s", "image")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"out": ref("a", "boxes")},
+			},
+		},
+		Edges: []Edge{edge("e1", "s", HandleOut, "a"), edge("e2", "a", HandleOut, "e")},
+	}
+	resWinCLIP := ValidateGraph(anomalibWinCLIP)
+	if !resWinCLIP.Valid || !resWinCLIP.PrelabelCompatible || resWinCLIP.Prelabel.NeedsOKSamples {
+		t.Fatalf("Anomalib WinCLIP should be valid without OK samples, got valid=%v errors=%+v prelabel=%+v", resWinCLIP.Valid, resWinCLIP.Errors, resWinCLIP.Prelabel)
+	}
+
+	// 5. SAM 3 box mode with ONLY points bound still requires boxes; point mode accepts points without boxes.
+	vlmPointNode := Node{
+		ID: "v", Type: NodeVLM, Title: "VLM Point",
+		Params: map[string]any{"task": "point", "detect_prompt": "pinhole"},
+		Inputs: map[string]InputBinding{"image": ref("s", "image")},
+		Outputs: []NodeOutputField{
+			{Key: "boxes", Label: "检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+			{Key: "points", Label: "目标点位", Type: PortPoints, Enabled: true, Builtin: true},
+		},
+	}
+	sam3BoxOnlyPoints := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			vlmPointNode,
+			{
+				ID: "sam3", Type: NodeSAM3, Title: "SAM 3 Box",
+				Params: map[string]any{"prompt_mode": "box"},
+				Inputs: map[string]InputBinding{"image": ref("s", "image"), "points": ref("v", "points")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"out": ref("sam3", "boxes")},
+			},
+		},
+		Edges: []Edge{edge("e1", "s", HandleOut, "v"), edge("e2", "v", HandleOut, "sam3"), edge("e3", "sam3", HandleOut, "e")},
+	}
+	resSam3Box := ValidateGraph(sam3BoxOnlyPoints)
+	if resSam3Box.Valid || !hasIssueCode(resSam3Box.Errors, "missing_required_input") {
+		t.Fatalf("SAM 3 box mode with only points bound must require boxes, got valid=%v errors=%+v", resSam3Box.Valid, resSam3Box.Errors)
+	}
+	sam3BoxOnlyPoints.Nodes[2].Params = map[string]any{"prompt_mode": "point"}
+	resSam3Point := ValidateGraph(sam3BoxOnlyPoints)
+	if !resSam3Point.Valid || !resSam3Point.PrelabelCompatible {
+		t.Fatalf("SAM 3 point mode fed by VLM points should be valid & prelabel compatible, got valid=%v errors=%+v reasons=%v", resSam3Point.Valid, resSam3Point.Errors, resSam3Point.Prelabel.Reasons)
+	}
+
+	// 6. VLM(point) -> SAM2(points) compiles cleanly and forces use_points=true; non-adjacent points fail linear compatibility.
+	vlmToSam2Points := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			vlmPointNode,
+			{
+				ID: "sam2", Type: NodeSAM2, Title: "SAM 2.1",
+				Params: map[string]any{"use_points": false},
+				Inputs: map[string]InputBinding{"image": ref("s", "image"), "points": ref("v", "points")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"out": ref("sam2", "boxes")},
+			},
+		},
+		Edges: []Edge{edge("e1", "s", HandleOut, "v"), edge("e2", "v", HandleOut, "sam2"), edge("e3", "sam2", HandleOut, "e")},
+	}
+	resSam2Pts := ValidateGraph(vlmToSam2Points)
+	if !resSam2Pts.Valid || !resSam2Pts.PrelabelCompatible {
+		t.Fatalf("VLM(point) -> SAM2(points) should be valid & compatible, got valid=%v errors=%+v reasons=%v", resSam2Pts.Valid, resSam2Pts.Errors, resSam2Pts.Prelabel.Reasons)
+	}
+	if resSam2Pts.Prelabel.Steps[1].Params["use_points"] != true {
+		t.Fatalf("SAM 2.1 receiving points should set use_points=true, got %+v", resSam2Pts.Prelabel.Steps[1].Params)
+	}
+
+	// Non-adjacent points: VLM -> LLMDet -> SAM2(points from VLM) must be incompatible with linear prelabel.
+	nonAdjPoints := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			vlmPointNode,
+			{ID: "ld", Type: NodeLLMDet, Title: "LLMDet", Inputs: map[string]InputBinding{"image": ref("s", "image")}},
+			{
+				ID: "sam2", Type: NodeSAM2, Title: "SAM 2.1",
+				Inputs: map[string]InputBinding{"image": ref("s", "image"), "points": ref("v", "points")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"out": ref("sam2", "boxes")},
+			},
+		},
+		Edges: []Edge{
+			edge("e1", "s", HandleOut, "v"),
+			edge("e2", "v", HandleOut, "ld"),
+			edge("e3", "ld", HandleOut, "sam2"),
+			edge("e4", "sam2", HandleOut, "e"),
+		},
+	}
+	resNonAdj := ValidateGraph(nonAdjPoints)
+	if !resNonAdj.Valid || resNonAdj.PrelabelCompatible {
+		t.Fatalf("non-adjacent points binding should be valid DAG but NOT linear prelabel compatible, got valid=%v compat=%v", resNonAdj.Valid, resNonAdj.PrelabelCompatible)
+	}
+
+	// 7. YOLOE-26 visual mode requires boxes unless inline exemplar_boxes are set.
+	yoloeVisual := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{
+				ID: "y", Type: NodeYOLOE26, Title: "YOLOE-26 Visual",
+				Params: map[string]any{"prompt_mode": "visual"},
+				Inputs: map[string]InputBinding{"image": ref("s", "image")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"out": ref("y", "boxes")},
+			},
+		},
+		Edges: []Edge{edge("e1", "s", HandleOut, "y"), edge("e2", "y", HandleOut, "e")},
+	}
+	resYoloe := ValidateGraph(yoloeVisual)
+	if resYoloe.Valid || !hasIssueCode(resYoloe.Errors, "missing_required_input") {
+		t.Fatalf("YOLOE-26 visual mode without boxes must fail validation, got valid=%v errors=%+v", resYoloe.Valid, resYoloe.Errors)
 	}
 }
 

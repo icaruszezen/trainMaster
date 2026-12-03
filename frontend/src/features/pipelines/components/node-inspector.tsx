@@ -56,6 +56,7 @@ import {
 } from "@/features/pipelines/catalog"
 import {
   getAvailableUpstreamVars,
+  isNodeInputRequired,
   type UpstreamVariableOption,
 } from "@/features/pipelines/graph-utils"
 import {
@@ -903,6 +904,7 @@ export function NodeInspector({
                     inp.type === "text" ||
                     inp.type === "number" ||
                     inp.type === "boolean"
+                  const required = isNodeInputRequired(node, inp)
                   return (
                     <div
                       key={inp.key}
@@ -914,10 +916,10 @@ export function NodeInspector({
                           <PortTypeBadge type={inp.type} />
                         </div>
                         <Badge
-                          variant={inp.required ? "secondary" : "outline"}
+                          variant={required ? "secondary" : "outline"}
                           className="h-4 px-1.5 text-[9px]"
                         >
-                          {inp.required ? "必填" : "可选"}
+                          {required ? "必填" : "可选"}
                         </Badge>
                       </div>
                       {inp.description && (

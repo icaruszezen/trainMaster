@@ -76,6 +76,7 @@ func (s *Service) claimInvoke(ctx context.Context, nodeID int64) (any, error) {
 				Params:       req.Params,
 				ImageB64:     req.ImageB64,
 				Boxes:        req.Boxes,
+				Points:       req.Points,
 				WeightsURL:   fmt.Sprintf("/api/v1/compute/agent/prelabel/weights/%s", c.model),
 				LeaseSeconds: leaseSec(),
 				CompleteURL:  fmt.Sprintf("/api/v1/compute/agent/prelabel/invocations/%d/complete", c.id),
@@ -352,7 +353,7 @@ func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, 
 		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2`, jobID, stepIdx).Scan(&remaining); err != nil {
 		return StepTaskImagesPage{}, err
 	}
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, file_name, role, width, height, boxes
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, file_name, role, width, height, boxes, step_outputs
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2 AND id > $3
 		ORDER BY id LIMIT $4`, jobID, stepIdx, afterID, limit)
@@ -363,10 +364,11 @@ func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, 
 	items := []StepTaskImage{}
 	for rows.Next() {
 		var it StepTaskImage
-		if err := rows.Scan(&it.ID, &it.DatasetID, &it.ImageID, &it.RelPath, &it.FileName, &it.Role, &it.Width, &it.Height, &it.Boxes); err != nil {
+		var stepOuts map[string]json.RawMessage
+		if err := rows.Scan(&it.ID, &it.DatasetID, &it.ImageID, &it.RelPath, &it.FileName, &it.Role, &it.Width, &it.Height, &it.Boxes, &stepOuts); err != nil {
 			return StepTaskImagesPage{}, err
 		}
-		// Keep only non-rejected boxes as inputs to downstream GPU step (e.g., SAM 3).
+		// Keep only non-rejected boxes as inputs to downstream GPU step (e.g., SAM 2.1 / SAM 3).
 		active := make([]Box, 0, len(it.Boxes))
 		for _, b := range it.Boxes {
 			if !b.Rejected {
@@ -374,6 +376,16 @@ func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, 
 			}
 		}
 		it.Boxes = active
+		if stepIdx > 0 && len(stepOuts) > 0 {
+			if rawPrev, ok := stepOuts[strconv.Itoa(stepIdx-1)]; ok && len(rawPrev) > 0 {
+				var prevSnap struct {
+					Points [][2]float64 `json:"points"`
+				}
+				if json.Unmarshal(rawPrev, &prevSnap) == nil && len(prevSnap.Points) > 0 {
+					it.Points = prevSnap.Points
+				}
+			}
+		}
 		it.URL = fmt.Sprintf("/api/v1/compute/agent/prelabel/dataset-images/%d/%d/file", it.DatasetID, it.ImageID)
 		items = append(items, it)
 	}
@@ -434,7 +446,7 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 			}
 		}
 
-		// Save optional SAM 3 masks aligned with Boxes.
+		// Save optional pixel masks aligned with Boxes (SAM 2.1, SAM 3, YOLOE-26, WeVisOne-VL).
 		boxes := it.Boxes
 		if boxes == nil {
 			boxes = []Box{}
@@ -455,9 +467,9 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 			}
 		}
 
-		// If this step is SAM 3, preserve any previously rejected VLM boxes alongside newly segmented boxes.
+		// If this step is a downstream segmenter (SAM 2.1 / SAM 3), preserve previously rejected VLM boxes alongside newly segmented boxes.
 		finalBoxes := boxes
-		if modelKey == ModelSAM3 {
+		if modelKey == ModelSAM3 || modelKey == ModelSAM2 {
 			var prev []Box
 			if s.db.QueryRow(ctx, "SELECT boxes FROM prelabel_job_images WHERE id = $1", it.ID).Scan(&prev) == nil {
 				for _, pb := range prev {
@@ -468,11 +480,15 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 			}
 		}
 
-		stepSnap, _ := json.Marshal(map[string]any{
+		stepSnapMap := map[string]any{
 			"model":     modelKey,
 			"boxes":     boxes,
 			"max_score": it.MaxScore,
-		})
+		}
+		if len(it.Points) > 0 {
+			stepSnapMap["points"] = it.Points
+		}
+		stepSnap, _ := json.Marshal(stepSnapMap)
 		tag, err := s.db.Exec(ctx, `UPDATE prelabel_job_images
 			SET status = 'done', last_step_index = $2, error = '', boxes = $3,
 				step_outputs = jsonb_set(coalesce(step_outputs, '{}'::jsonb), ARRAY[$4], $5::jsonb, true),

@@ -1,7 +1,7 @@
-# 预标注核心虚拟环境（prelabel-core，复用基础镜像中的 PyTorch 与 OpenCV）：
-# 覆盖 DINOv2、GroundingDINO、SAM 3 与权重拉取客户端。
+# 预标注核心虚拟环境（prelabel-core，复用基础镜像中的 PyTorch、Ultralytics 与 OpenCV）：
+# 覆盖 DINOv2 / SubspaceAD、MuSc、LLMDet、GroundingDINO、YOLOE-26、SAM 2.1、SAM 3 与权重拉取客户端。
 timm==1.0.31
-transformers>=4.49,<6
+transformers>=4.55,<6
 pycocotools>=2.0.8
 einops>=0.8.0
 ftfy==6.1.1

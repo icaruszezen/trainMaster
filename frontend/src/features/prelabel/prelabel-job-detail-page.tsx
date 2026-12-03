@@ -55,6 +55,10 @@ import {
 } from "@/features/prelabel/components/heatmap-controls"
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
 import { PRELABEL_PATH } from "@/features/prelabel/paths"
+import {
+  modelProducesHeatmaps,
+  modelProducesMasks,
+} from "@/features/prelabel/preset-helpers"
 import { usePageTitle } from "@/hooks/use-page-title"
 import { formatDateTime, formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -99,9 +103,7 @@ export function PrelabelJobDetailPage() {
   usePageTitle(job ? job.name : jobQ.isPending ? null : "预标注任务不存在")
 
   const heatmapModel = useMemo(() => {
-    const found = job?.pipeline.find(
-      (s) => s.model === "dinov2" || s.model === "anomalib"
-    )
+    const found = job?.pipeline.find((s) => modelProducesHeatmaps(s.model))
     return found?.model
   }, [job])
 
@@ -126,7 +128,7 @@ export function PrelabelJobDetailPage() {
   }
 
   const usesVLM = job.pipeline.some((s) => s.model === "vlm")
-  const usesSAM3 = job.pipeline.some((s) => s.model === "sam3")
+  const producesMasks = job.pipeline.some((s) => modelProducesMasks(s.model))
   const heatmapCount = job.counts.heatmap_count ?? 0
   const hasHeatmaps =
     heatmapCount > 0 ||
@@ -178,8 +180,8 @@ export function PrelabelJobDetailPage() {
     ...(usesVLM || job.counts.rejected_boxes > 0
       ? [{ key: "rejected", label: "含 VLM 拒绝框" }]
       : []),
-    ...(usesSAM3 || job.counts.mask_count > 0
-      ? [{ key: "with_masks", label: "含 SAM 3 Mask" }]
+    ...(producesMasks || job.counts.mask_count > 0
+      ? [{ key: "with_masks", label: "含像素 Mask" }]
       : []),
     { key: "failed", label: "推理失败" },
   ]
@@ -345,7 +347,7 @@ export function PrelabelJobDetailPage() {
               const isCurrent =
                 (job.status === "running" || job.status === "queued") &&
                 idx === job.current_step_index
-              const stepMakesHeatmap = st.model === "dinov2" || st.model === "anomalib"
+              const stepMakesHeatmap = modelProducesHeatmaps(st.model)
               return (
                 <div key={idx} className="flex items-center gap-2">
                   {idx > 0 && <ArrowRight className="size-4 text-muted-foreground" />}

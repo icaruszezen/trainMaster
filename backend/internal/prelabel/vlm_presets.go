@@ -53,7 +53,7 @@ func validatePresetFields(name, protocol, apiBase, modelName string, votes, time
 	}
 	modelName = strings.TrimSpace(modelName)
 	if modelName == "" || utf8.RuneCountInString(modelName) > maxModelNameRunes {
-		return &Error{Kind: ErrInvalid, Message: "请填写模型名称（例如 Qwen/Qwen3-VL-32B-Instruct）"}
+		return &Error{Kind: ErrInvalid, Message: "请填写模型名称（例如 Qwen/Qwen3.5-27B、Qwen/Qwen3-VL-32B-Instruct 或 google/gemma-4-26b-a4b-it）"}
 	}
 	if votes < 1 || votes > 5 {
 		return &Error{Kind: ErrInvalid, Message: "默认投票次数必须在 1–5 之间"}
