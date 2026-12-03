@@ -586,6 +586,286 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			},
 		},
 	},
+	{
+		Key:         "builtin_llmdet_sam2_apache",
+		Order:       8,
+		Name:        "LLMDet + SAM 2.1 纯商用开放检测与分割",
+		Description: "全链路 Apache-2.0 纯商用零样本方案：CVPR 2025 LLMDet 开放词表高召回检出目标，串联 Meta SAM 2.1 批量生成像素级 Mask 并收紧检测框。",
+		Category:    CategoryLocal,
+		Tags:        []string{"Apache-2.0", "LLMDet", "SAM 2.1", "可直连预标注"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 60, Y: 180},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(false, false, false, true),
+				},
+				{
+					ID: "llmdet_1", Type: NodeLLMDet, Title: "LLMDet 开放检测",
+					Position: Position{X: 370, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image":  ref("start_1", "image"),
+						"prompt": ref("start_1", "prompt"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "检测框列表", Type: PortBoxes, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"caption": "defect . scratch . dent . stain", "box_threshold": 0.30, "text_threshold": 0.25, "max_boxes": 20},
+				},
+				{
+					ID: "sam2_1", Type: NodeSAM2, Title: "SAM 2.1 像素分割",
+					Position: Position{X: 700, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image": ref("start_1", "image"),
+						"boxes": ref("llmdet_1", "boxes"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "精修检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: true, Builtin: true},
+						{Key: "mask_overlay", Label: "掩码叠加图", Type: PortImage, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
+					Position: Position{X: 1030, Y: 180},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("sam2_1", "boxes"),
+						"masks":       ref("sam2_1", "masks"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "最终精修框", Type: PortBoxes, Enabled: true},
+						{Key: "masks", Label: "像素级 Mask", Type: PortMasks, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "llmdet_1"),
+				edge("e2", "llmdet_1", HandleOut, "sam2_1"),
+				edge("e3", "sam2_1", HandleOut, "end_1"),
+			},
+		},
+	},
+	{
+		Key:         "builtin_wevisone_allinone",
+		Order:       9,
+		Name:        "WeVisOne-VL 一体化语言检测与分割",
+		Description: "腾讯 Apache-2.0 统一视觉大模型，内置 9.6M 像素解码器，单节点一步输出自然语言指代检测框与像素级 Mask，无需外接 SAM。",
+		Category:    CategoryLocal,
+		Tags:        []string{"Apache-2.0", "WeVisOne-VL", "一步分割", "可直连预标注"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 70, Y: 180},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(false, false, false, true),
+				},
+				{
+					ID: "wevisone_1", Type: NodeWeVisOne, Title: "WeVisOne-VL 统一分割",
+					Position: Position{X: 410, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image":  ref("start_1", "image"),
+						"prompt": ref("start_1", "prompt"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "定位框列表", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: true, Builtin: true},
+						{Key: "points", Label: "目标点位", Type: PortPoints, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{"task": "segmentation", "query": "defect, scratch, dent, stain", "max_boxes": 30, "tighten_boxes": true},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
+					Position: Position{X: 770, Y: 180},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("wevisone_1", "boxes"),
+						"masks":       ref("wevisone_1", "masks"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "最终检测框", Type: PortBoxes, Enabled: true},
+						{Key: "masks", Label: "像素级 Mask", Type: PortMasks, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "wevisone_1"),
+				edge("e2", "wevisone_1", HandleOut, "end_1"),
+			},
+		},
+	},
+	{
+		Key:         "builtin_yoloe26_realtime",
+		Order:       10,
+		Name:        "YOLOE-26 实时开放词表检测与分割",
+		Description: "Ultralytics 实时开放检测与实例分割流水线，单步毫秒级同时产出检测框与 Mask，支持文本词表、视觉示例框或免提示 4,585 类扫描。",
+		Category:    CategoryLocal,
+		Tags:        []string{"纯本地", "YOLOE-26", "实时分割", "可直连预标注"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 70, Y: 180},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(false, false, false, true),
+				},
+				{
+					ID: "yoloe26_1", Type: NodeYOLOE26, Title: "YOLOE-26 检测与分割",
+					Position: Position{X: 410, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image":  ref("start_1", "image"),
+						"prompt": ref("start_1", "prompt"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "检测框列表", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: true, Builtin: true},
+						{Key: "mask_overlay", Label: "掩码叠加图", Type: PortImage, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{"prompt_mode": "text", "classes": []string{"defect", "scratch", "dent", "stain"}, "conf": 0.25, "iou": 0.50, "max_boxes": 30, "output_masks": true},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
+					Position: Position{X: 770, Y: 180},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("yoloe26_1", "boxes"),
+						"masks":       ref("yoloe26_1", "masks"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "最终检测框", Type: PortBoxes, Enabled: true},
+						{Key: "masks", Label: "像素级 Mask", Type: PortMasks, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "yoloe26_1"),
+				edge("e2", "yoloe26_1", HandleOut, "end_1"),
+			},
+		},
+	},
+	{
+		Key:         "builtin_musc_zero_ok",
+		Order:       11,
+		Name:        "MuSc 零 OK 样本批量互评异常检测",
+		Description: "MIT 许可零样本异常检测流水线：完全无需挑选 OK 正样本，通过批量图间互评直接输出像素级异常热力图与缺陷框。",
+		Category:    CategoryLocal,
+		Tags:        []string{"MIT", "零 OK 样本", "MuSc", "热力图", "可直连预标注"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 70, Y: 180},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(false, false, false, false),
+				},
+				{
+					ID: "musc_1", Type: NodeMuSc, Title: "MuSc 零样本互评",
+					Position: Position{X: 410, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image": ref("start_1", "image"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "候选缺陷框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, Enabled: true, Builtin: true},
+						{Key: "max_score", Label: "最高异常分", Type: PortNumber, Enabled: true, Builtin: true},
+					},
+					Params: map[string]any{"r_list": []int{1, 3, 5}, "batch_size": 16, "score_threshold": 0.50, "min_area": 120, "max_boxes": 3, "default_label": "defect"},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
+					Position: Position{X: 770, Y: 180},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("musc_1", "boxes"),
+						"heatmap":     ref("musc_1", "heatmap"),
+						"max_score":   ref("musc_1", "max_score"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "最终候选框", Type: PortBoxes, Enabled: true},
+						{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, Enabled: true},
+						{Key: "max_score", Label: "最高异常分", Type: PortNumber, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "musc_1"),
+				edge("e2", "musc_1", HandleOut, "end_1"),
+			},
+		},
+	},
+	{
+		Key:         "builtin_vlm_direct_sam2",
+		Order:       12,
+		Name:        "VLM 中文直接定位 + SAM 2.1 像素精修",
+		Description: "无需上游检测器与 OK 图：直接以中文自然语言指令调用 Qwen3.5 / Qwen3-VL / Gemma 4 产出目标框，再经 SAM 2.1 生成像素级 Mask 并收紧边界框。",
+		Category:    CategoryVLM,
+		Tags:        []string{"VLM 直接定位", "中文提示", "SAM 2.1", "可直连预标注"},
+		Graph: Graph{
+			Version: 1,
+			Nodes: []Node{
+				{
+					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
+					Position: Position{X: 60, Y: 180},
+					Inputs:   map[string]InputBinding{},
+					Outputs:  startOutputs(false, true, false, false),
+				},
+				{
+					ID: "vlm_1", Type: NodeVLM, Title: "VLM 中文直接定位",
+					Position: Position{X: 370, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image":        ref("start_1", "image"),
+						"ok_reference": ref("start_1", "ok_reference"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "审核 / 定位检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "verdicts", Label: "逐框审核结论", Type: PortVerdict, Enabled: true, Builtin: true},
+						{Key: "points", Label: "目标点位", Type: PortPoints, Enabled: false, Builtin: true},
+						{Key: "image_verdict", Label: "整图 OK/NG 判定", Type: PortVerdict, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{"mode": "detect", "detect_prompt": "请定位图中所有表面缺陷、划痕、凹坑、缺口或异物污渍", "coord_format": "auto", "workers": 4, "max_boxes": 20},
+				},
+				{
+					ID: "sam2_1", Type: NodeSAM2, Title: "SAM 2.1 像素精修",
+					Position: Position{X: 700, Y: 180},
+					Inputs: map[string]InputBinding{
+						"image": ref("start_1", "image"),
+						"boxes": ref("vlm_1", "boxes"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "boxes", Label: "精修检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+						{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: true, Builtin: true},
+						{Key: "mask_overlay", Label: "掩码叠加图", Type: PortImage, Enabled: false, Builtin: true},
+					},
+					Params: map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+				},
+				{
+					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
+					Position: Position{X: 1030, Y: 180},
+					Inputs: map[string]InputBinding{
+						"final_boxes": ref("sam2_1", "boxes"),
+						"masks":       ref("sam2_1", "masks"),
+					},
+					Outputs: []NodeOutputField{
+						{Key: "final_boxes", Label: "最终精修框", Type: PortBoxes, Enabled: true},
+						{Key: "masks", Label: "像素级 Mask", Type: PortMasks, Enabled: true},
+					},
+					Params: map[string]any{"sink_mode": "review_task"},
+				},
+			},
+			Edges: []Edge{
+				edge("e1", "start_1", HandleOut, "vlm_1"),
+				edge("e2", "vlm_1", HandleOut, "sam2_1"),
+				edge("e3", "sam2_1", HandleOut, "end_1"),
+			},
+		},
+	},
 }
 
 // BuiltinTemplateSpecs returns a shallow copy of the authoritative system built-in templates.

@@ -4,11 +4,16 @@ import { apiGet, apiSend, apiUpload, type ListResponse } from "@/lib/api"
 
 export type PrelabelModelKey =
   | "dinov2"
+  | "anomalib"
+  | "musc"
+  | "llmdet"
   | "groundingdino"
+  | "yoloe26"
+  | "wevisone"
+  | "locateanything"
+  | "sam2"
   | "sam3"
   | "vlm"
-  | "locateanything"
-  | "anomalib"
 
 export type PrelabelJobStatus =
   | "queued"
@@ -33,6 +38,8 @@ export type WeightFileSpec = {
   download_url?: string
   hf_repo?: string
   ms_repo?: string
+  optional?: boolean
+  alternatives?: string[]
 }
 
 export type WeightFileStatus = WeightFileSpec & {
@@ -79,6 +86,7 @@ export type ModelStatus = {
   needs_ok_samples: boolean
   needs_input_boxes: boolean
   supports_whole_image: boolean
+  supports_batch_mode?: boolean
   produces_boxes: boolean
   produces_masks: boolean
   produces_heatmaps?: boolean
@@ -342,6 +350,7 @@ export type InvokeInput = {
   reference_image_id?: number
   reference_b64?: string
   boxes?: PrelabelBox[]
+  points?: [number, number][]
   params?: Record<string, unknown>
   wait_seconds?: number
   service_id?: number
@@ -534,12 +543,17 @@ export type ServeNodeSummary = {
 }
 
 export const MODEL_LABELS: Record<PrelabelModelKey, string> = {
-  dinov2: "DINOv2",
-  groundingdino: "GroundingDINO",
-  sam3: "SAM 3",
-  vlm: "VLM 审核",
-  locateanything: "LocateAnything-3B",
+  dinov2: "DINOv2 / SubspaceAD",
   anomalib: "Anomalib",
+  musc: "MuSc 零 OK 互评",
+  llmdet: "LLMDet",
+  groundingdino: "GroundingDINO",
+  yoloe26: "YOLOE-26",
+  wevisone: "WeVisOne-VL",
+  locateanything: "LocateAnything-3B",
+  sam2: "SAM 2.1",
+  sam3: "SAM 3",
+  vlm: "VLM 视觉大模型",
 }
 
 export const prelabelKeys = {
@@ -914,11 +928,15 @@ export function buildServiceCurlSnippet(
   const authLine = svc.auth_enabled ? ` \\\n  -H "Authorization: Bearer ${keyVal}"` : ""
   const paramsJson = JSON.stringify(svc.default_params ?? {})
 
+  const needsPromptBoxes =
+    svc.model === "sam2" ||
+    (svc.model === "sam3" &&
+      String(svc.default_params?.prompt_mode ?? "box").toLowerCase() !== "text")
+
   if (opts.mode === "multipart") {
-    const extraBoxes =
-      svc.model === "sam3"
-        ? ` \\\n  -F 'boxes=[{"x1":120,"y1":80,"x2":360,"y2":290,"label":"defect"}]'`
-        : ""
+    const extraBoxes = needsPromptBoxes
+      ? ` \\\n  -F 'boxes=[{"x1":120,"y1":80,"x2":360,"y2":290,"label":"defect"}]'`
+      : ""
     return `curl -X POST "${base}/predict"${authLine} \\\n  -F "file=@test.jpg" \\\n  -F 'params=${paramsJson}'${extraBoxes}`
   }
 
@@ -926,7 +944,7 @@ export function buildServiceCurlSnippet(
     image_b64: "<BASE64_ENCODED_IMAGE>",
     params: svc.default_params ?? {},
   }
-  if (svc.model === "sam3") {
+  if (needsPromptBoxes) {
     bodyObj.boxes = [{ x1: 120, y1: 80, x2: 360, y2: 290, label: "defect" }]
   }
   return `curl -X POST "${base}/predict"${authLine} \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(bodyObj)}'`
@@ -945,7 +963,11 @@ export function buildServicePythonSnippet(
   const dataDict: Record<string, string> = {
     params: JSON.stringify(svc.default_params ?? {}),
   }
-  if (svc.model === "sam3") {
+  const needsPromptBoxes =
+    svc.model === "sam2" ||
+    (svc.model === "sam3" &&
+      String(svc.default_params?.prompt_mode ?? "box").toLowerCase() !== "text")
+  if (needsPromptBoxes) {
     dataDict.boxes = JSON.stringify([
       { x1: 120, y1: 80, x2: 360, y2: 290, label: "defect" },
     ])

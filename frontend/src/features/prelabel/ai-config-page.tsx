@@ -160,7 +160,7 @@ export function AiConfigPage() {
               <div>
                 <div className="text-xs text-muted-foreground">模型权重配置</div>
                 <div className="mt-0.5 text-xl font-semibold tabular-nums">
-                  {readyModelsCount} / {models.length || 6}
+                  {readyModelsCount} / {models.length || 11}
                   <span className="ml-1.5 text-xs font-normal text-muted-foreground">
                     已就绪
                   </span>
@@ -232,7 +232,7 @@ export function AiConfigPage() {
           </TabsTrigger>
           <TabsTrigger value="models" className="gap-1.5">
             <HardDrive className="size-3.5" />
-            模型权重配置 ({readyModelsCount}/{models.length || 6})
+            模型权重配置 ({readyModelsCount}/{models.length || 11})
           </TabsTrigger>
           <TabsTrigger value="llm" className="gap-1.5">
             <Bot className="size-3.5" />

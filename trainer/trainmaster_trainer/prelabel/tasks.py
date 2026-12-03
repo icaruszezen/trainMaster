@@ -35,6 +35,7 @@ from ..model_export import (
 from ..review_inference import inference_env
 from .registry import (
     MODEL_SPECS,
+    check_weights_present,
     probe_capabilities,
     report_capabilities,
     resolve_models_dir,
@@ -107,16 +108,7 @@ def _sync_weights_if_needed(
     spec = MODEL_SPECS.get(model_key)
     if spec is None:
         return models_dir
-    ready = True
-    for rel, is_dir in spec.weight_paths:
-        p = models_dir / rel
-        if is_dir:
-            if not p.is_dir() or not any(p.rglob("*")):
-                ready = False
-                break
-        elif not p.is_file() or p.stat().st_size <= 0:
-            ready = False
-            break
+    ready, _ = check_weights_present(models_dir, spec)
     if ready:
         return models_dir
 
@@ -268,13 +260,29 @@ class PrelabelWorkerProcess:
         *,
         params: dict[str, Any] | None = None,
         ok_paths: list[str] | None = None,
+        points: list[list[float]] | None = None,
     ) -> dict[str, Any]:
         req: dict[str, Any] = {"id": item_id, "path": path, "boxes": boxes or []}
+        if points:
+            req["points"] = points
         if params:
             req["params"] = params
         if ok_paths:
             req["ok_paths"] = ok_paths
         return self._roundtrip(req, timeout=self.image_timeout)
+
+    def infer_batch(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        params: dict[str, Any] | None = None,
+        item_id: Any = "infer_batch",
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"cmd": "infer_batch", "id": item_id, "items": items}
+        if params:
+            req["params"] = params
+        timeout = max(self.image_timeout, self.image_timeout * min(4.0, max(1.0, len(items) / 4.0)))
+        return self._roundtrip(req, timeout=timeout)
 
     def fit_ok(self, ok_paths: list[str], *, item_id: Any = "fit_ok") -> dict[str, Any]:
         return self._roundtrip(
@@ -436,6 +444,11 @@ class PrelabelStepTask:
                 batch.clear()
                 last_flush = time.monotonic()
 
+            use_batch_mode = model_key == "musc" or (
+                model_key == "dinov2" and bool(params.get("batch_zero_shot")) and not ok_paths
+            )
+            chunk_size = max(2, min(64, int(params.get("batch_size", 16))))
+
             try:
                 after = 0
                 img_dir = work_dir / "targets"
@@ -450,35 +463,105 @@ class PrelabelStepTask:
                     items = page.get("items") or []
                     if not items:
                         break
-                    for item in items:
-                        if self._cancel.is_set():
-                            raise TaskFailed("训练节点正在停止，预标注已中断", retryable=True)
-                        item_id = int(item["id"])
-                        after = max(after, item_id)
-                        fname = Path(str(item.get("file_name") or f"{item_id}.jpg")).name
-                        local_img = img_dir / f"{item_id}_{fname}"
-                        in_boxes = item.get("boxes") or []
-                        input_boxes_total += len(in_boxes)
-                        try:
-                            _download_file(self.client, self.node_key, str(item["url"]), local_img)
-                            res = worker.infer(item_id, str(local_img), in_boxes)
-                        except Exception as exc:
-                            res = {"id": item_id, "ok": False, "error": str(exc)}
-                        finally:
-                            with contextlib.suppress(OSError):
-                                local_img.unlink()
+                    if use_batch_mode:
+                        for offset in range(0, len(items), chunk_size):
+                            if self._cancel.is_set():
+                                raise TaskFailed("训练节点正在停止，预标注已中断", retryable=True)
+                            chunk = items[offset : offset + chunk_size]
+                            req_items: list[dict[str, Any]] = []
+                            local_files: list[Path] = []
+                            failed_early: list[dict[str, Any]] = []
+                            for item in chunk:
+                                item_id = int(item["id"])
+                                after = max(after, item_id)
+                                fname = Path(str(item.get("file_name") or f"{item_id}.jpg")).name
+                                local_img = img_dir / f"{item_id}_{fname}"
+                                in_boxes = item.get("boxes") or []
+                                in_points = item.get("points") or []
+                                input_boxes_total += len(in_boxes)
+                                try:
+                                    _download_file(
+                                        self.client, self.node_key, str(item["url"]), local_img
+                                    )
+                                    local_files.append(local_img)
+                                    req_items.append(
+                                        {
+                                            "id": item_id,
+                                            "path": str(local_img),
+                                            "boxes": in_boxes,
+                                            "points": in_points,
+                                        }
+                                    )
+                                except Exception as exc:
+                                    failed_early.append(
+                                        {"id": item_id, "ok": False, "error": str(exc)}
+                                    )
+                            try:
+                                if req_items:
+                                    resp = worker.infer_batch(req_items, item_id=f"batch-{after}")
+                                    if resp.get("ok"):
+                                        chunk_results = list(resp.get("results") or [])
+                                    else:
+                                        err_msg = str(resp.get("error") or "批量推理失败")
+                                        chunk_results = [
+                                            {"id": ri["id"], "ok": False, "error": err_msg}
+                                            for ri in req_items
+                                        ]
+                                else:
+                                    chunk_results = []
+                            finally:
+                                for lf in local_files:
+                                    with contextlib.suppress(OSError):
+                                        lf.unlink()
 
-                        if res.get("ok"):
-                            output_boxes_total += len(res.get("boxes") or [])
-                            masks_total += sum(1 for m in (res.get("masks_b64") or []) if m)
-                        batch.append(res)
-
-                        now = time.monotonic()
-                        if len(batch) >= FLUSH_COUNT or now - last_flush >= FLUSH_INTERVAL:
+                            for res in failed_early + chunk_results:
+                                if res.get("ok"):
+                                    output_boxes_total += len(res.get("boxes") or [])
+                                    masks_total += sum(1 for m in (res.get("masks_b64") or []) if m)
+                                batch.append(res)
                             flush_batch()
-                        if now - last_hb >= self.progress_interval:
-                            self._heartbeat("inferring")
-                            last_hb = now
+                            now = time.monotonic()
+                            if now - last_hb >= self.progress_interval:
+                                self._heartbeat("inferring")
+                                last_hb = now
+                    else:
+                        for item in items:
+                            if self._cancel.is_set():
+                                raise TaskFailed("训练节点正在停止，预标注已中断", retryable=True)
+                            item_id = int(item["id"])
+                            after = max(after, item_id)
+                            fname = Path(str(item.get("file_name") or f"{item_id}.jpg")).name
+                            local_img = img_dir / f"{item_id}_{fname}"
+                            in_boxes = item.get("boxes") or []
+                            in_points = item.get("points") or []
+                            input_boxes_total += len(in_boxes)
+                            try:
+                                _download_file(
+                                    self.client, self.node_key, str(item["url"]), local_img
+                                )
+                                res = worker.infer(
+                                    item_id,
+                                    str(local_img),
+                                    in_boxes,
+                                    points=in_points or None,
+                                )
+                            except Exception as exc:
+                                res = {"id": item_id, "ok": False, "error": str(exc)}
+                            finally:
+                                with contextlib.suppress(OSError):
+                                    local_img.unlink()
+
+                            if res.get("ok"):
+                                output_boxes_total += len(res.get("boxes") or [])
+                                masks_total += sum(1 for m in (res.get("masks_b64") or []) if m)
+                            batch.append(res)
+
+                            now = time.monotonic()
+                            if len(batch) >= FLUSH_COUNT or now - last_flush >= FLUSH_INTERVAL:
+                                flush_batch()
+                            if now - last_hb >= self.progress_interval:
+                                self._heartbeat("inferring")
+                                last_hb = now
                 flush_batch()
             finally:
                 worker.close()
@@ -616,7 +699,12 @@ class PrelabelInvokeTask:
                         "ok_paths": ok_paths,
                     }
                 )
-                out = worker.infer(inv_id, str(target_path), self.task.get("boxes") or [])
+                out = worker.infer(
+                    inv_id,
+                    str(target_path),
+                    self.task.get("boxes") or [],
+                    points=self.task.get("points") or None,
+                )
             finally:
                 worker.close()
                 self._worker = None
@@ -699,6 +787,93 @@ class PrelabelWeightDownloadTask:
                 timeout=15.0,
             )
 
+    def _download_single_weight(
+        self, model_key: str, source: str, models_dir: Path, wf: Mapping[str, Any]
+    ) -> None:
+        rel = str(wf.get("path", "")).strip()
+        dest = models_dir / rel
+        dl_url = str(wf.get("download_url") or "")
+        hf_repo = str(wf.get("hf_repo") or "")
+        ms_repo = str(wf.get("ms_repo") or "")
+
+        if dl_url:
+            self._progress("downloading", f"正在下载 {rel}...")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(dest.suffix + ".part")
+            with (
+                urllib.request.urlopen(dl_url, timeout=600) as resp,
+                open(tmp, "wb") as out,
+            ):
+                total = int(resp.headers.get("Content-Length") or 0)
+                got = 0
+                last_rep = time.monotonic()
+                while chunk := resp.read(1 << 20):
+                    if self._cancel.is_set():
+                        raise TaskFailed("下载已取消", retryable=True)
+                    out.write(chunk)
+                    got += len(chunk)
+                    if time.monotonic() - last_rep >= 3.0:
+                        self._progress("downloading", f"正在下载 {rel}", got, total)
+                        last_rep = time.monotonic()
+            tmp.replace(dest)
+            return
+
+        prefer_hf = source in ("mirror", "official") or not ms_repo
+        if ms_repo and not prefer_hf:
+            self._progress("downloading", f"正在从 ModelScope 拉取 {ms_repo}...")
+            target_dir = dest if wf.get("is_dir") else dest.parent
+            target_dir.mkdir(parents=True, exist_ok=True)
+            py = resolve_python_for_model(model_key)
+            proc = subprocess.run(
+                [
+                    py,
+                    "-c",
+                    "from modelscope.hub.snapshot_download import snapshot_download; "
+                    "import sys; snapshot_download(sys.argv[1], local_dir=sys.argv[2])",
+                    ms_repo,
+                    str(target_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3600,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return
+            if not hf_repo:
+                raise RuntimeError(f"ModelScope 拉取 {ms_repo} 失败：{proc.stderr[-1000:]}")
+            log.warning(
+                "ModelScope download failed for %s, falling back to HF: %s", ms_repo, hf_repo
+            )
+
+        if hf_repo:
+            self._progress("downloading", f"正在从 HuggingFace 拉取 {hf_repo}...")
+            target_dir = dest if wf.get("is_dir") else dest.parent
+            target_dir.mkdir(parents=True, exist_ok=True)
+            py = resolve_python_for_model(model_key)
+            env = dict(os.environ)
+            env.pop("HF_HUB_OFFLINE", None)
+            env.pop("TRANSFORMERS_OFFLINE", None)
+            if source in ("auto", "mirror"):
+                env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+            proc = subprocess.run(
+                [
+                    py,
+                    "-c",
+                    "from huggingface_hub import snapshot_download; "
+                    "import sys; snapshot_download(sys.argv[1], local_dir=sys.argv[2])",
+                    hf_repo,
+                    str(target_dir),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3600,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"HuggingFace 拉取 {hf_repo} 失败：{proc.stderr[-1000:]}")
+
     def run(self) -> str:
         model_key = str(self.task.get("model", ""))
         source = str(self.task.get("source", "auto"))
@@ -710,81 +885,18 @@ class PrelabelWeightDownloadTask:
             for wf in files:
                 if self._cancel.is_set():
                     raise TaskFailed("下载被节点停止中断", retryable=True)
-                rel = str(wf.get("path", "")).strip()
-                dest = models_dir / rel
-                dl_url = str(wf.get("download_url") or "")
-                hf_repo = str(wf.get("hf_repo") or "")
-                ms_repo = str(wf.get("ms_repo") or "")
-
-                if dl_url:
-                    self._progress("downloading", f"正在下载 {rel}...")
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = dest.with_suffix(dest.suffix + ".part")
-                    with (
-                        urllib.request.urlopen(dl_url, timeout=600) as resp,
-                        open(tmp, "wb") as out,
-                    ):
-                        total = int(resp.headers.get("Content-Length") or 0)
-                        got = 0
-                        last_rep = time.monotonic()
-                        while chunk := resp.read(1 << 20):
-                            if self._cancel.is_set():
-                                raise TaskFailed("下载已取消", retryable=True)
-                            out.write(chunk)
-                            got += len(chunk)
-                            if time.monotonic() - last_rep >= 3.0:
-                                self._progress("downloading", f"正在下载 {rel}", got, total)
-                                last_rep = time.monotonic()
-                    tmp.replace(dest)
-                elif ms_repo:
-                    self._progress("downloading", f"正在从 ModelScope 拉取 {ms_repo}...")
-                    target_dir = dest if wf.get("is_dir") else dest.parent
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    py = resolve_python_for_model(model_key)
-                    proc = subprocess.run(
-                        [
-                            py,
-                            "-c",
-                            "from modelscope.hub.snapshot_download import snapshot_download; "
-                            "import sys; snapshot_download(sys.argv[1], local_dir=sys.argv[2])",
-                            ms_repo,
-                            str(target_dir),
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=3600,
-                        check=False,
-                    )
-                    if proc.returncode != 0:
-                        raise RuntimeError(f"ModelScope 拉取 {ms_repo} 失败：{proc.stderr[-1000:]}")
-                elif hf_repo:
-                    self._progress("downloading", f"正在从 HuggingFace 拉取 {hf_repo}...")
-                    dest.mkdir(parents=True, exist_ok=True)
-                    py = resolve_python_for_model(model_key)
-                    env = dict(os.environ)
-                    env.pop("HF_HUB_OFFLINE", None)
-                    env.pop("TRANSFORMERS_OFFLINE", None)
-                    if source in ("auto", "mirror"):
-                        env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-                    proc = subprocess.run(
-                        [
-                            py,
-                            "-c",
-                            "from huggingface_hub import snapshot_download; "
-                            "import sys; snapshot_download(sys.argv[1], local_dir=sys.argv[2])",
-                            hf_repo,
-                            str(dest),
-                        ],
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=3600,
-                        check=False,
-                    )
-                    if proc.returncode != 0:
-                        raise RuntimeError(
-                            f"HuggingFace 拉取 {hf_repo} 失败：{proc.stderr[-1000:]}"
-                        )
+                is_optional = bool(wf.get("optional"))
+                try:
+                    self._download_single_weight(model_key, source, models_dir, wf)
+                except TaskFailed:
+                    raise
+                except Exception as exc:
+                    if is_optional:
+                        rel = str(wf.get("path", "")).strip()
+                        log.warning("Optional weight %s download skipped: %s", rel, exc)
+                        self._progress("downloading", f"可选权重 {rel} 跳过（{exc}）")
+                        continue
+                    raise
 
             # Refresh capabilities immediately after download completes.
             caps = probe_capabilities(models_dir)

@@ -120,13 +120,32 @@ export function ModelsAndWeightsTab({
                       <Badge variant="secondary" className="text-[11px]">
                         {CATEGORY_LABELS[m.category]}
                       </Badge>
-                      {(m.produces_heatmaps || m.key === "dinov2" || m.key === "anomalib") && (
+                      {(m.produces_heatmaps ||
+                        m.key === "dinov2" ||
+                        m.key === "anomalib" ||
+                        m.key === "musc") && (
                         <Badge
                           variant="outline"
                           className="gap-1 border-orange-500/40 bg-orange-500/10 text-[11px] text-orange-700 dark:text-orange-300"
                         >
                           <Flame className="size-3" />
                           输出热力图
+                        </Badge>
+                      )}
+                      {m.produces_masks && (
+                        <Badge
+                          variant="outline"
+                          className="border-cyan-500/40 bg-cyan-500/10 text-[11px] text-cyan-700 dark:text-cyan-300"
+                        >
+                          像素 Mask
+                        </Badge>
+                      )}
+                      {m.supports_batch_mode && (
+                        <Badge
+                          variant="outline"
+                          className="border-violet-500/40 bg-violet-500/10 text-[11px] text-violet-700 dark:text-violet-300"
+                        >
+                          零 OK 批量互评
                         </Badge>
                       )}
                       <Badge
@@ -194,7 +213,7 @@ export function ModelsAndWeightsTab({
                           key={wf.path}
                           className="flex items-center justify-between gap-2 text-[11px]"
                         >
-                          <div className="flex min-w-0 items-center gap-1.5">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                             {wf.present ? (
                               <CheckCircle2 className="size-3.5 shrink-0 text-emerald-500" />
                             ) : (
@@ -202,9 +221,22 @@ export function ModelsAndWeightsTab({
                             )}
                             <code className="truncate font-mono">{wf.path}</code>
                             <span className="text-muted-foreground">({wf.approx_size})</span>
+                            {wf.optional && (
+                              <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                                可选
+                              </Badge>
+                            )}
+                            {wf.alternatives && wf.alternatives.length > 0 && (
+                              <span
+                                className="text-[10px] text-muted-foreground"
+                                title={`可替代权重：${wf.alternatives.join(" / ")}`}
+                              >
+                                或 {wf.alternatives[0]}
+                              </span>
+                            )}
                           </div>
                           <span className="shrink-0 tabular-nums text-muted-foreground">
-                            {wf.present ? formatBytes(wf.size_bytes) : "未放置"}
+                            {wf.present ? formatBytes(wf.size_bytes) : wf.optional ? "未放置（可选）" : "未放置"}
                           </span>
                         </div>
                       ))}

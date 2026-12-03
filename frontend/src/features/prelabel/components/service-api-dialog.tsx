@@ -83,7 +83,9 @@ export function ServiceApiDialog({ service, onOpenChange }: Props) {
       setRevealedKey(service.api_key ?? "")
       setParamsText(JSON.stringify(service.default_params ?? {}, null, 2))
       setBoxesText(
-        service.model === "sam3"
+        service.model === "sam2" ||
+          (service.model === "sam3" &&
+            String(service.default_params?.prompt_mode ?? "box").toLowerCase() !== "text")
           ? JSON.stringify([{ x1: 60, y1: 60, x2: 240, y2: 220, label: "defect" }], null, 2)
           : ""
       )
@@ -106,7 +108,10 @@ export function ServiceApiDialog({ service, onOpenChange }: Props) {
 
   const directBase = resolveServiceDirectUrl(service)
   const proxyBase = resolveServiceProxyUrl(service)
-  const needsOK = service.model === "dinov2" || service.model === "anomalib"
+  const needsOK =
+    service.model === "dinov2" ||
+    service.model === "anomalib" ||
+    service.model === "musc"
 
   const curlMultipart = buildServiceCurlSnippet(service, {
     mode: "multipart",
@@ -380,9 +385,12 @@ export function ServiceApiDialog({ service, onOpenChange }: Props) {
                   />
                 </div>
 
-                {service.model === "sam3" && (
+                {(service.model === "sam2" || service.model === "sam3") && (
                   <div className="grid gap-1.5">
-                    <Label className="text-xs">boxes（SAM 3 必填候选框 JSON 数组）</Label>
+                    <Label className="text-xs">
+                      boxes（{MODEL_LABELS[service.model]} 候选框 JSON 数组
+                      {service.model === "sam3" ? "，PCS 文本模式可留空" : ""}）
+                    </Label>
                     <Textarea
                       rows={4}
                       value={boxesText}

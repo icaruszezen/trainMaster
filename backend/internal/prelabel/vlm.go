@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -26,6 +27,29 @@ import (
 // vlmPanelSize is the square side (px) of each panel in the 3-panel comparison image.
 const vlmPanelSize = 384
 
+// vlmDirectMaxSide is the max side length (px) when encoding full images for direct VLM detection/grounding.
+const vlmDirectMaxSide = 1280
+
+var (
+	thinkTagRe   = regexp.MustCompile(`(?is)<think>.*?</think>`)
+	thoughtTagRe = regexp.MustCompile(`(?is)<thought>.*?</thought>`)
+)
+
+// stripThinkBlocks removes <think>...</think> and <thought>...</thought> reasoning
+// preambles emitted by Thinking VLMs (Qwen3.5, Gemma 4, GLM-4.6V, etc.) before JSON parsing.
+func stripThinkBlocks(raw string) string {
+	s := thinkTagRe.ReplaceAllString(raw, "")
+	s = thoughtTagRe.ReplaceAllString(s, "")
+	// Handle occasional unclosed opening tag before final JSON if a provider trimmed the closing tag.
+	if idx := strings.LastIndex(strings.ToLower(s), "</think>"); idx >= 0 {
+		s = s[idx+len("</think>"):]
+	}
+	if idx := strings.LastIndex(strings.ToLower(s), "</thought>"); idx >= 0 {
+		s = s[idx+len("</thought>"):]
+	}
+	return strings.TrimSpace(s)
+}
+
 // decodeImageBytes decodes standard image formats supported by trainMaster.
 func decodeImageBytes(data []byte) (image.Image, error) {
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -35,11 +59,73 @@ func decodeImageBytes(data []byte) (image.Image, error) {
 	return img, nil
 }
 
+// encodeProportionalJPEG encodes img preserving exact aspect ratio (no letterbox padding)
+// scaled down if max(w,h) > maxSide, so normalized [0,1000] / [0,1] coordinates map linearly to original pixels.
+func encodeProportionalJPEG(img image.Image, maxSide int) ([]byte, error) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("图片尺寸无效")
+	}
+	target := img
+	if maxSide > 0 && (w > maxSide || h > maxSide) {
+		scale := math.Min(float64(maxSide)/float64(w), float64(maxSide)/float64(h))
+		nw := max(1, int(math.Round(float64(w)*scale)))
+		nh := max(1, int(math.Round(float64(h)*scale)))
+		dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+		xdraw.BiLinear.Scale(dst, dst.Bounds(), img, b, xdraw.Over, nil)
+		target = dst
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, target, &jpeg.Options{Quality: 90}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // buildReviewPanel builds a JPEG image for VLM inspection:
 //   - If refImg != nil: 3-panel side-by-side layout matching 预标注.md:
 //     [Left: target ROI crop with box highlight | Mid: same-region OK reference crop | Right: full target image with box location]
 //   - If refImg == nil: 2-panel layout [Left: target ROI crop with box highlight | Right: full target image with box location]
 func buildReviewPanel(targetImg, refImg image.Image, box Box) ([]byte, error) {
+	panels, err := buildReviewPanelImages(targetImg, refImg, box, vlmPanelSize)
+	if err != nil {
+		return nil, err
+	}
+	gap := 8
+	totalW := len(panels)*vlmPanelSize + (len(panels)-1)*gap
+	canvas := image.NewRGBA(image.Rect(0, 0, totalW, vlmPanelSize))
+	fillSolid(canvas, color.RGBA{R: 24, G: 24, B: 27, A: 255})
+	for i, p := range panels {
+		ox := i * (vlmPanelSize + gap)
+		xdraw.Copy(canvas, image.Pt(ox, 0), p, p.Bounds(), xdraw.Over, nil)
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: 88}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// buildReviewMultiImages encodes each review panel as a separate higher-res (512px) JPEG
+// for native multi-image VLMs (Qwen3.5 / Qwen3-VL / Gemma 4 / GLM-4.6V).
+func buildReviewMultiImages(targetImg, refImg image.Image, box Box) ([][]byte, error) {
+	panels, err := buildReviewPanelImages(targetImg, refImg, box, 512)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]byte, 0, len(panels))
+	for _, p := range panels {
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, p, &jpeg.Options{Quality: 90}); err != nil {
+			return nil, err
+		}
+		out = append(out, buf.Bytes())
+	}
+	return out, nil
+}
+
+func buildReviewPanelImages(targetImg, refImg image.Image, box Box, sidePx int) ([]*image.RGBA, error) {
 	tb := targetImg.Bounds()
 	w, h := tb.Dx(), tb.Dy()
 	if w <= 0 || h <= 0 {
@@ -60,17 +146,15 @@ func buildReviewPanel(targetImg, refImg image.Image, box Box) ([]byte, error) {
 	cropY2 := min(h, cropY1+side)
 	cropRect := image.Rect(tb.Min.X+cropX1, tb.Min.Y+cropY1, tb.Min.X+cropX2, tb.Min.Y+cropY2)
 
-	left := scaleToSquare(targetImg, cropRect, vlmPanelSize)
-	// Draw red highlight rectangle around the box inside the zoomed crop.
-	rx1 := int(float64(x1-cropX1) / float64(max(1, cropX2-cropX1)) * float64(vlmPanelSize))
-	ry1 := int(float64(y1-cropY1) / float64(max(1, cropY2-cropY1)) * float64(vlmPanelSize))
-	rx2 := int(float64(x2-cropX1) / float64(max(1, cropX2-cropX1)) * float64(vlmPanelSize))
-	ry2 := int(float64(y2-cropY1) / float64(max(1, cropY2-cropY1)) * float64(vlmPanelSize))
+	left := scaleToSquare(targetImg, cropRect, sidePx)
+	rx1 := int(float64(x1-cropX1) / float64(max(1, cropX2-cropX1)) * float64(sidePx))
+	ry1 := int(float64(y1-cropY1) / float64(max(1, cropY2-cropY1)) * float64(sidePx))
+	rx2 := int(float64(x2-cropX1) / float64(max(1, cropX2-cropX1)) * float64(sidePx))
+	ry2 := int(float64(y2-cropY1) / float64(max(1, cropY2-cropY1)) * float64(sidePx))
 	drawRectOutline(left, image.Rect(rx1, ry1, rx2, ry2), color.RGBA{R: 239, G: 68, B: 68, A: 255}, 3)
 
-	// Full context panel with box location.
-	right := scaleLetterbox(targetImg, vlmPanelSize)
-	fx1, fy1, fx2, fy2 := mapLetterboxRect(w, h, vlmPanelSize, x1, y1, x2, y2)
+	right := scaleLetterbox(targetImg, sidePx)
+	fx1, fy1, fx2, fy2 := mapLetterboxRect(w, h, sidePx, x1, y1, x2, y2)
 	drawRectOutline(right, image.Rect(fx1, fy1, fx2, fy2), color.RGBA{R: 239, G: 68, B: 68, A: 255}, 3)
 
 	panels := []*image.RGBA{left}
@@ -78,31 +162,17 @@ func buildReviewPanel(targetImg, refImg image.Image, box Box) ([]byte, error) {
 		rb := refImg.Bounds()
 		rw, rh := rb.Dx(), rb.Dy()
 		if rw > 0 && rh > 0 {
-			// Map proportional coordinates onto reference image so slight resolution differences still align.
 			rcx1 := clampInt(int(float64(cropX1)/float64(w)*float64(rw)), 0, rw-1)
 			rcy1 := clampInt(int(float64(cropY1)/float64(h)*float64(rh)), 0, rh-1)
 			rcx2 := clampInt(int(float64(cropX2)/float64(w)*float64(rw)), rcx1+1, rw)
 			rcy2 := clampInt(int(float64(cropY2)/float64(h)*float64(rh)), rcy1+1, rh)
-			mid := scaleToSquare(refImg, image.Rect(rb.Min.X+rcx1, rb.Min.Y+rcy1, rb.Min.X+rcx2, rb.Min.Y+rcy2), vlmPanelSize)
+			mid := scaleToSquare(refImg, image.Rect(rb.Min.X+rcx1, rb.Min.Y+rcy1, rb.Min.X+rcx2, rb.Min.Y+rcy2), sidePx)
 			drawRectOutline(mid, image.Rect(rx1, ry1, rx2, ry2), color.RGBA{R: 34, G: 197, B: 94, A: 255}, 2)
 			panels = append(panels, mid)
 		}
 	}
 	panels = append(panels, right)
-
-	gap := 8
-	totalW := len(panels)*vlmPanelSize + (len(panels)-1)*gap
-	canvas := image.NewRGBA(image.Rect(0, 0, totalW, vlmPanelSize))
-	fillSolid(canvas, color.RGBA{R: 24, G: 24, B: 27, A: 255})
-	for i, p := range panels {
-		ox := i * (vlmPanelSize + gap)
-		xdraw.Copy(canvas, image.Pt(ox, 0), p, p.Bounds(), xdraw.Over, nil)
-	}
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: 88}); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return panels, nil
 }
 
 // buildWholeImagePanel renders the full target image (and optional OK reference side-by-side) for whole-image VLM review.
@@ -208,24 +278,57 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-// reviewBoxWithVLM runs N-vote VLM verification for a single candidate box.
+// reviewBoxWithVLM runs N-vote VLM verification for a single candidate box (single-panel collage mode).
 func (s *Service) reviewBoxWithVLM(ctx context.Context, cfg VLMRuntimeConfig, targetImg, refImg image.Image, box Box, hint string, allowedLabels []string) (VLMBoxVerdict, error) {
-	panelJPEG, err := buildReviewPanel(targetImg, refImg, box)
-	if err != nil {
-		return VLMBoxVerdict{}, err
+	return s.reviewBoxWithVLMOpts(ctx, cfg, targetImg, refImg, box, hint, allowedLabels, false)
+}
+
+func (s *Service) reviewBoxWithVLMOpts(ctx context.Context, cfg VLMRuntimeConfig, targetImg, refImg image.Image, box Box, hint string, allowedLabels []string, multiImage bool) (VLMBoxVerdict, error) {
+	var imgs [][]byte
+	if multiImage {
+		var err error
+		imgs, err = buildReviewMultiImages(targetImg, refImg, box)
+		if err != nil {
+			return VLMBoxVerdict{}, err
+		}
+	} else {
+		panelJPEG, err := buildReviewPanel(targetImg, refImg, box)
+		if err != nil {
+			return VLMBoxVerdict{}, err
+		}
+		imgs = [][]byte{panelJPEG}
 	}
-	prompt := buildBoxReviewPrompt(refImg != nil, box.Label, hint, allowedLabels)
-	return s.voteVLMBox(ctx, cfg, panelJPEG, prompt, box.Label, allowedLabels)
+	prompt := buildBoxReviewPrompt(refImg != nil, multiImage, box.Label, hint, allowedLabels)
+	return s.voteVLMBoxMulti(ctx, cfg, imgs, prompt, box.Label, allowedLabels)
 }
 
 // reviewWholeImageWithVLM runs N-vote whole-image VLM classification without bounding boxes.
 func (s *Service) reviewWholeImageWithVLM(ctx context.Context, cfg VLMRuntimeConfig, targetImg, refImg image.Image, hint string, allowedLabels []string) (ImageVerdict, error) {
-	panelJPEG, err := buildWholeImagePanel(targetImg, refImg)
-	if err != nil {
-		return ImageVerdict{}, err
+	return s.reviewWholeImageWithVLMOpts(ctx, cfg, targetImg, refImg, hint, allowedLabels, false)
+}
+
+func (s *Service) reviewWholeImageWithVLMOpts(ctx context.Context, cfg VLMRuntimeConfig, targetImg, refImg image.Image, hint string, allowedLabels []string, multiImage bool) (ImageVerdict, error) {
+	var imgs [][]byte
+	if multiImage {
+		tBytes, err := encodeProportionalJPEG(targetImg, vlmDirectMaxSide)
+		if err != nil {
+			return ImageVerdict{}, err
+		}
+		imgs = append(imgs, tBytes)
+		if refImg != nil {
+			if rBytes, rerr := encodeProportionalJPEG(refImg, vlmDirectMaxSide); rerr == nil {
+				imgs = append(imgs, rBytes)
+			}
+		}
+	} else {
+		panelJPEG, err := buildWholeImagePanel(targetImg, refImg)
+		if err != nil {
+			return ImageVerdict{}, err
+		}
+		imgs = [][]byte{panelJPEG}
 	}
-	prompt := buildWholeImagePrompt(refImg != nil, hint, allowedLabels)
-	bv, err := s.voteVLMBox(ctx, cfg, panelJPEG, prompt, "defect", allowedLabels)
+	prompt := buildWholeImagePrompt(refImg != nil, multiImage, hint, allowedLabels)
+	bv, err := s.voteVLMBoxMulti(ctx, cfg, imgs, prompt, "defect", allowedLabels)
 	if err != nil {
 		return ImageVerdict{}, err
 	}
@@ -240,10 +343,94 @@ func (s *Service) reviewWholeImageWithVLM(ctx context.Context, cfg VLMRuntimeCon
 	}, nil
 }
 
-func buildBoxReviewPrompt(hasRef bool, initialLabel, hint string, allowedLabels []string) string {
+// detectWithVLM directly localizes bounding boxes (mode="detect"|"ground") or 2D points (mode="point")
+// from an image using a grounding-capable VLM (Qwen3.5, Qwen3-VL, Gemma 4, GLM-4.6V, Claude, GPT-4o, etc.).
+func (s *Service) detectWithVLM(
+	ctx context.Context,
+	cfg VLMRuntimeConfig,
+	targetImg, refImg image.Image,
+	mode, detectPrompt, hint, coordFormat string,
+	allowedLabels []string,
+	maxBoxes int,
+) ([]Box, [][2]float64, error) {
+	tb := targetImg.Bounds()
+	w, h := tb.Dx(), tb.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, nil, fmt.Errorf("图片尺寸无效")
+	}
+	if maxBoxes <= 0 {
+		maxBoxes = 20
+	}
+	targetJPEG, err := encodeProportionalJPEG(targetImg, vlmDirectMaxSide)
+	if err != nil {
+		return nil, nil, err
+	}
+	imgsB64 := []string{base64.StdEncoding.EncodeToString(targetJPEG)}
+	hasRef := false
+	if refImg != nil {
+		if refJPEG, rerr := encodeProportionalJPEG(refImg, vlmDirectMaxSide); rerr == nil {
+			imgsB64 = append(imgsB64, base64.StdEncoding.EncodeToString(refJPEG))
+			hasRef = true
+		}
+	}
+	prompt := buildDirectDetectPrompt(mode, hasRef, detectPrompt, hint, allowedLabels, maxBoxes)
+	reply, err := s.callVLMAPIMulti(ctx, cfg, prompt, imgsB64, 1536)
+	if err != nil {
+		return nil, nil, err
+	}
+	return parseVLMDetectJSON(reply, w, h, coordFormat, cfg.Model, allowedLabels, maxBoxes)
+}
+
+func buildDirectDetectPrompt(mode string, hasRef bool, detectPrompt, hint string, allowedLabels []string, maxBoxes int) string {
+	var b strings.Builder
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "point" {
+		b.WriteString("你是工业视觉与目标定位专家。请直接定位图中指定目标或缺陷的中心点位坐标。\n")
+	} else {
+		b.WriteString("你是工业视觉与目标检测专家。请直接定位图中所有符合要求的缺陷或目标，并输出精确的二维边界框。\n")
+	}
+	if hasRef {
+		b.WriteString("第 1 张图是待检测目标图（所有输出坐标必须基于第 1 张图），第 2 张图是正常参考图（OK 样本），请对比第 2 张图排除正常结构与反光干扰。\n")
+	}
+	q := strings.TrimSpace(detectPrompt)
+	if q == "" {
+		q = "请定位图中所有表面缺陷、划痕、凹坑、缺口或异物污渍"
+	}
+	b.WriteString("定位要求：")
+	b.WriteString(q)
+	b.WriteString("\n")
+	if strings.TrimSpace(hint) != "" {
+		b.WriteString("补充判定规则：")
+		b.WriteString(strings.TrimSpace(hint))
+		b.WriteString("\n")
+	}
+	if len(allowedLabels) > 0 {
+		b.WriteString("优先使用以下类别标签命名：")
+		b.WriteString(strings.Join(allowedLabels, "、"))
+		b.WriteString("\n")
+	}
+	if mode == "point" {
+		b.WriteString(fmt.Sprintf(`坐标采用相对 [0, 1000] 整数归一化坐标系（[x, y]，左上角为 [0, 0]，右下角为 [1000, 1000]），最多输出 %d 个点；若无目标请返回空数组 []。
+请严格只输出 JSON 数组（不要输出 Markdown 代码块或多余文字）：
+[{"label": "类别名", "point_2d": [x, y], "score": 0.9, "reason": "简短中文依据"}]`, maxBoxes))
+	} else {
+		b.WriteString(fmt.Sprintf(`坐标采用相对 [0, 1000] 整数归一化坐标系（[x1, y1, x2, y2]，左上角为 [0, 0]，右下角为 [1000, 1000]），最多输出 %d 个框；若无缺陷/目标请严格返回空数组 []。
+请严格只输出 JSON 数组（不要输出 Markdown 代码块或多余文字）：
+[{"label": "类别名", "bbox_2d": [x1, y1, x2, y2], "score": 0.9, "reason": "简短中文依据"}]`, maxBoxes))
+	}
+	return b.String()
+}
+
+func buildBoxReviewPrompt(hasRef, multiImage bool, initialLabel, hint string, allowedLabels []string) string {
 	var b strings.Builder
 	b.WriteString("你是工业视觉质检专家。请审核图中红框标出的候选区域是否为真实缺陷或目标。\n")
-	if hasRef {
+	if multiImage {
+		if hasRef {
+			b.WriteString("共提供 3 张图：第 1 张=待检区域放大（红框为候选区域），第 2 张=正常参考图对应区域（绿框），第 3 张=待检全图与候选位置。\n")
+		} else {
+			b.WriteString("共提供 2 张图：第 1 张=待检区域放大（红框为候选区域），第 2 张=待检全图与候选位置。\n")
+		}
+	} else if hasRef {
 		b.WriteString("图像为三栏对比图：左栏=待检区域放大（红框为候选区域），中栏=正常参考图对应区域（绿框），右栏=待检全图与候选位置。\n")
 	} else {
 		b.WriteString("图像为两栏图：左栏=待检区域放大（红框为候选区域），右栏=待检全图与候选位置。\n")
@@ -268,11 +455,15 @@ func buildBoxReviewPrompt(hasRef bool, initialLabel, hint string, allowedLabels 
 	return b.String()
 }
 
-func buildWholeImagePrompt(hasRef bool, hint string, allowedLabels []string) string {
+func buildWholeImagePrompt(hasRef, multiImage bool, hint string, allowedLabels []string) string {
 	var b strings.Builder
 	b.WriteString("你是工业视觉质检专家。请对整张图片做出 OK/NG 缺陷判定。\n")
 	if hasRef {
-		b.WriteString("左图=待检产品图，右图=正常参考图。\n")
+		if multiImage {
+			b.WriteString("第 1 张图=待检产品图，第 2 张图=正常参考图。\n")
+		} else {
+			b.WriteString("左图=待检产品图，右图=正常参考图。\n")
+		}
 	}
 	if strings.TrimSpace(hint) != "" {
 		b.WriteString("业务判定说明：")
@@ -298,15 +489,20 @@ type rawVLMVerdict struct {
 	Confidence float64 `json:"confidence"`
 }
 
-func (s *Service) voteVLMBox(ctx context.Context, cfg VLMRuntimeConfig, jpegBytes []byte, prompt, fallbackLabel string, allowedLabels []string) (VLMBoxVerdict, error) {
+func (s *Service) voteVLMBoxMulti(ctx context.Context, cfg VLMRuntimeConfig, imagesJPEG [][]byte, prompt, fallbackLabel string, allowedLabels []string) (VLMBoxVerdict, error) {
 	votes := cfg.Votes
 	if votes < 1 {
 		votes = 1
 	}
-	imgB64 := base64.StdEncoding.EncodeToString(jpegBytes)
+	imgsB64 := make([]string, 0, len(imagesJPEG))
+	for _, raw := range imagesJPEG {
+		if len(raw) > 0 {
+			imgsB64 = append(imgsB64, base64.StdEncoding.EncodeToString(raw))
+		}
+	}
 	results := make([]rawVLMVerdict, 0, votes)
 	for i := 0; i < votes; i++ {
-		reply, err := s.callVLMAPI(ctx, cfg, prompt, imgB64)
+		reply, err := s.callVLMAPIMulti(ctx, cfg, prompt, imgsB64, 768)
 		if err != nil {
 			return VLMBoxVerdict{}, err
 		}
@@ -391,13 +587,25 @@ func normalizeDefectLabel(raw, fallback string, allowed []string) string {
 	return "defect"
 }
 
-func parseVLMVerdictJSON(reply string) (rawVLMVerdict, error) {
-	text := strings.TrimSpace(reply)
-	text = strings.TrimPrefix(text, "```json")
-	text = strings.TrimPrefix(text, "```")
-	text = strings.TrimSuffix(text, "```")
+func cleanJSONText(reply string) string {
+	text := stripThinkBlocks(reply)
 	text = strings.TrimSpace(text)
+	if strings.HasPrefix(text, "```") {
+		if idx := strings.IndexByte(text, '\n'); idx >= 0 {
+			text = text[idx+1:]
+		} else {
+			text = strings.TrimPrefix(text, "```json")
+			text = strings.TrimPrefix(text, "```")
+		}
+		if end := strings.LastIndex(text, "```"); end >= 0 {
+			text = text[:end]
+		}
+	}
+	return strings.TrimSpace(text)
+}
 
+func parseVLMVerdictJSON(reply string) (rawVLMVerdict, error) {
+	text := cleanJSONText(reply)
 	start := strings.IndexByte(text, '{')
 	end := strings.LastIndexByte(text, '}')
 	if start >= 0 && end > start {
@@ -410,8 +618,229 @@ func parseVLMVerdictJSON(reply string) (rawVLMVerdict, error) {
 	return out, nil
 }
 
-// callVLMAPI sends a multimodal request to either OpenAI-compatible or Anthropic endpoints.
+func toFloatSlice(raw any) ([]float64, bool) {
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]float64, 0, len(arr))
+	for _, el := range arr {
+		switch v := el.(type) {
+		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, false
+			}
+			out = append(out, v)
+		case json.Number:
+			f, err := v.Float64()
+			if err != nil {
+				return nil, false
+			}
+			out = append(out, f)
+		default:
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func parseVLMDetectJSON(
+	reply string,
+	width, height int,
+	coordFormat, modelName string,
+	allowedLabels []string,
+	maxBoxes int,
+) ([]Box, [][2]float64, error) {
+	text := cleanJSONText(reply)
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" || lower == "[]" || lower == "none" || lower == "null" || lower == "无" || lower == "无缺陷" {
+		return []Box{}, nil, nil
+	}
+
+	// Extract outermost JSON array or object.
+	var payload any
+	if err := json.Unmarshal([]byte(text), &payload); err != nil {
+		arrStart, arrEnd := strings.IndexByte(text, '['), strings.LastIndexByte(text, ']')
+		objStart, objEnd := strings.IndexByte(text, '{'), strings.LastIndexByte(text, '}')
+		extracted := ""
+		switch {
+		case arrStart >= 0 && arrEnd > arrStart && (objStart < 0 || arrStart < objStart):
+			extracted = text[arrStart : arrEnd+1]
+		case objStart >= 0 && objEnd > objStart:
+			extracted = text[objStart : objEnd+1]
+		case arrStart >= 0 && arrEnd > arrStart:
+			extracted = text[arrStart : arrEnd+1]
+		}
+		if extracted == "" || json.Unmarshal([]byte(extracted), &payload) != nil {
+			return nil, nil, fmt.Errorf("VLM 定位输出不是合法 JSON：%s", truncateString(reply, 200))
+		}
+	}
+
+	var entries []any
+	switch v := payload.(type) {
+	case []any:
+		entries = v
+	case map[string]any:
+		for _, k := range []string{"boxes", "detections", "objects", "items", "points", "results"} {
+			if sub, ok := v[k].([]any); ok {
+				entries = append(entries, sub...)
+			}
+		}
+		if len(entries) == 0 {
+			// Single detection object.
+			if _, ok := v["bbox_2d"]; ok {
+				entries = []any{v}
+			} else if _, ok := v["box_2d"]; ok {
+				entries = []any{v}
+			} else if _, ok := v["bbox"]; ok {
+				entries = []any{v}
+			} else if _, ok := v["point_2d"]; ok {
+				entries = []any{v}
+			} else if _, ok := v["point"]; ok {
+				entries = []any{v}
+			}
+		}
+	}
+
+	cf := strings.ToLower(strings.TrimSpace(coordFormat))
+	if cf == "" {
+		cf = "auto"
+	}
+	isGemma := strings.Contains(strings.ToLower(modelName), "gemma") || strings.Contains(strings.ToLower(modelName), "gemini")
+
+	scalePair := func(x, y float64, maxVal float64) (float64, float64) {
+		switch {
+		case maxVal <= 1.001 && cf != "pixel":
+			return x * float64(width), y * float64(height)
+		case cf == "pixel":
+			return x, y
+		case maxVal <= 1000.5 && (cf == "auto" || cf == "xyxy_1000" || cf == "yxyx_1000"):
+			return x * float64(width) / 1000.0, y * float64(height) / 1000.0
+		default:
+			return x, y
+		}
+	}
+
+	boxes := []Box{}
+	points := [][2]float64{}
+	for _, rawEntry := range entries {
+		item, ok := rawEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		labelRaw := ""
+		for _, lk := range []string{"label", "type", "class", "category", "name"} {
+			if s, ok := item[lk].(string); ok && strings.TrimSpace(s) != "" {
+				labelRaw = strings.TrimSpace(s)
+				break
+			}
+		}
+		label := normalizeDefectLabel(labelRaw, "defect", allowedLabels)
+
+		score := 0.85
+		for _, sk := range []string{"score", "confidence"} {
+			if f, ok := item[sk].(float64); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				score = clampFloat(f, 0, 1)
+				break
+			}
+		}
+		reason, _ := item["reason"].(string)
+		reason = strings.TrimSpace(reason)
+
+		// Extract 2D point if present.
+		for _, pk := range []string{"point_2d", "point", "xy"} {
+			if coords, ok := toFloatSlice(item[pk]); ok && len(coords) >= 2 {
+				px, py := coords[0], coords[1]
+				maxV := math.Max(math.Abs(px), math.Abs(py))
+				if cf == "yxyx_1000" || (cf == "auto" && isGemma && pk == "point") {
+					px, py = py, px
+				}
+				px, py = scalePair(px, py, maxV)
+				px = clampFloat(px, 0, float64(width))
+				py = clampFloat(py, 0, float64(height))
+				points = append(points, [2]float64{math.Round(px*100) / 100, math.Round(py*100) / 100})
+				break
+			}
+		}
+
+		// Extract 2D bounding box if present.
+		var boxCoords []float64
+		boxKey := ""
+		for _, bk := range []string{"bbox_2d", "box_2d", "bbox", "box", "coordinates"} {
+			if coords, ok := toFloatSlice(item[bk]); ok && len(coords) >= 4 {
+				boxCoords = coords[:4]
+				boxKey = bk
+				break
+			}
+		}
+		if len(boxCoords) == 4 {
+			c0, c1, c2, c3 := boxCoords[0], boxCoords[1], boxCoords[2], boxCoords[3]
+			x1, y1, x2, y2 := c0, c1, c2, c3
+			if cf == "yxyx_1000" || (cf == "auto" && isGemma && boxKey == "box_2d") {
+				y1, x1, y2, x2 = c0, c1, c2, c3
+			}
+			maxV := math.Max(math.Max(math.Abs(x1), math.Abs(y1)), math.Max(math.Abs(x2), math.Abs(y2)))
+			x1, y1 = scalePair(x1, y1, maxV)
+			x2, y2 = scalePair(x2, y2, maxV)
+			if x1 > x2 {
+				x1, x2 = x2, x1
+			}
+			if y1 > y2 {
+				y1, y2 = y2, y1
+			}
+			x1 = clampFloat(x1, 0, float64(width))
+			y1 = clampFloat(y1, 0, float64(height))
+			x2 = clampFloat(x2, 0, float64(width))
+			y2 = clampFloat(y2, 0, float64(height))
+			if x2-x1 < 1.0 || y2-y1 < 1.0 {
+				continue
+			}
+			b := Box{
+				X1:          math.Round(x1*100) / 100,
+				Y1:          math.Round(y1*100) / 100,
+				X2:          math.Round(x2*100) / 100,
+				Y2:          math.Round(y2*100) / 100,
+				Label:       label,
+				Score:       math.Round(score*10000) / 10000,
+				SourceModel: ModelVLM,
+			}
+			if reason != "" {
+				b.VLM = &VLMBoxVerdict{
+					IsDefect:    true,
+					Type:        label,
+					Reason:      reason,
+					Severity:    "medium",
+					Confidence:  b.Score,
+					Consistency: 1.0,
+					Votes:       1,
+				}
+			}
+			boxes = append(boxes, b)
+			if len(boxes) >= maxBoxes {
+				break
+			}
+		}
+	}
+	if maxBoxes > 0 && len(points) > maxBoxes {
+		points = points[:maxBoxes]
+	}
+	return boxes, points, nil
+}
+
+// callVLMAPI sends a single-image (or text-only) multimodal request to OpenAI-compatible or Anthropic endpoints.
 func (s *Service) callVLMAPI(ctx context.Context, cfg VLMRuntimeConfig, prompt, imageB64 string) (string, error) {
+	var imgs []string
+	if imageB64 != "" {
+		imgs = []string{imageB64}
+	}
+	return s.callVLMAPIMulti(ctx, cfg, prompt, imgs, 512)
+}
+
+// callVLMAPIMulti sends a text + 0..N images request to OpenAI-compatible or Anthropic endpoints.
+func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, prompt string, imagesB64 []string, maxTokens int) (string, error) {
+	if maxTokens <= 0 {
+		maxTokens = 768
+	}
 	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = defaultVLMTimeout * time.Second
@@ -435,38 +864,44 @@ func (s *Service) callVLMAPI(ctx context.Context, cfg VLMRuntimeConfig, prompt, 
 			endpoint = strings.TrimRight(cfg.APIBase, "/") + "/messages"
 		}
 		content := []map[string]any{}
-		if imageB64 != "" {
+		for _, img := range imagesB64 {
+			if img == "" {
+				continue
+			}
 			content = append(content, map[string]any{
 				"type": "image",
 				"source": map[string]any{
 					"type":       "base64",
 					"media_type": "image/jpeg",
-					"data":       imageB64,
+					"data":       img,
 				},
 			})
 		}
 		content = append(content, map[string]any{"type": "text", "text": prompt})
 		bodyBytes, err = json.Marshal(map[string]any{
 			"model":       cfg.Model,
-			"max_tokens":  512,
+			"max_tokens":  maxTokens,
 			"temperature": 0.1,
 			"messages":    []map[string]any{{"role": "user", "content": content}},
 		})
 	} else {
 		endpoint = strings.TrimRight(cfg.APIBase, "/") + "/chat/completions"
 		content := []map[string]any{{"type": "text", "text": prompt}}
-		if imageB64 != "" {
+		for _, img := range imagesB64 {
+			if img == "" {
+				continue
+			}
 			content = append(content, map[string]any{
 				"type": "image_url",
 				"image_url": map[string]any{
-					"url": "data:image/jpeg;base64," + imageB64,
+					"url": "data:image/jpeg;base64," + img,
 				},
 			})
 		}
 		bodyBytes, err = json.Marshal(map[string]any{
 			"model":       cfg.Model,
 			"temperature": 0.1,
-			"max_tokens":  512,
+			"max_tokens":  maxTokens,
 			"messages":    []map[string]any{{"role": "user", "content": content}},
 		})
 	}
@@ -591,7 +1026,7 @@ func (s *Service) TestVLM(ctx context.Context, in VLMTestInput) (VLMTestResult, 
 		OK:        true,
 		LatencyMS: elapsed,
 		Model:     cfg.Model,
-		Reply:     truncateString(reply, 120),
+		Reply:     truncateString(stripThinkBlocks(reply), 120),
 	}, nil
 }
 

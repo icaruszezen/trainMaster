@@ -38,8 +38,13 @@ const (
 	NodeEnd            = "end"
 	NodeDINOv2         = prelabel.ModelDINOv2
 	NodeAnomalib       = prelabel.ModelAnomalib
+	NodeMuSc           = prelabel.ModelMuSc
+	NodeLLMDet         = prelabel.ModelLLMDet
 	NodeGroundingDINO  = prelabel.ModelGroundingDINO
+	NodeYOLOE26        = prelabel.ModelYOLOE26
+	NodeWeVisOne       = prelabel.ModelWeVisOne
 	NodeLocateAnything = prelabel.ModelLocateAnything
+	NodeSAM2           = prelabel.ModelSAM2
 	NodeSAM3           = prelabel.ModelSAM3
 	NodeVLM            = prelabel.ModelVLM
 	NodeYOLO           = "yolo"

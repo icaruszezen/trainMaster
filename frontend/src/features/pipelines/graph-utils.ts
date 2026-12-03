@@ -1,5 +1,11 @@
 import type { PrelabelModelKey } from "@/features/prelabel/api"
 import {
+  modelProducesHeatmaps,
+  modelProducesMasks,
+  stepNeedsInputBoxes,
+  stepNeedsOKSamples,
+} from "@/features/prelabel/preset-helpers"
+import {
   compareMultiInputKeys,
   conditionOperatorNeedsValue,
   defaultOperatorForPortType,
@@ -271,11 +277,12 @@ export function connectNodesWithAutoBind(
   const boundSlots: string[] = []
   const dstSpec = getNodeSpec(dst.type, catalog)
 
-  // Ensure start node auto-enables ok_samples if a DINOv2 / Anomalib connects downstream from it.
+  // Ensure start node auto-enables ok_samples when connecting an OK-requiring anomaly model.
   const startNode = next.nodes.find((n) => n.type === "start")
   if (
     startNode &&
-    (dst.type === "dinov2" || dst.type === "anomalib") &&
+    isPrelabelModelType(dst.type) &&
+    stepNeedsOKSamples(dst.type, dst.params) &&
     buildAncestorDistances(next, dst.id).has(startNode.id)
   ) {
     const okField = startNode.outputs.find((o) => o.key === "ok_samples")
@@ -1117,12 +1124,30 @@ export function validateGraphClient(
       }
     } else {
       for (const inp of spec.inputs) {
+        let isRequired = Boolean(inp.required)
+        // Mode-aware required overrides matching backend/internal/pipeline/validate.go.
+        if (n.type === "dinov2" && inp.key === "ok_samples") {
+          isRequired = stepNeedsOKSamples("dinov2", n.params)
+        } else if (n.type === "anomalib" && inp.key === "ok_samples") {
+          isRequired = stepNeedsOKSamples("anomalib", n.params)
+        } else if (n.type === "sam3" && inp.key === "boxes") {
+          const pm = String(n.params?.prompt_mode ?? "box").toLowerCase()
+          const hasPoints = Boolean(
+            n.inputs?.points?.mode === "ref" && n.inputs.points.source_node_id
+          )
+          isRequired = pm !== "text" && !(pm === "point" && hasPoints)
+        } else if (n.type === "sam2" && inp.key === "boxes") {
+          const hasPoints = Boolean(
+            n.inputs?.points?.mode === "ref" && n.inputs.points.source_node_id
+          )
+          isRequired = !hasPoints
+        }
         validateRef(
           n,
           inp.key,
           inp.type,
           n.inputs?.[inp.key],
-          Boolean(inp.required),
+          isRequired,
           inp.label
         )
       }
@@ -1204,7 +1229,7 @@ function compilePrelabelClient(
   }
   if (nonPrelabel.length > 0) {
     comp.reasons.push(
-      `包含非预标注扩展节点（${nonPrelabel.join("、")}），当前智能预标注批量引擎暂仅支持 6 大 AI 模型`
+      `包含非预标注扩展节点（${nonPrelabel.join("、")}），当前智能预标注批量引擎暂仅支持内置 11 大 AI 模型`
     )
   }
   if (endCount !== 1) {
@@ -1309,22 +1334,25 @@ function compilePrelabelClient(
         )
       }
     }
-    if (n.type === "dinov2" || n.type === "anomalib") {
+    const modelKey = n.type as PrelabelModelKey
+    if (stepNeedsOKSamples(modelKey, params)) {
       comp.needs_ok_samples = true
+    }
+    if (modelProducesHeatmaps(modelKey)) {
       comp.produces_heatmaps = true
     }
     if (n.type === "vlm") comp.uses_vlm = true
-    if (n.type === "sam3") {
+    if (modelProducesMasks(modelKey)) {
       comp.produces_masks = true
-      if (idx === 0) {
-        comp.needs_input_boxes = true
-        comp.suggested_box_source = "dataset_base"
-      }
+    }
+    if (idx === 0 && stepNeedsInputBoxes(modelKey, params)) {
+      comp.needs_input_boxes = true
+      comp.suggested_box_source = "dataset_base"
     }
 
     const step: PrelabelCompilation["steps"][number] = {
       step_index: idx,
-      model: n.type as PrelabelModelKey,
+      model: modelKey,
       params,
     }
     if (spec.is_local_model) {
@@ -1380,11 +1408,11 @@ export function buildGraphFromPrelabelSteps(
   },
   catalog?: NodeSpec[]
 ): PipelineGraph {
-  const needsOK = steps.some((s) => s.model === "dinov2" || s.model === "anomalib")
+  const needsOK = steps.some((s) => stepNeedsOKSamples(s.model, s.params))
   const usesVLM = steps.some((s) => s.model === "vlm")
   const firstNeedsBoxes =
     steps.length > 0 &&
-    (steps[0].model === "sam3" ||
+    (stepNeedsInputBoxes(steps[0].model, steps[0].params) ||
       (steps[0].model === "vlm" && Boolean(options?.hasInputBoxSource)))
 
   const nodes: PipelineNode[] = []
@@ -1425,15 +1453,24 @@ export function buildGraphFromPrelabelSteps(
       source_node_id: start.id,
       source_output: "image",
     }
-    if (st.model === "dinov2" || st.model === "anomalib") {
+    if (stepNeedsOKSamples(st.model, clonedParams)) {
       node.inputs.ok_samples = {
         mode: "ref",
         source_node_id: start.id,
         source_output: "ok_samples",
       }
+    }
+    if (modelProducesHeatmaps(st.model)) {
       heatmapNodeId = node.id
     }
-    if ((st.model === "sam3" || st.model === "vlm") && lastBoxNodeId) {
+    if (
+      (st.model === "sam2" ||
+        (st.model === "sam3" &&
+          String(clonedParams.prompt_mode ?? "box").toLowerCase() !== "text") ||
+        (st.model === "vlm" &&
+          String(clonedParams.mode ?? "review").toLowerCase() === "review")) &&
+      lastBoxNodeId
+    ) {
       node.inputs.boxes = {
         mode: "ref",
         source_node_id: lastBoxNodeId,
@@ -1468,7 +1505,7 @@ export function buildGraphFromPrelabelSteps(
         }
       }
     }
-    if (st.model === "sam3") {
+    if (modelProducesMasks(st.model)) {
       maskNodeId = node.id
     }
 

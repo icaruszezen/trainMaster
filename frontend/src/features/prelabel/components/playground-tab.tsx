@@ -63,6 +63,11 @@ import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
 import { PrelabelImageLightbox } from "@/features/prelabel/components/prelabel-image-lightbox"
 import { PrelabelImagePickerGrid } from "@/features/prelabel/components/prelabel-image-picker-grid"
 import { NEW_PRELABEL_JOB_PATH } from "@/features/prelabel/paths"
+import {
+  modelProducesHeatmaps,
+  stepNeedsInputBoxes,
+  stepNeedsOKSamples,
+} from "@/features/prelabel/preset-helpers"
 import { formatBytes, formatNumber } from "@/lib/format"
 
 const ALL_IMAGES: ImageFilters = { status: "all", label: "", q: "" }
@@ -125,6 +130,15 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     [serveNodes]
   )
 
+  const needsOKNow = stepNeedsOKSamples(selectedModel, params)
+  const needsBoxesNow = stepNeedsInputBoxes(selectedModel, params)
+  const canDrawBoxes =
+    selectedModel === "sam2" ||
+    selectedModel === "sam3" ||
+    selectedModel === "vlm" ||
+    (selectedModel === "yoloe26" &&
+      String(params.prompt_mode ?? "text").toLowerCase() === "visual")
+
   const effectiveService = useMemo(() => {
     if (currentSpec?.execution === "server") return null
     if (executionTarget.startsWith("service:")) {
@@ -132,7 +146,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
       return matchingRunningServices.find((s) => s.id === id) ?? null
     }
     if (executionTarget === "auto") {
-      if (currentSpec?.needs_ok_samples && !okDatasetId) {
+      if (needsOKNow && !okDatasetId) {
         return matchingRunningServices.find((s) => s.memory_bank_size > 0) ?? null
       }
       return matchingRunningServices[0] ?? null
@@ -140,7 +154,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     return null
   }, [
     currentSpec?.execution,
-    currentSpec?.needs_ok_samples,
+    needsOKNow,
     executionTarget,
     matchingRunningServices,
     okDatasetId,
@@ -182,11 +196,11 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
       toast.error("请先选择测试数据集与图片")
       return
     }
-    if (currentSpec?.needs_ok_samples && !okDatasetId && !serviceHasMemoryBank) {
-      toast.error("异常检测模型需要选择一个 OK 正样本数据集，或选择已预置记忆库的常驻服务")
+    if (needsOKNow && !okDatasetId && !serviceHasMemoryBank) {
+      toast.error("当前模式需要选择一个 OK 正样本数据集，或选择已预置记忆库的常驻服务")
       return
     }
-    if (currentSpec?.needs_input_boxes && manualBoxes.length === 0) {
+    if (needsBoxesNow && manualBoxes.length === 0) {
       toast.error("请先在右侧图片上拖动画出至少一个候选框")
       return
     }
@@ -364,7 +378,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
           )}
 
           <div className="grid gap-3 sm:grid-cols-2">
-            <div className="grid gap-1.5">
+            <div className="grid min-w-0 gap-1.5">
               <Label className="text-xs">目标图片数据集</Label>
               <Select
                 value={activeDatasetId ? String(activeDatasetId) : ""}
@@ -377,7 +391,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                   setInvocation(null)
                 }}
               >
-                <SelectTrigger className="h-8 text-xs">
+                <SelectTrigger className="h-8 w-full min-w-0 text-xs">
                   <SelectValue placeholder="选择数据集" />
                 </SelectTrigger>
                 <SelectContent>
@@ -390,20 +404,22 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
               </Select>
             </div>
 
-            {(currentSpec?.needs_ok_samples || selectedModel === "vlm") && (
-              <div className="grid gap-1.5">
-                <Label className="text-xs">
-                  {selectedModel === "vlm"
+            {(currentSpec?.needs_ok_samples ||
+              selectedModel === "musc" ||
+              selectedModel === "vlm") && (
+              <div className="grid min-w-0 gap-1.5">
+                <Label className="truncate text-xs">
+                  {selectedModel === "vlm" || selectedModel === "musc" || !needsOKNow
                     ? "OK 对照参考数据集（可选）"
                     : serviceHasMemoryBank
-                      ? `OK 正样本（可选，常驻服务已载 ${effectiveService?.memory_bank_size} 张）`
+                      ? `OK 正样本（常驻已载 ${effectiveService?.memory_bank_size} 张）`
                       : "OK 正样本数据集（必填）"}
                 </Label>
                 <Select
                   value={okDatasetId ? String(okDatasetId) : "none"}
                   onValueChange={(v) => setOkDatasetId(v === "none" ? null : Number(v))}
                 >
-                  <SelectTrigger className="h-8 text-xs">
+                  <SelectTrigger className="h-8 w-full min-w-0 text-xs">
                     <SelectValue placeholder="选择 OK 数据集" />
                   </SelectTrigger>
                   <SelectContent>
@@ -567,8 +583,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
             <CardTitle className="flex flex-wrap items-center gap-2 text-base">
               <span>实时画布与调用结果</span>
               {(currentSpec?.produces_heatmaps ||
-                selectedModel === "dinov2" ||
-                selectedModel === "anomalib") && (
+                modelProducesHeatmaps(selectedModel)) && (
                 <Badge
                   variant="outline"
                   className="gap-1 border-orange-500/40 bg-orange-500/10 text-[11px] font-normal text-orange-700 dark:text-orange-300"
@@ -577,9 +592,9 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                   支持异常热力图
                 </Badge>
               )}
-              {selectedModel === "sam3" || selectedModel === "vlm" ? (
+              {canDrawBoxes ? (
                 <span className="text-xs font-normal text-muted-foreground">
-                  （可直接在图上拖拽画候选框）
+                  （可直接在图上拖拽画候选框 / 范例框）
                 </span>
               ) : null}
             </CardTitle>
@@ -654,7 +669,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                 showHeatmapLegend={Boolean(heatmapUrl)}
                 maskOverlayUrl={maskUrl}
                 showMaskOverlay={showMask}
-                drawable={selectedModel === "sam3" || selectedModel === "vlm"}
+                drawable={canDrawBoxes}
                 onAddBox={(b) => setManualBoxes((prev) => [...prev, b])}
               />
             </div>

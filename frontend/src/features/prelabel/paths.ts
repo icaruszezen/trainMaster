@@ -12,11 +12,16 @@ export type AiConfigTab = "services" | "models" | "llm"
 
 const PRELABEL_MODEL_KEYS = new Set<string>([
   "dinov2",
+  "anomalib",
+  "musc",
+  "llmdet",
   "groundingdino",
+  "yoloe26",
+  "wevisone",
+  "locateanything",
+  "sam2",
   "sam3",
   "vlm",
-  "locateanything",
-  "anomalib",
 ])
 
 export function isPrelabelModelKey(

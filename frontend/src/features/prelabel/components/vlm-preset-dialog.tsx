@@ -150,7 +150,7 @@ function VLMPresetDialogBody({
             <Input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如：硅基流动 Qwen3-VL-32B / 内网 vLLM"
+              placeholder="例如：Qwen3.5-27B / Gemma 4 / GLM-4.6V / 内网 vLLM"
             />
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -174,9 +174,30 @@ function VLMPresetDialogBody({
               <Input
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
-                placeholder="Qwen/Qwen3-VL-32B-Instruct"
+                placeholder="Qwen/Qwen3.5-27B"
               />
             </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+            <span>2026 推荐模型快填：</span>
+            {[
+              { label: "Qwen3.5-27B", value: "Qwen/Qwen3.5-27B" },
+              { label: "Qwen3-VL-32B", value: "Qwen/Qwen3-VL-32B-Instruct" },
+              { label: "Gemma 4 26B", value: "google/gemma-4-26b-a4b-it" },
+              { label: "GLM-4.6V-Flash", value: "zai-org/GLM-4.6V-Flash" },
+            ].map((chip) => (
+              <button
+                key={chip.value}
+                type="button"
+                onClick={() => {
+                  setModel(chip.value)
+                  if (!name.trim()) setName(chip.label)
+                }}
+                className="rounded-full border bg-muted/40 px-2 py-0.5 text-[11px] text-foreground transition hover:border-primary/50 hover:bg-primary/10"
+              >
+                {chip.label}
+              </button>
+            ))}
           </div>
           <div className="grid gap-1.5">
             <Label>API Base URL</Label>

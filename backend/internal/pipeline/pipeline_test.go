@@ -12,8 +12,8 @@ import (
 
 func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 	specs := BuiltinTemplateSpecs()
-	if len(specs) < 7 {
-		t.Fatalf("expected at least 7 built-in templates, got %d", len(specs))
+	if len(specs) < 12 {
+		t.Fatalf("expected at least 12 built-in templates, got %d", len(specs))
 	}
 	expectedCompatible := map[string]bool{
 		"builtin_dinov2_local":          true,
@@ -21,6 +21,11 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 		"builtin_groundingdino_local":   true,
 		"builtin_dinov2_vlm_sam3":       true,
 		"builtin_open_vocab_vlm":        true,
+		"builtin_llmdet_sam2_apache":    true,
+		"builtin_wevisone_allinone":     true,
+		"builtin_yoloe26_realtime":      true,
+		"builtin_musc_zero_ok":          true,
+		"builtin_vlm_direct_sam2":       true,
 		"builtin_parallel_ensemble_dag": false,
 		"builtin_yolo_branch_dag":       false,
 	}
@@ -40,6 +45,54 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 		if wantCompat && len(res.Prelabel.Steps) == 0 {
 			t.Errorf("compatible built-in template %q produced 0 prelabel steps", spec.Key)
 		}
+	}
+}
+
+func TestModeAwareNodeValidation(t *testing.T) {
+	// 1. SAM 3 PCS text mode valid without boxes input.
+	sam3Text := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{
+				ID: "sam3", Type: NodeSAM3, Title: "SAM 3 PCS",
+				Params: map[string]any{"prompt_mode": "text", "text_prompt": "scratch"},
+				Inputs: map[string]InputBinding{"image": ref("s", "image")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "masks", Label: "Masks", Type: PortMasks, Enabled: true}},
+				Inputs:  map[string]InputBinding{"masks": ref("sam3", "masks")},
+			},
+		},
+		Edges: []Edge{edge("e1", "s", HandleOut, "sam3"), edge("e2", "sam3", HandleOut, "e")},
+	}
+	res := ValidateGraph(sam3Text)
+	if !res.Valid || !res.PrelabelCompatible || res.Prelabel.NeedsInputBoxes {
+		t.Fatalf("SAM 3 PCS text graph should be valid & not need input boxes, got valid=%v errors=%+v prelabel=%+v", res.Valid, res.Errors, res.Prelabel)
+	}
+
+	// 2. DINOv2 SubspaceAD batch_zero_shot=true valid without ok_samples input.
+	dinoZeroShot := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "Start", Outputs: startOutputs(false, false, false, false)},
+			{
+				ID: "d", Type: NodeDINOv2, Title: "SubspaceAD",
+				Params: map[string]any{"method": "subspacead", "batch_zero_shot": true},
+				Inputs: map[string]InputBinding{"image": ref("s", "image")},
+			},
+			{
+				ID: "e", Type: NodeEnd, Title: "End",
+				Outputs: []NodeOutputField{{Key: "out", Label: "Out", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"out": ref("d", "boxes")},
+			},
+		},
+		Edges: []Edge{edge("e1", "s", HandleOut, "d"), edge("e2", "d", HandleOut, "e")},
+	}
+	res2 := ValidateGraph(dinoZeroShot)
+	if !res2.Valid || !res2.PrelabelCompatible || res2.Prelabel.NeedsOKSamples || !res2.Prelabel.ProducesHeatmaps {
+		t.Fatalf("DINOv2 SubspaceAD zero-shot should be valid without OK samples, got valid=%v errors=%+v prelabel=%+v", res2.Valid, res2.Errors, res2.Prelabel)
 	}
 }
 

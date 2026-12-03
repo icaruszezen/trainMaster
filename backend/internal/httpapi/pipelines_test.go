@@ -30,8 +30,8 @@ func TestPipelineCatalogAndValidateWithoutDB(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &cat); err != nil {
 		t.Fatalf("decode catalog: %v", err)
 	}
-	if len(cat.Nodes) != 12 {
-		t.Fatalf("expected 12 node specs, got %d", len(cat.Nodes))
+	if len(cat.Nodes) != 17 {
+		t.Fatalf("expected 17 node specs, got %d", len(cat.Nodes))
 	}
 
 	// POST /api/v1/pipelines/validate
@@ -73,8 +73,8 @@ func TestPipelineEndpointsCRUDAndImportExport(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
-	if len(list.Items) < 7 {
-		t.Fatalf("expected >=7 built-in templates, got %d", len(list.Items))
+	if len(list.Items) < 12 {
+		t.Fatalf("expected >=12 built-in templates, got %d", len(list.Items))
 	}
 
 	builtin := list.Items[0]

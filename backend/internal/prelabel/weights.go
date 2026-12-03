@@ -46,6 +46,13 @@ func validateWeightTarget(modelKey, targetPath string) (WeightFileSpec, error) {
 		if w.Path == clean {
 			return w, nil
 		}
+		for _, alt := range w.Alternatives {
+			if alt == clean {
+				cp := w
+				cp.Path = clean
+				return cp, nil
+			}
+		}
 	}
 	return WeightFileSpec{}, newError(ErrInvalid, "权重目标路径 %q 不属于模型 %s 的规定目录结构", targetPath, modelKey)
 }
@@ -242,9 +249,11 @@ func (s *Service) DeleteModelWeights(_ context.Context, modelKey string) error {
 		return &Error{Kind: ErrNotFound, Message: "模型不存在或没有本地权重"}
 	}
 	for _, w := range spec.Weights {
-		full := filepath.Join(s.modelsDir(), filepath.FromSlash(w.Path))
-		if err := os.RemoveAll(full); err != nil && !os.IsNotExist(err) {
-			return err
+		for _, rel := range append([]string{w.Path}, w.Alternatives...) {
+			full := filepath.Join(s.modelsDir(), filepath.FromSlash(rel))
+			if err := os.RemoveAll(full); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 		}
 	}
 	return nil
@@ -346,30 +355,40 @@ func (s *Service) ListWeightFiles(modelKey string) ([]map[string]any, error) {
 		return nil, &Error{Kind: ErrNotFound, Message: "模型不存在"}
 	}
 	files := []map[string]any{}
+	seen := map[string]bool{}
 	base := s.modelsDir()
 	for _, w := range spec.Weights {
-		full := filepath.Join(base, filepath.FromSlash(w.Path))
-		fi, err := os.Stat(full)
-		if err != nil {
-			continue
-		}
-		if fi.Mode().IsRegular() {
-			files = append(files, map[string]any{"path": w.Path, "size_bytes": fi.Size()})
-			continue
-		}
-		if fi.IsDir() {
-			_ = filepath.WalkDir(full, func(p string, d os.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
-					return nil
+		for _, cand := range append([]string{w.Path}, w.Alternatives...) {
+			full := filepath.Join(base, filepath.FromSlash(cand))
+			fi, err := os.Stat(full)
+			if err != nil {
+				continue
+			}
+			if fi.Mode().IsRegular() {
+				if !seen[cand] {
+					seen[cand] = true
+					files = append(files, map[string]any{"path": cand, "size_bytes": fi.Size()})
 				}
-				if info, err := d.Info(); err == nil && info.Mode().IsRegular() {
-					rel, rerr := filepath.Rel(base, p)
-					if rerr == nil {
-						files = append(files, map[string]any{"path": filepath.ToSlash(rel), "size_bytes": info.Size()})
+				continue
+			}
+			if fi.IsDir() {
+				_ = filepath.WalkDir(full, func(p string, d os.DirEntry, err error) error {
+					if err != nil || d.IsDir() {
+						return nil
 					}
-				}
-				return nil
-			})
+					if info, err := d.Info(); err == nil && info.Mode().IsRegular() {
+						rel, rerr := filepath.Rel(base, p)
+						if rerr == nil {
+							sl := filepath.ToSlash(rel)
+							if !seen[sl] {
+								seen[sl] = true
+								files = append(files, map[string]any{"path": sl, "size_bytes": info.Size()})
+							}
+						}
+					}
+					return nil
+				})
+			}
 		}
 	}
 	return files, nil

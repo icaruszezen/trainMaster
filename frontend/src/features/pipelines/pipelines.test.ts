@@ -377,4 +377,44 @@ describe("pipeline graph utilities", () => {
     })
     expect(valUnknown.errors.some((e) => e.code === "unknown_node_type")).toBe(true)
   })
+
+  it("compiles new 2026 models (LLMDet + SAM 2.1, MuSc zero-OK, SAM 3 PCS text, SubspaceAD zero-shot)", () => {
+    const llmdetSam2 = buildGraphFromPrelabelSteps([
+      { model: "llmdet", params: { caption: "scratch . dent" } },
+      { model: "sam2", params: { tighten_boxes: true } },
+    ])
+    const v1 = validateGraphClient(llmdetSam2)
+    expect(v1.valid).toBe(true)
+    expect(v1.prelabel_compatible).toBe(true)
+    expect(v1.prelabel.needs_ok_samples).toBe(false)
+    expect(v1.prelabel.produces_masks).toBe(true)
+    expect(v1.prelabel.steps.map((s) => s.model)).toEqual(["llmdet", "sam2"])
+
+    const muscGraph = buildGraphFromPrelabelSteps([
+      { model: "musc", params: { batch_size: 16 } },
+    ])
+    const v2 = validateGraphClient(muscGraph)
+    expect(v2.valid).toBe(true)
+    expect(v2.prelabel_compatible).toBe(true)
+    expect(v2.prelabel.needs_ok_samples).toBe(false)
+    expect(v2.prelabel.produces_heatmaps).toBe(true)
+
+    const sam3Pcs = buildGraphFromPrelabelSteps([
+      { model: "sam3", params: { prompt_mode: "text", text_prompt: "scratch" } },
+    ])
+    const v3 = validateGraphClient(sam3Pcs)
+    expect(v3.valid).toBe(true)
+    expect(v3.prelabel_compatible).toBe(true)
+    expect(v3.prelabel.needs_input_boxes).toBe(false)
+    expect(v3.prelabel.produces_masks).toBe(true)
+
+    const subspaceZeroShot = buildGraphFromPrelabelSteps([
+      { model: "dinov2", params: { method: "subspacead", batch_zero_shot: true } },
+    ])
+    const v4 = validateGraphClient(subspaceZeroShot)
+    expect(v4.valid).toBe(true)
+    expect(v4.prelabel_compatible).toBe(true)
+    expect(v4.prelabel.needs_ok_samples).toBe(false)
+    expect(v4.prelabel.produces_heatmaps).toBe(true)
+  })
 })

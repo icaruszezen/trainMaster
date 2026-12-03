@@ -301,8 +301,14 @@ describe("prelabel preset helpers and heatmap formatting", () => {
     expect(anomalyScoreToneClass(0.85)).toContain("rose")
     expect(anomalyScoreToneClass(0.85, "dark")).toContain("text-rose-200")
     expect(anomalyScoreToneClass(0.2)).toContain("emerald")
-    expect(heatmapModelDisplayName("dinov2")).toBe("DINOv2")
+    expect(heatmapModelDisplayName("dinov2")).toBe("DINOv2 / SubspaceAD")
     expect(heatmapModelDisplayName("anomalib")).toBe("Anomalib")
+    expect(heatmapModelDisplayName("musc")).toBe("MuSc 零 OK 互评")
+    expect(isPrelabelModelKey("llmdet")).toBe(true)
+    expect(isPrelabelModelKey("yoloe26")).toBe(true)
+    expect(isPrelabelModelKey("wevisone")).toBe(true)
+    expect(isPrelabelModelKey("sam2")).toBe(true)
+    expect(isPrelabelModelKey("musc")).toBe(true)
   })
 
   it("parses persisted heatmap opacity safely without treating null as 0", () => {

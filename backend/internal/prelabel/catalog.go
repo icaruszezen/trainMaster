@@ -5,36 +5,130 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
-// ModelCatalog lists all 6 supported pre-annotation models from 预标注.md.
+// ModelCatalog lists all 11 supported pre-annotation models.
 var ModelCatalog = []ModelSpec{
 	{
-		Key:              ModelDINOv2,
-		Name:             "DINOv2 特征记忆库",
-		Category:         "anomaly",
-		Description:      "基于正常产品图（OK 正样本）构建 DINOv2 ViT-S/14 patch 特征记忆库，对异常图计算差异热图并提取候选缺陷框。",
-		Execution:        "trainer",
-		Venv:             "prelabel-core",
-		License:          "Apache-2.0",
-		NeedsOKSamples:   true,
-		ProducesBoxes:    true,
-		ProducesHeatmaps: true,
+		Key:               ModelDINOv2,
+		Name:              "DINOv2 / SubspaceAD 异常检测",
+		Category:          "anomaly",
+		Description:       "支持 SubspaceAD PCA 子空间重构残差（CVPR 2026，极简高效且支持批量零样本）与传统特征记忆库两种模式，基于 DINOv2（可选 DINOv3）生成像素级异常热图与候选缺陷框。",
+		Execution:         "trainer",
+		Venv:              "prelabel-core",
+		License:           "Apache-2.0",
+		NeedsOKSamples:    true,
+		SupportsBatchMode: true,
+		ProducesBoxes:     true,
+		ProducesHeatmaps:  true,
 		Weights: []WeightFileSpec{
 			{
 				Path:        "dinov2_vits14_pretrain.pth",
 				IsDir:       false,
-				Description: "DINOv2 ViT-S/14 预训练权重",
+				Description: "DINOv2 ViT-S/14 预训练权重（纯 Apache-2.0 默认骨干）",
 				ApproxSize:  "85 MB",
 				DownloadURL: "https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth",
 			},
 		},
 		DownloadHint: "curl -fL -o /data/prelabel/models/dinov2_vits14_pretrain.pth https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth",
 		DefaultParams: map[string]any{
+			"method":          "subspacead",
+			"backbone":        "dinov2_vits14",
+			"pca_ev":          0.99,
+			"batch_zero_shot": false,
 			"max_boxes":       3,
 			"score_threshold": 0.45,
 			"min_area":        120,
 			"default_label":   "defect",
+		},
+	},
+	{
+		Key:              ModelAnomalib,
+		Name:             "Anomalib 工业异常检测",
+		Category:         "anomaly",
+		Description:      "工业级异常检测套件，真正按所选算法分发执行 PatchCore / AnomalyDINO / Dinomaly / AnomalyVFM / WinCLIP / CFA，利用 OK 正样本建库并输出高精度异常热力图与缺陷框。",
+		Execution:        "trainer",
+		Venv:             "prelabel-anomalib",
+		License:          "Apache-2.0",
+		NeedsOKSamples:   true,
+		ProducesBoxes:    true,
+		ProducesHeatmaps: true,
+		Weights: []WeightFileSpec{
+			{
+				Path:        "dinov2_vitb14_timm",
+				IsDir:       true,
+				Description: "DINOv2 ViT-B/14 骨干权重目录（与 MuSc 共享，免重复下载）",
+				ApproxSize:  "330 MB",
+				HFRepo:      "timm/vit_base_patch14_dinov2.lvd142m",
+			},
+		},
+		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download timm/vit_base_patch14_dinov2.lvd142m --local-dir /data/prelabel/models/dinov2_vitb14_timm",
+		DefaultParams: map[string]any{
+			"algorithm":       "patchcore",
+			"max_boxes":       3,
+			"score_threshold": 0.50,
+			"min_area":        120,
+			"default_label":   "defect",
+		},
+	},
+	{
+		Key:               ModelMuSc,
+		Name:              "MuSc 零样本互评异常检测",
+		Category:          "anomaly",
+		Description:       "ICLR 2024 / TPAMI 2026 零样本工业异常检测（MIT 许可），完全无需 OK 正样本。通过多尺度邻域聚合（LNAMD）与批量图间互评打分（MSM + RsCIN）从同批次未标注图中直接定位异常区域与热力图，复用 DINOv2 ViT-B/14 权重零额外体积。",
+		Execution:         "trainer",
+		Venv:              "prelabel-core",
+		License:           "MIT",
+		NeedsOKSamples:    false,
+		SupportsBatchMode: true,
+		ProducesBoxes:     true,
+		ProducesHeatmaps:  true,
+		Weights: []WeightFileSpec{
+			{
+				Path:        "dinov2_vitb14_timm",
+				IsDir:       true,
+				Description: "DINOv2 ViT-B/14 骨干权重目录（与 Anomalib 共享，零额外权重）",
+				ApproxSize:  "330 MB",
+				HFRepo:      "timm/vit_base_patch14_dinov2.lvd142m",
+			},
+		},
+		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download timm/vit_base_patch14_dinov2.lvd142m --local-dir /data/prelabel/models/dinov2_vitb14_timm",
+		DefaultParams: map[string]any{
+			"r_list":          []int{1, 3, 5},
+			"batch_size":      16,
+			"score_threshold": 0.50,
+			"min_area":        120,
+			"max_boxes":       3,
+			"default_label":   "defect",
+		},
+	},
+	{
+		Key:            ModelLLMDet,
+		Name:           "LLMDet 开放词表检测",
+		Category:       "detection",
+		Description:    "CVPR 2025 Highlight 开放词表目标检测器（Apache-2.0），通过大语言模型协同训练显著提升长尾与罕见缺陷召回率（LVIS 较 GroundingDINO 提升 6~10 AP），原生 transformers 运行。",
+		Execution:      "trainer",
+		Venv:           "prelabel-core",
+		License:        "Apache-2.0",
+		NeedsOKSamples: false,
+		ProducesBoxes:  true,
+		Weights: []WeightFileSpec{
+			{
+				Path:        "llmdet",
+				IsDir:       true,
+				Description: "LLMDet-Tiny HuggingFace 权重目录（亦兼容 llmdet_base / llmdet_large）",
+				ApproxSize:  "690 MB",
+				HFRepo:      "iSEE-Laboratory/llmdet_tiny",
+				MSRepo:      "fushh7/LLMDet",
+			},
+		},
+		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download iSEE-Laboratory/llmdet_tiny --local-dir /data/prelabel/models/llmdet",
+		DefaultParams: map[string]any{
+			"caption":        "defect . scratch . dent . stain",
+			"box_threshold":  0.30,
+			"text_threshold": 0.25,
+			"max_boxes":      20,
 		},
 	},
 	{
@@ -72,64 +166,93 @@ var ModelCatalog = []ModelSpec{
 		},
 	},
 	{
-		Key:                  ModelSAM3,
-		Name:                 "SAM 3 像素级分割",
-		Category:             "segmentation",
-		Description:          "基于上游检测框或已有标注框生成像素级缺陷 mask（PNG + COCO RLE），并可选以 mask 最小外接矩形收紧目标框。",
+		Key:                  ModelYOLOE26,
+		Name:                 "YOLOE-26 实时开放检测与分割",
+		Category:             "detection",
+		Description:          "2026 Ultralytics 实时开放词表检测与实例分割模型（单步同时产出检测框与像素级 Mask），支持文本提示（Text）、视觉示例框提示（SAVPE Visual Prompt）与 4,585 类免提示（Prompt-Free）三种模式。",
 		Execution:            "trainer",
 		Venv:                 "prelabel-core",
-		License:              "SAM License",
+		License:              "AGPL-3.0",
 		CommercialRestricted: true,
-		LicenseWarning:       "SAM 3 遵循 SAM License（商用受限），请确保用于研究或合规授权场景。",
-		NeedsInputBoxes:      true,
+		LicenseWarning:       "YOLOE-26 采用 AGPL-3.0 许可：企业内部自用或开源项目免费；闭源商业分发需遵循 AGPL-3.0 或获取 Ultralytics 商业授权。",
+		NeedsOKSamples:       false,
 		ProducesBoxes:        true,
 		ProducesMasks:        true,
 		Weights: []WeightFileSpec{
 			{
-				Path:        "sam3/sam3.pt",
+				Path:        "yoloe26/yoloe-26s-seg.pt",
 				IsDir:       false,
-				Description: "SAM 3 模型权重（亦兼容 sam3 目录下的权重文件）",
-				ApproxSize:  "3.3 GB",
-				MSRepo:      "facebook/sam3",
+				Description: "YOLOE-26s-seg 实时检测与分割权重（支持文本与视觉提示）",
+				ApproxSize:  "25 MB",
+				DownloadURL: "https://github.com/ultralytics/assets/releases/download/v8.4.0/yoloe-26s-seg.pt",
+			},
+			{
+				Path:        "yoloe26/mobileclip2_b.ts",
+				IsDir:       false,
+				Optional:    true,
+				Description: "MobileCLIP2-B 离线文本编码器（纯离线环境使用文本提示时建议放置）",
+				ApproxSize:  "140 MB",
+				DownloadURL: "https://github.com/ultralytics/assets/releases/download/v8.4.0/mobileclip2_b.ts",
+			},
+			{
+				Path:        "yoloe26/yoloe-26s-seg-pf.pt",
+				IsDir:       false,
+				Optional:    true,
+				Description: "YOLOE-26s-seg-pf 免提示权重（内置 4,585 类词表，无需输入提示词）",
+				ApproxSize:  "28 MB",
+				DownloadURL: "https://github.com/ultralytics/assets/releases/download/v8.4.0/yoloe-26s-seg-pf.pt",
 			},
 		},
-		DownloadHint: "modelscope download --model facebook/sam3 --local-dir /data/prelabel/models/sam3 --include '*.pt' '*.json' '*.txt' 'LICENSE'",
+		DownloadHint: "mkdir -p /data/prelabel/models/yoloe26 && curl -fL -o /data/prelabel/models/yoloe26/yoloe-26s-seg.pt https://github.com/ultralytics/assets/releases/download/v8.4.0/yoloe-26s-seg.pt",
 		DefaultParams: map[string]any{
-			"mask_mode":            "largest",
-			"confidence_threshold": 0.50,
-			"tighten_boxes":        true,
+			"prompt_mode":  "text",
+			"classes":      []string{"defect", "scratch", "dent", "stain"},
+			"conf":         0.25,
+			"iou":          0.50,
+			"max_boxes":    30,
+			"output_masks": true,
 		},
 	},
 	{
-		Key:                ModelVLM,
-		Name:               "VLM 视觉大模型审核",
-		Category:           "review",
-		Description:        "由平台服务端直连 OpenAI 兼容或 Anthropic 视觉大模型（如 Qwen3-VL），支持正常参考图三栏对比与多次投票，判定真假缺陷、归类并输出文字依据；支持逐框审核与无框整图判定。",
-		Execution:          "server",
-		Venv:               "",
-		License:            "外部/内网 API",
-		SupportsWholeImage: true,
-		ProducesBoxes:      true,
-		ProducesVerdicts:   true,
-		Weights:            []WeightFileSpec{},
+		Key:            ModelWeVisOne,
+		Name:           "WeVisOne-VL 统一视觉大模型",
+		Category:       "detection",
+		Description:    "腾讯开源（Apache-2.0，纯商用友好）统一多模态视觉定位与分割大模型（2B/4B）。内置 9.6M 轻量像素解码器，一步支持开放检测、自然语言指代定位、语言直接分割、前景抠图、点位定位、计数与 OCR，且具备极高无目标拒检准确率。",
+		Execution:      "trainer",
+		Venv:           "prelabel-vlm",
+		License:        "Apache-2.0",
+		NeedsOKSamples: false,
+		ProducesBoxes:  true,
+		ProducesMasks:  true,
+		Weights: []WeightFileSpec{
+			{
+				Path:        "wevisone",
+				IsDir:       true,
+				Description: "WeVisOne-VL-4B（或 2B）HuggingFace 权重目录",
+				ApproxSize:  "8.2 GB",
+				HFRepo:      "tencent/WeVisOne-VL-4B",
+				MSRepo:      "tencent/WeVisOne-VL-4B",
+			},
+		},
+		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download tencent/WeVisOne-VL-4B --local-dir /data/prelabel/models/wevisone",
 		DefaultParams: map[string]any{
-			"votes":            2,
-			"workers":          4,
-			"hint":             "正常边缘应完整光滑；边缘缺口、裂纹、划痕、凹坑、明显污渍算缺陷，正常反光和均匀纹理不算缺陷。",
-			"whole_image_mode": false,
-			"drop_rejected":    true,
+			"task":           "detection",
+			"query":          "defect, scratch, dent, stain",
+			"max_boxes":      30,
+			"tighten_boxes":  true,
+			"mask_threshold": 0.50,
 		},
 	},
 	{
 		Key:                  ModelLocateAnything,
 		Name:                 "LocateAnything-3B 视觉定位",
 		Category:             "detection",
-		Description:          "NVIDIA 视觉定位大模型，支持密集与长尾目标的开放检测（detect）、短语定位（ground）与点定位（point），在训练节点独立虚拟环境中运行。",
+		Description:          "NVIDIA 视觉定位大模型，采用官方混合并行框解码（Parallel Box Decoding），支持密集与长尾目标的开放检测（detect）、短语定位（ground）、点定位（point）与文字定位（detect_text），在训练节点独立虚拟环境中运行。",
 		Execution:            "trainer",
 		Venv:                 "prelabel-locate",
 		License:              "NVIDIA License（仅非商用）",
 		CommercialRestricted: true,
-		LicenseWarning:       "LocateAnything-3B 为非商用许可，仅限实验研究与技术验证。",
+		LicenseWarning:       "LocateAnything-3B 为非商用许可，仅限实验研究与技术验证；如需可商用同类能力请改用 WeVisOne-VL 或 LLMDet。",
 		ProducesBoxes:        true,
 		Weights: []WeightFileSpec{
 			{
@@ -142,68 +265,228 @@ var ModelCatalog = []ModelSpec{
 		},
 		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download nvidia/LocateAnything-3B --local-dir /data/prelabel/models/locateanything",
 		DefaultParams: map[string]any{
-			"mode":       "detect",
-			"categories": []string{"defect", "scratch", "dent"},
-			"phrase":     "",
-			"threshold":  0.30,
-			"max_boxes":  30,
+			"mode":            "detect",
+			"generation_mode": "hybrid",
+			"categories":      []string{"defect", "scratch", "dent"},
+			"phrase":          "",
+			"threshold":       0.30,
+			"max_boxes":       30,
 		},
 	},
 	{
-		Key:              ModelAnomalib,
-		Name:             "Anomalib 工业异常检测",
-		Category:         "anomaly",
-		Description:      "工业级异常检测套件（PatchCore / CFA / AnomalyDINO），使用 OK 正样本训练模板并输出异常热力图与候选缺陷框，可替代 DINOv2 特征记忆库，在训练节点独立虚拟环境中运行。",
-		Execution:        "trainer",
-		Venv:             "prelabel-anomalib",
-		License:          "Apache-2.0",
-		NeedsOKSamples:   true,
-		ProducesBoxes:    true,
-		ProducesHeatmaps: true,
+		Key:             ModelSAM2,
+		Name:            "SAM 2.1 像素级分割",
+		Category:        "segmentation",
+		Description:     "Meta 纯 Apache-2.0 可商用像素级分割模型（Hiera-Base+ 仅 162 MB），通过原生 transformers 单次图像编码批量解码所有候选框/点提示，极速产出 PNG/COCO RLE 掩码与精修外接框。",
+		Execution:       "trainer",
+		Venv:            "prelabel-core",
+		License:         "Apache-2.0",
+		NeedsInputBoxes: true,
+		ProducesBoxes:   true,
+		ProducesMasks:   true,
 		Weights: []WeightFileSpec{
 			{
-				Path:        "dinov2_vitb14_timm",
+				Path:        "sam2",
 				IsDir:       true,
-				Description: "Anomalib DINOv2 ViT-B/14 骨干权重目录",
-				ApproxSize:  "330 MB",
-				HFRepo:      "timm/vit_base_patch14_dinov2.lvd142m",
+				Description: "SAM 2.1 Hiera-Base+ HuggingFace 目录（亦兼容 tiny / small / large）",
+				ApproxSize:  "162 MB",
+				HFRepo:      "facebook/sam2.1-hiera-base-plus",
+				MSRepo:      "facebook/sam2.1-hiera-base-plus",
 			},
 		},
-		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download timm/vit_base_patch14_dinov2.lvd142m --local-dir /data/prelabel/models/dinov2_vitb14_timm",
+		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download facebook/sam2.1-hiera-base-plus --local-dir /data/prelabel/models/sam2",
 		DefaultParams: map[string]any{
-			"algorithm":       "patchcore",
-			"max_boxes":       3,
-			"score_threshold": 0.50,
-			"min_area":        120,
-			"default_label":   "defect",
+			"mask_mode":            "largest",
+			"confidence_threshold": 0.50,
+			"tighten_boxes":        true,
+			"use_points":           false,
+		},
+	},
+	{
+		Key:                  ModelSAM3,
+		Name:                 "SAM 3 / 3.1 概念与像素分割",
+		Category:             "segmentation",
+		Description:          "支持提示概念分割（PCS：直接输入英文概念文本或单个视觉示例框分割全图所有同类实例，无需上游检测框）及传统框/点提示像素级分割（兼容 sam3.pt 与 sam3.1_multiplex.pt，单图仅编码一次）。",
+		Execution:            "trainer",
+		Venv:                 "prelabel-core",
+		License:              "SAM License（Meta 定制许可）",
+		CommercialRestricted: true,
+		LicenseWarning:       "SAM 3 遵循 Meta SAM License（允许免版税商用但须遵守署名及特定限制条款）；如需纯 Apache-2.0 分割请选用 SAM 2.1。",
+		NeedsInputBoxes:      true,
+		ProducesBoxes:        true,
+		ProducesMasks:        true,
+		Weights: []WeightFileSpec{
+			{
+				Path:         "sam3/sam3.pt",
+				IsDir:        false,
+				Alternatives: []string{"sam3/sam3.1_multiplex.pt"},
+				Description:  "SAM 3 或 SAM 3.1 模型权重（兼容 sam3.pt 与 sam3.1_multiplex.pt）",
+				ApproxSize:   "3.3 GB",
+				MSRepo:       "facebook/sam3",
+			},
+		},
+		DownloadHint: "modelscope download --model facebook/sam3 --local-dir /data/prelabel/models/sam3 --include '*.pt' '*.json' '*.txt' 'LICENSE'",
+		DefaultParams: map[string]any{
+			"prompt_mode":          "box",
+			"text_prompt":          "",
+			"mask_mode":            "largest",
+			"confidence_threshold": 0.50,
+			"tighten_boxes":        true,
+		},
+	},
+	{
+		Key:                ModelVLM,
+		Name:               "VLM 视觉大模型（审核 & 直接定位）",
+		Category:           "review",
+		Description:        "由平台服务端直连 OpenAI 兼容或 Anthropic 多模态大模型（推荐 Qwen3.5 / Qwen3-VL / Gemma 4 / GLM-4.6V），自动兼容 Thinking 思维链标签剥离。既可结合正常参考图逐框三栏/多图投票审核去伪，也支持无需上游框直接按中英文提示定位缺陷框（detect/ground）与点位（point）。",
+		Execution:          "server",
+		Venv:               "",
+		License:            "外部/内网 API",
+		SupportsWholeImage: true,
+		ProducesBoxes:      true,
+		ProducesVerdicts:   true,
+		Weights:            []WeightFileSpec{},
+		DefaultParams: map[string]any{
+			"mode":             "review",
+			"detect_prompt":    "请定位图中所有表面缺陷、划痕、凹坑、缺口或异物污渍",
+			"coord_format":     "auto",
+			"multi_image":      false,
+			"votes":            2,
+			"workers":          4,
+			"hint":             "正常边缘应完整光滑；边缘缺口、裂纹、划痕、凹坑、明显污渍算缺陷，正常反光和均匀纹理不算缺陷。",
+			"whole_image_mode": false,
+			"drop_rejected":    true,
+			"max_boxes":        20,
 		},
 	},
 }
 
 // RecommendedPresets defines built-in recommended workflows grouped into
-// pure-local (no VLM required) and VLM-reviewed pipelines.
-// Users may pick one as a starting point, toggle optional steps, customize steps, or run any single model alone.
+// pure-local (no VLM required) and VLM-assisted pipelines.
 var RecommendedPresets = []WorkflowPreset{
 	{
 		Key:              "dinov2_local",
-		Name:             "DINOv2 纯本地异常检测与热力图",
+		Name:             "SubspaceAD / DINOv2 纯本地异常检测与热力图",
 		Badge:            "纯本地推荐",
 		Category:         "local",
-		Description:      "无需配置 VLM。仅用 OK 正常品图构建 DINOv2 特征记忆库，快速生成像素级异常热力图与候选缺陷框，并可按需勾选 SAM 3 抠图收紧边界框。",
+		Description:      "无需 VLM。默认启用 SubspaceAD PCA 子空间残差，仅用少量 OK 正常品图即可极速生成像素级异常热力图与候选缺陷框，可选串联 SAM 2.1（Apache-2.0）或 SAM 3 抠图收紧边界框。",
 		NeedsOKSamples:   true,
 		UsesVLM:          false,
 		ProducesHeatmaps: true,
 		Steps: []PresetStep{
 			{
 				Model:  ModelDINOv2,
-				Title:  "DINOv2 正常记忆库异常检测",
-				Params: map[string]any{"max_boxes": 3, "score_threshold": 0.45, "min_area": 120, "default_label": "defect"},
+				Title:  "SubspaceAD / DINOv2 异常检测",
+				Params: map[string]any{"method": "subspacead", "pca_ev": 0.99, "max_boxes": 3, "score_threshold": 0.45, "min_area": 120, "default_label": "defect"},
+			},
+			{
+				Model:    ModelSAM2,
+				Optional: true,
+				Title:    "SAM 2.1 像素级分割（Apache-2.0）",
+				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
 			},
 			{
 				Model:    ModelSAM3,
 				Optional: true,
 				Title:    "SAM 3 抠图与外接框收紧",
+				Params:   map[string]any{"prompt_mode": "box", "mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+			},
+		},
+	},
+	{
+		Key:              "musc_zero_ok_local",
+		Name:             "MuSc 零 OK 样本批量互评异常检测",
+		Badge:            "零 OK · MIT",
+		Category:         "local",
+		Description:      "完全无需挑选 OK 正样本、无需 VLM！利用批量未标注产线图之间的互评打分直接找出异常区域与热力图，纯 MIT 许可且复用 DINOv2 ViT-B/14 权重。",
+		NeedsOKSamples:   false,
+		UsesVLM:          false,
+		ProducesHeatmaps: true,
+		Steps: []PresetStep{
+			{
+				Model:  ModelMuSc,
+				Title:  "MuSc 零样本互评异常检测",
+				Params: map[string]any{"r_list": []int{1, 3, 5}, "batch_size": 16, "score_threshold": 0.50, "min_area": 120, "max_boxes": 3, "default_label": "defect"},
+			},
+			{
+				Model:    ModelSAM2,
+				Optional: true,
+				Title:    "SAM 2.1 像素级分割（Apache-2.0）",
 				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+			},
+		},
+	},
+	{
+		Key:              "llmdet_sam2_local",
+		Name:             "LLMDet + SAM 2.1 纯商用开放检测与分割",
+		Badge:            "Apache-2.0 商用",
+		Category:         "local",
+		Description:      "全链路 Apache-2.0 无商用顾虑。使用 CVPR 2025 Highlight LLMDet 根据英文/项目类别高召回零样本检出目标，可选串联 SAM 2.1 批量生成像素级 Mask 与紧致框。",
+		NeedsOKSamples:   false,
+		UsesVLM:          false,
+		ProducesHeatmaps: false,
+		Steps: []PresetStep{
+			{
+				Model:  ModelLLMDet,
+				Title:  "LLMDet 开放词表高召回检测",
+				Params: map[string]any{"caption": "defect . scratch . dent . stain", "box_threshold": 0.30, "text_threshold": 0.25, "max_boxes": 20},
+			},
+			{
+				Model:    ModelSAM2,
+				Optional: true,
+				Title:    "SAM 2.1 像素级分割（Apache-2.0）",
+				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+			},
+		},
+	},
+	{
+		Key:              "wevisone_local",
+		Name:             "WeVisOne-VL 一体化语言检测与分割",
+		Badge:            "全能 · Apache-2.0",
+		Category:         "local",
+		Description:      "腾讯 Apache-2.0 统一视觉大模型。支持中英文自然语言描述一步输出检测框与内置像素解码器 Mask（无需外接 SAM），无目标拒检率极高。",
+		NeedsOKSamples:   false,
+		UsesVLM:          false,
+		ProducesHeatmaps: false,
+		Steps: []PresetStep{
+			{
+				Model:  ModelWeVisOne,
+				Title:  "WeVisOne-VL 一体化检测/分割",
+				Params: map[string]any{"task": "segmentation", "query": "defect, scratch, dent, stain", "max_boxes": 30, "tighten_boxes": true},
+			},
+		},
+	},
+	{
+		Key:              "yoloe26_local",
+		Name:             "YOLOE-26 实时开放检测与实例分割",
+		Badge:            "极速 · 框+Mask",
+		Category:         "local",
+		Description:      "毫秒级单步同时产出检测框与像素级 Mask，支持文本词表、视觉示例框（SAVPE）或 4,585 类免提示全图扫描，适合大规模数据集高速批跑。",
+		NeedsOKSamples:   false,
+		UsesVLM:          false,
+		ProducesHeatmaps: false,
+		Steps: []PresetStep{
+			{
+				Model:  ModelYOLOE26,
+				Title:  "YOLOE-26 实时开放检测与分割",
+				Params: map[string]any{"prompt_mode": "text", "classes": []string{"defect", "scratch", "dent", "stain"}, "conf": 0.25, "iou": 0.50, "max_boxes": 30, "output_masks": true},
+			},
+		},
+	},
+	{
+		Key:              "sam3_text_local",
+		Name:             "SAM 3 PCS 概念文本一步分割",
+		Badge:            "一步直出 Mask",
+		Category:         "local",
+		Description:      "解锁 SAM 3 Promptable Concept Segmentation 能力：无需上游检测框，直接输入英文概念提示词即一步分割全图所有同类实例并产出紧致检测框与 Mask。",
+		NeedsOKSamples:   false,
+		UsesVLM:          false,
+		ProducesHeatmaps: false,
+		Steps: []PresetStep{
+			{
+				Model:  ModelSAM3,
+				Title:  "SAM 3 概念文本分割（PCS）",
+				Params: map[string]any{"prompt_mode": "text", "text_prompt": "scratch, dent, crack", "mask_mode": "all", "confidence_threshold": 0.45, "tighten_boxes": true},
 			},
 		},
 	},
@@ -212,7 +495,7 @@ var RecommendedPresets = []WorkflowPreset{
 		Name:             "Anomalib 纯本地工业异常检测与热力图",
 		Badge:            "工业异常",
 		Category:         "local",
-		Description:      "无需配置 VLM。基于 Anomalib（PatchCore / AnomalyDINO / CFA）用 OK 样本建立异常模板，输出高精度异常热力图与缺陷框，可选串联 SAM 3。",
+		Description:      "无需 VLM。基于 Anomalib（PatchCore / AnomalyDINO / Dinomaly / AnomalyVFM / WinCLIP / CFA）用 OK 样本建立异常模板，输出高精度异常热力图与缺陷框，可选串联 SAM 2.1 / SAM 3。",
 		NeedsOKSamples:   true,
 		UsesVLM:          false,
 		ProducesHeatmaps: true,
@@ -223,19 +506,25 @@ var RecommendedPresets = []WorkflowPreset{
 				Params: map[string]any{"algorithm": "patchcore", "max_boxes": 3, "score_threshold": 0.50, "min_area": 120, "default_label": "defect"},
 			},
 			{
+				Model:    ModelSAM2,
+				Optional: true,
+				Title:    "SAM 2.1 像素级 mask",
+				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+			},
+			{
 				Model:    ModelSAM3,
 				Optional: true,
 				Title:    "SAM 3 像素级 mask",
-				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+				Params:   map[string]any{"prompt_mode": "box", "mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
 			},
 		},
 	},
 	{
 		Key:              "groundingdino_local",
 		Name:             "GroundingDINO 纯本地开放词表检测",
-		Badge:            "无需 OK 图",
+		Badge:            "经典 · 无需 OK",
 		Category:         "local",
-		Description:      "无需 OK 正常图与 VLM。直接根据英文/项目类别文本提示零样本定位零部件或已知缺陷，可选串联 SAM 3 生成像素级 mask。",
+		Description:      "无需 OK 正常图与 VLM。直接根据英文/项目类别文本提示零样本定位零部件或已知缺陷，可选串联 SAM 2.1 / SAM 3 生成像素级 mask。",
 		NeedsOKSamples:   false,
 		UsesVLM:          false,
 		ProducesHeatmaps: false,
@@ -246,10 +535,16 @@ var RecommendedPresets = []WorkflowPreset{
 				Params: map[string]any{"caption": "defect . scratch . dent . stain", "box_threshold": 0.30, "text_threshold": 0.25, "max_boxes": 20},
 			},
 			{
+				Model:    ModelSAM2,
+				Optional: true,
+				Title:    "SAM 2.1 抠图与外接框收紧",
+				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+			},
+			{
 				Model:    ModelSAM3,
 				Optional: true,
 				Title:    "SAM 3 抠图与外接框收紧",
-				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+				Params:   map[string]any{"prompt_mode": "box", "mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
 			},
 		},
 	},
@@ -258,7 +553,7 @@ var RecommendedPresets = []WorkflowPreset{
 		Name:             "LocateAnything-3B 密集 / 长尾目标定位",
 		Badge:            "长尾定位",
 		Category:         "local",
-		Description:      "无需 VLM 与 OK 图。使用 NVIDIA LocateAnything-3B 定位密集或长尾目标（非商用许可），可选串联 SAM 3 生成像素级 mask 与紧致边界框。",
+		Description:      "无需 VLM 与 OK 图。使用 NVIDIA LocateAnything-3B（官方并行框解码）定位密集或长尾目标（非商用许可），可选串联 SAM 2.1 / SAM 3。",
 		NeedsOKSamples:   false,
 		UsesVLM:          false,
 		ProducesHeatmaps: false,
@@ -266,40 +561,69 @@ var RecommendedPresets = []WorkflowPreset{
 			{
 				Model:  ModelLocateAnything,
 				Title:  "LocateAnything-3B 定位",
-				Params: map[string]any{"mode": "detect", "categories": []string{"part", "defect"}, "threshold": 0.30, "max_boxes": 30},
+				Params: map[string]any{"mode": "detect", "generation_mode": "hybrid", "categories": []string{"part", "defect"}, "threshold": 0.30, "max_boxes": 30},
 			},
 			{
 				Model:    ModelSAM3,
 				Optional: true,
 				Title:    "SAM 3 像素级分割",
-				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+				Params:   map[string]any{"prompt_mode": "box", "mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
 			},
 		},
 	},
 	{
 		Key:              "defect_recommended",
-		Name:             "工业缺陷自动标注（DINOv2 → VLM）",
+		Name:             "工业缺陷自动标注（SubspaceAD → VLM）",
 		Badge:            "VLM 复核",
 		Category:         "vlm",
-		Description:      "先用 OK 正样本建立 DINOv2 特征记忆库产出异常热力图与候选框，再由 VLM 结合正常参考图三栏对比与双次投票过滤误报并归类，可选串联 SAM 3。",
+		Description:      "先用 OK 正样本建立 SubspaceAD / DINOv2 特征子空间产出异常热力图与候选框，再由 VLM 结合正常参考图对比与双次投票过滤误报并归类，可选串联 SAM 2.1 / SAM 3。",
 		NeedsOKSamples:   true,
 		UsesVLM:          true,
 		ProducesHeatmaps: true,
 		Steps: []PresetStep{
 			{
 				Model:  ModelDINOv2,
-				Title:  "DINOv2 正常记忆库候选框",
-				Params: map[string]any{"max_boxes": 3, "score_threshold": 0.45, "min_area": 120, "default_label": "defect"},
+				Title:  "SubspaceAD / DINOv2 候选框",
+				Params: map[string]any{"method": "subspacead", "pca_ev": 0.99, "max_boxes": 3, "score_threshold": 0.45, "min_area": 120, "default_label": "defect"},
 			},
 			{
 				Model:  ModelVLM,
 				Title:  "VLM 对比审核与缺陷命名",
-				Params: map[string]any{"votes": 2, "workers": 4, "drop_rejected": true, "hint": "正常边缘完整光滑；边缘缺口、裂纹、划痕、凹坑、深色污渍算缺陷，反光和均匀纹理不算。"},
+				Params: map[string]any{"mode": "review", "votes": 2, "workers": 4, "drop_rejected": true, "hint": "正常边缘完整光滑；边缘缺口、裂纹、划痕、凹坑、深色污渍算缺陷，反光和均匀纹理不算。"},
+			},
+			{
+				Model:    ModelSAM2,
+				Optional: true,
+				Title:    "SAM 2.1 抠图与外接框收紧（Apache-2.0）",
+				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
 			},
 			{
 				Model:    ModelSAM3,
 				Optional: true,
 				Title:    "SAM 3 抠图与外接框收紧",
+				Params:   map[string]any{"prompt_mode": "box", "mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
+			},
+		},
+	},
+	{
+		Key:              "vlm_direct_detect",
+		Name:             "VLM 中文直接定位 + SAM 2.1 精修",
+		Badge:            "中文直出框",
+		Category:         "vlm",
+		Description:      "无需上游检测模型与 OK 图！直接用中文描述让 Qwen3.5 / Qwen3-VL / Gemma 4 / GLM-4.6V 输出缺陷坐标框与类别，可选串联 SAM 2.1 产出像素级 Mask 并收紧坐标框。",
+		NeedsOKSamples:   false,
+		UsesVLM:          true,
+		ProducesHeatmaps: false,
+		Steps: []PresetStep{
+			{
+				Model:  ModelVLM,
+				Title:  "VLM 中文自然语言直接定位",
+				Params: map[string]any{"mode": "detect", "detect_prompt": "请定位图中所有表面缺陷、划痕、凹坑、缺口或异物污渍", "coord_format": "auto", "workers": 4, "max_boxes": 20},
+			},
+			{
+				Model:    ModelSAM2,
+				Optional: true,
+				Title:    "SAM 2.1 像素级分割与框精修",
 				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
 			},
 		},
@@ -309,7 +633,7 @@ var RecommendedPresets = []WorkflowPreset{
 		Name:             "工业异常检测进阶（Anomalib → VLM）",
 		Badge:            "工业异常 · VLM",
 		Category:         "vlm",
-		Description:      "使用 Anomalib（PatchCore / CFA / AnomalyDINO）建立 OK 模板并产出热力图与候选框，经 VLM 对比复核归类，可选串联 SAM 3 生成像素级 mask。",
+		Description:      "使用 Anomalib（PatchCore / AnomalyDINO / Dinomaly / CFA）建立 OK 模板并产出热力图与候选框，经 VLM 对比复核归类，可选串联 SAM 2.1 / SAM 3。",
 		NeedsOKSamples:   true,
 		UsesVLM:          true,
 		ProducesHeatmaps: true,
@@ -322,40 +646,40 @@ var RecommendedPresets = []WorkflowPreset{
 			{
 				Model:  ModelVLM,
 				Title:  "VLM 对比审核与归类",
-				Params: map[string]any{"votes": 2, "workers": 4, "drop_rejected": true, "hint": "对比正常参考图判断候选区是否为真实缺陷，并归类缺陷类型。"},
+				Params: map[string]any{"mode": "review", "votes": 2, "workers": 4, "drop_rejected": true, "hint": "对比正常参考图判断候选区是否为真实缺陷，并归类缺陷类型。"},
 			},
 			{
-				Model:    ModelSAM3,
+				Model:    ModelSAM2,
 				Optional: true,
-				Title:    "SAM 3 像素级 mask",
+				Title:    "SAM 2.1 像素级 mask",
 				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
 			},
 		},
 	},
 	{
 		Key:              "open_vocab_recommended",
-		Name:             "零部件 / 开放词表复核（GroundingDINO → VLM）",
+		Name:             "零部件 / 开放词表复核（LLMDet → VLM）",
 		Badge:            "无需 OK 图 · VLM",
 		Category:         "vlm",
-		Description:      "无需正常图，使用 GroundingDINO 根据英文/项目类别提示定位目标，再经 VLM 复核滤除误报并归类，可选串联 SAM 3 产出精细 mask。",
+		Description:      "无需正常图，使用 LLMDet 高召回定位目标，再经 VLM 复核滤除误报并归类，可选串联 SAM 2.1 产出纯 Apache-2.0 精细 mask。",
 		NeedsOKSamples:   false,
 		UsesVLM:          true,
 		ProducesHeatmaps: false,
 		Steps: []PresetStep{
 			{
-				Model:  ModelGroundingDINO,
-				Title:  "GroundingDINO 文本提示定位",
+				Model:  ModelLLMDet,
+				Title:  "LLMDet 文本提示定位",
 				Params: map[string]any{"caption": "defect . scratch . dent . stain", "box_threshold": 0.30, "text_threshold": 0.25, "max_boxes": 20},
 			},
 			{
 				Model:  ModelVLM,
 				Title:  "VLM 审核确认与归类",
-				Params: map[string]any{"votes": 2, "workers": 4, "drop_rejected": true, "hint": "确认检测框内是否为真实目标/缺陷并给出准确类别。"},
+				Params: map[string]any{"mode": "review", "votes": 2, "workers": 4, "drop_rejected": true, "hint": "确认检测框内是否为真实目标/缺陷并给出准确类别。"},
 			},
 			{
-				Model:    ModelSAM3,
+				Model:    ModelSAM2,
 				Optional: true,
-				Title:    "SAM 3 抠图与外接框收紧",
+				Title:    "SAM 2.1 抠图与外接框收紧",
 				Params:   map[string]any{"mask_mode": "largest", "confidence_threshold": 0.50, "tighten_boxes": true},
 			},
 		},
@@ -372,19 +696,24 @@ func FindModelSpec(key string) (ModelSpec, bool) {
 	return ModelSpec{}, false
 }
 
-// ValidModelKey reports whether key is one of the 6 supported models.
+// ValidModelKey reports whether key is one of the 11 supported models.
 func ValidModelKey(key string) bool {
 	_, ok := FindModelSpec(key)
 	return ok
 }
 
-// LocalModelKeys lists the 5 models that run on training nodes.
+// LocalModelKeys lists the 10 models that run on training nodes.
 var LocalModelKeys = []string{
 	ModelDINOv2,
-	ModelGroundingDINO,
-	ModelSAM3,
-	ModelLocateAnything,
 	ModelAnomalib,
+	ModelMuSc,
+	ModelLLMDet,
+	ModelGroundingDINO,
+	ModelYOLOE26,
+	ModelWeVisOne,
+	ModelLocateAnything,
+	ModelSAM2,
+	ModelSAM3,
 }
 
 // IsLocalModel reports whether model executes on a GPU/CPU training node.
@@ -392,7 +721,69 @@ func IsLocalModel(key string) bool {
 	return slices.Contains(LocalModelKeys, key)
 }
 
-// probeWeights inspects modelsDir on disk for all required files of spec.
+// ModelProducesMasks reports whether model can generate pixel masks.
+func ModelProducesMasks(key string) bool {
+	if spec, ok := FindModelSpec(key); ok {
+		return spec.ProducesMasks
+	}
+	return false
+}
+
+// ModelProducesHeatmaps reports whether model generates anomaly heatmaps.
+func ModelProducesHeatmaps(key string) bool {
+	if spec, ok := FindModelSpec(key); ok {
+		return spec.ProducesHeatmaps
+	}
+	return false
+}
+
+// StepRequiresInputBoxes reports whether a step running as step 0 (without upstream boxes)
+// requires an explicit input_box_source (or manual boxes in single-image invoke).
+// SAM 2.1 requires boxes (unless points are provided); SAM 3 requires boxes ONLY in box/exemplar
+// mode without inline exemplar_boxes, and does NOT require boxes in PCS "text" mode.
+func StepRequiresInputBoxes(model string, params map[string]any) bool {
+	switch model {
+	case ModelSAM2:
+		return true
+	case ModelSAM3:
+		mode := strings.ToLower(strings.TrimSpace(strParam(params, "prompt_mode", "box")))
+		textPrompt := strings.TrimSpace(strParam(params, "text_prompt", ""))
+		if mode == "text" || (mode == "" && textPrompt != "") {
+			return false
+		}
+		if mode == "exemplar" {
+			if raw, ok := params["exemplar_boxes"]; ok && raw != nil {
+				if arr, ok := raw.([]any); ok && len(arr) > 0 {
+					return false
+				}
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// StepRequiresOKSamples reports whether a step requires OK positive samples.
+// DINOv2 with batch_zero_shot=true (SubspaceAD batch PCA) and MuSc require zero OK samples.
+func StepRequiresOKSamples(model string, params map[string]any) bool {
+	spec, ok := FindModelSpec(model)
+	if !ok || !spec.NeedsOKSamples {
+		return false
+	}
+	if model == ModelDINOv2 && boolParam(params, "batch_zero_shot", false) {
+		return false
+	}
+	if model == ModelAnomalib {
+		alg := strings.ToLower(strings.TrimSpace(strParam(params, "algorithm", "patchcore")))
+		if alg == "winclip" && strings.TrimSpace(strParam(params, "text_prompt", "")) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// probeWeights inspects modelsDir on disk for all required (and optional) files of spec.
 func probeWeights(modelsDir string, spec ModelSpec) (bool, []WeightFileStatus) {
 	if len(spec.Weights) == 0 {
 		return true, []WeightFileStatus{}
@@ -401,23 +792,29 @@ func probeWeights(modelsDir string, spec ModelSpec) (bool, []WeightFileStatus) {
 	statuses := make([]WeightFileStatus, 0, len(spec.Weights))
 	for _, w := range spec.Weights {
 		st := WeightFileStatus{WeightFileSpec: w}
-		full := filepath.Join(modelsDir, filepath.FromSlash(w.Path))
-		fi, err := os.Stat(full)
-		if err == nil {
+		candidates := append([]string{w.Path}, w.Alternatives...)
+		for _, rel := range candidates {
+			full := filepath.Join(modelsDir, filepath.FromSlash(rel))
+			fi, err := os.Stat(full)
+			if err != nil {
+				continue
+			}
 			if w.IsDir {
 				if fi.IsDir() {
 					sz, files := dirSizeAndCount(full)
 					if files > 0 {
 						st.Present = true
 						st.SizeBytes = sz
+						break
 					}
 				}
 			} else if fi.Mode().IsRegular() && fi.Size() > 0 {
 				st.Present = true
 				st.SizeBytes = fi.Size()
+				break
 			}
 		}
-		if !st.Present {
+		if !st.Present && !w.Optional {
 			allReady = false
 		}
 		statuses = append(statuses, st)

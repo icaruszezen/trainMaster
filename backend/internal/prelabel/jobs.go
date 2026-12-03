@@ -82,6 +82,10 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 }
 
 func normalizeInputBoxSource(in InputBoxSource, firstModel string) (InputBoxSource, error) {
+	return normalizeInputBoxSourceForStep(in, PipelineStep{Model: firstModel})
+}
+
+func normalizeInputBoxSourceForStep(in InputBoxSource, firstStep PipelineStep) (InputBoxSource, error) {
 	kind := strings.TrimSpace(in.Kind)
 	if kind == "" {
 		kind = BoxSourceNone
@@ -91,8 +95,11 @@ func normalizeInputBoxSource(in InputBoxSource, firstModel string) (InputBoxSour
 	default:
 		return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "已有框来源只能是 none、dataset_base、dataset_version 或 review"}
 	}
-	if firstModel == ModelSAM3 && kind == BoxSourceNone {
-		return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "单独运行 SAM 3 时，必须指定已有候选框来源（数据集基础标注、审图版本或已有审图任务）"}
+	if StepRequiresInputBoxes(firstStep.Model, firstStep.Params) && kind == BoxSourceNone {
+		if firstStep.Model == ModelSAM3 {
+			return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "SAM 3 在框提示模式下单独运行时，必须指定已有候选框来源（或将 prompt_mode 切换为 text 使用概念文本直接分割）"}
+		}
+		return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "单独运行 SAM 2.1 时，必须指定已有候选框来源（数据集基础标注、审图版本或已有审图任务）"}
 	}
 	if kind == BoxSourceReview && in.ReviewID <= 0 {
 		return InputBoxSource{}, &Error{Kind: ErrInvalid, Message: "请选择一个已有的审图任务作为候选框来源"}
@@ -114,7 +121,7 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 	if err != nil {
 		return Job{}, err
 	}
-	boxSrc, err := normalizeInputBoxSource(in.InputBoxSource, steps[0].Model)
+	boxSrc, err := normalizeInputBoxSourceForStep(in.InputBoxSource, steps[0])
 	if err != nil {
 		return Job{}, err
 	}
@@ -272,7 +279,7 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 
 	needsOK := false
 	for _, st := range steps {
-		if spec, ok := FindModelSpec(st.Model); ok && spec.NeedsOKSamples {
+		if StepRequiresOKSamples(st.Model, st.Params) {
 			// If explicitly bound to a running anomaly service that already has a memory bank loaded, OK samples are optional.
 			if st.ServiceID != nil && *st.ServiceID > 0 {
 				if svc, err := s.GetService(ctx, *st.ServiceID); err == nil && svc.MemoryBankSize > 0 {
@@ -1279,7 +1286,7 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		outputBoxesTotal += len(boxes)
 
 		finalBoxes := boxes
-		if step.Model == ModelSAM3 {
+		if step.Model == ModelSAM3 || step.Model == ModelSAM2 {
 			for _, pb := range it.boxes {
 				if pb.Rejected {
 					finalBoxes = append(finalBoxes, pb)
@@ -1287,12 +1294,16 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 			}
 		}
 
-		stepSnap, _ := json.Marshal(map[string]any{
+		stepSnapMap := map[string]any{
 			"model":      step.Model,
 			"service_id": svc.ID,
 			"boxes":      boxes,
 			"max_score":  resp.MaxScore,
-		})
+		}
+		if len(resp.Points) > 0 {
+			stepSnapMap["points"] = resp.Points
+		}
+		stepSnap, _ := json.Marshal(stepSnapMap)
 		_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images
 			SET status = 'done', last_step_index = $2, error = '', boxes = $3,
 				step_outputs = jsonb_set(coalesce(step_outputs, '{}'::jsonb), ARRAY[$4], $5::jsonb, true),
@@ -1343,6 +1354,11 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 		s.failJob(jobID, err.Error(), "")
 		return
 	}
+	vlmMode := strings.ToLower(strings.TrimSpace(strParam(step.Params, "mode", "review")))
+	detectPrompt := strParam(step.Params, "detect_prompt", "")
+	coordFormat := strParam(step.Params, "coord_format", "auto")
+	multiImage := boolParam(step.Params, "multi_image", false)
+	maxBoxes := intParam(step.Params, "max_boxes", 20)
 	hint := strParam(step.Params, "hint", "")
 	allowedLabels := strSliceParam(step.Params, "allowed_labels")
 	wholeImageMode := boolParam(step.Params, "whole_image_mode", false)
@@ -1355,9 +1371,13 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 		workers = 16
 	}
 
+	stageName := "vlm_reviewing"
+	if vlmMode == "detect" || vlmMode == "ground" || vlmMode == "point" {
+		stageName = "vlm_detecting"
+	}
 	_, _ = s.db.Exec(ctx, `UPDATE prelabel_jobs SET status = 'running', current_step_index = $2,
-			stage = 'vlm_reviewing', started_at = coalesce(started_at, now()), updated_at = now()
-		WHERE id = $1 AND status IN ('queued', 'running')`, jobID, stepIdx)
+			stage = $3, started_at = coalesce(started_at, now()), updated_at = now()
+		WHERE id = $1 AND status IN ('queued', 'running')`, jobID, stepIdx, stageName)
 
 	// Load reference OK image once if present.
 	var refImg image.Image
@@ -1438,59 +1458,86 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 			}
 
 			var outBoxes []Box
+			var outPoints [][2]float64
 			var imgVerdict *ImageVerdict
 			var imgErr string
 			localIn, localAcc, localRej := len(activeIn), 0, 0
 
-			if len(activeIn) == 0 && wholeImageMode {
-				v, verr := s.reviewWholeImageWithVLM(ctx, cfg, targetImg, refImg, hint, allowedLabels)
+			switch vlmMode {
+			case "detect", "ground", "point":
+				detectedBoxes, pts, derr := s.detectWithVLM(ctx, cfg, targetImg, refImg, vlmMode, detectPrompt, hint, coordFormat, allowedLabels, maxBoxes)
+				if derr != nil {
+					imgErr = derr.Error()
+					outBoxes = []Box{}
+				} else {
+					outBoxes = detectedBoxes
+					outPoints = pts
+					localAcc = len(detectedBoxes)
+				}
+			case "whole_image":
+				v, verr := s.reviewWholeImageWithVLMOpts(ctx, cfg, targetImg, refImg, hint, allowedLabels, multiImage)
 				if verr != nil {
 					imgErr = verr.Error()
 				} else {
 					imgVerdict = &v
 				}
 				outBoxes = []Box{}
-			} else if len(activeIn) > 0 {
-				outBoxes = make([]Box, 0, len(activeIn))
-				for _, b := range activeIn {
-					if ctx.Err() != nil {
-						return
-					}
-					v, verr := s.reviewBoxWithVLM(ctx, cfg, targetImg, refImg, b, hint, allowedLabels)
+			default:
+				if len(activeIn) == 0 && wholeImageMode {
+					v, verr := s.reviewWholeImageWithVLMOpts(ctx, cfg, targetImg, refImg, hint, allowedLabels, multiImage)
 					if verr != nil {
 						imgErr = verr.Error()
-						break
-					}
-					nb := b
-					vcp := v
-					nb.VLM = &vcp
-					if v.IsDefect {
-						nb.Label = v.Type
-						nb.Score = v.Confidence
-						nb.Rejected = false
-						localAcc++
-						outBoxes = append(outBoxes, nb)
 					} else {
-						nb.Rejected = true
-						localRej++
-						if !dropRejected {
+						imgVerdict = &v
+					}
+					outBoxes = []Box{}
+				} else if len(activeIn) > 0 {
+					outBoxes = make([]Box, 0, len(activeIn))
+					for _, b := range activeIn {
+						if ctx.Err() != nil {
+							return
+						}
+						v, verr := s.reviewBoxWithVLMOpts(ctx, cfg, targetImg, refImg, b, hint, allowedLabels, multiImage)
+						if verr != nil {
+							imgErr = verr.Error()
+							break
+						}
+						nb := b
+						vcp := v
+						nb.VLM = &vcp
+						if v.IsDefect {
+							nb.Label = v.Type
+							nb.Score = v.Confidence
+							nb.Rejected = false
+							localAcc++
 							outBoxes = append(outBoxes, nb)
 						} else {
-							// Keep marked rejected so job detail can display VLM rejected boxes, while review export filters rejected=true.
-							outBoxes = append(outBoxes, nb)
+							nb.Rejected = true
+							localRej++
+							if !dropRejected {
+								outBoxes = append(outBoxes, nb)
+							} else {
+								// Keep marked rejected so job detail can display VLM rejected boxes, while review export filters rejected=true.
+								outBoxes = append(outBoxes, nb)
+							}
 						}
 					}
+				} else {
+					outBoxes = []Box{}
 				}
-			} else {
-				outBoxes = []Box{}
 			}
 
 			stepKey := strconv.Itoa(stepIdx)
-			stepSnap, _ := json.Marshal(map[string]any{
+			stepSnapMap := map[string]any{
 				"model":         ModelVLM,
+				"mode":          vlmMode,
 				"boxes":         outBoxes,
 				"image_verdict": imgVerdict,
-			})
+			}
+			if len(outPoints) > 0 {
+				stepSnapMap["points"] = outPoints
+			}
+			stepSnap, _ := json.Marshal(stepSnapMap)
 			if imgErr != "" {
 				_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET status = 'failed', last_step_index = $2, error = $3, updated_at = now() WHERE id = $1`,
 					it.id, stepIdx, truncateString(imgErr, maxErrorRunes))

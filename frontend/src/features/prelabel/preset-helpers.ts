@@ -15,7 +15,7 @@ export function presetProducesHeatmaps(preset: WorkflowPreset): boolean {
   if (typeof preset.produces_heatmaps === "boolean") {
     return preset.produces_heatmaps
   }
-  return preset.steps.some((s) => s.model === "dinov2" || s.model === "anomalib")
+  return preset.steps.some((s) => modelProducesHeatmaps(s.model))
 }
 
 export function groupWorkflowPresets(presets: WorkflowPreset[]): {
@@ -63,7 +63,7 @@ export function pickDefaultPresetKey(
 /**
  * 按预设生成步骤列表：
  * - 核心步骤（optional !== true）始终包含；
- * - 可选步骤（optional === true，如 SAM 3）默认关闭，仅当出现在 enabledOptionalModels 时加入。
+ * - 可选步骤（optional === true，如 SAM 2.1 / SAM 3）默认关闭，仅当出现在 enabledOptionalModels 时加入。
  */
 export function resolvePresetSteps(
   preset: WorkflowPreset,
@@ -73,17 +73,66 @@ export function resolvePresetSteps(
   const enabled = new Set(enabledOptionalModels)
   return preset.steps
     .filter((st) => !st.optional || enabled.has(st.model))
-    .map((st) => ({
-      ...st,
-      params: {
-        ...st.params,
-        ...(st.model === "groundingdino" && projectClasses.length > 0
-          ? { caption: projectClasses.join(" . ") }
-          : {}),
-      },
-    }))
+    .map((st) => {
+      const injected: Record<string, unknown> = {}
+      if (projectClasses.length > 0) {
+        if (st.model === "groundingdino" || st.model === "llmdet") {
+          injected.caption = projectClasses.join(" . ")
+        } else if (st.model === "yoloe26" && (st.params.prompt_mode ?? "text") === "text") {
+          injected.classes = projectClasses.join(", ")
+        } else if (st.model === "wevisone" && !st.params.query) {
+          injected.query = projectClasses.join(", ")
+        } else if (
+          st.model === "sam3" &&
+          st.params.prompt_mode === "text" &&
+          !st.params.text_prompt
+        ) {
+          injected.text_prompt = projectClasses[0]
+        }
+      }
+      return {
+        ...st,
+        params: {
+          ...st.params,
+          ...injected,
+        },
+      }
+    })
 }
 
 export function modelProducesHeatmaps(model: PrelabelModelKey): boolean {
-  return model === "dinov2" || model === "anomalib"
+  return model === "dinov2" || model === "anomalib" || model === "musc"
+}
+
+export function modelProducesMasks(model: PrelabelModelKey): boolean {
+  return (
+    model === "sam2" ||
+    model === "sam3" ||
+    model === "yoloe26" ||
+    model === "wevisone"
+  )
+}
+
+export function stepNeedsOKSamples(
+  model: PrelabelModelKey,
+  params?: Record<string, unknown>
+): boolean {
+  if (model === "anomalib") {
+    return String(params?.algorithm ?? "patchcore").toLowerCase() !== "winclip"
+  }
+  if (model === "dinov2") {
+    return !params?.batch_zero_shot
+  }
+  return false
+}
+
+export function stepNeedsInputBoxes(
+  model: PrelabelModelKey,
+  params?: Record<string, unknown>
+): boolean {
+  if (model === "sam2") return true
+  if (model === "sam3") {
+    return String(params?.prompt_mode ?? "box").toLowerCase() !== "text"
+  }
+  return false
 }

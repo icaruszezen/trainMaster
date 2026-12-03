@@ -12,7 +12,7 @@ export const aiChapters: GuideChapter[] = [
     title: "智能预标注与自动审图闭环",
     shortTitle: "智能预标注",
     summary:
-      "位于侧边栏「AI → 智能预标注」，集成 DINOv2、Anomalib、GroundingDINO、LocateAnything-3B、SAM 3 与多模态 LLM / VLM 审核 6 大模型：支持单模型独立试跑调参，或自由编排纯本地/含 LLM 复核的推荐流程并自动生成待复核的模型审图任务。",
+      "位于侧边栏「AI → 智能预标注」，集成 DINOv2 / SubspaceAD、Anomalib、MuSc（零 OK 互评）、LLMDet、GroundingDINO、YOLOE-26、WeVisOne-VL、LocateAnything-3B、SAM 2.1、SAM 3（支持 PCS 概念分割）与多模态 LLM / VLM（审核与直接定位）11 大模型：支持单模型独立试跑调参，或自由编排纯本地/含 LLM 复核的推荐流程并自动生成待复核的模型审图任务。",
     moduleId: "prelabel",
     targetPath: "/ai/prelabel",
     targetLabel: "智能预标注",
@@ -21,7 +21,13 @@ export const aiChapters: GuideChapter[] = [
       "智能预标注",
       "预标注",
       "DINOv2",
+      "SubspaceAD",
+      "MuSc",
+      "LLMDet",
       "GroundingDINO",
+      "YOLOE-26",
+      "WeVisOne-VL",
+      "SAM 2.1",
       "SAM 3",
       "VLM",
       "LLM",
@@ -161,7 +167,7 @@ export const aiChapters: GuideChapter[] = [
     title: "AI流水线：Dify 风格可视化节点模板编排",
     shortTitle: "AI流水线",
     summary:
-      "位于侧边栏「AI → AI流水线」，支持以节点式画布自由编排 6 大 AI 视觉模型、模型仓库 YOLO 模型以及框过滤、多路结果合并与条件分支（IF/ELSE）节点，精细配置每个节点的上游输入变量映射与启用输出产物，并与「智能预标注」双向打通。",
+      "位于侧边栏「AI → AI流水线」，支持以节点式画布自由编排 11 大 AI 视觉模型、模型仓库 YOLO 模型以及框过滤、多路结果合并与条件分支（IF/ELSE）节点，精细配置每个节点的上游输入变量映射与启用输出产物，并与「智能预标注」双向打通。",
     moduleId: "ai-pipelines",
     targetPath: "/ai/pipelines",
     targetLabel: "AI流水线",
@@ -234,20 +240,20 @@ export const aiChapters: GuideChapter[] = [
         id: "ai-pipelines-editor",
         title: "可视化节点画布与类型化输入输出映射",
         summary:
-          "全屏画布编辑器采用左中右三栏布局：左侧 12 类节点组件库、中央交互式贝塞尔连线画布与小地图、右侧 Dify 风格节点属性抽屉。",
+          "全屏画布编辑器采用左中右三栏布局：左侧 17 类节点组件库、中央交互式贝塞尔连线画布与小地图、右侧 Dify 风格节点属性抽屉。",
         figures: [
           {
             id: "fig-ai-pipelines-editor",
             src: aiPipelinesEditorImg,
             alt: "AI流水线全屏画布编辑器截图，展示左侧节点库、中央多路合并与 IF/ELSE 分支 DAG 以及右侧条件规则与输出开关面板",
             caption:
-              "AI流水线画布编辑器：12 类模型与控制节点、带数据类型徽章的连线、小地图导览与右侧变量映射/输出配置抽屉",
+              "AI流水线画布编辑器：17 类模型与控制节点、带数据类型徽章的连线、小地图导览与右侧变量映射/输出配置抽屉",
             width: 1440,
             height: 940,
             callouts: [
               {
                 index: 1,
-                label: "左侧 12 类节点组件库",
+                label: "左侧 17 类节点组件库",
                 description:
                   "按「入口与出口 / AI 视觉模型 / 模型仓库 / 处理与逻辑控制」分组，支持搜索、点击添加或直接拖拽到画布指定位置。",
                 x: 12.0,
@@ -298,7 +304,7 @@ export const aiChapters: GuideChapter[] = [
           {
             title: "与「智能预标注」双向复用",
             description:
-              "校验通过且为 6 大 AI 模型线性链路的模板会自动标记「可直连预标注」，可直接点击「发起预标注」或在「新建预标注任务」页面选用；反之，在「新建预标注任务」中微调好的多步编排也可一键「另存为流水线模板」。",
+              "校验通过且为 11 大 AI 模型线性链路的模板会自动标记「可直连预标注」，可直接点击「发起预标注」或在「新建预标注任务」页面选用；反之，在「新建预标注任务」中微调好的多步编排也可一键「另存为流水线模板」。",
           },
         ],
       },
@@ -310,7 +316,7 @@ export const aiChapters: GuideChapter[] = [
     title: "AI配置中心：在线服务、权重与 LLM 接入",
     shortTitle: "AI配置中心",
     summary:
-      "位于侧边栏「AI → AI配置中心」，集中管理 5 大本地视觉模型的常驻在线服务部署与开放 HTTP API 端口、6 大模型权重上传与在线拉取，以及 OpenAI 兼容 / Anthropic 多模态 LLM 接口预设。",
+      "位于侧边栏「AI → AI配置中心」，集中管理 10 大本地视觉模型的常驻在线服务部署与开放 HTTP API 端口、11 大模型权重上传与在线拉取，以及 OpenAI 兼容 / Anthropic 多模态 LLM 接口预设。",
     moduleId: "ai-config",
     targetPath: "/ai/config",
     targetLabel: "AI配置中心",

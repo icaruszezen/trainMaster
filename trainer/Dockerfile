@@ -60,7 +60,7 @@ RUN python -m pip install -r requirements.txt
 # ---- 2.5 智能预标注隔离虚拟环境（复用现有训练节点 Docker 与基础 PyTorch，解决 transformers / anomalib 冲突）----
 # INSTALL_PRELABEL=false 时可跳过以构建极简 YOLO 训练节点镜像。
 ARG INSTALL_PRELABEL=true
-COPY requirements-prelabel-core.txt requirements-prelabel-locate.txt requirements-prelabel-anomalib.txt ./
+COPY requirements-prelabel-core.txt requirements-prelabel-locate.txt requirements-prelabel-anomalib.txt requirements-prelabel-vlm.txt ./
 RUN set -eu; \
     if [ "${INSTALL_PRELABEL}" = "true" ]; then \
       mkdir -p /opt/trainmaster-trainer/venvs; \
@@ -71,6 +71,9 @@ RUN set -eu; \
       python -m venv --system-site-packages /opt/trainmaster-trainer/venvs/prelabel-anomalib; \
       /opt/trainmaster-trainer/venvs/prelabel-anomalib/bin/python -m pip install --index-url "${PIP_INDEX_URL}" -r requirements-prelabel-anomalib.txt || \
         echo "warning: anomalib venv installation skipped (requires torch >= 2.10 on this variant)"; \
+      python -m venv --system-site-packages /opt/trainmaster-trainer/venvs/prelabel-vlm; \
+      /opt/trainmaster-trainer/venvs/prelabel-vlm/bin/python -m pip install --index-url "${PIP_INDEX_URL}" -r requirements-prelabel-vlm.txt || \
+        echo "warning: prelabel-vlm venv installation skipped (wevisone will fall back to prelabel-core)"; \
     fi
 
 # ---- 3. 训练节点程序 ----
