@@ -25,6 +25,21 @@ const (
 	ModelSAM2           = "sam2"
 	ModelSAM3           = "sam3"
 	ModelVLM            = "vlm"
+	ModelBoxFilter      = "box_filter" // deterministic server-side box post-processing step
+)
+
+// Per-box VLM review statuses.
+const (
+	ReviewStatusVLMLabeled  = "vlm_labeled"
+	ReviewStatusVLMDropped  = "vlm_dropped"
+	ReviewStatusNeedsReview = "needs_review"
+)
+
+// Non-destructive annotation snapshot kinds on a prelabel job.
+const (
+	AnnotationKindInitial            = "initial"
+	AnnotationKindThresholdRecompute = "threshold_recompute"
+	AnnotationKindVLMRelabel         = "vlm_relabel"
 )
 
 // Job and invocation statuses.
@@ -234,16 +249,73 @@ type MaskRLE struct {
 	Counts string `json:"counts"`
 }
 
+// VLMPose records whole-object pose deviation relative to the OK reference image
+// (auxiliary image-level warning only, never written to defect types/classes).
+type VLMPose struct {
+	Offset      string  `json:"offset"`       // none | slight | medium | large
+	RotationDeg float64 `json:"rotation_deg"` // clockwise positive
+	Shift       string  `json:"shift"`        // 上/下/左/右/无
+}
+
+// VLMComplete records whole-object completeness (auxiliary image-level warning only).
+type VLMComplete struct {
+	Complete    bool   `json:"complete"`
+	MissingPart string `json:"missing_part"`
+}
+
+// ImageFlag is an aggregated image-level warning displayed in red text (never a defect class).
+type ImageFlag struct {
+	Kind        string   `json:"kind"` // "tilt" | "incomplete"
+	Text        string   `json:"text"`
+	Offset      string   `json:"offset,omitempty"`
+	RotationDeg *float64 `json:"rotation_deg,omitempty"`
+	Shift       string   `json:"shift,omitempty"`
+	MissingPart string   `json:"missing_part,omitempty"`
+}
+
+// HeatStats summarizes raw anomaly heatmap statistics inside a bounding box.
+type HeatStats struct {
+	Min  float64 `json:"min"`
+	Mean float64 `json:"mean"`
+	Max  float64 `json:"max"`
+}
+
+// VLMBoxRecord stores the complete auditable VLM review trace for one candidate box.
+type VLMBoxRecord struct {
+	BoxID        int          `json:"box_id"`
+	BBox         [4]float64   `json:"bbox"` // [x, y, w, h]
+	IsDefect     bool         `json:"is_defect"`
+	Status       string       `json:"status"` // vlm_labeled | vlm_dropped | needs_review
+	Type         string       `json:"type"`
+	Confidence   float64      `json:"confidence"`
+	Reason       string       `json:"reason"`
+	Pose         *VLMPose     `json:"pose,omitempty"`
+	Complete     *VLMComplete `json:"complete,omitempty"`
+	Panel        string       `json:"panel,omitempty"`       // relative file under review_panels/
+	OKRefFile    string       `json:"ok_ref_file,omitempty"` // matched OK reference filename
+	SystemPrompt string       `json:"_sys,omitempty"`
+	UserPrompt   string       `json:"_usr,omitempty"`
+	RawReply     string       `json:"_text,omitempty"`
+	UsedCloud    bool         `json:"used_cloud,omitempty"`
+	Votes        int          `json:"votes,omitempty"`
+	Error        string       `json:"error,omitempty"`
+}
+
 // VLMBoxVerdict is the VLM review result for one candidate box.
 type VLMBoxVerdict struct {
-	IsDefect    bool    `json:"is_defect"`
-	Type        string  `json:"type"`
-	TypeRaw     string  `json:"type_raw,omitempty"`
-	Reason      string  `json:"reason"`
-	Severity    string  `json:"severity,omitempty"`
-	Confidence  float64 `json:"confidence"`
-	Consistency float64 `json:"consistency"`
-	Votes       int     `json:"votes"`
+	IsDefect     bool         `json:"is_defect"`
+	Type         string       `json:"type"`
+	TypeRaw      string       `json:"type_raw,omitempty"`
+	Reason       string       `json:"reason"`
+	Severity     string       `json:"severity,omitempty"`
+	Confidence   float64      `json:"confidence"`
+	Consistency  float64      `json:"consistency"`
+	Votes        int          `json:"votes"`
+	ReviewStatus string       `json:"review_status,omitempty"` // vlm_labeled | vlm_dropped | needs_review
+	Pose         *VLMPose     `json:"pose,omitempty"`
+	Complete     *VLMComplete `json:"complete,omitempty"`
+	Panel        string       `json:"panel,omitempty"`
+	UsedCloud    bool         `json:"used_cloud,omitempty"`
 }
 
 // ImageVerdict is the whole-image VLM classification result when running without boxes.
@@ -259,19 +331,22 @@ type ImageVerdict struct {
 
 // Box is one detected / reviewed / segmented bounding box during pre-annotation.
 type Box struct {
-	X1          float64        `json:"x1"`
-	Y1          float64        `json:"y1"`
-	X2          float64        `json:"x2"`
-	Y2          float64        `json:"y2"`
-	Label       string         `json:"label"`
-	Score       float64        `json:"score"`
-	SourceModel string         `json:"source_model,omitempty"`
-	Rejected    bool           `json:"rejected,omitempty"`
-	MaskPath    string         `json:"mask_path,omitempty"`
-	MaskRLE     *MaskRLE       `json:"mask_rle,omitempty"`
-	MaskArea    float64        `json:"mask_area,omitempty"`
-	MaskScore   float64        `json:"mask_score,omitempty"`
-	VLM         *VLMBoxVerdict `json:"vlm,omitempty"`
+	X1           float64        `json:"x1"`
+	Y1           float64        `json:"y1"`
+	X2           float64        `json:"x2"`
+	Y2           float64        `json:"y2"`
+	Label        string         `json:"label"`
+	Score        float64        `json:"score"`
+	SourceModel  string         `json:"source_model,omitempty"`
+	Sources      []string       `json:"sources,omitempty"`
+	ReviewStatus string         `json:"review_status,omitempty"` // vlm_labeled | vlm_dropped | needs_review
+	Rejected     bool           `json:"rejected,omitempty"`
+	MaskPath     string         `json:"mask_path,omitempty"`
+	MaskRLE      *MaskRLE       `json:"mask_rle,omitempty"`
+	MaskArea     float64        `json:"mask_area,omitempty"`
+	MaskScore    float64        `json:"mask_score,omitempty"`
+	HeatStats    *HeatStats     `json:"heat_stats,omitempty"`
+	VLM          *VLMBoxVerdict `json:"vlm,omitempty"`
 }
 
 // InputBoxSource selects where existing boxes are read from when the first step
@@ -319,31 +394,95 @@ type JobDataset struct {
 	OKCount     int    `json:"ok_count"`
 }
 
+// DataCheckSummary captures Stage 1 input validation results (OK sample sufficiency & deduplication).
+type DataCheckSummary struct {
+	OKTotal             int      `json:"ok_total"`
+	OKUnique            int      `json:"ok_unique"`
+	OKDuplicatesRemoved int      `json:"ok_duplicates_removed"`
+	NGTotal             int      `json:"ng_total"`
+	Warnings            []string `json:"warnings,omitempty"`
+}
+
+// CalibrationInfo captures Stage 2 OK-set raw anomaly score calibration & OK recheck metrics.
+type CalibrationInfo struct {
+	Model              string  `json:"model,omitempty"`
+	Algorithm          string  `json:"algorithm,omitempty"`
+	Backbone           string  `json:"backbone,omitempty"`
+	ImageSize          int     `json:"image_size,omitempty"`
+	Method             string  `json:"method,omitempty"` // p99 | mean_sigma | fixed
+	RawScoreScale      bool    `json:"raw_score_scale,omitempty"`
+	Threshold          float64 `json:"threshold"`
+	EffectiveThreshold float64 `json:"effective_threshold"`
+	Multiplier         float64 `json:"multiplier,omitempty"`
+	OKCount            int     `json:"ok_count"`
+	OKDedupRemoved     int     `json:"ok_dedup_removed,omitempty"`
+	OKPeakP50          float64 `json:"ok_peak_p50,omitempty"`
+	OKPeakP95          float64 `json:"ok_peak_p95,omitempty"`
+	OKPeakP99          float64 `json:"ok_peak_p99,omitempty"`
+	OKMean             float64 `json:"ok_mean,omitempty"`
+	OKStd              float64 `json:"ok_std,omitempty"`
+	OKRecheckFPImages  int     `json:"ok_recheck_fp_images"`
+	OKRecheckFPBoxes   int     `json:"ok_recheck_fp_boxes"`
+	OKRecheckRate      float64 `json:"ok_recheck_rate"`
+	AugFilter          string  `json:"aug_filter,omitempty"`
+	AugFilterKernel    int     `json:"aug_filter_kernel,omitempty"`
+	AlignImpl          string  `json:"align_impl,omitempty"`
+}
+
+// FunnelMetrics tracks end-to-end conversion through the industrial pre-annotation funnel.
+type FunnelMetrics struct {
+	NGTotal             int     `json:"ng_total"`
+	DetectedImages      int     `json:"detected_images"`
+	DetectionRate       float64 `json:"detection_rate"`
+	CandidateBoxes      int     `json:"candidate_boxes"`
+	AvgBoxesPerImage    float64 `json:"avg_boxes_per_image"`
+	VLMKeptBoxes        int     `json:"vlm_kept_boxes"`
+	VLMPassRate         float64 `json:"vlm_pass_rate"`
+	VLMDroppedBoxes     int     `json:"vlm_dropped_boxes"`
+	NeedsReviewBoxes    int     `json:"needs_review_boxes"`
+	ImagesWithLabels    int     `json:"images_with_labels"`
+	MasksGenerated      int     `json:"masks_generated"`
+	FlaggedImages       int     `json:"flagged_images"`
+	TiltImages          int     `json:"tilt_images"`
+	IncompleteImages    int     `json:"incomplete_images"`
+	OKTotal             int     `json:"ok_total"`
+	OKUnique            int     `json:"ok_unique"`
+	OKDuplicatesRemoved int     `json:"ok_duplicates_removed"`
+	OKRecheckFPImages   int     `json:"ok_recheck_fp_images"`
+	OKRecheckFPBoxes    int     `json:"ok_recheck_fp_boxes"`
+}
+
 // JobCounts aggregates target and OK image counts for a job.
 type JobCounts struct {
-	TargetTotal     int `json:"target_total"`
-	TargetDone      int `json:"target_done"`
-	TargetFailed    int `json:"target_failed"`
-	OKSamples       int `json:"ok_samples"`
-	ImagesWithBoxes int `json:"images_with_boxes"`
-	AcceptedBoxes   int `json:"accepted_boxes"`
-	RejectedBoxes   int `json:"rejected_boxes"`
-	MaskCount       int `json:"mask_count"`
-	HeatmapCount    int `json:"heatmap_count"`
+	TargetTotal      int `json:"target_total"`
+	TargetDone       int `json:"target_done"`
+	TargetFailed     int `json:"target_failed"`
+	OKSamples        int `json:"ok_samples"`
+	ImagesWithBoxes  int `json:"images_with_boxes"`
+	AcceptedBoxes    int `json:"accepted_boxes"`
+	RejectedBoxes    int `json:"rejected_boxes"`
+	NeedsReviewBoxes int `json:"needs_review_boxes"`
+	MaskCount        int `json:"mask_count"`
+	HeatmapCount     int `json:"heatmap_count"`
+	RawHeatmapCount  int `json:"raw_heatmap_count"`
+	FlaggedImages    int `json:"flagged_images"`
 }
 
 // StepSummary tracks stats recorded when each step completes.
 type StepSummary struct {
-	StepIndex      int     `json:"step_index"`
-	Model          string  `json:"model"`
-	Status         string  `json:"status"`
-	InputBoxes     int     `json:"input_boxes"`
-	OutputBoxes    int     `json:"output_boxes"`
-	RejectedBoxes  int     `json:"rejected_boxes,omitempty"`
-	MasksGenerated int     `json:"masks_generated,omitempty"`
-	ElapsedSeconds float64 `json:"elapsed_seconds,omitempty"`
-	ServiceID      *int64  `json:"service_id,omitempty"`
-	Device         string  `json:"device,omitempty"`
+	StepIndex        int              `json:"step_index"`
+	Model            string           `json:"model"`
+	Status           string           `json:"status"`
+	InputBoxes       int              `json:"input_boxes"`
+	OutputBoxes      int              `json:"output_boxes"`
+	RejectedBoxes    int              `json:"rejected_boxes,omitempty"`
+	NeedsReviewBoxes int              `json:"needs_review_boxes,omitempty"`
+	FlaggedImages    int              `json:"flagged_images,omitempty"`
+	MasksGenerated   int              `json:"masks_generated,omitempty"`
+	ElapsedSeconds   float64          `json:"elapsed_seconds,omitempty"`
+	ServiceID        *int64           `json:"service_id,omitempty"`
+	Device           string           `json:"device,omitempty"`
+	Calibration      *CalibrationInfo `json:"calibration,omitempty"`
 }
 
 // JobSummary holds structured summary stats for a pre-annotation job.
@@ -351,66 +490,142 @@ type JobSummary struct {
 	Steps          []StepSummary  `json:"steps"`
 	LabelCounts    map[string]int `json:"label_counts,omitempty"`
 	ReviewAutoNote string         `json:"review_auto_note,omitempty"`
+	VLMLabeled     bool           `json:"vlm_labeled,omitempty"`
+	VLMTypes       []string       `json:"vlm_types,omitempty"`
+	VLMPrompt      string         `json:"vlm_prompt,omitempty"`
+	Funnel         *FunnelMetrics `json:"funnel,omitempty"`
+}
+
+// AnnotationVersion represents one non-destructive annotation snapshot belonging to a job.
+type AnnotationVersion struct {
+	ID              int64          `json:"id"`
+	JobID           int64          `json:"job_id"`
+	VersionNo       int            `json:"version_no"`
+	Name            string         `json:"name"`
+	Kind            string         `json:"kind"` // initial | threshold_recompute | vlm_relabel
+	SourceAnnID     *int64         `json:"source_ann_id,omitempty"`
+	IsActive        bool           `json:"is_active"`
+	VLMLabeled      bool           `json:"vlm_labeled"`
+	Params          map[string]any `json:"params"`
+	Summary         map[string]any `json:"summary"`
+	Funnel          *FunnelMetrics `json:"funnel,omitempty"`
+	GeneratedReview *ReviewRef     `json:"generated_review,omitempty"`
+	CreatedAt       time.Time      `json:"created_at"`
+}
+
+// RecomputeBoxesInput triggers fast threshold/post-processing re-extraction from saved raw anomaly heatmaps.
+type RecomputeBoxesInput struct {
+	Name                string   `json:"name,omitempty"`
+	SourceAnnID         *int64   `json:"source_ann_id,omitempty"`
+	ThresholdMultiplier *float64 `json:"threshold_multiplier,omitempty"` // 0..3x calibrated threshold
+	ThresholdOverride   *float64 `json:"threshold_override,omitempty"`   // explicit raw threshold
+	BoxSource           string   `json:"box_source,omitempty"`           // "heat" (default instant) | "mask" (filter existing masks)
+	HeatRatio           *float64 `json:"heat_ratio,omitempty"`           // 0..1, smaller => larger box
+	PeakWindow          int      `json:"peak_window,omitempty"`          // 3 or 5
+	NMSIoU              *float64 `json:"nms_iou,omitempty"`              // 0 = off, 0.3-0.5
+	ContainThr          *float64 `json:"contain_thr,omitempty"`          // 0 = off, e.g. 0.9
+	MinBoxFrac          *float64 `json:"min_box_frac,omitempty"`         // e.g. 0.0002
+	MaxBoxFrac          *float64 `json:"max_box_frac,omitempty"`         // e.g. 0.7
+	MinArea             *int     `json:"min_area,omitempty"`
+	MaxBoxes            *int     `json:"max_boxes,omitempty"`
+	DefaultLabel        string   `json:"default_label,omitempty"`
+}
+
+// VLMRelabelInput runs independent strict 3-image VLM audit on a source annotation snapshot,
+// producing a brand new non-destructive labeled annotation version.
+type VLMRelabelInput struct {
+	SourceAnnID        *int64   `json:"source_ann_id,omitempty"` // defaults to latest non-VLM or active snapshot
+	Name               string   `json:"name,omitempty"`
+	PresetID           *int64   `json:"preset_id,omitempty"`
+	CloudPresetID      *int64   `json:"cloud_preset_id,omitempty"`
+	CloudMode          string   `json:"cloud_mode,omitempty"` // off | low | all
+	CloudConfThreshold *float64 `json:"cloud_conf_threshold,omitempty"`
+	Types              []string `json:"types,omitempty"`
+	ObjectContext      string   `json:"object_context,omitempty"`
+	Prompt             string   `json:"prompt,omitempty"` // alias for object_context
+	Votes              int      `json:"votes,omitempty"`
+	Workers            int      `json:"workers,omitempty"`
+	DisableThinking    *bool    `json:"disable_thinking,omitempty"`
+}
+
+// SyncReviewInput creates a linked human review task from a chosen (or active) annotation snapshot.
+type SyncReviewInput struct {
+	AnnotationID *int64 `json:"annotation_id,omitempty"`
+	Name         string `json:"name,omitempty"`
 }
 
 // Job is a batch pre-annotation job.
 type Job struct {
-	ID                   int64            `json:"id"`
-	Name                 string           `json:"name"`
-	Description          string           `json:"description"`
-	Project              *ProjectRef      `json:"project"`
-	PresetKey            string           `json:"preset_key"`
-	PipelineTemplateID   *int64           `json:"pipeline_template_id,omitempty"`
-	PipelineTemplateName string           `json:"pipeline_template_name,omitempty"`
-	InputBoxSource       InputBoxSource   `json:"input_box_source"`
-	Pipeline             []PipelineStep   `json:"pipeline"`
-	ReferenceDatasetID   *int64           `json:"reference_dataset_id"`
-	ReferenceImageID     *int64           `json:"reference_image_id"`
-	TargetNodeID         *int64           `json:"target_node_id,omitempty"`
-	TargetDevice         string           `json:"target_device,omitempty"`
-	ServiceBindings      map[string]int64 `json:"service_bindings,omitempty"`
-	Status               string           `json:"status"`
-	CurrentStepIndex     int              `json:"current_step_index"`
-	Stage                string           `json:"stage"`
-	ProgressDone         int              `json:"progress_done"`
-	ProgressTotal        int              `json:"progress_total"`
-	Node                 *NodeRef         `json:"node"`
-	Attempts             int              `json:"attempts"`
-	Error                string           `json:"error"`
-	ErrorDetail          string           `json:"error_detail"`
-	Summary              JobSummary       `json:"summary"`
-	GeneratedReview      *ReviewRef       `json:"generated_review"`
-	Counts               JobCounts        `json:"counts"`
-	Datasets             []JobDataset     `json:"datasets"`
-	WorkersOnline        int              `json:"workers_online"`
-	CreatedAt            time.Time        `json:"created_at"`
-	UpdatedAt            time.Time        `json:"updated_at"`
-	StartedAt            *time.Time       `json:"started_at"`
-	FinishedAt           *time.Time       `json:"finished_at"`
+	ID                   int64             `json:"id"`
+	Name                 string            `json:"name"`
+	Description          string            `json:"description"`
+	Project              *ProjectRef       `json:"project"`
+	PresetKey            string            `json:"preset_key"`
+	PipelineTemplateID   *int64            `json:"pipeline_template_id,omitempty"`
+	PipelineTemplateName string            `json:"pipeline_template_name,omitempty"`
+	InputBoxSource       InputBoxSource    `json:"input_box_source"`
+	Pipeline             []PipelineStep    `json:"pipeline"`
+	ReferenceDatasetID   *int64            `json:"reference_dataset_id"`
+	ReferenceImageID     *int64            `json:"reference_image_id"`
+	TargetNodeID         *int64            `json:"target_node_id,omitempty"`
+	TargetDevice         string            `json:"target_device,omitempty"`
+	ServiceBindings      map[string]int64  `json:"service_bindings,omitempty"`
+	Status               string            `json:"status"`
+	CurrentStepIndex     int               `json:"current_step_index"`
+	Stage                string            `json:"stage"`
+	ProgressDone         int               `json:"progress_done"`
+	ProgressTotal        int               `json:"progress_total"`
+	Node                 *NodeRef          `json:"node"`
+	Attempts             int               `json:"attempts"`
+	Error                string            `json:"error"`
+	ErrorDetail          string            `json:"error_detail"`
+	Summary              JobSummary        `json:"summary"`
+	DataCheck            *DataCheckSummary `json:"data_check,omitempty"`
+	Calibration          *CalibrationInfo  `json:"calibration,omitempty"`
+	Funnel               *FunnelMetrics    `json:"funnel,omitempty"`
+	ActiveAnnotationID   *int64            `json:"active_annotation_id,omitempty"`
+	AnnotationsCount     int               `json:"annotations_count"`
+	GeneratedReview      *ReviewRef        `json:"generated_review"`
+	Counts               JobCounts         `json:"counts"`
+	Datasets             []JobDataset      `json:"datasets"`
+	WorkersOnline        int               `json:"workers_online"`
+	CreatedAt            time.Time         `json:"created_at"`
+	UpdatedAt            time.Time         `json:"updated_at"`
+	StartedAt            *time.Time        `json:"started_at"`
+	FinishedAt           *time.Time        `json:"finished_at"`
 }
 
 // JobImage represents one image inside a pre-annotation job.
 type JobImage struct {
-	ID            int64                      `json:"id"`
-	JobID         int64                      `json:"job_id"`
-	DatasetID     int64                      `json:"dataset_id"`
-	DatasetName   string                     `json:"dataset_name,omitempty"`
-	ImageID       int64                      `json:"image_id"`
-	Position      int                        `json:"position"`
-	RelPath       string                     `json:"rel_path"`
-	FileName      string                     `json:"file_name"`
-	Width         *int                       `json:"width"`
-	Height        *int                       `json:"height"`
-	Role          string                     `json:"role"`
-	Status        string                     `json:"status"`
-	LastStepIndex int                        `json:"last_step_index"`
-	Error         string                     `json:"error"`
-	Boxes         []Box                      `json:"boxes"`
-	StepOutputs   map[string]json.RawMessage `json:"step_outputs,omitempty"`
-	ImageVerdict  *ImageVerdict              `json:"image_verdict,omitempty"`
-	HeatmapPath   string                     `json:"heatmap_path,omitempty"`
-	MaxScore      *float64                   `json:"max_score,omitempty"`
-	UpdatedAt     time.Time                  `json:"updated_at"`
+	ID                 int64                      `json:"id"`
+	JobID              int64                      `json:"job_id"`
+	DatasetID          int64                      `json:"dataset_id"`
+	DatasetName        string                     `json:"dataset_name,omitempty"`
+	ImageID            int64                      `json:"image_id"`
+	Position           int                        `json:"position"`
+	RelPath            string                     `json:"rel_path"`
+	FileName           string                     `json:"file_name"`
+	Width              *int                       `json:"width"`
+	Height             *int                       `json:"height"`
+	Role               string                     `json:"role"`
+	Status             string                     `json:"status"`
+	LastStepIndex      int                        `json:"last_step_index"`
+	Error              string                     `json:"error"`
+	Boxes              []Box                      `json:"boxes"`
+	SourceBoxes        []Box                      `json:"source_boxes,omitempty"`
+	StepOutputs        map[string]json.RawMessage `json:"step_outputs,omitempty"`
+	ImageVerdict       *ImageVerdict              `json:"image_verdict,omitempty"`
+	HeatmapPath        string                     `json:"heatmap_path,omitempty"`
+	RawHeatmapPath     string                     `json:"raw_heatmap_path,omitempty"`
+	MaxScore           *float64                   `json:"max_score,omitempty"`
+	NearestOKDatasetID *int64                     `json:"nearest_ok_dataset_id,omitempty"`
+	NearestOKImageID   *int64                     `json:"nearest_ok_image_id,omitempty"`
+	NearestOKScore     *float64                   `json:"nearest_ok_score,omitempty"`
+	ImageFlags         []ImageFlag                `json:"image_flags,omitempty"`
+	PoseSummary        *VLMPose                   `json:"pose_summary,omitempty"`
+	CompleteSummary    *VLMComplete               `json:"complete_summary,omitempty"`
+	VLMRecords         []VLMBoxRecord             `json:"vlm_records,omitempty"`
+	UpdatedAt          time.Time                  `json:"updated_at"`
 }
 
 // CreateJobInput creates a new batch pre-annotation job.
@@ -627,16 +842,22 @@ type StepTaskImagesPage struct {
 
 // StepResultItem is one target image's output uploaded by the training node.
 type StepResultItem struct {
-	ID         int64        `json:"id"` // prelabel_job_images.id
-	OK         bool         `json:"ok"`
-	Width      int          `json:"width,omitempty"`
-	Height     int          `json:"height,omitempty"`
-	Boxes      []Box        `json:"boxes"`
-	Points     [][2]float64 `json:"points,omitempty"`
-	MasksB64   []string     `json:"masks_b64,omitempty"`   // aligned with Boxes for mask-producing models (SAM 2.1/3, YOLOE-26, WeVisOne-VL)
-	HeatmapB64 string       `json:"heatmap_b64,omitempty"` // optional PNG heatmap from DINOv2 / Anomalib / MuSc
-	MaxScore   *float64     `json:"max_score,omitempty"`
-	Error      string       `json:"error,omitempty"`
+	ID                 int64        `json:"id"` // prelabel_job_images.id
+	OK                 bool         `json:"ok"`
+	Width              int          `json:"width,omitempty"`
+	Height             int          `json:"height,omitempty"`
+	Boxes              []Box        `json:"boxes"`
+	Points             [][2]float64 `json:"points,omitempty"`
+	MasksB64           []string     `json:"masks_b64,omitempty"`             // aligned with Boxes for mask-producing models (SAM 2.1/3, YOLOE-26, WeVisOne-VL)
+	HeatmapB64         string       `json:"heatmap_b64,omitempty"`           // optional PNG heatmap from DINOv2 / Anomalib / MuSc
+	RawHeatmapB64      string       `json:"raw_heatmap_b64,omitempty"`       // gzip-compressed float32 raw score map for instant re-thresholding
+	RawHeatmapShape    [2]int       `json:"raw_heatmap_shape,omitempty"`     // [grid_h, grid_w]
+	NearestOKDatasetID *int64       `json:"nearest_ok_dataset_id,omitempty"` // matched OK reference dataset ID
+	NearestOKImageID   *int64       `json:"nearest_ok_image_id,omitempty"`   // matched OK reference dataset_images.id
+	NearestOKScore     *float64     `json:"nearest_ok_score,omitempty"`      // cosine similarity with nearest OK
+	Aligned            bool         `json:"aligned,omitempty"`
+	MaxScore           *float64     `json:"max_score,omitempty"`
+	Error              string       `json:"error,omitempty"`
 }
 
 // StepResultsReceipt acknowledges a batch of step results.
@@ -677,10 +898,11 @@ type WeightDownloadTask struct {
 	FailURL      string           `json:"fail_url"`
 }
 
-// ExportTicket is returned when preparing a COCO + masks ZIP download.
+// ExportTicket is returned when preparing a COCO / YOLO / masks / HTML report ZIP download.
 type ExportTicket struct {
 	URL       string    `json:"url"`
 	FileName  string    `json:"file_name"`
+	What      string    `json:"what,omitempty"` // all | coco | yolo | masks | report
 	ExpiresAt time.Time `json:"expires_at"`
 }
 

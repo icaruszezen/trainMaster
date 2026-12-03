@@ -1,0 +1,1613 @@
+package prelabel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"image"
+	"image/color"
+	"image/png"
+	"math"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	xdraw "golang.org/x/image/draw"
+
+	"github.com/icaruszezen/trainmaster/backend/internal/review"
+)
+
+type annotationImageRow struct {
+	jobImageID      int64
+	boxes           []Box
+	imageFlags      []ImageFlag
+	poseSummary     *VLMPose
+	completeSummary *VLMComplete
+	vlmRecords      []VLMBoxRecord
+}
+
+// ComputeJobFunnel calculates the full industrial pre-annotation conversion funnel
+// for a set of target image rows + optional data check & calibration stats.
+func ComputeJobFunnel(
+	rows []annotationImageRow,
+	sourceBoxCount int,
+	sourceDetectedImages int,
+	dataCheck *DataCheckSummary,
+	calib *CalibrationInfo,
+) FunnelMetrics {
+	f := FunnelMetrics{
+		NGTotal: len(rows),
+	}
+	if dataCheck != nil {
+		f.OKTotal = dataCheck.OKTotal
+		f.OKUnique = dataCheck.OKUnique
+		f.OKDuplicatesRemoved = dataCheck.OKDuplicatesRemoved
+	}
+	if calib != nil {
+		f.OKRecheckFPImages = calib.OKRecheckFPImages
+		f.OKRecheckFPBoxes = calib.OKRecheckFPBoxes
+		if f.OKUnique == 0 && calib.OKCount > 0 {
+			f.OKUnique = calib.OKCount
+		}
+		if f.OKDuplicatesRemoved == 0 && calib.OKDedupRemoved > 0 {
+			f.OKDuplicatesRemoved = calib.OKDedupRemoved
+		}
+	}
+
+	var curCandidateBoxes, curDetectedImages int
+	for _, r := range rows {
+		hasKept := false
+		hasAny := false
+		for _, b := range r.boxes {
+			hasAny = true
+			curCandidateBoxes++
+			if b.Rejected || b.ReviewStatus == ReviewStatusVLMDropped {
+				f.VLMDroppedBoxes++
+				continue
+			}
+			hasKept = true
+			if b.ReviewStatus == ReviewStatusNeedsReview {
+				f.NeedsReviewBoxes++
+			}
+			f.VLMKeptBoxes++
+			if b.MaskPath != "" || b.MaskRLE != nil {
+				f.MasksGenerated++
+			}
+		}
+		if hasAny {
+			curDetectedImages++
+		}
+		if hasKept {
+			f.ImagesWithLabels++
+		}
+		if len(r.imageFlags) > 0 {
+			f.FlaggedImages++
+			for _, fl := range r.imageFlags {
+				if fl.Kind == "tilt" {
+					f.TiltImages++
+				} else if fl.Kind == "incomplete" {
+					f.IncompleteImages++
+				}
+			}
+		}
+	}
+
+	if sourceBoxCount > 0 {
+		f.CandidateBoxes = sourceBoxCount
+		f.DetectedImages = sourceDetectedImages
+	} else {
+		f.CandidateBoxes = curCandidateBoxes
+		f.DetectedImages = curDetectedImages
+	}
+	if f.NGTotal > 0 {
+		f.DetectionRate = math.Round(float64(f.DetectedImages)/float64(f.NGTotal)*10000) / 10000
+		f.AvgBoxesPerImage = math.Round(float64(f.CandidateBoxes)/float64(f.NGTotal)*100) / 100
+	}
+	if f.CandidateBoxes > 0 {
+		f.VLMPassRate = math.Round(float64(f.VLMKeptBoxes)/float64(f.CandidateBoxes)*10000) / 10000
+	}
+	return f
+}
+
+// snapshotCurrentJobImages creates a new non-destructive AnnotationVersion from the
+// current prelabel_job_images rows of jobID and marks it active.
+func (s *Service) snapshotCurrentJobImages(
+	ctx context.Context,
+	jobID int64,
+	kind, name string,
+	sourceAnnID *int64,
+	vlmLabeled bool,
+	params map[string]any,
+	extraSummary map[string]any,
+	generatedReviewID *int64,
+) (AnnotationVersion, error) {
+	rows, err := s.db.Query(ctx, `SELECT id, boxes, image_flags, pose_summary, complete_summary, vlm_records
+		FROM prelabel_job_images WHERE job_id = $1 AND role = 'target' ORDER BY position`, jobID)
+	if err != nil {
+		return AnnotationVersion{}, err
+	}
+	var snaps []annotationImageRow
+	for rows.Next() {
+		var r annotationImageRow
+		if scanErr := rows.Scan(&r.jobImageID, &r.boxes, &r.imageFlags, &r.poseSummary, &r.completeSummary, &r.vlmRecords); scanErr != nil {
+			rows.Close()
+			return AnnotationVersion{}, scanErr
+		}
+		if r.boxes == nil {
+			r.boxes = []Box{}
+		}
+		if r.imageFlags == nil {
+			r.imageFlags = []ImageFlag{}
+		}
+		if r.vlmRecords == nil {
+			r.vlmRecords = []VLMBoxRecord{}
+		}
+		snaps = append(snaps, r)
+	}
+	rows.Close()
+
+	return s.persistAnnotationSnapshot(ctx, jobID, kind, name, sourceAnnID, vlmLabeled, params, extraSummary, snaps, generatedReviewID, true)
+}
+
+func (s *Service) persistAnnotationSnapshot(
+	ctx context.Context,
+	jobID int64,
+	kind, name string,
+	sourceAnnID *int64,
+	vlmLabeled bool,
+	params map[string]any,
+	extraSummary map[string]any,
+	snaps []annotationImageRow,
+	generatedReviewID *int64,
+	activate bool,
+) (AnnotationVersion, error) {
+	var dataCheck *DataCheckSummary
+	var calib *CalibrationInfo
+	var dcRaw, calRaw []byte
+	_ = s.db.QueryRow(ctx, `SELECT data_check, calibration FROM prelabel_jobs WHERE id = $1`, jobID).Scan(&dcRaw, &calRaw)
+	if len(dcRaw) > 2 {
+		var dc DataCheckSummary
+		if json.Unmarshal(dcRaw, &dc) == nil && (dc.NGTotal > 0 || dc.OKTotal > 0) {
+			dataCheck = &dc
+		}
+	}
+	if len(calRaw) > 2 {
+		var cal CalibrationInfo
+		if json.Unmarshal(calRaw, &cal) == nil && (cal.Threshold > 0 || cal.OKCount > 0) {
+			calib = &cal
+		}
+	}
+
+	// If sourceAnnID is provided, read its candidate counts for exact funnel pass rate.
+	srcBoxes, srcDetImgs := 0, 0
+	if sourceAnnID != nil && *sourceAnnID > 0 {
+		srows, serr := s.db.Query(ctx, `SELECT boxes FROM prelabel_job_annotation_images WHERE annotation_id = $1`, *sourceAnnID)
+		if serr == nil {
+			for srows.Next() {
+				var bs []Box
+				if srows.Scan(&bs) == nil {
+					cnt := 0
+					for _, b := range bs {
+						if !b.Rejected {
+							cnt++
+						}
+					}
+					if cnt > 0 {
+						srcDetImgs++
+						srcBoxes += cnt
+					}
+				}
+			}
+			srows.Close()
+		}
+	}
+
+	funnel := ComputeJobFunnel(snaps, srcBoxes, srcDetImgs, dataCheck, calib)
+	labelCounts := map[string]int{}
+	for _, r := range snaps {
+		for _, b := range r.boxes {
+			if b.Rejected {
+				continue
+			}
+			lbl := strings.TrimSpace(b.Label)
+			if lbl == "" {
+				lbl = "defect"
+			}
+			labelCounts[lbl]++
+		}
+	}
+
+	sumMap := map[string]any{
+		"vlm_labeled":        vlmLabeled,
+		"accepted_boxes":     funnel.VLMKeptBoxes,
+		"vlm_dropped":        funnel.VLMDroppedBoxes,
+		"needs_review_boxes": funnel.NeedsReviewBoxes,
+		"images_with_labels": funnel.ImagesWithLabels,
+		"masks_generated":    funnel.MasksGenerated,
+		"flagged_images":     funnel.FlaggedImages,
+		"label_counts":       labelCounts,
+	}
+	if sourceAnnID != nil && *sourceAnnID > 0 {
+		sumMap["source_ann_id"] = *sourceAnnID
+	}
+	for k, v := range extraSummary {
+		sumMap[k] = v
+	}
+	if params == nil {
+		params = map[string]any{}
+	}
+
+	var out AnnotationVersion
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var nextVer int
+		if err := tx.QueryRow(ctx, `SELECT coalesce(max(version_no), 0) + 1 FROM prelabel_job_annotations WHERE job_id = $1`, jobID).Scan(&nextVer); err != nil {
+			return err
+		}
+		cleanName := strings.TrimSpace(name)
+		if cleanName == "" {
+			switch kind {
+			case AnnotationKindThresholdRecompute:
+				cleanName = fmt.Sprintf("v%d · 阈值/后处理重算", nextVer)
+			case AnnotationKindVLMRelabel:
+				cleanName = fmt.Sprintf("v%d · VLM 审核打标签", nextVer)
+			default:
+				cleanName = fmt.Sprintf("v%d · 初检定位结果", nextVer)
+			}
+		}
+		if activate {
+			if _, err := tx.Exec(ctx, `UPDATE prelabel_job_annotations SET is_active = false WHERE job_id = $1 AND is_active`, jobID); err != nil {
+				return err
+			}
+		}
+		if err := tx.QueryRow(ctx, `INSERT INTO prelabel_job_annotations (
+				job_id, version_no, name, kind, source_ann_id, is_active, vlm_labeled,
+				params, summary, funnel, generated_review_id
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			RETURNING id, created_at`,
+			jobID, nextVer, cleanName, kind, sourceAnnID, activate, vlmLabeled,
+			params, sumMap, funnel, generatedReviewID).Scan(&out.ID, &out.CreatedAt); err != nil {
+			return err
+		}
+
+		if len(snaps) > 0 {
+			copyRows := make([][]any, len(snaps))
+			for i, r := range snaps {
+				copyRows[i] = []any{out.ID, r.jobImageID, r.boxes, r.imageFlags, r.poseSummary, r.completeSummary, r.vlmRecords}
+			}
+			if _, err := tx.CopyFrom(ctx, pgx.Identifier{"prelabel_job_annotation_images"},
+				[]string{"annotation_id", "job_image_id", "boxes", "image_flags", "pose_summary", "complete_summary", "vlm_records"},
+				pgx.CopyFromRows(copyRows)); err != nil {
+				return err
+			}
+		}
+
+		if activate {
+			for _, r := range snaps {
+				if _, err := tx.Exec(ctx, `UPDATE prelabel_job_images
+					SET boxes = $2, image_flags = $3, pose_summary = $4, complete_summary = $5, vlm_records = $6, updated_at = now()
+					WHERE id = $1 AND job_id = $7`,
+					r.jobImageID, r.boxes, r.imageFlags, r.poseSummary, r.completeSummary, r.vlmRecords, jobID); err != nil {
+					return err
+				}
+			}
+			// Update job active_annotation_id & summary label_counts / funnel.
+			var curSummary JobSummary
+			_ = tx.QueryRow(ctx, `SELECT summary FROM prelabel_jobs WHERE id = $1`, jobID).Scan(&curSummary)
+			curSummary.LabelCounts = labelCounts
+			curSummary.VLMLabeled = vlmLabeled
+			curSummary.Funnel = &funnel
+			if vtypes, ok := extraSummary["vlm_types"].([]string); ok && len(vtypes) > 0 {
+				curSummary.VLMTypes = vtypes
+			}
+			if vprompt, ok := extraSummary["vlm_prompt"].(string); ok {
+				curSummary.VLMPrompt = vprompt
+			}
+			if _, err := tx.Exec(ctx, `UPDATE prelabel_jobs
+				SET active_annotation_id = $2, summary = $3, updated_at = now()
+				WHERE id = $1`, jobID, out.ID, curSummary); err != nil {
+				return err
+			}
+		}
+
+		out.JobID = jobID
+		out.VersionNo = nextVer
+		out.Name = cleanName
+		out.Kind = kind
+		out.SourceAnnID = sourceAnnID
+		out.IsActive = activate
+		out.VLMLabeled = vlmLabeled
+		out.Params = params
+		out.Summary = sumMap
+		out.Funnel = &funnel
+		out.CreatedAt = out.CreatedAt.UTC()
+		return nil
+	})
+	return out, err
+}
+
+// ListJobAnnotations returns all non-destructive annotation versions for a job (newest first).
+func (s *Service) ListJobAnnotations(ctx context.Context, jobID int64) ([]AnnotationVersion, error) {
+	if _, err := s.GetJob(ctx, jobID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(ctx, `SELECT a.id, a.job_id, a.version_no, a.name, a.kind, a.source_ann_id,
+			a.is_active, a.vlm_labeled, a.params, a.summary, a.funnel, a.generated_review_id, r.name, a.created_at
+		FROM prelabel_job_annotations a
+		LEFT JOIN reviews r ON r.id = a.generated_review_id
+		WHERE a.job_id = $1
+		ORDER BY a.version_no DESC`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AnnotationVersion{}
+	for rows.Next() {
+		var a AnnotationVersion
+		var revID *int64
+		var revName *string
+		var funnelRaw []byte
+		if err := rows.Scan(&a.ID, &a.JobID, &a.VersionNo, &a.Name, &a.Kind, &a.SourceAnnID,
+			&a.IsActive, &a.VLMLabeled, &a.Params, &a.Summary, &funnelRaw, &revID, &revName, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		if a.Params == nil {
+			a.Params = map[string]any{}
+		}
+		if a.Summary == nil {
+			a.Summary = map[string]any{}
+		}
+		if len(funnelRaw) > 2 {
+			var fm FunnelMetrics
+			if json.Unmarshal(funnelRaw, &fm) == nil {
+				a.Funnel = &fm
+			}
+		}
+		if revID != nil && revName != nil {
+			a.GeneratedReview = &ReviewRef{ID: *revID, Name: *revName}
+		}
+		a.CreatedAt = a.CreatedAt.UTC()
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ActivateJobAnnotation switches the job's active annotation version atomically.
+func (s *Service) ActivateJobAnnotation(ctx context.Context, jobID, annID int64) (AnnotationVersion, error) {
+	j, err := s.GetJob(ctx, jobID)
+	if err != nil {
+		return AnnotationVersion{}, err
+	}
+	if j.Status == StatusRunning || j.Status == StatusQueued {
+		return AnnotationVersion{}, &Error{Kind: ErrConflict, Message: "任务正在执行中，请等待完成后再切换标注版本"}
+	}
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var vlmLabeled bool
+		var funnelRaw, sumRaw []byte
+		err := tx.QueryRow(ctx, `SELECT vlm_labeled, funnel, summary FROM prelabel_job_annotations WHERE id = $1 AND job_id = $2`, annID, jobID).Scan(&vlmLabeled, &funnelRaw, &sumRaw)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &Error{Kind: ErrNotFound, Message: "标注版本不存在"}
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE prelabel_job_annotations SET is_active = (id = $2) WHERE job_id = $1`, jobID, annID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE prelabel_job_images ji
+			SET boxes = ai.boxes,
+				image_flags = ai.image_flags,
+				pose_summary = ai.pose_summary,
+				complete_summary = ai.complete_summary,
+				vlm_records = ai.vlm_records,
+				updated_at = now()
+			FROM prelabel_job_annotation_images ai
+			WHERE ai.annotation_id = $1 AND ai.job_image_id = ji.id AND ji.job_id = $2`, annID, jobID); err != nil {
+			return err
+		}
+
+		// Sync job summary.
+		var curSummary JobSummary
+		_ = tx.QueryRow(ctx, `SELECT summary FROM prelabel_jobs WHERE id = $1`, jobID).Scan(&curSummary)
+		curSummary.VLMLabeled = vlmLabeled
+		if len(funnelRaw) > 2 {
+			var fm FunnelMetrics
+			if json.Unmarshal(funnelRaw, &fm) == nil {
+				curSummary.Funnel = &fm
+			}
+		}
+		if len(sumRaw) > 2 {
+			var sm struct {
+				LabelCounts map[string]int `json:"label_counts"`
+				VLMTypes    []string       `json:"vlm_types"`
+				VLMPrompt   string         `json:"vlm_prompt"`
+			}
+			if json.Unmarshal(sumRaw, &sm) == nil {
+				if sm.LabelCounts != nil {
+					curSummary.LabelCounts = sm.LabelCounts
+				}
+				if len(sm.VLMTypes) > 0 {
+					curSummary.VLMTypes = sm.VLMTypes
+				}
+				if sm.VLMPrompt != "" {
+					curSummary.VLMPrompt = sm.VLMPrompt
+				}
+			}
+		}
+		_, err = tx.Exec(ctx, `UPDATE prelabel_jobs SET active_annotation_id = $2, summary = $3, updated_at = now() WHERE id = $1`, jobID, annID, curSummary)
+		return err
+	})
+	if err != nil {
+		return AnnotationVersion{}, err
+	}
+	list, err := s.ListJobAnnotations(ctx, jobID)
+	if err != nil {
+		return AnnotationVersion{}, err
+	}
+	for _, a := range list {
+		if a.ID == annID {
+			return a, nil
+		}
+	}
+	return AnnotationVersion{}, &Error{Kind: ErrNotFound, Message: "标注版本不存在"}
+}
+
+// RecomputeJobBoxes performs fast stage-level re-extraction (threshold slider 0..3x,
+// heat-core ratio, NMS, containment, box fraction, max_boxes) directly from saved raw
+// heatmaps (or filters existing boxes/masks) without re-running anomaly modeling.
+func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in RecomputeBoxesInput) (AnnotationVersion, error) {
+	j, err := s.GetJob(ctx, jobID)
+	if err != nil {
+		return AnnotationVersion{}, err
+	}
+	if j.Status == StatusRunning || j.Status == StatusQueued {
+		return AnnotationVersion{}, &Error{Kind: ErrConflict, Message: "任务正在运行中，无法重算候选框"}
+	}
+
+	boxSource := strings.ToLower(strings.TrimSpace(in.BoxSource))
+	if boxSource == "" {
+		if j.Counts.RawHeatmapCount > 0 {
+			boxSource = "heat"
+		} else {
+			boxSource = "mask"
+		}
+	}
+	if boxSource != "heat" && boxSource != "mask" {
+		return AnnotationVersion{}, &Error{Kind: ErrInvalid, Message: "box_source 只能是 heat 或 mask"}
+	}
+
+	// Determine effective raw threshold.
+	baseThr := 0.5
+	if j.Calibration != nil && j.Calibration.Threshold > 0 {
+		baseThr = j.Calibration.Threshold
+	}
+	mult := 1.0
+	if in.ThresholdMultiplier != nil {
+		mult = clampFloat(*in.ThresholdMultiplier, 0.05, 5.0)
+	}
+	effThr := baseThr * mult
+	if in.ThresholdOverride != nil && *in.ThresholdOverride > 0 {
+		effThr = *in.ThresholdOverride
+		if baseThr > 0 {
+			mult = effThr / baseThr
+		}
+	}
+
+	heatRatio := 0.8
+	if in.HeatRatio != nil {
+		heatRatio = clampFloat(*in.HeatRatio, 0.01, 1.0)
+	}
+	peakWin := 3
+	if in.PeakWindow == 5 {
+		peakWin = 5
+	}
+	postOpts := BoxPostprocessOptions{
+		MinArea:      120,
+		MinBoxFrac:   0.0002,
+		MaxBoxFrac:   0.7,
+		NMSIoU:       0,
+		ContainThr:   0.9,
+		MaxBoxes:     8,
+		DropRejected: true,
+	}
+	if in.MinArea != nil && *in.MinArea >= 0 {
+		postOpts.MinArea = float64(*in.MinArea)
+	}
+	if in.MinBoxFrac != nil && *in.MinBoxFrac >= 0 {
+		postOpts.MinBoxFrac = *in.MinBoxFrac
+	}
+	if in.MaxBoxFrac != nil && *in.MaxBoxFrac > 0 {
+		postOpts.MaxBoxFrac = *in.MaxBoxFrac
+	}
+	if in.NMSIoU != nil && *in.NMSIoU >= 0 {
+		postOpts.NMSIoU = *in.NMSIoU
+	}
+	if in.ContainThr != nil && *in.ContainThr >= 0 {
+		postOpts.ContainThr = *in.ContainThr
+	}
+	if in.MaxBoxes != nil && *in.MaxBoxes > 0 {
+		postOpts.MaxBoxes = *in.MaxBoxes
+	}
+	defLabel := strings.TrimSpace(in.DefaultLabel)
+	if defLabel == "" {
+		defLabel = "defect"
+	}
+
+	// Load source boxes (from source_ann_id if specified, else current prelabel_job_images).
+	sourceBoxesByID := map[int64][]Box{}
+	if in.SourceAnnID != nil && *in.SourceAnnID > 0 {
+		srows, serr := s.db.Query(ctx, `SELECT job_image_id, boxes FROM prelabel_job_annotation_images WHERE annotation_id = $1`, *in.SourceAnnID)
+		if serr == nil {
+			for srows.Next() {
+				var jid int64
+				var bs []Box
+				if srows.Scan(&jid, &bs) == nil {
+					sourceBoxesByID[jid] = bs
+				}
+			}
+			srows.Close()
+		}
+	}
+
+	rows, err := s.db.Query(ctx, `SELECT id, width, height, boxes, raw_heatmap_path
+		FROM prelabel_job_images WHERE job_id = $1 AND role = 'target' ORDER BY position`, jobID)
+	if err != nil {
+		return AnnotationVersion{}, err
+	}
+	type imgRow struct {
+		id             int64
+		w, h           *int
+		boxes          []Box
+		rawHeatmapPath string
+	}
+	var imgs []imgRow
+	for rows.Next() {
+		var r imgRow
+		if rows.Scan(&r.id, &r.w, &r.h, &r.boxes, &r.rawHeatmapPath) == nil {
+			imgs = append(imgs, r)
+		}
+	}
+	rows.Close()
+
+	if boxSource == "heat" && j.Counts.RawHeatmapCount == 0 {
+		return AnnotationVersion{}, &Error{Kind: ErrConflict, Message: "当前任务没有保存原始异常热图（raw_heatmaps），请改用 mask 模式对已有候选框做后处理重算"}
+	}
+
+	rawDir := filepath.Join(s.jobDir(jobID), "raw_heatmaps")
+	masksDir := filepath.Join(s.jobDir(jobID), "masks")
+	tsSuffix := time.Now().UnixNano() % 1_000_000
+
+	snaps := make([]annotationImageRow, 0, len(imgs))
+	for _, im := range imgs {
+		iw, ih := 0, 0
+		if im.w != nil {
+			iw = *im.w
+		}
+		if im.h != nil {
+			ih = *im.h
+		}
+		var newBoxes []Box
+		if boxSource == "heat" && im.rawHeatmapPath != "" {
+			rawBytes, rerr := os.ReadFile(filepath.Join(rawDir, path.Base(im.rawHeatmapPath)))
+			if rerr == nil {
+				if hm, derr := DecodeRawHeatmap(rawBytes); derr == nil {
+					srcModel := "anomalib"
+					if j.Calibration != nil && j.Calibration.Model != "" {
+						srcModel = j.Calibration.Model
+					}
+					extracted, maskPNGs, eerr := ExtractBoxesFromRawHeatmap(hm, iw, ih, HeatmapExtractOptions{
+						Threshold:    effThr,
+						PeakWindow:   peakWin,
+						HeatRatio:    heatRatio,
+						DefaultLabel: defLabel,
+						SourceModel:  srcModel,
+						Post:         postOpts,
+					})
+					if eerr == nil {
+						for bi := range extracted {
+							if bi < len(maskPNGs) && len(maskPNGs[bi]) > 0 {
+								if os.MkdirAll(masksDir, 0o755) == nil {
+									fname := fmt.Sprintf("img_%d_rc%d_b%d.png", im.id, tsSuffix, bi)
+									if os.WriteFile(filepath.Join(masksDir, fname), maskPNGs[bi], 0o644) == nil {
+										extracted[bi].MaskPath = fname
+									}
+								}
+							}
+						}
+						newBoxes = extracted
+					}
+				}
+			}
+		} else {
+			src := im.boxes
+			if sb, ok := sourceBoxesByID[im.id]; ok {
+				src = sb
+			}
+			// Reset VLM rejected status only when recomputing from non-VLM boxes; FilterAndPostprocessBoxes handles drop_rejected.
+			kept, _ := FilterAndPostprocessBoxes(src, iw, ih, postOpts)
+			newBoxes = kept
+		}
+		if newBoxes == nil {
+			newBoxes = []Box{}
+		}
+		snaps = append(snaps, annotationImageRow{
+			jobImageID: im.id,
+			boxes:      newBoxes,
+			imageFlags: []ImageFlag{},
+			vlmRecords: []VLMBoxRecord{},
+		})
+	}
+
+	params := map[string]any{
+		"box_source":           boxSource,
+		"threshold":            math.Round(effThr*10000) / 10000,
+		"threshold_multiplier": math.Round(mult*100) / 100,
+		"heat_ratio":           heatRatio,
+		"peak_window":          peakWin,
+		"nms_iou":              postOpts.NMSIoU,
+		"contain_thr":          postOpts.ContainThr,
+		"min_box_frac":         postOpts.MinBoxFrac,
+		"max_box_frac":         postOpts.MaxBoxFrac,
+		"min_area":             postOpts.MinArea,
+		"max_boxes":            postOpts.MaxBoxes,
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		if boxSource == "heat" {
+			name = fmt.Sprintf("阈值 %.2f×（%s=%.3g）热核重算", mult, "T", effThr)
+		} else {
+			name = fmt.Sprintf("后处理重算（NMS=%.2f / 包含=%.2f）", postOpts.NMSIoU, postOpts.ContainThr)
+		}
+	}
+	return s.persistAnnotationSnapshot(ctx, jobID, AnnotationKindThresholdRecompute, name, in.SourceAnnID, false, params, map[string]any{
+		"recomputed_threshold": effThr,
+		"threshold_multiplier": mult,
+	}, snaps, nil, true)
+}
+
+// StartJobVLMRelabel asynchronously runs strict 3-image VLM review on a source annotation
+// snapshot without re-running anomaly detection or SAM segmentation, saving a brand new
+// non-destructive AnnotationVersion and activating it upon completion.
+func (s *Service) StartJobVLMRelabel(ctx context.Context, jobID int64, in VLMRelabelInput) (Job, error) {
+	j, err := s.GetJob(ctx, jobID)
+	if err != nil {
+		return Job{}, err
+	}
+	if j.Status == StatusRunning || j.Status == StatusQueued {
+		return Job{}, &Error{Kind: ErrConflict, Message: "当前任务正在执行中，请勿重复提交 VLM 审核"}
+	}
+
+	// Resolve primary & optional cloud VLM config upfront so bad credentials fail fast.
+	primaryParams := map[string]any{}
+	if in.PresetID != nil && *in.PresetID > 0 {
+		primaryParams["preset_id"] = *in.PresetID
+	}
+	if in.Votes > 0 {
+		primaryParams["votes"] = in.Votes
+	}
+	primaryCfg, err := s.resolveVLMConfig(ctx, primaryParams)
+	if err != nil {
+		return Job{}, err
+	}
+	var cloudCfg *VLMRuntimeConfig
+	cloudMode := strings.ToLower(strings.TrimSpace(in.CloudMode))
+	if cloudMode == "" {
+		cloudMode = "off"
+	}
+	if cloudMode != "off" && cloudMode != "low" && cloudMode != "all" {
+		return Job{}, &Error{Kind: ErrInvalid, Message: "cloud_mode 只能是 off、low 或 all"}
+	}
+	if in.CloudPresetID != nil && *in.CloudPresetID > 0 {
+		cc, cerr := s.resolveVLMConfig(ctx, map[string]any{"preset_id": *in.CloudPresetID})
+		if cerr != nil {
+			return Job{}, &Error{Kind: ErrInvalid, Message: "云端兜底 VLM 预设无效：" + cerr.Error()}
+		}
+		cloudCfg = &cc
+	} else if cloudMode == "all" {
+		return Job{}, &Error{Kind: ErrInvalid, Message: "cloud_mode=all 时必须指定云端 VLM 预设"}
+	}
+
+	// Resolve source annotation snapshot (default to active, or create baseline v1 if none exists yet).
+	var sourceAnnID *int64
+	if in.SourceAnnID != nil && *in.SourceAnnID > 0 {
+		var exists bool
+		_ = s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM prelabel_job_annotations WHERE id = $1 AND job_id = $2)`, *in.SourceAnnID, jobID).Scan(&exists)
+		if !exists {
+			return Job{}, &Error{Kind: ErrNotFound, Message: "指定的源标注版本不存在"}
+		}
+		id := *in.SourceAnnID
+		sourceAnnID = &id
+	} else if j.ActiveAnnotationID != nil && *j.ActiveAnnotationID > 0 {
+		id := *j.ActiveAnnotationID
+		sourceAnnID = &id
+	} else {
+		// Ensure existing job boxes are snapshotted as v1 before non-destructive VLM relabeling.
+		if baseAnn, serr := s.snapshotCurrentJobImages(ctx, jobID, AnnotationKindInitial, "v1 · 初检定位结果", nil, false, nil, nil, j.GeneratedReviewIDPtr()); serr == nil {
+			id := baseAnn.ID
+			sourceAnnID = &id
+		}
+	}
+
+	// Resolve closed defect type table: explicit input -> project classes -> default 8 types.
+	types := in.Types
+	if len(types) == 0 && j.Project != nil && s.projects != nil {
+		if cl, cerr := s.projects.ListClasses(ctx, j.Project.ID); cerr == nil && len(cl.Classes) > 0 {
+			for _, c := range cl.Classes {
+				types = append(types, c.Name)
+			}
+		}
+	}
+	closedTypes := ResolveDefectTypes(types)
+
+	objCtx := strings.TrimSpace(in.ObjectContext)
+	if objCtx == "" {
+		objCtx = strings.TrimSpace(in.Prompt)
+	}
+	votes := in.Votes
+	if votes <= 0 {
+		votes = 1
+	}
+	workers := in.Workers
+	if workers <= 0 {
+		workers = 4
+	}
+	if workers > 16 {
+		workers = 16
+	}
+	disableThinking := true
+	if in.DisableThinking != nil {
+		disableThinking = *in.DisableThinking
+	}
+	cloudConfThr := 0.70
+	if in.CloudConfThreshold != nil && *in.CloudConfThreshold > 0 {
+		cloudConfThr = clampFloat(*in.CloudConfThreshold, 0.1, 0.99)
+	}
+
+	// Mark job running for VLM relabel pass.
+	_, err = s.db.Exec(ctx, `UPDATE prelabel_jobs
+		SET status = 'running', stage = 'vlm_relabeling', progress_done = 0,
+			progress_total = (SELECT count(*) FROM prelabel_job_images WHERE job_id = $1 AND role = 'target'),
+			error = '', error_detail = '', updated_at = now()
+		WHERE id = $1`, jobID)
+	if err != nil {
+		return Job{}, err
+	}
+
+	opts := StrictVLMOptions{
+		Primary:            primaryCfg,
+		Cloud:              cloudCfg,
+		CloudMode:          cloudMode,
+		CloudConfThreshold: cloudConfThr,
+		Types:              closedTypes,
+		ObjectContext:      objCtx,
+		Votes:              votes,
+		DisableThinking:    disableThinking,
+		MaxTokens:          600,
+	}
+	versionName := strings.TrimSpace(in.Name)
+
+	s.launchJobRunner(jobID, func(runCtx context.Context, release func()) {
+		s.runStandaloneVLMRelabel(runCtx, jobID, sourceAnnID, versionName, opts, workers, release)
+	})
+
+	return s.GetJob(ctx, jobID)
+}
+
+func (j Job) GeneratedReviewIDPtr() *int64 {
+	if j.GeneratedReview == nil {
+		return nil
+	}
+	id := j.GeneratedReview.ID
+	return &id
+}
+
+type okRefCandidate struct {
+	datasetID int64
+	imageID   int64
+	fileName  string
+	img       image.Image
+	desc      []float64
+}
+
+func (s *Service) loadOKRefPool(ctx context.Context, jobID int64) []okRefCandidate {
+	rows, err := s.db.Query(ctx, `SELECT dataset_id, image_id, file_name
+		FROM prelabel_job_images
+		WHERE job_id = $1 AND role <> 'target'
+		ORDER BY CASE WHEN role = 'ok_reference' THEN 0 ELSE 1 END, position
+		LIMIT 120`, jobID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var pool []okRefCandidate
+	for rows.Next() {
+		var c okRefCandidate
+		if rows.Scan(&c.datasetID, &c.imageID, &c.fileName) != nil {
+			continue
+		}
+		raw, rerr := s.readDatasetImageBytes(ctx, c.datasetID, c.imageID)
+		if rerr != nil {
+			continue
+		}
+		img, derr := decodeImageBytes(raw)
+		if derr != nil {
+			continue
+		}
+		c.img = img
+		c.desc = ComputeCompactVisualDescriptor(img)
+		pool = append(pool, c)
+	}
+	return pool
+}
+
+func pickNearestOKFromPool(pool []okRefCandidate, targetImg image.Image, preferredOKImageID *int64) (image.Image, string, *int64, *int64, *float64) {
+	if len(pool) == 0 {
+		return nil, "", nil, nil, nil
+	}
+	if preferredOKImageID != nil && *preferredOKImageID > 0 {
+		for i := range pool {
+			if pool[i].imageID == *preferredOKImageID {
+				did, iid := pool[i].datasetID, pool[i].imageID
+				return pool[i].img, pool[i].fileName, &did, &iid, nil
+			}
+		}
+	}
+	if len(pool) == 1 {
+		did, iid := pool[0].datasetID, pool[0].imageID
+		sc := 1.0
+		return pool[0].img, pool[0].fileName, &did, &iid, &sc
+	}
+	targetDesc := ComputeCompactVisualDescriptor(targetImg)
+	bestIdx := 0
+	bestSim := -2.0
+	for i := range pool {
+		sim := cosineSimFloat64(targetDesc, pool[i].desc)
+		if sim > bestSim {
+			bestSim = sim
+			bestIdx = i
+		}
+	}
+	did, iid := pool[bestIdx].datasetID, pool[bestIdx].imageID
+	sc := math.Round(bestSim*10000) / 10000
+	return pool[bestIdx].img, pool[bestIdx].fileName, &did, &iid, &sc
+}
+
+func (s *Service) runStandaloneVLMRelabel(
+	ctx context.Context,
+	jobID int64,
+	sourceAnnID *int64,
+	versionName string,
+	opts StrictVLMOptions,
+	workers int,
+	release func(),
+) {
+	defer release()
+
+	// Load OK reference pool once for nearest-OK selection.
+	okPool := s.loadOKRefPool(ctx, jobID)
+
+	type targetRow struct {
+		id                 int64
+		datasetID          int64
+		imageID            int64
+		fileName           string
+		nearestOKImageID   *int64
+		nearestOKDatasetID *int64
+		boxes              []Box
+	}
+	var targets []targetRow
+	var rows pgx.Rows
+	var err error
+	if sourceAnnID != nil && *sourceAnnID > 0 {
+		rows, err = s.db.Query(ctx, `SELECT ji.id, ji.dataset_id, ji.image_id, ji.file_name,
+				ji.nearest_ok_image_id, ji.nearest_ok_dataset_id, coalesce(ai.boxes, ji.boxes)
+			FROM prelabel_job_images ji
+			LEFT JOIN prelabel_job_annotation_images ai ON ai.annotation_id = $2 AND ai.job_image_id = ji.id
+			WHERE ji.job_id = $1 AND ji.role = 'target'
+			ORDER BY ji.position`, jobID, *sourceAnnID)
+	} else {
+		rows, err = s.db.Query(ctx, `SELECT id, dataset_id, image_id, file_name,
+				nearest_ok_image_id, nearest_ok_dataset_id, boxes
+			FROM prelabel_job_images
+			WHERE job_id = $1 AND role = 'target'
+			ORDER BY position`, jobID)
+	}
+	if err != nil {
+		s.failJob(jobID, "读取待 VLM 审核图片失败："+err.Error(), "")
+		return
+	}
+	for rows.Next() {
+		var r targetRow
+		if rows.Scan(&r.id, &r.datasetID, &r.imageID, &r.fileName, &r.nearestOKImageID, &r.nearestOKDatasetID, &r.boxes) == nil {
+			targets = append(targets, r)
+		}
+	}
+	rows.Close()
+
+	panelsDir := filepath.Join(s.jobDir(jobID), "review_panels")
+	_ = os.MkdirAll(panelsDir, 0o755)
+	runTag := time.Now().UnixNano() % 1_000_000
+
+	snaps := make([]annotationImageRow, len(targets))
+	type indexedTarget struct {
+		idx int
+		row targetRow
+	}
+	workCh := make(chan indexedTarget)
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		doneCount int
+	)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range workCh {
+				if ctx.Err() != nil {
+					return
+				}
+				tr := item.row
+				// Filter only active candidate boxes from source snapshot (do not re-audit already dropped boxes if source was labeled).
+				srcBoxes := make([]Box, 0, len(tr.boxes))
+				for _, b := range tr.boxes {
+					if !b.Rejected {
+						srcBoxes = append(srcBoxes, b)
+					}
+				}
+				if len(srcBoxes) == 0 {
+					snaps[item.idx] = annotationImageRow{
+						jobImageID: tr.id,
+						boxes:      []Box{},
+						imageFlags: []ImageFlag{},
+						vlmRecords: []VLMBoxRecord{},
+					}
+					mu.Lock()
+					doneCount++
+					cur := doneCount
+					mu.Unlock()
+					s.updateJobProgress(jobID, cur)
+					continue
+				}
+
+				imgBytes, rerr := s.readDatasetImageBytes(ctx, tr.datasetID, tr.imageID)
+				var targetImg image.Image
+				if rerr == nil {
+					targetImg, rerr = decodeImageBytes(imgBytes)
+				}
+				if rerr != nil {
+					// Preserve boxes as needs_review if image read failed.
+					kept := make([]Box, len(srcBoxes))
+					copy(kept, srcBoxes)
+					for bi := range kept {
+						kept[bi].ReviewStatus = ReviewStatusNeedsReview
+					}
+					snaps[item.idx] = annotationImageRow{
+						jobImageID: tr.id,
+						boxes:      kept,
+						imageFlags: []ImageFlag{},
+						vlmRecords: []VLMBoxRecord{},
+					}
+					mu.Lock()
+					doneCount++
+					cur := doneCount
+					mu.Unlock()
+					s.updateJobProgress(jobID, cur)
+					continue
+				}
+
+				refImg, refFile, matchedDID, matchedIID, matchedScore := pickNearestOKFromPool(okPool, targetImg, tr.nearestOKImageID)
+				if tr.nearestOKImageID == nil && matchedIID != nil {
+					_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET nearest_ok_dataset_id = $2, nearest_ok_image_id = $3, nearest_ok_score = $4 WHERE id = $1`,
+						tr.id, matchedDID, matchedIID, matchedScore)
+				}
+
+				outBoxes := make([]Box, 0, len(srcBoxes))
+				records := make([]VLMBoxRecord, 0, len(srcBoxes))
+
+				for bi, b := range srcBoxes {
+					if ctx.Err() != nil {
+						return
+					}
+					boxNo := bi + 1
+					verdict, rec, panelJPG := s.reviewBoxStrict3Image(ctx, opts, targetImg, refImg, refFile, b, boxNo)
+					if len(panelJPG) > 0 {
+						fname := fmt.Sprintf("img_%d_v%d_b%d.jpg", tr.id, runTag, boxNo)
+						if os.WriteFile(filepath.Join(panelsDir, fname), panelJPG, 0o644) == nil {
+							rec.Panel = fname
+							verdict.Panel = fname
+						}
+					}
+					records = append(records, rec)
+
+					nb := b
+					vcp := verdict
+					nb.VLM = &vcp
+					nb.ReviewStatus = verdict.ReviewStatus
+					if verdict.ReviewStatus == ReviewStatusNeedsReview {
+						nb.Rejected = false
+						if verdict.Type != "" {
+							nb.Label = verdict.Type
+						}
+						outBoxes = append(outBoxes, nb)
+					} else if verdict.IsDefect {
+						nb.Rejected = false
+						nb.Label = verdict.Type
+						nb.Score = verdict.Confidence
+						outBoxes = append(outBoxes, nb)
+					} else {
+						nb.Rejected = true
+						outBoxes = append(outBoxes, nb)
+					}
+				}
+
+				flags, poseSum, compSum := AggregateImageFlags(records)
+				snaps[item.idx] = annotationImageRow{
+					jobImageID:      tr.id,
+					boxes:           outBoxes,
+					imageFlags:      flags,
+					poseSummary:     poseSum,
+					completeSummary: compSum,
+					vlmRecords:      records,
+				}
+				mu.Lock()
+				doneCount++
+				cur := doneCount
+				mu.Unlock()
+				s.updateJobProgress(jobID, cur)
+			}
+		}()
+	}
+
+	for idx, tr := range targets {
+		select {
+		case <-ctx.Done():
+			break
+		case workCh <- indexedTarget{idx: idx, row: tr}:
+		}
+	}
+	close(workCh)
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	params := map[string]any{
+		"review_protocol":      "strict_3img",
+		"types":                opts.Types,
+		"object_context":       opts.ObjectContext,
+		"votes":                opts.Votes,
+		"cloud_mode":           opts.CloudMode,
+		"cloud_conf_threshold": opts.CloudConfThreshold,
+		"disable_thinking":     opts.DisableThinking,
+		"model":                opts.Primary.Model,
+	}
+	if opts.Primary.PresetID > 0 {
+		params["preset_id"] = opts.Primary.PresetID
+	}
+	if opts.Cloud != nil && opts.Cloud.PresetID > 0 {
+		params["cloud_preset_id"] = opts.Cloud.PresetID
+	}
+
+	_, serr := s.persistAnnotationSnapshot(context.Background(), jobID, AnnotationKindVLMRelabel, versionName, sourceAnnID, true, params, map[string]any{
+		"vlm_types":  opts.Types,
+		"vlm_prompt": opts.ObjectContext,
+	}, snaps, nil, true)
+	if serr != nil {
+		s.failJob(jobID, "保存 VLM 标注新版本失败："+serr.Error(), "")
+		return
+	}
+
+	_, _ = s.db.Exec(context.Background(), `UPDATE prelabel_jobs
+		SET status = 'succeeded', stage = 'completed', progress_done = progress_total,
+			finished_at = now(), updated_at = now()
+		WHERE id = $1`, jobID)
+}
+
+// SyncJobReviewFromAnnotation creates a ready human review task from a chosen (or active)
+// annotation snapshot, carrying full AI metadata including red image flags and VLM review panels.
+func (s *Service) SyncJobReviewFromAnnotation(ctx context.Context, jobID int64, in SyncReviewInput) (ReviewRef, error) {
+	if s.reviews == nil {
+		return ReviewRef{}, &Error{Kind: ErrConflict, Message: "审图服务不可用"}
+	}
+	j, err := s.GetJob(ctx, jobID)
+	if err != nil {
+		return ReviewRef{}, err
+	}
+	if j.Status == StatusRunning || j.Status == StatusQueued {
+		return ReviewRef{}, &Error{Kind: ErrConflict, Message: "任务正在执行中，请完成后再同步审图任务"}
+	}
+
+	annID := j.ActiveAnnotationID
+	if in.AnnotationID != nil && *in.AnnotationID > 0 {
+		annID = in.AnnotationID
+	}
+
+	var rows pgx.Rows
+	if annID != nil && *annID > 0 {
+		rows, err = s.db.Query(ctx, `SELECT ji.id, ji.dataset_id, ji.image_id, ji.rel_path, ji.status, ji.error,
+				coalesce(ai.boxes, ji.boxes), ji.step_outputs, ji.image_verdict, ji.heatmap_path,
+				coalesce(ai.image_flags, ji.image_flags), coalesce(ai.pose_summary, ji.pose_summary),
+				coalesce(ai.complete_summary, ji.complete_summary), coalesce(ai.vlm_records, ji.vlm_records)
+			FROM prelabel_job_images ji
+			LEFT JOIN prelabel_job_annotation_images ai ON ai.annotation_id = $2 AND ai.job_image_id = ji.id
+			WHERE ji.job_id = $1 AND ji.role = 'target'
+			ORDER BY ji.position`, jobID, *annID)
+	} else {
+		rows, err = s.db.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, status, error,
+				boxes, step_outputs, image_verdict, heatmap_path,
+				image_flags, pose_summary, complete_summary, vlm_records
+			FROM prelabel_job_images
+			WHERE job_id = $1 AND role = 'target'
+			ORDER BY position`, jobID)
+	}
+	if err != nil {
+		return ReviewRef{}, err
+	}
+	defer rows.Close()
+
+	reviewImages, labelCounts, err := s.collectReviewImages(j.ID, rows)
+	if err != nil {
+		return ReviewRef{}, err
+	}
+	if len(reviewImages) == 0 {
+		return ReviewRef{}, &Error{Kind: ErrConflict, Message: "当前任务没有待审图的目标图片"}
+	}
+
+	modelsUsed := make([]string, 0, len(j.Pipeline))
+	for _, st := range j.Pipeline {
+		modelsUsed = append(modelsUsed, st.Model)
+	}
+	var projID *int64
+	projName := ""
+	if j.Project != nil {
+		pid := j.Project.ID
+		projID = &pid
+		projName = j.Project.Name
+	}
+	dsIDs := make([]int64, len(j.Datasets))
+	for i, d := range j.Datasets {
+		dsIDs[i] = d.ID
+	}
+	classNames := make([]string, 0, len(labelCounts))
+	for k := range labelCounts {
+		classNames = append(classNames, k)
+	}
+	slices.Sort(classNames)
+
+	reviewName := strings.TrimSpace(in.Name)
+	if reviewName == "" {
+		if annID != nil && *annID > 0 {
+			var verNo int
+			var annName string
+			if s.db.QueryRow(ctx, `SELECT version_no, name FROM prelabel_job_annotations WHERE id = $1`, *annID).Scan(&verNo, &annName) == nil {
+				reviewName = fmt.Sprintf("%s · v%d 审图", j.Name, verNo)
+			}
+		}
+		if reviewName == "" {
+			reviewName = j.Name + " · 审图"
+		}
+	}
+
+	rev, err := s.reviews.CreateFromPrelabel(ctx, review.CreatePrelabelReviewInput{
+		PrelabelJobID: j.ID,
+		Name:          reviewName,
+		Description:   j.Description,
+		ProjectID:     projID,
+		ProjectName:   projName,
+		PrelabelRef: review.PrelabelRef{
+			JobID:     j.ID,
+			JobName:   j.Name,
+			PresetKey: j.PresetKey,
+			Models:    modelsUsed,
+			StepCount: len(j.Pipeline),
+		},
+		ClassNames: classNames,
+		DatasetIDs: dsIDs,
+		Images:     reviewImages,
+		StartedAt:  j.StartedAt,
+	})
+	if err != nil {
+		return ReviewRef{}, err
+	}
+
+	_, _ = s.db.Exec(ctx, `UPDATE prelabel_jobs SET generated_review_id = $2, updated_at = now() WHERE id = $1`, jobID, rev.ID)
+	if annID != nil && *annID > 0 {
+		_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_annotations SET generated_review_id = $2 WHERE id = $1`, *annID, rev.ID)
+	}
+	return ReviewRef{ID: rev.ID, Name: rev.Name}, nil
+}
+
+func (s *Service) collectReviewImages(jobID int64, rows pgx.Rows) ([]review.PrelabelImageInput, map[string]int, error) {
+	reviewImages := []review.PrelabelImageInput{}
+	labelCounts := map[string]int{}
+	for rows.Next() {
+		var (
+			id, did, iid int64
+			relPath      string
+			st, imgErr   string
+			boxes        []Box
+			stepOutputs  map[string]json.RawMessage
+			verdict      *ImageVerdict
+			heatmapPath  string
+			imageFlags   []ImageFlag
+			poseSummary  *VLMPose
+			compSummary  *VLMComplete
+			vlmRecords   []VLMBoxRecord
+		)
+		if scanErr := rows.Scan(&id, &did, &iid, &relPath, &st, &imgErr, &boxes, &stepOutputs, &verdict, &heatmapPath, &imageFlags, &poseSummary, &compSummary, &vlmRecords); scanErr != nil {
+			return nil, nil, scanErr
+		}
+		rboxes := make([]review.ResultBox, 0, len(boxes))
+		aiBoxes := make([]map[string]any, 0, len(boxes))
+		for _, b := range boxes {
+			entry := map[string]any{
+				"x1":            b.X1,
+				"y1":            b.Y1,
+				"x2":            b.X2,
+				"y2":            b.Y2,
+				"label":         b.Label,
+				"score":         b.Score,
+				"source_model":  b.SourceModel,
+				"review_status": b.ReviewStatus,
+				"rejected":      b.Rejected,
+			}
+			if b.VLM != nil {
+				entry["vlm"] = b.VLM
+				if b.VLM.Panel != "" {
+					entry["review_panel_url"] = fmt.Sprintf("/api/v1/prelabel/jobs/%d/artifacts/review_panels/%s", jobID, path.Base(b.VLM.Panel))
+				}
+			}
+			if b.MaskPath != "" {
+				entry["mask_url"] = fmt.Sprintf("/api/v1/prelabel/jobs/%d/artifacts/masks/%s", jobID, path.Base(b.MaskPath))
+				entry["mask_area"] = b.MaskArea
+				entry["mask_score"] = b.MaskScore
+			}
+			if b.HeatStats != nil {
+				entry["heat_stats"] = b.HeatStats
+			}
+			aiBoxes = append(aiBoxes, entry)
+			if b.Rejected {
+				continue
+			}
+			label := strings.TrimSpace(b.Label)
+			if label == "" {
+				label = "defect"
+			}
+			labelCounts[label]++
+			rboxes = append(rboxes, review.ResultBox{
+				Name:       label,
+				Confidence: b.Score,
+				Xmin:       b.X1,
+				Ymin:       b.Y1,
+				Xmax:       b.X2,
+				Ymax:       b.Y2,
+			})
+		}
+		maxScore, heatmapModel := extractStepAnomalyMeta(stepOutputs)
+		var aiMetaRaw json.RawMessage
+		if len(aiBoxes) > 0 || verdict != nil || heatmapPath != "" || maxScore != nil || len(imageFlags) > 0 || len(vlmRecords) > 0 {
+			meta := map[string]any{
+				"prelabel_job_id": jobID,
+				"boxes":           aiBoxes,
+			}
+			if verdict != nil {
+				meta["image_verdict"] = verdict
+			}
+			if heatmapPath != "" {
+				meta["heatmap_url"] = fmt.Sprintf("/api/v1/prelabel/jobs/%d/artifacts/heatmaps/%s", jobID, path.Base(heatmapPath))
+			}
+			if maxScore != nil {
+				meta["max_score"] = *maxScore
+			}
+			if heatmapModel != "" {
+				meta["heatmap_model"] = heatmapModel
+			}
+			if len(imageFlags) > 0 {
+				meta["image_flags"] = imageFlags
+			}
+			if poseSummary != nil {
+				meta["pose_summary"] = poseSummary
+			}
+			if compSummary != nil {
+				meta["complete_summary"] = compSummary
+			}
+			if encoded, merr := json.Marshal(meta); merr == nil {
+				aiMetaRaw = encoded
+			}
+		}
+		errMsg := ""
+		if st == ImageFailed {
+			errMsg = imgErr
+			if errMsg == "" {
+				errMsg = "预标注失败"
+			}
+		}
+		reviewImages = append(reviewImages, review.PrelabelImageInput{
+			DatasetID:  did,
+			ImageID:    iid,
+			Boxes:      rboxes,
+			Error:      errMsg,
+			AIMetadata: aiMetaRaw,
+		})
+	}
+	return reviewImages, labelCounts, rows.Err()
+}
+
+// RenderCompare5JPEG generates the 5-panel comparison image specified in
+// AUTOLABEL_PIPELINE_SPEC.md Section 6:
+//
+//	Original | Anomaly Heatmap | Binary Mask Composite | Source Boxes (Unlabeled) | Labeled Boxes (#id + type)
+func (s *Service) RenderCompare5JPEG(ctx context.Context, jobID, jobImageID int64, panelWidth int) ([]byte, error) {
+	if panelWidth < 160 {
+		panelWidth = 360
+	}
+	if panelWidth > 640 {
+		panelWidth = 640
+	}
+	var (
+		did, iid    int64
+		boxes       []Box
+		heatmapPath string
+	)
+	err := s.db.QueryRow(ctx, `SELECT dataset_id, image_id, boxes, heatmap_path
+		FROM prelabel_job_images WHERE id = $1 AND job_id = $2`, jobImageID, jobID).Scan(&did, &iid, &boxes, &heatmapPath)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, &Error{Kind: ErrNotFound, Message: "预标注图片不存在"}
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Fetch source (pre-VLM) boxes if active annotation has a source_ann_id.
+	sourceBoxes := boxes
+	var srcAnnID *int64
+	_ = s.db.QueryRow(ctx, `SELECT a.source_ann_id FROM prelabel_jobs j
+		JOIN prelabel_job_annotations a ON a.id = j.active_annotation_id
+		WHERE j.id = $1`, jobID).Scan(&srcAnnID)
+	if srcAnnID != nil && *srcAnnID > 0 {
+		var sb []Box
+		if s.db.QueryRow(ctx, `SELECT boxes FROM prelabel_job_annotation_images WHERE annotation_id = $1 AND job_image_id = $2`, *srcAnnID, jobImageID).Scan(&sb) == nil && len(sb) > 0 {
+			sourceBoxes = sb
+		}
+	}
+
+	rawImg, err := s.readDatasetImageBytes(ctx, did, iid)
+	if err != nil {
+		return nil, err
+	}
+	origImg, err := decodeImageBytes(rawImg)
+	if err != nil {
+		return nil, err
+	}
+	ob := origImg.Bounds()
+	ow, oh := ob.Dx(), ob.Dy()
+	panelH := max(120, int(math.Round(float64(oh)*float64(panelWidth)/float64(max(1, ow)))))
+	sx := float64(panelWidth) / float64(max(1, ow))
+	sy := float64(panelH) / float64(max(1, oh))
+
+	scalePanel := func(src image.Image) *image.RGBA {
+		dst := image.NewRGBA(image.Rect(0, 0, panelWidth, panelH))
+		xdraw.BiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Over, nil)
+		return dst
+	}
+
+	// 1. Original
+	p1 := scalePanel(origImg)
+	drawImageBanner(p1, "1. ORIGINAL")
+
+	// 2. Heatmap
+	var p2 *image.RGBA
+	if heatmapPath != "" {
+		if hBytes, herr := os.ReadFile(filepath.Join(s.jobDir(jobID), "heatmaps", path.Base(heatmapPath))); herr == nil {
+			if hImg, derr := decodeImageBytes(hBytes); derr == nil {
+				p2 = scalePanel(hImg)
+			}
+		}
+	}
+	if p2 == nil {
+		p2 = image.NewRGBA(image.Rect(0, 0, panelWidth, panelH))
+		fillSolid(p2, color.RGBA{R: 20, G: 24, B: 34, A: 255})
+	}
+	drawImageBanner(p2, "2. HEATMAP")
+
+	// 3. Binary mask composite
+	p3 := image.NewRGBA(image.Rect(0, 0, panelWidth, panelH))
+	fillSolid(p3, color.RGBA{R: 10, G: 10, B: 14, A: 255})
+	maskSource := sourceBoxes
+	if !hasAnyMask(maskSource) {
+		maskSource = boxes
+	}
+	masksDir := filepath.Join(s.jobDir(jobID), "masks")
+	for _, b := range maskSource {
+		if b.MaskPath == "" {
+			continue
+		}
+		f, ferr := os.Open(filepath.Join(masksDir, path.Base(b.MaskPath)))
+		if ferr != nil {
+			continue
+		}
+		mImg, merr := png.Decode(f)
+		_ = f.Close()
+		if merr != nil {
+			continue
+		}
+		scaledM := scalePanel(mImg)
+		for y := 0; y < panelH; y++ {
+			for x := 0; x < panelWidth; x++ {
+				c := scaledM.RGBAAt(x, y)
+				if c.R > 64 || c.G > 64 || c.B > 64 {
+					p3.SetRGBA(x, y, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+				}
+			}
+		}
+	}
+	drawImageBanner(p3, "3. BINARY MASK")
+
+	// 4. Source annotation boxes (unlabeled)
+	p4 := scalePanel(origImg)
+	for _, b := range sourceBoxes {
+		r := image.Rect(int(b.X1*sx), int(b.Y1*sy), int(b.X2*sx), int(b.Y2*sy))
+		drawRectOutline(p4, r, color.RGBA{R: 250, G: 204, B: 21, A: 255}, 2)
+	}
+	drawImageBanner(p4, "4. CANDIDATE BOXES")
+
+	// 5. Labeled boxes (#index)
+	p5 := scalePanel(origImg)
+	keptIdx := 0
+	for _, b := range boxes {
+		if b.Rejected {
+			continue
+		}
+		keptIdx++
+		r := image.Rect(int(b.X1*sx), int(b.Y1*sy), int(b.X2*sx), int(b.Y2*sy))
+		boxCol := color.RGBA{R: 34, G: 197, B: 94, A: 255}
+		if b.ReviewStatus == ReviewStatusNeedsReview {
+			boxCol = color.RGBA{R: 245, G: 158, B: 11, A: 255}
+		}
+		drawRectOutline(p5, r, boxCol, 2)
+		tag := fmt.Sprintf("#%d", keptIdx)
+		tagSub := p5.SubImage(image.Rect(max(0, r.Min.X), max(0, r.Min.Y-18), min(panelWidth, r.Min.X+44), min(panelH, r.Min.Y))).(*image.RGBA)
+		if tagSub.Bounds().Dx() > 8 && tagSub.Bounds().Dy() > 8 {
+			drawImageBanner(tagSub, tag)
+		}
+	}
+	drawImageBanner(p5, "5. VLM LABELED")
+
+	return stitchHorizontalPanel([]*image.RGBA{p1, p2, p3, p4, p5}, panelH)
+}
+
+func hasAnyMask(boxes []Box) bool {
+	for _, b := range boxes {
+		if b.MaskPath != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// RenderJobHTMLReport generates a clean, self-contained HTML inspection report with funnel metrics,
+// calibration summary, red image-level warnings, and per-box VLM audit trace.
+func (s *Service) RenderJobHTMLReport(ctx context.Context, jobID int64) ([]byte, error) {
+	j, err := s.GetJob(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	items, _, err := s.ListJobImages(ctx, jobID, JobImagesQuery{Role: RoleTarget, Limit: 200, Offset: 0})
+	if err != nil {
+		return nil, err
+	}
+
+	var b strings.Builder
+	b.WriteString(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">`)
+	b.WriteString(`<title>预标注质检报告 - ` + html.EscapeString(j.Name) + `</title>`)
+	b.WriteString(`<style>
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px;}
+.wrap{max-width:1280px;margin:0 auto;}
+h1{font-size:22px;margin:0 0 8px;}
+.meta{color:#94a3b8;font-size:13px;margin-bottom:20px;}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:24px;}
+.kpi{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px 14px;}
+.kpi .k{font-size:12px;color:#94a3b8;}.kpi .v{font-size:22px;font-weight:700;margin-top:4px;}
+.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px;margin-bottom:16px;}
+.head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;}
+.flag{color:#f87171;font-weight:700;background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.4);padding:2px 8px;border-radius:999px;font-size:12px;}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#334155;color:#f8fafc;margin-right:6px;}
+.badge.ok{background:rgba(16,185,129,.2);color:#34d399;border:1px solid rgba(16,185,129,.4);}
+.badge.drop{background:rgba(244,63,94,.2);color:#fb7185;border:1px solid rgba(244,63,94,.4);}
+.badge.warn{background:rgba(245,158,11,.2);color:#fbbf24;border:1px solid rgba(245,158,11,.4);}
+table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px;}
+th,td{border-bottom:1px solid #334155;padding:8px;text-align:left;vertical-align:top;}
+th{color:#94a3b8;font-weight:600;}
+pre{background:#020617;color:#cbd5e1;padding:8px;border-radius:6px;white-space:pre-wrap;font-size:11px;margin:4px 0 0;}
+</style></head><body><div class="wrap">`)
+
+	b.WriteString(`<h1>` + html.EscapeString(j.Name) + ` · 工业缺陷预标注质检报告</h1>`)
+	b.WriteString(fmt.Sprintf(`<div class="meta">任务 #%d · 状态：%s · 生成时间：%s</div>`, j.ID, html.EscapeString(j.Status), time.Now().Format("2006-01-02 15:04:05")))
+
+	// Funnel KPIs
+	b.WriteString(`<div class="grid">`)
+	addKPI := func(k, v string) {
+		b.WriteString(`<div class="kpi"><div class="k">` + html.EscapeString(k) + `</div><div class="v">` + html.EscapeString(v) + `</div></div>`)
+	}
+	if j.Funnel != nil {
+		addKPI("待检 NG 图", strconv.Itoa(j.Funnel.NGTotal))
+		addKPI("检出图片 / 检出率", fmt.Sprintf("%d (%.1f%%)", j.Funnel.DetectedImages, j.Funnel.DetectionRate*100))
+		addKPI("候选框数 / 图均", fmt.Sprintf("%d (%.2f)", j.Funnel.CandidateBoxes, j.Funnel.AvgBoxesPerImage))
+		addKPI("VLM 保留 / 通过率", fmt.Sprintf("%d (%.1f%%)", j.Funnel.VLMKeptBoxes, j.Funnel.VLMPassRate*100))
+		addKPI("VLM 丢弃框", strconv.Itoa(j.Funnel.VLMDroppedBoxes))
+		addKPI("待人工复核框", strconv.Itoa(j.Funnel.NeedsReviewBoxes))
+		addKPI("Mask 成功数", strconv.Itoa(j.Funnel.MasksGenerated))
+		addKPI("异常提醒图（倾斜/残缺）", fmt.Sprintf("%d（倾%d/残%d）", j.Funnel.FlaggedImages, j.Funnel.TiltImages, j.Funnel.IncompleteImages))
+	} else {
+		addKPI("待检 NG 图", strconv.Itoa(j.Counts.TargetTotal))
+		addKPI("有框图片", strconv.Itoa(j.Counts.ImagesWithBoxes))
+		addKPI("有效框", strconv.Itoa(j.Counts.AcceptedBoxes))
+		addKPI("拒绝框", strconv.Itoa(j.Counts.RejectedBoxes))
+		addKPI("Mask 数", strconv.Itoa(j.Counts.MaskCount))
+	}
+	if j.Calibration != nil && j.Calibration.Threshold > 0 {
+		addKPI("校准阈值 (OK P99)", fmt.Sprintf("%.3f (OK误报 %d图)", j.Calibration.EffectiveThreshold, j.Calibration.OKRecheckFPImages))
+	}
+	b.WriteString(`</div>`)
+
+	for _, im := range items {
+		kept := 0
+		for _, bx := range im.Boxes {
+			if !bx.Rejected {
+				kept++
+			}
+		}
+		b.WriteString(`<div class="card"><div class="head"><div><strong>` + html.EscapeString(im.FileName) + `</strong> <span class="meta">` + html.EscapeString(im.RelPath) + `</span></div><div>`)
+		b.WriteString(fmt.Sprintf(`<span class="badge ok">保留 %d 框</span>`, kept))
+		if im.MaxScore != nil {
+			b.WriteString(fmt.Sprintf(`<span class="badge">峰值分 %.3f</span>`, *im.MaxScore))
+		}
+		for _, fl := range im.ImageFlags {
+			b.WriteString(`<span class="flag">` + html.EscapeString(fl.Text) + `</span> `)
+		}
+		b.WriteString(`</div></div>`)
+
+		if len(im.VLMRecords) > 0 {
+			b.WriteString(`<table><thead><tr><th>框号</th><th>结论</th><th>缺陷类型</th><th>置信度</th><th>判定依据与姿态/完整性</th></tr></thead><tbody>`)
+			for _, rec := range im.VLMRecords {
+				cls := "drop"
+				stLabel := "丢弃"
+				if rec.Status == ReviewStatusVLMLabeled {
+					cls = "ok"
+					stLabel = "保留"
+				} else if rec.Status == ReviewStatusNeedsReview {
+					cls = "warn"
+					stLabel = "待人工"
+				}
+				b.WriteString(fmt.Sprintf(`<tr><td>#%d</td><td><span class="badge %s">%s</span></td><td>%s</td><td>%.2f</td><td>%s`,
+					rec.BoxID, cls, stLabel, html.EscapeString(rec.Type), rec.Confidence, html.EscapeString(rec.Reason)))
+				if rec.RawReply != "" {
+					b.WriteString(`<details><summary>展开提示词与模型原始输出</summary><pre>` + html.EscapeString(rec.RawReply) + `</pre></details>`)
+				}
+				b.WriteString(`</td></tr>`)
+			}
+			b.WriteString(`</tbody></table>`)
+		} else if len(im.Boxes) > 0 {
+			b.WriteString(`<table><thead><tr><th>框号</th><th>标签</th><th>分数</th><th>BBox (x1,y1,x2,y2)</th></tr></thead><tbody>`)
+			for idx, bx := range im.Boxes {
+				b.WriteString(fmt.Sprintf(`<tr><td>#%d</td><td>%s</td><td>%.3f</td><td>[%.1f, %.1f, %.1f, %.1f]</td></tr>`,
+					idx+1, html.EscapeString(bx.Label), bx.Score, bx.X1, bx.Y1, bx.X2, bx.Y2))
+			}
+			b.WriteString(`</tbody></table>`)
+		}
+		b.WriteString(`</div>`)
+	}
+
+	b.WriteString(`</div></body></html>`)
+	return []byte(b.String()), nil
+}

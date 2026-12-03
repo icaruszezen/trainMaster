@@ -1,5 +1,5 @@
 import type {
-  PrelabelModelKey,
+  PrelabelStepModelKey,
   PresetStep,
   WorkflowPreset,
 } from "@/features/prelabel/api"
@@ -37,7 +37,7 @@ export function groupWorkflowPresets(presets: WorkflowPreset[]): {
 /**
  * 为新建预标注向导挑选默认预设：
  * - 未配置任何 VLM 预设时默认使用无需 VLM 的纯本地预设（优先 dinov2_local），避免开箱报错；
- * - 已配置 VLM 预设时默认选用含 VLM 复核的推荐预设（优先 defect_recommended）。
+ * - 已配置 VLM 预设时默认选用含 VLM 严格三图审核的工业推荐预设（优先 industrial_autolabel_full，其次 defect_recommended）。
  */
 export function pickDefaultPresetKey(
   presets: WorkflowPreset[],
@@ -53,10 +53,11 @@ export function pickDefaultPresetKey(
     )
   }
   return (
+    vlm.find((p) => p.key === "industrial_autolabel_full")?.key ??
     vlm.find((p) => p.key === "defect_recommended")?.key ??
     vlm[0]?.key ??
     local[0]?.key ??
-    "defect_recommended"
+    "industrial_autolabel_full"
   )
 }
 
@@ -67,7 +68,7 @@ export function pickDefaultPresetKey(
  */
 export function resolvePresetSteps(
   preset: WorkflowPreset,
-  enabledOptionalModels: readonly PrelabelModelKey[] = [],
+  enabledOptionalModels: readonly PrelabelStepModelKey[] = [],
   projectClasses: readonly string[] = []
 ): PresetStep[] {
   const enabled = new Set(enabledOptionalModels)
@@ -88,6 +89,8 @@ export function resolvePresetSteps(
           !st.params.text_prompt
         ) {
           injected.text_prompt = projectClasses[0]
+        } else if (st.model === "vlm") {
+          injected.types = [...projectClasses]
         }
       }
       return {
@@ -100,11 +103,11 @@ export function resolvePresetSteps(
     })
 }
 
-export function modelProducesHeatmaps(model: PrelabelModelKey): boolean {
+export function modelProducesHeatmaps(model: PrelabelStepModelKey): boolean {
   return model === "dinov2" || model === "anomalib" || model === "musc"
 }
 
-export function modelProducesMasks(model: PrelabelModelKey): boolean {
+export function modelProducesMasks(model: PrelabelStepModelKey): boolean {
   return (
     model === "sam2" ||
     model === "sam3" ||
@@ -114,7 +117,7 @@ export function modelProducesMasks(model: PrelabelModelKey): boolean {
 }
 
 export function stepUsesBatchMode(
-  model: PrelabelModelKey,
+  model: PrelabelStepModelKey,
   params?: Record<string, unknown>
 ): boolean {
   if (model === "musc") return true
@@ -126,7 +129,7 @@ export function stepUsesBatchMode(
 }
 
 export function stepNeedsOKSamples(
-  model: PrelabelModelKey,
+  model: PrelabelStepModelKey,
   params?: Record<string, unknown>
 ): boolean {
   if (model === "anomalib") {
@@ -140,9 +143,10 @@ export function stepNeedsOKSamples(
 }
 
 export function stepNeedsInputBoxes(
-  model: PrelabelModelKey,
+  model: PrelabelStepModelKey,
   params?: Record<string, unknown>
 ): boolean {
+  if (model === "box_filter") return true
   if (model === "sam2") return true
   if (model === "sam3") {
     const mode = String(params?.prompt_mode ?? "box").toLowerCase()

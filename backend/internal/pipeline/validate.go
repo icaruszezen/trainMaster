@@ -616,7 +616,12 @@ func ValidateGraph(raw Graph) ValidationResult {
 				minScore, okMin := floatParam(n.Params, "min_score")
 				maxScore, okMax := floatParam(n.Params, "max_score")
 				if okMin && okMax && minScore > maxScore {
-					addErr("invalid_param_range", n.ID, "", "", fmt.Sprintf("检测框过滤节点「%s」的最低置信度 (%.2f) 不能大于最高置信度 (%.2f)", n.Title, minScore, maxScore))
+					addErr("invalid_param_range", n.ID, "", "", fmt.Sprintf("检测框后处理节点「%s」的最低置信度 (%.2f) 不能大于最高置信度 (%.2f)", n.Title, minScore, maxScore))
+				}
+				minFrac, okMinF := floatParam(n.Params, "min_box_frac")
+				maxFrac, okMaxF := floatParam(n.Params, "max_box_frac")
+				if okMinF && okMaxF && minFrac > 0 && maxFrac > 0 && minFrac > maxFrac {
+					addErr("invalid_param_range", n.ID, "", "", fmt.Sprintf("检测框后处理节点「%s」的最小尺寸占比 (%.4f) 不能大于最大尺寸占比 (%.4f)", n.Title, minFrac, maxFrac))
 				}
 			}
 		}
@@ -761,7 +766,7 @@ func compilePrelabel(
 			endCount++
 		default:
 			spec, ok := FindNodeSpec(n.Type)
-			if !ok || !spec.IsPrelabelModel {
+			if !ok || (!spec.IsPrelabelModel && n.Type != NodeBoxFilter) {
 				if !slices.Contains(nonPrelabelTypes, spec.ShortName) && spec.ShortName != "" {
 					nonPrelabelTypes = append(nonPrelabelTypes, spec.ShortName)
 				}

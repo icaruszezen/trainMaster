@@ -40,7 +40,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   cancelPrelabelJob,
   deletePrelabelJob,
-  MODEL_LABELS,
   prelabelJobsQuery,
   prelabelKeys,
   prelabelModelsQuery,
@@ -48,6 +47,7 @@ import {
   prelabelServicesQuery,
   prelabelVLMPresetsQuery,
   retryPrelabelJob,
+  stepDisplayName,
   type PrelabelJob,
   type PrelabelJobStatus,
   type PrelabelModelKey,
@@ -426,7 +426,7 @@ export function PrelabelHubPage() {
                                     variant={active ? "default" : done ? "secondary" : "outline"}
                                     className="text-[11px]"
                                   >
-                                    {i + 1}. {MODEL_LABELS[step.model]}
+                                    {i + 1}. {stepDisplayName(step.model)}
                                   </Badge>
                                 </span>
                               )
@@ -485,7 +485,7 @@ export function PrelabelHubPage() {
                           <div className="flex items-center justify-between text-xs text-muted-foreground">
                             <span>
                               当前步骤 {job.current_step_index + 1}/{job.pipeline.length}：
-                              {curStep ? MODEL_LABELS[curStep.model] : "准备中"}
+                              {curStep ? stepDisplayName(curStep.model) : "准备中"}
                               {job.stage ? `（${job.stage}）` : ""}
                             </span>
                             <span className="tabular-nums">

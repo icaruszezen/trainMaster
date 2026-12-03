@@ -3,12 +3,16 @@ import { describe, expect, it } from "vitest"
 import {
   buildServiceCurlSnippet,
   buildServicePythonSnippet,
+  DEFAULT_INDUSTRIAL_DEFECT_TYPES,
   prelabelArtifactUrl,
+  prelabelCompare5Url,
   prelabelJobImagesQuery,
+  prelabelJobReportUrl,
   prelabelJobsQuery,
   prelabelKeys,
   resolveServiceDirectUrl,
   resolveServiceProxyUrl,
+  stepDisplayName,
   type ModelService,
   type WorkflowPreset,
 } from "@/features/prelabel/api"
@@ -402,5 +406,66 @@ describe("prelabel review model formatting", () => {
     expect(
       reviewModelText({ yolo_version: "yolo11", task: "detect" })
     ).toContain("YOLO11")
+  })
+})
+
+describe("industrial autolabel pipeline helpers", () => {
+  it("builds compare5, report, and review_panels artifact URLs and displays box_filter labels", () => {
+    expect(stepDisplayName("box_filter")).toBe("框后处理（NMS/包含/尺寸）")
+    expect(stepDisplayName("anomalib")).toBe("Anomalib")
+    expect(prelabelCompare5Url(15, 88, 360)).toBe(
+      "/api/v1/prelabel/jobs/15/images/88/compare5?panel_width=360"
+    )
+    expect(prelabelJobReportUrl(15)).toBe("/api/v1/prelabel/jobs/15/report")
+    expect(prelabelArtifactUrl(15, "review_panels", "img_88_box_0.jpg")).toBe(
+      "/api/v1/prelabel/jobs/15/artifacts/review_panels/img_88_box_0.jpg"
+    )
+    expect(DEFAULT_INDUSTRIAL_DEFECT_TYPES).toHaveLength(8)
+    expect(DEFAULT_INDUSTRIAL_DEFECT_TYPES).toContain("边缘不完整/缺损")
+    expect(DEFAULT_INDUSTRIAL_DEFECT_TYPES).toContain("划痕")
+  })
+
+  it("prioritizes industrial_autolabel_full when VLM presets exist and injects project classes into VLM types", () => {
+    const presets: WorkflowPreset[] = [
+      {
+        key: "dinov2_local",
+        name: "DINOv2",
+        badge: "本地",
+        category: "local",
+        description: "",
+        needs_ok_samples: true,
+        uses_vlm: false,
+        produces_heatmaps: true,
+        steps: [{ model: "dinov2", title: "DINOv2", params: {} }],
+      },
+      {
+        key: "industrial_autolabel_full",
+        name: "工业缺陷完整预标注",
+        badge: "工业推荐",
+        category: "vlm",
+        description: "",
+        needs_ok_samples: true,
+        uses_vlm: true,
+        produces_heatmaps: true,
+        steps: [
+          { model: "anomalib", title: "Anomalib", params: { algorithm: "patchcore" } },
+          { model: "sam3", title: "SAM 3", params: { drop_invalid_mask: true } },
+          { model: "box_filter", title: "框后处理", params: { min_box_frac: 0.0002 } },
+          { model: "vlm", title: "VLM", params: { mode: "review", review_protocol: "strict_3img" } },
+        ],
+      },
+    ]
+
+    expect(pickDefaultPresetKey(presets, 1)).toBe("industrial_autolabel_full")
+    expect(pickDefaultPresetKey(presets, 0)).toBe("dinov2_local")
+
+    const resolved = resolvePresetSteps(presets[1], [], ["崩边", "深划痕"])
+    expect(resolved.map((s) => s.model)).toEqual([
+      "anomalib",
+      "sam3",
+      "box_filter",
+      "vlm",
+    ])
+    expect(resolved[3].params.types).toEqual(["崩边", "深划痕"])
   })
 })

@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Download,
   ExternalLink,
   Flame,
@@ -327,8 +328,9 @@ export function PrelabelAIMetadataCard({
   const heatmapUrl = aiMetadata.heatmap_url
   const maxScore = aiMetadata.max_score
   const heatmapModel = aiMetadata.heatmap_model
+  const imageFlags = aiMetadata.image_flags ?? []
   const jobId = aiMetadata.prelabel_job_id ?? prelabelJobId ?? null
-  if (boxes.length === 0 && !verdict && !heatmapUrl) {
+  if (boxes.length === 0 && !verdict && !heatmapUrl && imageFlags.length === 0) {
     return null
   }
   const acceptedCount = boxes.filter((b) => !b.rejected).length
@@ -355,6 +357,25 @@ export function PrelabelAIMetadataCard({
       }
     >
       <div className="grid gap-2.5 rounded-lg border bg-card p-3 text-xs">
+        {imageFlags.length > 0 && (
+          <div className="grid gap-1.5 rounded-md border border-red-500/40 bg-red-500/10 p-2.5 text-red-700 dark:text-red-300">
+            <div className="flex items-center gap-1.5 font-semibold">
+              <AlertTriangle className="size-3.5 shrink-0 text-red-600 dark:text-red-400" />
+              位置/完整性提醒（不入缺陷类）
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {imageFlags.map((flag, idx) => (
+                <Badge
+                  key={idx}
+                  variant="destructive"
+                  className="bg-red-600 px-1.5 py-0 text-[10px] text-white hover:bg-red-600"
+                >
+                  {flag.text}
+                </Badge>
+              ))}
+            </div>
+          </div>
+        )}
         {heatmapUrl && !local && (
           <div className="grid gap-2 rounded-md border border-orange-500/30 bg-orange-500/5 p-2.5">
             <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -502,85 +523,117 @@ export function PrelabelAIMetadataCard({
                 {rejectedCount > 0 ? ` · 剔除 ${formatNumber(rejectedCount)}` : ""}
               </span>
             </div>
-            <ul className="grid max-h-60 gap-1.5 overflow-y-auto pr-0.5">
-              {boxes.map((box, index) => (
-                <li
-                  key={index}
-                  className={cn(
-                    "grid gap-1 rounded-md border p-2",
-                    box.rejected
-                      ? "border-dashed bg-muted/30 text-muted-foreground"
-                      : "bg-background"
-                  )}
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-medium text-foreground">
-                      #{index + 1} {box.label || "defect"}
-                    </span>
-                    {box.vlm?.type_raw && box.vlm.type_raw !== box.label && (
-                      <span className="text-[11px] text-muted-foreground">
-                        （{box.vlm.type_raw}）
-                      </span>
+            <ul className="grid max-h-80 gap-2 overflow-y-auto pr-0.5">
+              {boxes.map((box, index) => {
+                const isNeedsReview = box.review_status === "needs_review"
+                return (
+                  <li
+                    key={index}
+                    className={cn(
+                      "grid gap-1.5 rounded-md border p-2",
+                      isNeedsReview
+                        ? "border-amber-500/40 bg-amber-500/5"
+                        : box.rejected
+                          ? "border-dashed bg-muted/30 text-muted-foreground"
+                          : "bg-background"
                     )}
-                    <Badge
-                      variant={box.rejected ? "outline" : "secondary"}
-                      className={cn(
-                        "ml-auto px-1.5 py-0 text-[10px]",
-                        box.rejected
-                          ? "border-destructive/40 text-destructive"
-                          : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-                      )}
-                    >
-                      {box.rejected ? "VLM 已剔除" : "保留"}
-                    </Badge>
-                  </div>
-
-                  {box.vlm && (
-                    <>
-                      {box.vlm.reason && (
-                        <p className="leading-relaxed text-muted-foreground">
-                          {box.vlm.reason}
-                        </p>
-                      )}
-                      <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
-                        {box.vlm.severity && (
-                          <span>严重度：{severityLabel(box.vlm.severity)}</span>
-                        )}
-                        <span>置信度：{formatConfidence(box.vlm.confidence)}</span>
-                        <span>
-                          一致性：{Math.round(box.vlm.consistency * 100)}%
-                          {box.vlm.votes > 0 ? `（${box.vlm.votes}票）` : ""}
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-foreground">
+                        #{index + 1} {box.label || "defect"}
+                      </span>
+                      {box.vlm?.type_raw && box.vlm.type_raw !== box.label && (
+                        <span className="text-[11px] text-muted-foreground">
+                          （{box.vlm.type_raw}）
                         </span>
-                      </div>
-                    </>
-                  )}
+                      )}
+                      <Badge
+                        variant={box.rejected ? "outline" : "secondary"}
+                        className={cn(
+                          "ml-auto px-1.5 py-0 text-[10px]",
+                          isNeedsReview
+                            ? "bg-amber-600 text-white"
+                            : box.rejected
+                              ? "border-destructive/40 text-destructive"
+                              : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                        )}
+                      >
+                        {isNeedsReview
+                          ? "待人工复核"
+                          : box.rejected
+                            ? "VLM 已剔除"
+                            : "保留"}
+                      </Badge>
+                    </div>
 
-                  {box.mask_url && !local && (
-                    <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] text-muted-foreground">
+                    {box.review_panel_url && !local && (
                       <a
-                        href={box.mask_url}
+                        href={box.review_panel_url}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
+                        className="group relative block overflow-hidden rounded border bg-zinc-950"
+                        title="点击新窗口查看三图 VLM 审核对照原图"
                       >
-                        <Layers className="size-3" />
-                        SAM 3 掩码
-                        <ExternalLink className="size-2.5" />
+                        <img
+                          src={box.review_panel_url}
+                          alt={`候选框 #${index + 1} 三图对照`}
+                          loading="lazy"
+                          className="h-auto max-h-24 w-full object-contain transition group-hover:scale-[1.01]"
+                        />
+                        <span className="absolute right-1 bottom-1 inline-flex items-center gap-0.5 rounded bg-black/75 px-1 py-0.5 text-[9px] text-white">
+                          三图对照
+                          <ExternalLink className="size-2.5" />
+                        </span>
                       </a>
-                      {typeof box.mask_area === "number" && box.mask_area > 0 && (
-                        <span className="tabular-nums">
-                          面积 {formatNumber(Math.round(box.mask_area))} px²
-                        </span>
-                      )}
-                      {typeof box.mask_score === "number" && box.mask_score > 0 && (
-                        <span className="tabular-nums">
-                          IoU {formatConfidence(box.mask_score)}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </li>
-              ))}
+                    )}
+
+                    {box.vlm && (
+                      <>
+                        {box.vlm.reason && (
+                          <p className="leading-relaxed text-muted-foreground">
+                            {box.vlm.reason}
+                          </p>
+                        )}
+                        <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+                          {box.vlm.severity && (
+                            <span>严重度：{severityLabel(box.vlm.severity)}</span>
+                          )}
+                          <span>置信度：{formatConfidence(box.vlm.confidence)}</span>
+                          <span>
+                            一致性：{Math.round(box.vlm.consistency * 100)}%
+                            {box.vlm.votes > 0 ? `（${box.vlm.votes}票）` : ""}
+                          </span>
+                        </div>
+                      </>
+                    )}
+
+                    {box.mask_url && !local && (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] text-muted-foreground">
+                        <a
+                          href={box.mask_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
+                        >
+                          <Layers className="size-3" />
+                          像素掩码
+                          <ExternalLink className="size-2.5" />
+                        </a>
+                        {typeof box.mask_area === "number" && box.mask_area > 0 && (
+                          <span className="tabular-nums">
+                            面积 {formatNumber(Math.round(box.mask_area))} px²
+                          </span>
+                        )}
+                        {typeof box.mask_score === "number" && box.mask_score > 0 && (
+                          <span className="tabular-nums">
+                            IoU {formatConfidence(box.mask_score)}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </li>
+                )
+              })}
             </ul>
           </div>
         )}

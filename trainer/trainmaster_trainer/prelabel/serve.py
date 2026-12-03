@@ -876,7 +876,7 @@ class ServedModelInstance:
                 self._total_latency_ms += elapsed * 1000.0
                 self.last_request_at = _utc_iso(self._wall_clock())
 
-            return HTTPStatus.OK, {
+            payload: dict[str, Any] = {
                 "ok": True,
                 "model": self.model,
                 "device": self.actual_device or self.device,
@@ -890,6 +890,17 @@ class ServedModelInstance:
                 "mask_overlay_b64": out.get("mask_overlay_b64") or "",
                 "elapsed_seconds": round(elapsed, 4),
             }
+            if out.get("raw_heatmap_b64"):
+                payload["raw_heatmap_b64"] = out["raw_heatmap_b64"]
+                if out.get("raw_heatmap_shape"):
+                    payload["raw_heatmap_shape"] = out["raw_heatmap_shape"]
+            if out.get("nearest_ok_index") is not None:
+                payload["nearest_ok_index"] = out["nearest_ok_index"]
+            if out.get("nearest_ok_score") is not None:
+                payload["nearest_ok_score"] = out["nearest_ok_score"]
+            if out.get("aligned") is not None:
+                payload["aligned"] = bool(out["aligned"])
+            return HTTPStatus.OK, payload
         except Exception as exc:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"推理执行异常：{exc}"}
         finally:

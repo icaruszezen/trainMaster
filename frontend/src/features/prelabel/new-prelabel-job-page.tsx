@@ -77,8 +77,10 @@ import {
   prelabelServeNodesQuery,
   prelabelServicesQuery,
   prelabelVLMPresetsQuery,
+  stepDisplayName,
   type PrelabelBoxSourceKind,
   type PrelabelModelKey,
+  type PrelabelStepModelKey,
   type WorkflowPreset,
 } from "@/features/prelabel/api"
 import { ModelParamsEditor } from "@/features/prelabel/components/model-params-editor"
@@ -109,7 +111,7 @@ import { cn } from "@/lib/utils"
 
 type DraftStep = {
   uid: string
-  model: PrelabelModelKey
+  model: PrelabelStepModelKey
   params: Record<string, unknown>
   service_id?: number | null
   node_id?: number | null
@@ -530,7 +532,9 @@ export function NewPrelabelJobPage() {
       )
       const created = await createPipelineTemplate({
         name: tplName,
-        description: saveTplDesc.trim() || `由智能预标注编排保存（${pipeline.map((s) => MODEL_LABELS[s.model]).join(" → ")}）`,
+        description:
+          saveTplDesc.trim() ||
+          `由智能预标注编排保存（${pipeline.map((s) => stepDisplayName(s.model)).join(" → ")}）`,
         category: pipeline.some((s) => s.model === "vlm") ? "vlm" : "local",
         tags: ["预标注保存"],
         graph,
@@ -570,7 +574,7 @@ export function NewPrelabelJobPage() {
     setBoxSourceKind("none")
   }
 
-  const toggleOptionalPresetStep = (optModel: PrelabelModelKey, enabled: boolean) => {
+  const toggleOptionalPresetStep = (optModel: PrelabelStepModelKey, enabled: boolean) => {
     if (!activePreset) return
     setUserTouchedPreset(true)
     if (enabled) {
@@ -607,6 +611,8 @@ export function NewPrelabelJobPage() {
         injected.classes = [...projectClasses]
       } else if (modelKey === "wevisone") {
         injected.query = projectClasses.join(", ")
+      } else if (modelKey === "vlm") {
+        injected.types = [...projectClasses]
       }
     }
     const nextParams = { ...(spec?.default_params ?? {}), ...injected }
@@ -624,14 +630,26 @@ export function NewPrelabelJobPage() {
     }
   }
 
-  const addStep = (modelKey: PrelabelModelKey) => {
+  const addStep = (modelKey: PrelabelStepModelKey) => {
     const spec = models.find((m) => m.key === modelKey)
+    const defaultParams =
+      modelKey === "box_filter"
+        ? {
+            nms_iou: 0.5,
+            contain_thr: 0.75,
+            min_box_frac: 0.0002,
+            max_box_frac: 0.7,
+            min_area: 0,
+            max_boxes: 8,
+            drop_rejected: true,
+          }
+        : { ...(spec?.default_params ?? {}) }
     setUserTouchedPreset(true)
     setSelectedPipelineTemplate(null)
     setPresetKey("custom")
     setPipeline((prev) => [
       ...prev,
-      { uid: nextUid(), model: modelKey, params: { ...(spec?.default_params ?? {}) } },
+      { uid: nextUid(), model: modelKey, params: defaultParams },
     ])
   }
 
@@ -766,7 +784,7 @@ export function NewPrelabelJobPage() {
             <span key={`${p.key}-core-${idx}`} className="inline-flex items-center gap-1">
               {idx > 0 && <ArrowRight className="size-3 text-muted-foreground/70" />}
               <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
-                {MODEL_LABELS[st.model]}
+                {stepDisplayName(st.model)}
               </span>
             </span>
           ))}
@@ -776,7 +794,7 @@ export function NewPrelabelJobPage() {
               className="inline-flex items-center gap-1 text-muted-foreground"
             >
               <span className="rounded border border-dashed px-1.5 py-0.5 text-[10px]">
-                + {MODEL_LABELS[st.model]}（可选）
+                + {stepDisplayName(st.model)}（可选）
               </span>
             </span>
           ))}
@@ -1000,7 +1018,7 @@ export function NewPrelabelJobPage() {
                                   <ArrowRight className="size-3 text-muted-foreground/70" />
                                 )}
                                 <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
-                                  {MODEL_LABELS[st.model]}
+                                  {stepDisplayName(st.model)}
                                 </span>
                               </span>
                             ))}
@@ -1106,7 +1124,7 @@ export function NewPrelabelJobPage() {
                     onClick={() => {
                       setSaveTplName(
                         name.trim() ||
-                          `预标注流水线（${pipeline.map((s) => MODEL_LABELS[s.model]).join("→")}）`
+                          `预标注流水线（${pipeline.map((s) => stepDisplayName(s.model)).join("→")}）`
                       )
                       setSaveTplDesc(description.trim())
                       setSaveTplOpen(true)
@@ -1127,6 +1145,15 @@ export function NewPrelabelJobPage() {
                       {MODEL_LABELS[m.key]}
                     </Button>
                   ))}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => addStep("box_filter")}
+                  >
+                    <Plus className="size-3" />
+                    框后处理
+                  </Button>
                 </div>
               </div>
             </CardHeader>
@@ -1159,7 +1186,7 @@ export function NewPrelabelJobPage() {
                             }
                           />
                           <span>
-                            串联 {MODEL_LABELS[opt.model]}
+                            串联 {stepDisplayName(opt.model)}
                             {optSpec?.commercial_restricted ? "（商用受限）" : ""}
                           </span>
                         </label>
@@ -1171,7 +1198,10 @@ export function NewPrelabelJobPage() {
 
               {pipeline.map((st, idx) => {
                 const spec = models.find((m) => m.key === st.model)
-                const matchingServices = runningServices.filter((s) => s.model === st.model)
+                const isBoxFilter = st.model === "box_filter"
+                const matchingServices = isBoxFilter
+                  ? []
+                  : runningServices.filter((s) => s.model === st.model)
                 const boundSvc = st.service_id
                   ? matchingServices.find((s) => s.id === st.service_id) ?? null
                   : null
@@ -1184,8 +1214,16 @@ export function NewPrelabelJobPage() {
                       <div className="flex flex-wrap items-center gap-2">
                         <Badge>{idx + 1}</Badge>
                         <span className="text-sm font-medium">
-                          {spec?.name ?? MODEL_LABELS[st.model]}
+                          {spec?.name ?? stepDisplayName(st.model)}
                         </span>
+                        {isBoxFilter && (
+                          <Badge
+                            variant="outline"
+                            className="border-sky-500/40 bg-sky-500/10 text-[10px] text-sky-700 dark:text-sky-300"
+                          >
+                            确定性后处理 · 免 GPU
+                          </Badge>
+                        )}
                         {(spec?.produces_heatmaps || modelProducesHeatmaps(st.model)) && (
                           <Badge
                             variant="outline"
@@ -1271,7 +1309,7 @@ export function NewPrelabelJobPage() {
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {spec?.execution !== "server" && matchingServices.length > 0 && (
+                        {!isBoxFilter && spec?.execution !== "server" && matchingServices.length > 0 && (
                           <Select
                             value={st.service_id ? String(st.service_id) : "auto"}
                             onValueChange={(v) =>
@@ -1506,7 +1544,7 @@ export function NewPrelabelJobPage() {
                 <span key={st.uid} className="inline-flex items-center gap-1">
                   {idx > 0 && <ArrowRight className="size-3 text-muted-foreground" />}
                   <Badge variant="secondary" className="text-[11px]">
-                    {idx + 1}. {MODEL_LABELS[st.model]}
+                    {idx + 1}. {stepDisplayName(st.model)}
                   </Badge>
                 </span>
               ))}
@@ -1637,7 +1675,7 @@ export function NewPrelabelJobPage() {
             <Card className="border-primary/30 bg-primary/5">
               <CardHeader className="pb-2">
                 <CardTitle className="text-sm">
-                  首步为 {MODEL_LABELS[firstModel]} —— 选择已有候选框来源
+                  首步为 {stepDisplayName(firstModel)} —— 选择已有候选框来源
                 </CardTitle>
               </CardHeader>
               <CardContent className="grid gap-3 sm:grid-cols-2">
@@ -1732,10 +1770,10 @@ export function NewPrelabelJobPage() {
                     </CardTitle>
                     <p className="mt-0.5 text-xs text-muted-foreground">
                       {pipelineHasAnomalyModel && pipelineUsesVLM
-                        ? "单击缩略图勾选为 OK 正样本（建议 20–50 张），双击缩略图可全屏查看大图，点击左上角星标指定 1 张作为 VLM 三栏对比参考图；未选中的图片将作为待预标注图片。"
+                        ? "单击缩略图勾选为 OK 正样本（推荐 50–100 张、最少 ≥20 张，执行时自动按 SHA-256 去重），双击缩略图全屏查看；不指定固定参考图时，后端将为每张 NG 自动匹配视觉最相似的 OK 图。"
                         : pipelineHasAnomalyModel
-                          ? "单击缩略图勾选为 OK 正常品正样本（建议 20–50 张，或上方一键设为整库 OK），双击缩略图可全屏查看大图；未选中的图片将生成异常热力图与候选框。"
-                          : "单击或点击左上角星标可选指定 1 张正常品图作为 VLM 三栏对比参考图，双击缩略图可全屏查看大图；不选也可直接进行 VLM 审核。"}
+                          ? "单击缩略图勾选为 OK 正常品正样本（推荐 50–100 张、最少 ≥20 张，或上方一键设为整库 OK，执行时自动按 SHA-256 去重）；未选中的图片将生成原始异常热力图与候选框。"
+                          : "单击或点击左上角星标可选指定 1 张正常品图作为 VLM 三图对比参考图，双击缩略图可全屏查看大图；不选也可直接进行 VLM 审核。"}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1749,6 +1787,19 @@ export function NewPrelabelJobPage() {
                 </div>
               </CardHeader>
               <CardContent className="grid gap-3">
+                {pipelineNeedsOK &&
+                  okImagesApprox > 0 &&
+                  okImagesApprox < 20 &&
+                  !okPrefixText.trim() && (
+                    <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-300">
+                      <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                      <span>
+                        <strong>数据质检提醒（非阻断）：</strong>当前已选 OK 正样本仅{" "}
+                        <strong>{formatNumber(okImagesApprox)}</strong> 张（建议 50–100 张，最少 ≥20
+                        张），可能导致 OK P99 自校准阈值波动或误报偏高。可继续运行，也可补充更多 OK 正常品图。
+                      </span>
+                    </div>
+                  )}
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="flex flex-wrap gap-1.5">
                     {selectedDatasets.map((d) => (
@@ -2091,7 +2142,7 @@ export function NewPrelabelJobPage() {
                       <span key={st.uid} className="inline-flex items-center gap-1">
                         {idx > 0 && <ArrowRight className="size-3 text-muted-foreground" />}
                         <Badge variant="secondary">
-                          {idx + 1}. {MODEL_LABELS[st.model]}
+                          {idx + 1}. {stepDisplayName(st.model)}
                           {boundSvc ? ` ⚡:${boundSvc.port}` : ""}
                         </Badge>
                       </span>
@@ -2139,6 +2190,20 @@ export function NewPrelabelJobPage() {
                   </span>
                 </div>
               )}
+
+              {pipelineNeedsOK &&
+                okImagesApprox > 0 &&
+                okImagesApprox < 20 &&
+                !okPrefixText.trim() && (
+                  <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300">
+                    <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                    <span>
+                      <strong>OK 正样本偏少提醒（非阻断）：</strong>当前仅选择{" "}
+                      <strong>{formatNumber(okImagesApprox)}</strong> 张 OK 正样本（建议 50–100
+                      张，最少 ≥20 张）。样本偏少时异常检测自校准阈值可能波动，但仍可直接提交运行。
+                    </span>
+                  </div>
+                )}
 
               {pipelineUsesVLM && vlmPresets.length === 0 && (
                 <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
@@ -2241,7 +2306,7 @@ export function NewPrelabelJobPage() {
                 <span key={st.uid} className="inline-flex items-center gap-1">
                   <ArrowRight className="size-3 text-muted-foreground" />
                   <Badge variant="secondary" className="text-[10px]">
-                    {idx + 1}. {MODEL_LABELS[st.model]}
+                    {idx + 1}. {stepDisplayName(st.model)}
                   </Badge>
                 </span>
               ))}

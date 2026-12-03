@@ -446,7 +446,15 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 			}
 		}
 
-		// Save optional pixel masks aligned with Boxes (SAM 2.1, SAM 3, YOLOE-26, WeVisOne-VL).
+		// Save optional raw float32 anomaly score map (.tmhm.gz) for instant threshold recompute.
+		rawHeatmapRel := ""
+		if it.RawHeatmapB64 != "" {
+			if raw, derr := base64.StdEncoding.DecodeString(it.RawHeatmapB64); derr == nil && len(raw) > 0 {
+				rawHeatmapRel = s.saveRawHeatmap(jobID, it.ID, stepIdx, raw)
+			}
+		}
+
+		// Save optional pixel masks aligned with Boxes (SAM 2.1, SAM 3, YOLOE-26, WeVisOne-VL, or heat-core mode).
 		boxes := it.Boxes
 		if boxes == nil {
 			boxes = []Box{}
@@ -455,6 +463,7 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 			if boxes[bi].SourceModel == "" {
 				boxes[bi].SourceModel = modelKey
 			}
+			boxes[bi].Sources = mergeBoxSources(boxes[bi].Sources, modelKey)
 			if bi < len(it.MasksB64) && it.MasksB64[bi] != "" {
 				if raw, derr := base64.StdEncoding.DecodeString(it.MasksB64[bi]); derr == nil && len(raw) > 0 {
 					if os.MkdirAll(masksDir, 0o755) == nil {
@@ -488,16 +497,24 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 		if len(it.Points) > 0 {
 			stepSnapMap["points"] = it.Points
 		}
+		if it.Aligned {
+			stepSnapMap["aligned"] = true
+		}
 		stepSnap, _ := json.Marshal(stepSnapMap)
 		tag, err := s.db.Exec(ctx, `UPDATE prelabel_job_images
 			SET status = 'done', last_step_index = $2, error = '', boxes = $3,
 				step_outputs = jsonb_set(coalesce(step_outputs, '{}'::jsonb), ARRAY[$4], $5::jsonb, true),
 				heatmap_path = CASE WHEN $6 <> '' THEN $6 ELSE heatmap_path END,
-				width = coalesce(width, nullif($7, 0)),
-				height = coalesce(height, nullif($8, 0)),
+				raw_heatmap_path = CASE WHEN $7 <> '' THEN $7 ELSE raw_heatmap_path END,
+				nearest_ok_dataset_id = coalesce($8, nearest_ok_dataset_id),
+				nearest_ok_image_id = coalesce($9, nearest_ok_image_id),
+				nearest_ok_score = coalesce($10, nearest_ok_score),
+				width = coalesce(width, nullif($11, 0)),
+				height = coalesce(height, nullif($12, 0)),
 				updated_at = now()
-			WHERE id = $1 AND job_id = $9 AND last_step_index < $2`,
-			it.ID, stepIdx, finalBoxes, strconv.Itoa(stepIdx), stepSnap, heatmapRel, it.Width, it.Height, jobID)
+			WHERE id = $1 AND job_id = $13 AND last_step_index < $2`,
+			it.ID, stepIdx, finalBoxes, strconv.Itoa(stepIdx), stepSnap, heatmapRel, rawHeatmapRel,
+			it.NearestOKDatasetID, it.NearestOKImageID, it.NearestOKScore, it.Width, it.Height, jobID)
 		if err != nil {
 			return StepResultsReceipt{}, err
 		}
