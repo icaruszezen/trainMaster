@@ -151,20 +151,20 @@ def resolve_python_for_model(
     *,
     venvs_dir: Path | None = None,
     fallback: str | None = None,
+    module_probe: Any = None,
 ) -> str:
-    """定位执行该模型子进程所使用的 Python 解释器（优先使用容器内隔离 venv，不存在时回退到备选 venv 或当前解释器）。"""
+    """定位执行该模型子进程的 Python 解释器（优先选择具备依赖的隔离 venv，否则依次回退）。"""
     spec = MODEL_SPECS.get(model_key)
-    base = venvs_dir or resolve_venvs_dir()
-    if spec is not None:
-        for venv_name in (spec.venv, *spec.fallback_venvs):
-            candidates = (
-                base / venv_name / "bin" / "python",
-                base / venv_name / "Scripts" / "python.exe",
-            )
-            for cand in candidates:
-                if cand.is_file():
-                    return str(cand)
-    return fallback or sys.executable
+    if spec is None:
+        return fallback or sys.executable
+    candidates = _iter_candidate_pythons(spec, venvs_dir=venvs_dir, fallback=fallback)
+    if len(candidates) <= 1:
+        return candidates[0]
+    probe_fn = module_probe or _probe_modules_in_python
+    for cand in candidates:
+        if not probe_fn(cand, spec.required_modules):
+            return cand
+    return candidates[0]
 
 
 def _probe_modules_in_python(python_exe: str, modules: tuple[str, ...]) -> list[str]:

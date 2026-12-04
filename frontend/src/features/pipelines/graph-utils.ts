@@ -1418,6 +1418,15 @@ function compilePrelabelClient(
         }
       }
     }
+    if (n.type === "opencv") {
+      const okRefBinding = n.inputs?.ok_reference
+      if (
+        okRefBinding?.mode === "ref" &&
+        okRefBinding.source_node_id === startNode!.id
+      ) {
+        comp.needs_ok_samples = true
+      }
+    }
 
     const boxBinding = n.inputs?.boxes
     if (boxBinding?.mode === "ref" && boxBinding.source_node_id) {

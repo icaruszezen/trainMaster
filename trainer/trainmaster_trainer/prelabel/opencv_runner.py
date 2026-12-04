@@ -59,12 +59,134 @@ def _truncate_logs(text: str) -> str:
     return text[:_MAX_LOG_CHARS] + "\n... [日志已截断]"
 
 
-def _decode_raw_heatmap_file(path: str) -> Any:
+def _as_bool(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("0", "false", "no", "off", ""):
+        return False
+    if s in ("1", "true", "yes", "on"):
+        return True
+    return default
+
+
+def _build_forward_warp_matrix(
+    coord_transform: Mapping[str, Any] | None,
+    src_arr_w: int,
+    src_arr_h: int,
+    target_w: int,
+    target_h: int,
+) -> Any | None:
+    """Construct a 3x3 forward matrix mapping a (src_arr_w x src_arr_h) array in original image space
+    into the current (target_w x target_h) transformed image space, or None if identity/unavailable."""
+    import numpy as np
+
+    if not isinstance(coord_transform, Mapping):
+        return None
+    raw_mat = coord_transform.get("matrix")
+    if raw_mat is None:
+        return None
+    mat = np.asarray(raw_mat, dtype=np.float64)
+    if mat.shape != (3, 3) or not np.all(np.isfinite(mat)):
+        return None
+    if abs(float(mat[2, 2])) > 1e-12:
+        mat = mat / float(mat[2, 2])
+    src_size = coord_transform.get("src_size")
+    dst_size = coord_transform.get("dst_size")
+    src_w = (
+        int(src_size[0])
+        if isinstance(src_size, Sequence) and len(src_size) == 2 and int(src_size[0]) > 0
+        else src_arr_w
+    )
+    src_h = (
+        int(src_size[1])
+        if isinstance(src_size, Sequence) and len(src_size) == 2 and int(src_size[1]) > 0
+        else src_arr_h
+    )
+    dst_w = (
+        int(dst_size[0])
+        if isinstance(dst_size, Sequence) and len(dst_size) == 2 and int(dst_size[0]) > 0
+        else target_w
+    )
+    dst_h = (
+        int(dst_size[1])
+        if isinstance(dst_size, Sequence) and len(dst_size) == 2 and int(dst_size[1]) > 0
+        else target_h
+    )
+    if src_arr_w <= 0 or src_arr_h <= 0 or dst_w <= 0 or dst_h <= 0:
+        return None
+    if (
+        np.allclose(mat, np.eye(3, dtype=np.float64), atol=1e-9)
+        and src_w == dst_w
+        and src_h == dst_h
+    ):
+        return None
+    scale_in = np.diag([float(src_w) / float(src_arr_w), float(src_h) / float(src_arr_h), 1.0])
+    scale_out = np.diag([float(target_w) / float(dst_w), float(target_h) / float(dst_h), 1.0])
+    return scale_out @ mat @ scale_in
+
+
+def _decode_raw_heatmap_file(
+    path: str,
+    *,
+    width: int,
+    height: int,
+    input_coord_transform: Mapping[str, Any] | None = None,
+) -> Any:
+    import cv2
+
     raw = Path(path).read_bytes()
     if not raw:
         return None
     b64 = base64.b64encode(raw).decode("ascii")
-    return industrial_ops.decode_raw_heatmap_b64(b64)
+    hm = industrial_ops.decode_raw_heatmap_b64(b64)
+    if hm is not None and input_coord_transform is not None:
+        m = _build_forward_warp_matrix(
+            input_coord_transform, int(hm.shape[1]), int(hm.shape[0]), width, height
+        )
+        if m is not None:
+            hm = cv2.warpPerspective(
+                hm,
+                m,
+                (width, height),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0.0,
+            )
+    return hm
+
+
+def _align_loaded_mask(
+    arr: Any,
+    width: int,
+    height: int,
+    input_coord_transform: Mapping[str, Any] | None,
+) -> Any:
+    import cv2
+    import numpy as np
+
+    bin_u8 = ((arr > 0).astype(np.uint8)) * 255
+    if input_coord_transform is not None:
+        m = _build_forward_warp_matrix(
+            input_coord_transform, int(bin_u8.shape[1]), int(bin_u8.shape[0]), width, height
+        )
+        if m is not None:
+            warped = cv2.warpPerspective(
+                bin_u8,
+                m,
+                (width, height),
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            return ((warped > 0).astype(np.uint8)) * 255
+    if bin_u8.shape != (height, width):
+        bin_u8 = cv2.resize(bin_u8, (width, height), interpolation=cv2.INTER_NEAREST)
+    return ((bin_u8 > 0).astype(np.uint8)) * 255
 
 
 def _load_input_masks(
@@ -72,6 +194,8 @@ def _load_input_masks(
     mask_paths: Sequence[str] | None,
     width: int,
     height: int,
+    *,
+    input_coord_transform: Mapping[str, Any] | None = None,
 ) -> list[Any]:
     import cv2
     import numpy as np
@@ -80,16 +204,18 @@ def _load_input_masks(
     if mask_paths:
         for p in mask_paths:
             if not p:
-                masks.append(np.zeros((height, width), dtype=np.uint8))
+                masks.append(None)
                 continue
-            raw = Path(p).read_bytes()
+            try:
+                raw = Path(p).read_bytes()
+            except OSError:
+                masks.append(None)
+                continue
             arr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
             if arr is None:
-                masks.append(np.zeros((height, width), dtype=np.uint8))
+                masks.append(None)
             else:
-                if arr.shape != (height, width):
-                    arr = cv2.resize(arr, (width, height), interpolation=cv2.INTER_NEAREST)
-                masks.append(((arr > 0).astype(np.uint8)) * 255)
+                masks.append(_align_loaded_mask(arr, width, height, input_coord_transform))
         return masks
 
     # Fallback: decode mask_rle embedded inside input boxes when mask files were not separately downloaded.
@@ -101,13 +227,11 @@ def _load_input_masks(
         if isinstance(rle, Mapping):
             try:
                 m = tm_cv.decode_mask_rle(rle)
-                if m.shape != (height, width):
-                    m = cv2.resize(m, (width, height), interpolation=cv2.INTER_NEAREST)
-                masks.append(((m > 0).astype(np.uint8)) * 255)
+                masks.append(_align_loaded_mask(m, width, height, input_coord_transform))
                 continue
             except Exception:
                 pass
-        masks.append(np.zeros((height, width), dtype=np.uint8))
+        masks.append(None)
     return masks
 
 
@@ -131,9 +255,12 @@ class OpenCVRunner:
             else (self.ok_paths[0] if self.ok_paths else None)
         )
         self.ok_sample_count = len(self.ok_paths)
-        self.default_label = str(self.base_params.get("default_label") or "defect").strip() or "defect"
+        self.default_label = (
+            str(self.base_params.get("default_label") or "defect").strip() or "defect"
+        )
         self.state: dict[str, Any] = {}
         self.setup_logs = ""
+        self._setup_logs_emitted = False
 
         code = str(self.base_params.get("code") or "")
         if not code.strip():
@@ -157,8 +284,15 @@ class OpenCVRunner:
         }
 
         setup_buf = io.StringIO()
-        with contextlib.redirect_stdout(setup_buf), contextlib.redirect_stderr(setup_buf):
-            exec(compiled, self.namespace)  # noqa: S102 - trusted intranet OpenCV runner
+        try:
+            with contextlib.redirect_stdout(setup_buf), contextlib.redirect_stderr(setup_buf):
+                exec(compiled, self.namespace)  # noqa: S102 - trusted intranet OpenCV runner
+        except Exception as exc:
+            captured = _truncate_logs(setup_buf.getvalue().strip())
+            log_note = f"\n--- setup stdout/stderr ---\n{captured}" if captured else ""
+            raise RuntimeError(
+                f"OpenCV 脚本顶层加载异常（{type(exc).__name__}）：{exc}{log_note}"
+            ) from exc
 
         run_fn = self.namespace.get("run")
         if not callable(run_fn):
@@ -179,8 +313,15 @@ class OpenCVRunner:
                 ok_reference_path=self.ok_reference_path,
                 state=self.state,
             )
-            with contextlib.redirect_stdout(setup_buf), contextlib.redirect_stderr(setup_buf):
-                setup_fn(user_params, setup_ctx)
+            try:
+                with contextlib.redirect_stdout(setup_buf), contextlib.redirect_stderr(setup_buf):
+                    setup_fn(user_params, setup_ctx)
+            except Exception as exc:
+                captured = _truncate_logs(setup_buf.getvalue().strip())
+                log_note = f"\n--- setup stdout/stderr ---\n{captured}" if captured else ""
+                raise RuntimeError(
+                    f"OpenCV 脚本 setup() 执行异常（{type(exc).__name__}）：{exc}{log_note}"
+                ) from exc
         self.setup_logs = _truncate_logs(setup_buf.getvalue().strip())
 
     def infer(
@@ -194,6 +335,7 @@ class OpenCVRunner:
         ok_reference_path: str | None = None,
         mask_paths: list[str] | None = None,
         heatmap_path: str | None = None,
+        input_coord_transform: Mapping[str, Any] | None = None,
         role: str = "target",
         image_id: Any = None,
     ) -> dict[str, Any]:
@@ -201,14 +343,24 @@ class OpenCVRunner:
         if params:
             merged.update(params)
         user_params = _extract_user_params(merged)
-        default_label = str(merged.get("default_label") or self.default_label or "defect").strip() or "defect"
+        default_label = (
+            str(merged.get("default_label") or self.default_label or "defect").strip() or "defect"
+        )
         prompt = str(merged.get("prompt") or "")
 
         orig_bgr = tm_cv.read_image(img_path)
         h, w = int(orig_bgr.shape[0]), int(orig_bgr.shape[1])
 
-        eff_ok_paths = list(ok_paths) if ok_paths is not None else list(self.ok_paths)
-        ref_path = ok_reference_path or self.ok_reference_path or (eff_ok_paths[0] if eff_ok_paths else None)
+        if ok_paths is not None:
+            eff_ok_paths = list(ok_paths)
+            ref_path = ok_reference_path or (eff_ok_paths[0] if eff_ok_paths else None)
+        else:
+            eff_ok_paths = list(self.ok_paths)
+            ref_path = (
+                ok_reference_path
+                or self.ok_reference_path
+                or (eff_ok_paths[0] if eff_ok_paths else None)
+            )
         ok_ref_bgr = None
         if ref_path and Path(ref_path).is_file():
             try:
@@ -217,12 +369,23 @@ class OpenCVRunner:
                 ok_ref_bgr = None
 
         boxes_copy = [dict(b) for b in (input_boxes or [])]
-        input_masks = _load_input_masks(boxes_copy, mask_paths, w, h)
+        input_masks = _load_input_masks(
+            boxes_copy,
+            mask_paths,
+            w,
+            h,
+            input_coord_transform=input_coord_transform,
+        )
 
         input_heatmap = None
         if heatmap_path and Path(heatmap_path).is_file():
             try:
-                input_heatmap = _decode_raw_heatmap_file(heatmap_path)
+                input_heatmap = _decode_raw_heatmap_file(
+                    heatmap_path,
+                    width=w,
+                    height=h,
+                    input_coord_transform=input_coord_transform,
+                )
             except Exception:
                 input_heatmap = None
 
@@ -269,8 +432,9 @@ class OpenCVRunner:
             }
 
         captured = _truncate_logs(log_buf.getvalue().strip())
-        if self.setup_logs and role != "ok_sample":
-            # Include one-time setup logs only when debugging / single invoke if non-empty.
+        if self.setup_logs and role != "ok_sample" and not self._setup_logs_emitted:
+            # Emit one-time setup logs only on the first target image (or single invoke) to avoid batch duplication.
+            self._setup_logs_emitted = True
             combined_logs = (
                 f"[setup]\n{self.setup_logs}\n[run]\n{captured}"
                 if captured
@@ -279,13 +443,17 @@ class OpenCVRunner:
         else:
             combined_logs = captured
 
+        include_out_img = (
+            True if role == "ok_sample" else _as_bool(merged.get("emit_output_image"), True)
+        )
+
         try:
             res = tm_cv.normalize_opencv_output(
                 raw_out,
                 orig_bgr=orig_bgr,
                 input_boxes=boxes_copy,
                 default_label=default_label,
-                include_output_image=bool(merged.get("emit_output_image", True)),
+                include_output_image=include_out_img,
             )
         except Exception as exc:
             return {

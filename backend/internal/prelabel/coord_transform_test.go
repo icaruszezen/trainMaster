@@ -163,6 +163,26 @@ func TestInverseWarpMaskAndHeatmaps(t *testing.T) {
 		t.Fatalf("warped mask size=%dx%d, want 100x80", decoded.Bounds().Dx(), decoded.Bounds().Dy())
 	}
 
+	// 1b. Non-Gray RGBA mask PNG fallback produces identical area & bbox; all-black mask returns ok=false.
+	rgbaMask := image.NewRGBA(image.Rect(0, 0, 50, 40))
+	for y := 5; y < 15; y++ {
+		for x := 10; x < 20; x++ {
+			rgbaMask.SetRGBA(x, y, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+		}
+	}
+	var rgbaBuf bytes.Buffer
+	if err := png.Encode(&rgbaBuf, rgbaMask); err != nil {
+		t.Fatalf("encode rgba mask: %v", err)
+	}
+	_, _, rgbaArea, rgbaBB, rgbaOK := InverseWarpMaskPNG(rgbaBuf.Bytes(), roi)
+	if !rgbaOK || rgbaArea != 100 || rgbaBB != [4]float64{30, 15, 40, 25} {
+		t.Fatalf("RGBA InverseWarpMaskPNG got ok=%v area=%v bb=%v", rgbaOK, rgbaArea, rgbaBB)
+	}
+	emptyPNG := makeTestPNG(t, 50, 40, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+	if _, _, _, _, eok := InverseWarpMaskPNG(emptyPNG, roi); eok {
+		t.Fatal("expected all-black mask to return ok=false")
+	}
+
 	// 2. Raw TMHM heatmap in ROI space (50x40), peak 0.9 at ROI (25, 20) -> orig (45, 30).
 	vals := make([]float32, 50*40)
 	for y := 18; y <= 22; y++ {

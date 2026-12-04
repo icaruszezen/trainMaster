@@ -849,19 +849,20 @@ type NodeCapabilitiesInput struct {
 
 // StepTaskImage describes an image sent to the training node during a prelabel_step.
 type StepTaskImage struct {
-	ID            int64        `json:"id"` // prelabel_job_images.id
-	DatasetID     int64        `json:"dataset_id"`
-	ImageID       int64        `json:"image_id"`
-	RelPath       string       `json:"rel_path"`
-	FileName      string       `json:"file_name"`
-	Role          string       `json:"role"`
-	Width         *int         `json:"width"`
-	Height        *int         `json:"height"`
-	Boxes         []Box        `json:"boxes,omitempty"`
-	Points        [][2]float64 `json:"points,omitempty"`
-	URL           string       `json:"url"`
-	RawHeatmapURL string       `json:"raw_heatmap_url,omitempty"`
-	MaskURLs      []string     `json:"mask_urls,omitempty"`
+	ID                  int64           `json:"id"` // prelabel_job_images.id
+	DatasetID           int64           `json:"dataset_id"`
+	ImageID             int64           `json:"image_id"`
+	RelPath             string          `json:"rel_path"`
+	FileName            string          `json:"file_name"`
+	Role                string          `json:"role"`
+	Width               *int            `json:"width"`
+	Height              *int            `json:"height"`
+	Boxes               []Box           `json:"boxes,omitempty"`
+	Points              [][2]float64    `json:"points,omitempty"`
+	URL                 string          `json:"url"`
+	RawHeatmapURL       string          `json:"raw_heatmap_url,omitempty"`
+	MaskURLs            []string        `json:"mask_urls,omitempty"`
+	InputCoordTransform *CoordTransform `json:"input_coord_transform,omitempty"`
 }
 
 // StepTask is handed to a training node when it claims a prelabel_step task.
@@ -906,6 +907,9 @@ type StepResultItem struct {
 	OK                 bool            `json:"ok"`
 	Width              int             `json:"width,omitempty"`
 	Height             int             `json:"height,omitempty"`
+	OrigWidth          int             `json:"orig_width,omitempty"`
+	OrigHeight         int             `json:"orig_height,omitempty"`
+	BoxesPassthrough   bool            `json:"boxes_passthrough,omitempty"`
 	Boxes              []Box           `json:"boxes"`
 	Points             [][2]float64    `json:"points,omitempty"`
 	MasksB64           []string        `json:"masks_b64,omitempty"`             // aligned with Boxes for mask-producing models (SAM 2.1/3, YOLOE-26, WeVisOne-VL, OpenCV)

@@ -462,12 +462,14 @@ def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
         if idx < len(in_masks) and in_masks[idx] is not None:
             m = cv2.morphologyEx(in_masks[idx], cv2.MORPH_OPEN, kernel)
             m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel)
-            if int(np.count_nonzero(m)) < min_area:
+            if int(np.count_nonzero(m)) < max(1, int(min_area)):
                 continue
             ys, xs = np.where(m > 0)
             nb["x1"], nb["y1"] = float(xs.min()), float(ys.min())
             nb["x2"], nb["y2"] = float(xs.max() + 1), float(ys.max() + 1)
             kept_masks.append(m)
+        else:
+            kept_masks.append(None)
         kept_boxes.append(nb)
 
     out = {
@@ -476,7 +478,7 @@ def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
             "filtered_out": len(in_boxes) - len(kept_boxes),
         },
     }
-    if kept_masks and len(kept_masks) == len(kept_boxes):
+    if any(m is not None for m in kept_masks):
         out["masks"] = kept_masks
     return out
 `,

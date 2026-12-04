@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router"
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import {
@@ -59,9 +59,11 @@ import {
   type HeatmapViewMode,
 } from "@/features/prelabel/components/heatmap-controls"
 import { ModelParamsEditor } from "@/features/prelabel/components/model-params-editor"
+import { DEFAULT_OPENCV_STARTER_CODE } from "@/features/prelabel/components/opencv-templates"
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
 import { PrelabelImageLightbox } from "@/features/prelabel/components/prelabel-image-lightbox"
 import { PrelabelImagePickerGrid } from "@/features/prelabel/components/prelabel-image-picker-grid"
+import { projectResultToOriginalSpace } from "@/features/prelabel/coord-transform"
 import { NEW_PRELABEL_JOB_PATH } from "@/features/prelabel/paths"
 import {
   modelProducesHeatmaps,
@@ -86,6 +88,9 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     () => models.find((m) => m.key === selectedModel) ?? models[0],
     [models, selectedModel]
   )
+  const [hydratedSpecKey, setHydratedSpecKey] = useState<string>(
+    () => currentSpec?.key ?? ""
+  )
   const [params, setParams] = useState<Record<string, unknown>>(
     () => ({ ...(currentSpec?.default_params ?? {}) })
   )
@@ -108,9 +113,19 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     setPrevInitialModel(initialModel)
     setSelectedModel(initialModel)
     const spec = models.find((m) => m.key === initialModel)
+    setHydratedSpecKey(spec?.key ?? "")
     setParams({ ...(spec?.default_params ?? {}) })
     setExecutionTarget("auto")
     setInvocation(null)
+  } else if (
+    currentSpec &&
+    currentSpec.key === selectedModel &&
+    hydratedSpecKey !== currentSpec.key
+  ) {
+    setHydratedSpecKey(currentSpec.key)
+    if (Object.keys(params).length === 0) {
+      setParams({ ...(currentSpec.default_params ?? {}) })
+    }
   }
 
   const dsQuery = useQuery(datasetsQuery())
@@ -189,9 +204,19 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
       ? lightboxIndex
       : null
 
+  const pollRunIdRef = useRef(0)
+  useEffect(() => {
+    return () => {
+      pollRunIdRef.current += 1
+    }
+  }, [])
+
   const handleModelChange = (next: PrelabelModelKey) => {
+    pollRunIdRef.current += 1
+    setRunning(false)
     setSelectedModel(next)
     const spec = models.find((m) => m.key === next)
+    setHydratedSpecKey(spec?.key ?? "")
     setParams({ ...(spec?.default_params ?? {}) })
     setExecutionTarget("auto")
     setInvocation(null)
@@ -214,6 +239,11 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
       )
       return
     }
+    const effectiveParams =
+      selectedModel === "opencv" && params.code === undefined
+        ? { ...params, code: DEFAULT_OPENCV_STARTER_CODE }
+        : params
+    const runId = ++pollRunIdRef.current
     setRunning(true)
     setInvocation(null)
     try {
@@ -232,21 +262,38 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
         }
       }
 
+      const timeoutSec =
+        selectedModel === "opencv"
+          ? Math.max(
+              1,
+              Math.min(120, Number(effectiveParams.timeout_seconds ?? 30) || 30)
+            )
+          : 30
+      const waitSeconds = Math.min(60, Math.max(30, timeoutSec + 10))
+      const maxPolls = Math.max(30, Math.ceil((timeoutSec + 30) / 1.5))
+
       let inv = await invokePrelabelModel(selectedModel, {
         dataset_id: activeDatasetId,
         image_id: activeImage.id,
         ...(okDatasetId ? { ok_dataset_id: okDatasetId } : {}),
         ...(refImageId ? { reference_image_id: refImageId } : {}),
         ...(manualBoxes.length > 0 ? { boxes: manualBoxes } : {}),
-        params,
-        wait_seconds: 30,
+        params: effectiveParams,
+        wait_seconds: waitSeconds,
         ...routing,
       })
+      if (pollRunIdRef.current !== runId) return
       setInvocation(inv)
       // Poll briefly if queued/running on GPU trainer node.
-      for (let i = 0; i < 30 && (inv.status === "queued" || inv.status === "running"); i++) {
+      for (
+        let i = 0;
+        i < maxPolls && (inv.status === "queued" || inv.status === "running");
+        i++
+      ) {
         await new Promise((r) => setTimeout(r, 1500))
+        if (pollRunIdRef.current !== runId) return
         inv = await getPrelabelInvocation(inv.id)
+        if (pollRunIdRef.current !== runId) return
         setInvocation(inv)
       }
       if (inv.status === "succeeded") {
@@ -255,16 +302,15 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
         toast.error(inv.error || "单图调用失败")
       }
     } catch (err) {
+      if (pollRunIdRef.current !== runId) return
       toast.error(err instanceof Error ? err.message : "调用失败")
     } finally {
-      setRunning(false)
+      if (pollRunIdRef.current === runId) {
+        setRunning(false)
+      }
     }
   }
 
-  const displayBoxes =
-    invocation?.status === "succeeded" && invocation.result
-      ? invocation.result.boxes
-      : manualBoxes
   const heatmapUrl = invocation?.result?.heatmap_b64
     ? `data:image/png;base64,${invocation.result.heatmap_b64}`
     : null
@@ -274,6 +320,35 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
   const outputImageUrl = invocation?.result?.output_image_b64
     ? `data:image/png;base64,${invocation.result.output_image_b64}`
     : null
+  const showingOutputImage = Boolean(showOutputImage && outputImageUrl)
+  const originalProjection = useMemo(
+    () =>
+      projectResultToOriginalSpace(
+        invocation?.status === "succeeded" ? invocation.result : null,
+        { width: activeImage?.width, height: activeImage?.height }
+      ),
+    [invocation, activeImage?.width, activeImage?.height]
+  )
+  const displayBoxes =
+    invocation?.status === "succeeded" && invocation.result
+      ? showingOutputImage
+        ? invocation.result.boxes
+        : originalProjection.boxes
+      : manualBoxes
+  const displayPoints =
+    invocation?.status === "succeeded" && invocation.result
+      ? showingOutputImage
+        ? invocation.result.points
+        : originalProjection.points
+      : undefined
+  const activeHeatmapUrl =
+    showingOutputImage || originalProjection.heatmapCompatible
+      ? heatmapUrl
+      : null
+  const activeMaskUrl =
+    showingOutputImage || originalProjection.maskOverlayCompatible
+      ? maskUrl
+      : null
   const invokedService = invocation?.service_id
     ? services.find((s) => s.id === invocation.service_id) ?? null
     : null
@@ -662,7 +737,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                   处理后图像
                 </label>
               )}
-              {maskUrl && (
+              {activeMaskUrl && (
                 <label className="flex items-center gap-1.5">
                   <Switch size="sm" checked={showMask} onCheckedChange={setShowMask} />
                   <Layers className="size-3.5 text-cyan-500" />
@@ -677,7 +752,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
           </div>
         </CardHeader>
         <CardContent className="grid gap-4">
-          {heatmapUrl && (
+          {activeHeatmapUrl && (
             <HeatmapControlBar
               mode={heatmapMode}
               onModeChange={setHeatmapMode}
@@ -685,42 +760,53 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
               onOpacityChange={setHeatmapOpacity}
               maxScore={invocation?.result?.max_score}
               model={selectedModel}
-              heatmapUrl={heatmapUrl}
+              heatmapUrl={activeHeatmapUrl}
               downloadName={`${activeImage?.file_name ?? selectedModel}-heatmap.png`}
               allowSplit
             />
           )}
 
+          {!showingOutputImage &&
+            invocation?.status === "succeeded" &&
+            (originalProjection.inverseMapped ||
+              originalProjection.unmappedGeometryWarning) && (
+              <p className="text-[11px] text-muted-foreground">
+                {originalProjection.inverseMapped
+                  ? "当前为原图视角：检测框与点位已按 coord_transform 自动逆映射回原图坐标（切换「处理后图像」可查看 ROI 空间热图与掩码）。"
+                  : "输出图与原图尺寸不同且未返回 coord_transform，原图视角已自动隐藏未映射的 ROI 叠加层。"}
+              </p>
+            )}
+
           {activeImage ? (
             <div className="flex justify-center rounded-lg bg-zinc-950/90 p-2">
               <PrelabelCanvas
                 imageUrl={
-                  showOutputImage && outputImageUrl
+                  showingOutputImage && outputImageUrl
                     ? outputImageUrl
                     : fileUrl(activeImage.dataset_id, activeImage)
                 }
                 width={
-                  showOutputImage && outputImageUrl
+                  showingOutputImage
                     ? invocation?.result?.width
                     : activeImage.width
                 }
                 height={
-                  showOutputImage && outputImageUrl
+                  showingOutputImage
                     ? invocation?.result?.height
                     : activeImage.height
                 }
                 boxes={displayBoxes}
-                points={invocation?.result?.points}
+                points={displayPoints}
                 showRejected={showRejected}
-                heatmapUrl={heatmapUrl}
-                heatmapMode={heatmapUrl ? heatmapMode : "original"}
+                heatmapUrl={activeHeatmapUrl}
+                heatmapMode={activeHeatmapUrl ? heatmapMode : "original"}
                 heatmapOpacity={heatmapOpacity}
                 maxScore={invocation?.result?.max_score}
                 heatmapModel={selectedModel}
-                showHeatmapLegend={Boolean(heatmapUrl)}
-                maskOverlayUrl={maskUrl}
+                showHeatmapLegend={Boolean(activeHeatmapUrl)}
+                maskOverlayUrl={activeMaskUrl}
                 showMaskOverlay={showMask}
-                drawable={canDrawBoxes}
+                drawable={canDrawBoxes && !showingOutputImage}
                 onAddBox={(b) => setManualBoxes((prev) => [...prev, b])}
               />
             </div>

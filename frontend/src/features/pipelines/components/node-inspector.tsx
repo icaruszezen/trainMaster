@@ -955,6 +955,7 @@ export function NodeInspector({
               {/* OpenCV Python visual script editor + built-in templates + single-image test dialog */}
               {node.type === "opencv" && (
                 <OpenCVParamsEditor
+                  key={node.id}
                   params={node.params ?? {}}
                   compact
                   disabled={readOnly}
@@ -965,14 +966,17 @@ export function NodeInspector({
                       ? node.binding.node_id ?? null
                       : null
                   }
-                  onTemplateApplied={(recommendedOutputs) => {
-                    if (!recommendedOutputs || recommendedOutputs.length === 0) return
+                  onApplyTemplate={(nextParams, recommendedOutputs) => {
                     const recSet = new Set(recommendedOutputs)
                     patchNode((prev) => ({
                       ...prev,
-                      outputs: prev.outputs.map((o) =>
-                        recSet.has(o.key) ? { ...o, enabled: true } : o
-                      ),
+                      params: nextParams,
+                      outputs:
+                        recSet.size > 0
+                          ? prev.outputs.map((o) =>
+                              recSet.has(o.key) ? { ...o, enabled: true } : o
+                            )
+                          : prev.outputs,
                     }))
                   }}
                   onChange={(nextParams) => {

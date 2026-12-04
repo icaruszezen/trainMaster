@@ -45,14 +45,99 @@ type Props = {
   serveNodes?: ServeNodeSummary[]
   showTestButton?: boolean
   onTemplateApplied?: (recommendedOutputs: string[]) => void
+  onApplyTemplate?: (
+    nextParams: Record<string, unknown>,
+    recommendedOutputs: string[]
+  ) => void
 }
 
-type KVValueType = "number" | "string" | "boolean"
+type KVValueType = "number" | "string" | "boolean" | "json"
+
+type KVRow = {
+  id: string
+  key: string
+  type: KVValueType
+  rawValue: string
+  boolValue: boolean
+  jsonValue: unknown
+}
+
+let kvRowSeq = 0
+function nextKVRowId(): string {
+  kvRowSeq += 1
+  return `kv_${kvRowSeq}`
+}
 
 function inferValueType(v: unknown): KVValueType {
   if (typeof v === "boolean") return "boolean"
   if (typeof v === "number") return "number"
+  if (v !== null && typeof v === "object") return "json"
   return "string"
+}
+
+function toKVRows(userParams: Record<string, unknown>): KVRow[] {
+  return Object.entries(userParams).map(([k, v]) => {
+    const type = inferValueType(v)
+    return {
+      id: nextKVRowId(),
+      key: k,
+      type,
+      rawValue:
+        type === "json"
+          ? JSON.stringify(v)
+          : type === "boolean"
+            ? String(Boolean(v))
+            : String(v ?? ""),
+      boolValue: Boolean(v),
+      jsonValue: v,
+    }
+  })
+}
+
+function serializeRowsToObject(rows: KVRow[]): {
+  obj: Record<string, unknown>
+  duplicateIds: Set<string>
+  invalidNumberIds: Set<string>
+  invalidJsonIds: Set<string>
+} {
+  const obj: Record<string, unknown> = {}
+  const seenKeys = new Map<string, string>()
+  const duplicateIds = new Set<string>()
+  const invalidNumberIds = new Set<string>()
+  const invalidJsonIds = new Set<string>()
+
+  for (const row of rows) {
+    const trimmedKey = row.key.trim()
+    if (!trimmedKey) continue
+    if (seenKeys.has(trimmedKey)) {
+      duplicateIds.add(row.id)
+      duplicateIds.add(seenKeys.get(trimmedKey)!)
+      continue
+    }
+    seenKeys.set(trimmedKey, row.id)
+
+    if (row.type === "boolean") {
+      obj[trimmedKey] = row.boolValue
+    } else if (row.type === "number") {
+      const trimmedVal = row.rawValue.trim()
+      const parsed = Number(trimmedVal)
+      if (trimmedVal === "" || !Number.isFinite(parsed)) {
+        invalidNumberIds.add(row.id)
+        continue
+      }
+      obj[trimmedKey] = parsed
+    } else if (row.type === "json") {
+      try {
+        obj[trimmedKey] = JSON.parse(row.rawValue)
+      } catch {
+        invalidJsonIds.add(row.id)
+        obj[trimmedKey] = row.jsonValue
+      }
+    } else {
+      obj[trimmedKey] = row.rawValue
+    }
+  }
+  return { obj, duplicateIds, invalidNumberIds, invalidJsonIds }
 }
 
 export function OpenCVParamsEditor({
@@ -65,6 +150,7 @@ export function OpenCVParamsEditor({
   serveNodes,
   showTestButton = true,
   onTemplateApplied,
+  onApplyTemplate,
 }: Props) {
   const [studioOpen, setStudioOpen] = useState(false)
   const [contractOpen, setContractOpen] = useState(false)
@@ -84,19 +170,34 @@ export function OpenCVParamsEditor({
     return {}
   }, [params.user_params])
 
+  const userParamsSig = useMemo(() => JSON.stringify(userParams), [userParams])
+  const [syncedSig, setSyncedSig] = useState(userParamsSig)
+  const [rows, setRows] = useState<KVRow[]>(() => toKVRows(userParams))
   const [rawJson, setRawJson] = useState(() =>
     JSON.stringify(userParams, null, 2)
   )
+
+  // Synchronize KV rows & raw JSON when params.user_params changes externally
+  // (e.g., template selection, undo/redo, or edits made inside OpenCVTestDialog).
+  if (userParamsSig !== syncedSig) {
+    setSyncedSig(userParamsSig)
+    setRows(toKVRows(userParams))
+    setRawJson(JSON.stringify(userParams, null, 2))
+    setJsonError("")
+  }
 
   const set = (key: string, value: unknown) => {
     if (disabled) return
     onChange({ ...params, [key]: value })
   }
 
-  const updateUserParams = (next: Record<string, unknown>) => {
-    set("user_params", next)
-    setRawJson(JSON.stringify(next, null, 2))
+  const commitRows = (nextRows: KVRow[]) => {
+    setRows(nextRows)
+    const { obj } = serializeRowsToObject(nextRows)
+    setSyncedSig(JSON.stringify(obj))
+    setRawJson(JSON.stringify(obj, null, 2))
     setJsonError("")
+    set("user_params", obj)
   }
 
   const applyTemplate = (key: string) => {
@@ -104,15 +205,22 @@ export function OpenCVParamsEditor({
     const tpl = findOpenCVTemplate(key)
     if (!tpl) return
     const nextUserParams = { ...tpl.defaultUserParams }
-    onChange({
+    const nextParams: Record<string, unknown> = {
       ...params,
       template_key: tpl.key,
       code: tpl.code,
       user_params: nextUserParams,
-    })
+    }
+    setSyncedSig(JSON.stringify(nextUserParams))
+    setRows(toKVRows(nextUserParams))
     setRawJson(JSON.stringify(nextUserParams, null, 2))
     setJsonError("")
-    onTemplateApplied?.(tpl.recommendedOutputs)
+    if (onApplyTemplate) {
+      onApplyTemplate(nextParams, tpl.recommendedOutputs)
+    } else {
+      onChange(nextParams)
+      onTemplateApplied?.(tpl.recommendedOutputs)
+    }
     toast.success(`已套用模板：${tpl.name}`)
   }
 
@@ -124,7 +232,10 @@ export function OpenCVParamsEditor({
     "postprocess",
   ]
 
-  const kvEntries = Object.entries(userParams)
+  const { duplicateIds, invalidNumberIds, invalidJsonIds } = useMemo(
+    () => serializeRowsToObject(rows),
+    [rows]
+  )
 
   return (
     <div className="grid gap-3">
@@ -215,7 +326,12 @@ export function OpenCVParamsEditor({
                     ? "bg-muted font-medium"
                     : "text-muted-foreground"
                 }`}
-                onClick={() => setParamsMode("kv")}
+                onClick={() => {
+                  if (paramsMode !== "kv") {
+                    setRows(toKVRows(userParams))
+                  }
+                  setParamsMode("kv")
+                }}
               >
                 表单
               </button>
@@ -242,9 +358,21 @@ export function OpenCVParamsEditor({
                 variant="outline"
                 className="h-6 gap-1 px-1.5 text-[10px]"
                 onClick={() => {
-                  let idx = kvEntries.length + 1
-                  while (`param_${idx}` in userParams) idx++
-                  updateUserParams({ ...userParams, [`param_${idx}`]: 0 })
+                  const usedKeys = new Set(rows.map((r) => r.key.trim()))
+                  let idx = rows.length + 1
+                  while (usedKeys.has(`param_${idx}`)) idx++
+                  const nextRows: KVRow[] = [
+                    ...rows,
+                    {
+                      id: nextKVRowId(),
+                      key: `param_${idx}`,
+                      type: "number",
+                      rawValue: "0",
+                      boolValue: false,
+                      jsonValue: 0,
+                    },
+                  ]
+                  commitRows(nextRows)
                 }}
               >
                 <Plus className="size-3" />
@@ -255,48 +383,88 @@ export function OpenCVParamsEditor({
         </div>
 
         {paramsMode === "kv" ? (
-          kvEntries.length === 0 ? (
+          rows.length === 0 ? (
             <p className="text-[11px] text-muted-foreground">
               暂无自定义参数；点击「新增」定义键值后，可在 Python 脚本中通过{" "}
               <code className="font-mono">params["key"]</code> 读取。
             </p>
           ) : (
             <div className="grid gap-1.5">
-              {kvEntries.map(([k, v]) => {
-                const vType = inferValueType(v)
+              {rows.map((row) => {
+                const isDup = duplicateIds.has(row.id)
+                const isBadNum = invalidNumberIds.has(row.id)
+                const isBadJson = invalidJsonIds.has(row.id)
                 return (
                   <div
-                    key={k}
+                    key={row.id}
                     className="grid grid-cols-[1fr_72px_1fr_24px] items-center gap-1.5"
                   >
                     <Input
                       disabled={disabled}
-                      className="h-7 font-mono text-[11px]"
-                      value={k}
+                      placeholder="参数键名"
+                      className={`h-7 font-mono text-[11px] ${
+                        isDup ? "border-destructive focus-visible:ring-destructive" : ""
+                      }`}
+                      value={row.key}
                       onChange={(e) => {
-                        const nk = e.target.value.trim()
-                        if (!nk || nk === k) return
-                        const next: Record<string, unknown> = {}
-                        for (const [ok, ov] of Object.entries(userParams)) {
-                          next[ok === k ? nk : ok] = ov
-                        }
-                        updateUserParams(next)
+                        const nextKey = e.target.value
+                        commitRows(
+                          rows.map((r) =>
+                            r.id === row.id ? { ...r, key: nextKey } : r
+                          )
+                        )
                       }}
                     />
                     <Select
                       disabled={disabled}
-                      value={vType}
+                      value={row.type}
                       onValueChange={(nt) => {
-                        const next = { ...userParams }
-                        if (nt === "number") {
-                          const n = Number(v)
-                          next[k] = Number.isFinite(n) ? n : 0
-                        } else if (nt === "boolean") {
-                          next[k] = Boolean(v)
-                        } else {
-                          next[k] = String(v ?? "")
-                        }
-                        updateUserParams(next)
+                        const nextType = nt as KVValueType
+                        commitRows(
+                          rows.map((r) => {
+                            if (r.id !== row.id) return r
+                            if (nextType === "number") {
+                              const n = Number(r.rawValue)
+                              const numStr = Number.isFinite(n) ? String(n) : "0"
+                              return {
+                                ...r,
+                                type: "number",
+                                rawValue: numStr,
+                              }
+                            }
+                            if (nextType === "boolean") {
+                              const b =
+                                r.type === "boolean"
+                                  ? r.boolValue
+                                  : r.rawValue.trim().toLowerCase() === "true" ||
+                                    r.rawValue.trim() === "1"
+                              return {
+                                ...r,
+                                type: "boolean",
+                                boolValue: b,
+                                rawValue: String(b),
+                              }
+                            }
+                            if (nextType === "json") {
+                              return {
+                                ...r,
+                                type: "json",
+                                rawValue:
+                                  r.type === "json"
+                                    ? r.rawValue
+                                    : JSON.stringify(r.jsonValue ?? []),
+                              }
+                            }
+                            return {
+                              ...r,
+                              type: "string",
+                              rawValue:
+                                r.type === "boolean"
+                                  ? String(r.boolValue)
+                                  : r.rawValue,
+                            }
+                          })
+                        )
                       }}
                     >
                       <SelectTrigger className="h-7 px-1.5 text-[10px]">
@@ -306,48 +474,86 @@ export function OpenCVParamsEditor({
                         <SelectItem value="number">数值</SelectItem>
                         <SelectItem value="string">文本</SelectItem>
                         <SelectItem value="boolean">布尔</SelectItem>
+                        {row.type === "json" && (
+                          <SelectItem value="json">JSON</SelectItem>
+                        )}
                       </SelectContent>
                     </Select>
-                    {vType === "boolean" ? (
+                    {row.type === "boolean" ? (
                       <div className="flex h-7 items-center gap-1.5 px-1">
                         <Switch
                           size="sm"
                           disabled={disabled}
-                          checked={Boolean(v)}
+                          checked={row.boolValue}
                           onCheckedChange={(checked) =>
-                            updateUserParams({ ...userParams, [k]: checked })
+                            commitRows(
+                              rows.map((r) =>
+                                r.id === row.id
+                                  ? {
+                                      ...r,
+                                      boolValue: checked,
+                                      rawValue: String(checked),
+                                    }
+                                  : r
+                              )
+                            )
                           }
                         />
                         <span className="font-mono text-[10px] text-muted-foreground">
-                          {v ? "true" : "false"}
+                          {row.boolValue ? "true" : "false"}
                         </span>
                       </div>
-                    ) : vType === "number" ? (
+                    ) : row.type === "number" ? (
                       <Input
-                        type="number"
-                        step="any"
+                        type="text"
+                        inputMode="decimal"
                         disabled={disabled}
-                        className="h-7 font-mono text-[11px]"
-                        value={String(v)}
+                        className={`h-7 font-mono text-[11px] ${
+                          isBadNum
+                            ? "border-destructive focus-visible:ring-destructive"
+                            : ""
+                        }`}
+                        value={row.rawValue}
                         onChange={(e) => {
-                          const parsed = Number(e.target.value)
-                          updateUserParams({
-                            ...userParams,
-                            [k]: Number.isFinite(parsed) ? parsed : 0,
-                          })
+                          const val = e.target.value
+                          commitRows(
+                            rows.map((r) =>
+                              r.id === row.id ? { ...r, rawValue: val } : r
+                            )
+                          )
+                        }}
+                      />
+                    ) : row.type === "json" ? (
+                      <Input
+                        disabled={disabled}
+                        className={`h-7 font-mono text-[11px] ${
+                          isBadJson
+                            ? "border-destructive focus-visible:ring-destructive"
+                            : ""
+                        }`}
+                        value={row.rawValue}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          commitRows(
+                            rows.map((r) =>
+                              r.id === row.id ? { ...r, rawValue: val } : r
+                            )
+                          )
                         }}
                       />
                     ) : (
                       <Input
                         disabled={disabled}
                         className="h-7 text-[11px]"
-                        value={String(v ?? "")}
-                        onChange={(e) =>
-                          updateUserParams({
-                            ...userParams,
-                            [k]: e.target.value,
-                          })
-                        }
+                        value={row.rawValue}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          commitRows(
+                            rows.map((r) =>
+                              r.id === row.id ? { ...r, rawValue: val } : r
+                            )
+                          )
+                        }}
                       />
                     )}
                     {!disabled ? (
@@ -356,11 +562,9 @@ export function OpenCVParamsEditor({
                         variant="ghost"
                         size="icon"
                         className="size-6 text-muted-foreground hover:text-destructive"
-                        onClick={() => {
-                          const next = { ...userParams }
-                          delete next[k]
-                          updateUserParams(next)
-                        }}
+                        onClick={() =>
+                          commitRows(rows.filter((r) => r.id !== row.id))
+                        }
                       >
                         <Trash2 className="size-3" />
                       </Button>
@@ -370,6 +574,17 @@ export function OpenCVParamsEditor({
                   </div>
                 )
               })}
+              {(duplicateIds.size > 0 ||
+                invalidNumberIds.size > 0 ||
+                invalidJsonIds.size > 0) && (
+                <p className="text-[11px] text-destructive">
+                  {duplicateIds.size > 0
+                    ? "存在重复的参数键名，重复项不会覆盖已有键，请修改键名。"
+                    : invalidNumberIds.size > 0
+                      ? "请输入有效数值（例如 -1.5 或 120）。"
+                      : "复合 JSON 值格式无效，请修正或切至 JSON 模式编辑。"}
+                </p>
+              )}
             </div>
           )
         ) : (
@@ -384,6 +599,8 @@ export function OpenCVParamsEditor({
                 setRawJson(text)
                 if (!text.trim()) {
                   setJsonError("")
+                  setSyncedSig("{}")
+                  setRows([])
                   set("user_params", {})
                   return
                 }
@@ -397,8 +614,11 @@ export function OpenCVParamsEditor({
                     setJsonError("必须为 JSON 对象")
                     return
                   }
+                  const obj = parsed as Record<string, unknown>
                   setJsonError("")
-                  set("user_params", parsed as Record<string, unknown>)
+                  setSyncedSig(JSON.stringify(obj))
+                  setRows(toKVRows(obj))
+                  set("user_params", obj)
                 } catch (err) {
                   setJsonError(
                     err instanceof Error ? err.message : "JSON 语法错误"
@@ -498,6 +718,8 @@ export function OpenCVParamsEditor({
           nodeTitle={nodeTitle}
           params={params}
           onChangeParams={onChange}
+          onTemplateApplied={onTemplateApplied}
+          onApplyTemplate={onApplyTemplate}
           readOnly={disabled}
           defaultNodeId={defaultNodeId}
           serveNodes={serveNodes}

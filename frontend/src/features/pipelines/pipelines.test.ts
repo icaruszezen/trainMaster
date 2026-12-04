@@ -586,6 +586,32 @@ describe("pipeline graph utilities", () => {
     expect(codes.has("opencv_empty_code")).toBe(true)
     expect(codes.has("invalid_param_range")).toBe(true)
     expect(codes.has("opencv_service_not_supported")).toBe(true)
+
+    // 4. OpenCV binding Start.ok_reference sets needs_ok_samples=true matching Go compilePrelabel
+    const refCv = createNode("opencv", { x: 360, y: 180 }, [start])
+    refCv.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
+    refCv.inputs.ok_reference = {
+      mode: "ref",
+      source_node_id: start.id,
+      source_output: "ok_reference",
+    }
+    const endRef = createNode("end", { x: 660, y: 180 }, [start, refCv])
+    endRef.inputs.final_boxes = {
+      mode: "ref",
+      source_node_id: refCv.id,
+      source_output: "boxes",
+    }
+    const refVal = validateGraphClient({
+      version: 1,
+      nodes: [start, refCv, endRef],
+      edges: [
+        { id: "e1", source: start.id, source_handle: "out", target: refCv.id, target_handle: "in" },
+        { id: "e2", source: refCv.id, source_handle: "out", target: endRef.id, target_handle: "in" },
+      ],
+    })
+    expect(refVal.valid).toBe(true)
+    expect(refVal.prelabel_compatible).toBe(true)
+    expect(refVal.prelabel.needs_ok_samples).toBe(true)
   })
 })
 

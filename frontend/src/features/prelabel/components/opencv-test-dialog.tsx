@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import {
   AlertCircle,
@@ -65,6 +65,7 @@ import {
   type OpenCVTemplateCategory,
 } from "@/features/prelabel/components/opencv-templates"
 import { PrelabelCanvas } from "@/features/prelabel/components/prelabel-canvas"
+import { projectResultToOriginalSpace } from "@/features/prelabel/coord-transform"
 
 type Props = {
   open: boolean
@@ -72,6 +73,11 @@ type Props = {
   nodeTitle?: string
   params: Record<string, unknown>
   onChangeParams: (next: Record<string, unknown>) => void
+  onTemplateApplied?: (recommendedOutputs: string[]) => void
+  onApplyTemplate?: (
+    nextParams: Record<string, unknown>,
+    recommendedOutputs: string[]
+  ) => void
   readOnly?: boolean
   defaultNodeId?: number | null
   serveNodes?: ServeNodeSummary[]
@@ -95,6 +101,8 @@ export function OpenCVTestDialog({
   nodeTitle = "OpenCV 节点",
   params,
   onChangeParams,
+  onTemplateApplied,
+  onApplyTemplate,
   readOnly = false,
   defaultNodeId = null,
   serveNodes: externalNodes,
@@ -119,6 +127,7 @@ export function OpenCVTestDialog({
   const [selectedImageId, setSelectedImageId] = useState<number | null>(null)
   const [uploadDataUrl, setUploadDataUrl] = useState<string>("")
   const [uploadName, setUploadName] = useState<string>("")
+  const [uploadDims, setUploadDims] = useState<{ width: number; height: number } | null>(null)
   const [refUploadDataUrl, setRefUploadDataUrl] = useState<string>("")
   const [refUploadName, setRefUploadName] = useState<string>("")
   const [promptText, setPromptText] = useState<string>(
@@ -145,6 +154,38 @@ export function OpenCVTestDialog({
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const refFileInputRef = useRef<HTMLInputElement>(null)
+  const pollRunIdRef = useRef(0)
+
+  // Synchronize open / defaultNodeId state changes cleanly during render (React 19 pattern).
+  const [prevOpen, setPrevOpen] = useState(open)
+  const [prevDefaultNodeId, setPrevDefaultNodeId] = useState(defaultNodeId)
+  if (open !== prevOpen || defaultNodeId !== prevDefaultNodeId) {
+    setPrevOpen(open)
+    setPrevDefaultNodeId(defaultNodeId)
+    if (!open) {
+      setRunning(false)
+    } else {
+      setUserParamsDraft(null)
+      setUserParamsError("")
+      setPromptText(String(params.prompt ?? ""))
+      setTargetNodeId(
+        defaultNodeId && defaultNodeId > 0 ? String(defaultNodeId) : AUTO_NODE
+      )
+    }
+  }
+
+  // Cancel any in-flight polling loops on close or unmount.
+  useEffect(() => {
+    if (!open) {
+      pollRunIdRef.current += 1
+    }
+  }, [open])
+
+  useEffect(() => {
+    return () => {
+      pollRunIdRef.current += 1
+    }
+  }, [])
 
   const datasetId = selectedDatasetId ?? datasets[0]?.id ?? null
 
@@ -180,14 +221,20 @@ export function OpenCVTestDialog({
     const tpl = findOpenCVTemplate(key)
     if (!tpl) return
     const nextUserParams = { ...tpl.defaultUserParams }
-    setUserParamsDraft(null)
-    setUserParamsError("")
-    onChangeParams({
+    const nextParams: Record<string, unknown> = {
       ...params,
       template_key: tpl.key,
       code: tpl.code,
       user_params: nextUserParams,
-    })
+    }
+    setUserParamsDraft(null)
+    setUserParamsError("")
+    if (onApplyTemplate) {
+      onApplyTemplate(nextParams, tpl.recommendedOutputs)
+    } else {
+      onChangeParams(nextParams)
+      onTemplateApplied?.(tpl.recommendedOutputs)
+    }
     toast.success(`已载入模板：${tpl.name}`)
   }
 
@@ -226,6 +273,16 @@ export function OpenCVTestDialog({
       : datasetId && selectedDatasetImage
         ? fileUrl(datasetId, selectedDatasetImage)
         : ""
+  const originalImageDims = useMemo(() => {
+    if (sourceMode === "upload") return uploadDims
+    if (selectedDatasetImage) {
+      return {
+        width: selectedDatasetImage.width,
+        height: selectedDatasetImage.height,
+      }
+    }
+    return null
+  }, [sourceMode, uploadDims, selectedDatasetImage])
 
   const result = invocation?.result ?? null
   const outputImageSrc = result?.output_image_b64
@@ -238,6 +295,15 @@ export function OpenCVTestDialog({
     ? `data:image/png;base64,${result.mask_overlay_b64}`
     : ""
 
+  const originalProjection = useMemo(
+    () =>
+      projectResultToOriginalSpace(
+        invocation?.status === "succeeded" ? result : null,
+        originalImageDims ?? undefined
+      ),
+    [invocation?.status, result, originalImageDims]
+  )
+
   const handleRunTest = async () => {
     if (userParamsError) {
       toast.error("请先修正自定义参数 JSON 格式")
@@ -247,13 +313,14 @@ export function OpenCVTestDialog({
       toast.error("OpenCV 脚本代码不能为空")
       return
     }
+    const clampedTimeout = Math.max(1, Math.min(120, Number(timeoutSec) || 30))
     const req: InvokeInput = {
       params: {
         ...params,
         code,
         prompt: promptText,
       },
-      wait_seconds: Math.min(60, Math.max(15, timeoutSec + 10)),
+      wait_seconds: Math.min(60, Math.max(15, clampedTimeout + 10)),
     }
     if (sourceMode === "upload") {
       if (!uploadDataUrl) {
@@ -280,18 +347,23 @@ export function OpenCVTestDialog({
     }
     req.device = "cpu"
 
+    const runId = ++pollRunIdRef.current
+    const maxPolls = Math.max(60, Math.ceil(clampedTimeout) + 25)
     setRunning(true)
     setInvocation(null)
     try {
       let inv = await invokePrelabelModel("opencv", req)
+      if (pollRunIdRef.current !== runId) return
       setInvocation(inv)
       let polls = 0
       while (
         (inv.status === "queued" || inv.status === "running") &&
-        polls < 60
+        polls < maxPolls
       ) {
         await new Promise((r) => setTimeout(r, 1000))
+        if (pollRunIdRef.current !== runId) return
         inv = await getPrelabelInvocation(inv.id)
+        if (pollRunIdRef.current !== runId) return
         setInvocation(inv)
         polls++
       }
@@ -308,9 +380,12 @@ export function OpenCVTestDialog({
         toast.warning("任务仍在排队等待算力节点接单，请确认已有在线算力节点")
       }
     } catch (err) {
+      if (pollRunIdRef.current !== runId) return
       toast.error(err instanceof Error ? err.message : "发起单图试跑失败")
     } finally {
-      setRunning(false)
+      if (pollRunIdRef.current === runId) {
+        setRunning(false)
+      }
     }
   }
 
@@ -541,11 +616,22 @@ export function OpenCVTestDialog({
                     className="hidden"
                     onChange={async (e) => {
                       const f = e.target.files?.[0]
+                      e.target.value = ""
                       if (!f) return
                       try {
                         const url = await readFileAsDataURL(f)
                         setUploadDataUrl(url)
                         setUploadName(f.name)
+                        const probe = new Image()
+                        probe.onload = () => {
+                          if (probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+                            setUploadDims({
+                              width: probe.naturalWidth,
+                              height: probe.naturalHeight,
+                            })
+                          }
+                        }
+                        probe.src = url
                       } catch {
                         toast.error("读取图片失败")
                       }
@@ -577,6 +663,7 @@ export function OpenCVTestDialog({
                     className="hidden"
                     onChange={async (e) => {
                       const f = e.target.files?.[0]
+                      e.target.value = ""
                       if (!f) return
                       try {
                         const url = await readFileAsDataURL(f)
@@ -680,116 +767,179 @@ export function OpenCVTestDialog({
               </TabsList>
 
               <TabsContent value="visual" className="mt-2.5 flex flex-1 flex-col gap-2">
-                {outputImageSrc && (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1 rounded-md border bg-muted/40 p-0.5 text-[11px]">
-                      {(
-                        [
-                          ["output", "处理后输出图"],
-                          ["original", "原图"],
-                          ["split", "并排对比"],
-                        ] as const
-                      ).map(([m, lbl]) => (
-                        <button
-                          key={m}
-                          type="button"
-                          className={`rounded px-2 py-0.5 ${
-                            imageViewMode === m
-                              ? "bg-background font-medium shadow-xs"
-                              : "text-muted-foreground"
-                          }`}
-                          onClick={() => setImageViewMode(m)}
-                        >
-                          {lbl}
-                        </button>
-                      ))}
-                    </div>
-                    {maskOverlaySrc && (
-                      <label className="flex items-center gap-1.5 text-[11px]">
-                        <Switch
-                          size="sm"
-                          checked={showMask}
-                          onCheckedChange={setShowMask}
+                {(() => {
+                  const viewingOutput =
+                    imageViewMode === "output" && Boolean(outputImageSrc)
+                  const viewingSplit =
+                    imageViewMode === "split" && Boolean(outputImageSrc)
+                  const activeHeatmapSrc =
+                    viewingOutput ||
+                    viewingSplit ||
+                    originalProjection.heatmapCompatible
+                      ? heatmapSrc
+                      : ""
+                  const activeMaskOverlaySrc =
+                    viewingOutput ||
+                    viewingSplit ||
+                    originalProjection.maskOverlayCompatible
+                      ? maskOverlaySrc
+                      : ""
+
+                  return (
+                    <>
+                      {(outputImageSrc || activeMaskOverlaySrc) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          {outputImageSrc ? (
+                            <div className="flex items-center gap-1 rounded-md border bg-muted/40 p-0.5 text-[11px]">
+                              {(
+                                [
+                                  ["output", "处理后输出图"],
+                                  ["original", "原图"],
+                                  ["split", "并排对比"],
+                                ] as const
+                              ).map(([m, lbl]) => (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  className={`rounded px-2 py-0.5 ${
+                                    imageViewMode === m
+                                      ? "bg-background font-medium shadow-xs"
+                                      : "text-muted-foreground"
+                                  }`}
+                                  onClick={() => setImageViewMode(m)}
+                                >
+                                  {lbl}
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <span />
+                          )}
+                          {activeMaskOverlaySrc && (
+                            <label className="flex items-center gap-1.5 text-[11px]">
+                              <Switch
+                                size="sm"
+                                checked={showMask}
+                                onCheckedChange={setShowMask}
+                              />
+                              掩码叠加
+                            </label>
+                          )}
+                        </div>
+                      )}
+
+                      {activeHeatmapSrc && (
+                        <HeatmapControlBar
+                          mode={heatmapMode}
+                          opacity={heatmapOpacity}
+                          onModeChange={setHeatmapMode}
+                          onOpacityChange={setHeatmapOpacity}
+                          compact
                         />
-                        掩码叠加
-                      </label>
-                    )}
-                  </div>
-                )}
+                      )}
 
-                {heatmapSrc && (
-                  <HeatmapControlBar
-                    mode={heatmapMode}
-                    opacity={heatmapOpacity}
-                    onModeChange={setHeatmapMode}
-                    onOpacityChange={setHeatmapOpacity}
-                    compact
-                  />
-                )}
+                      {!viewingOutput &&
+                        !viewingSplit &&
+                        invocation?.status === "succeeded" &&
+                        (originalProjection.inverseMapped ||
+                          originalProjection.unmappedGeometryWarning) && (
+                          <p className="text-[11px] text-muted-foreground">
+                            {originalProjection.inverseMapped
+                              ? "已按 coord_transform 将输出框/点位自动逆映射回原图坐标系（切换到「处理后输出图」可查看 ROI 空间热图与掩码）。"
+                              : "输出图尺寸与原图不同且未返回 coord_transform，原图视角已隐藏未映射的 ROI 叠加层。"}
+                          </p>
+                        )}
 
-                {!originalImageSrc ? (
-                  <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-dashed bg-card p-6 text-center text-xs text-muted-foreground">
-                    <ImageIcon className="mb-2 size-7 opacity-40" />
-                    请选择数据集图片或上传本地图片后点击「运行单图试跑」
-                  </div>
-                ) : imageViewMode === "split" && outputImageSrc ? (
-                  <div className="grid grid-cols-2 gap-2">
-                    <div className="grid gap-1">
-                      <span className="text-[11px] font-medium text-muted-foreground">
-                        原始输入图
-                      </span>
-                      <PrelabelCanvas imageUrl={originalImageSrc} boxes={[]} />
-                    </div>
-                    <div className="grid gap-1">
-                      <span className="text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
-                        OpenCV 输出图 + 标注框
-                      </span>
-                      <PrelabelCanvas
-                        imageUrl={outputImageSrc}
-                        width={result?.width}
-                        height={result?.height}
-                        boxes={result?.boxes ?? []}
-                        points={result?.points}
-                        maskOverlayUrl={maskOverlaySrc || null}
-                        showMaskOverlay={showMask}
-                        heatmapUrl={heatmapSrc || null}
-                        heatmapMode={heatmapSrc ? heatmapMode : "original"}
-                        heatmapOpacity={heatmapOpacity}
-                        maxScore={result?.max_score}
-                        heatmapModel="opencv"
-                        showHeatmapLegend={Boolean(heatmapSrc)}
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <PrelabelCanvas
-                    imageUrl={
-                      imageViewMode === "output" && outputImageSrc
-                        ? outputImageSrc
-                        : originalImageSrc
-                    }
-                    width={
-                      imageViewMode === "output" && outputImageSrc
-                        ? result?.width
-                        : selectedDatasetImage?.width
-                    }
-                    height={
-                      imageViewMode === "output" && outputImageSrc
-                        ? result?.height
-                        : selectedDatasetImage?.height
-                    }
-                    boxes={result?.boxes ?? []}
-                    points={result?.points}
-                    maskOverlayUrl={maskOverlaySrc || null}
-                    showMaskOverlay={showMask}
-                    heatmapUrl={heatmapSrc || null}
-                    heatmapMode={heatmapSrc ? heatmapMode : "original"}
-                    heatmapOpacity={heatmapOpacity}
-                    maxScore={result?.max_score}
-                    heatmapModel="opencv"
-                    showHeatmapLegend={Boolean(heatmapSrc)}
-                  />
-                )}
+                      {!originalImageSrc ? (
+                        <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-dashed bg-card p-6 text-center text-xs text-muted-foreground">
+                          <ImageIcon className="mb-2 size-7 opacity-40" />
+                          请选择数据集图片或上传本地图片后点击「运行单图试跑」
+                        </div>
+                      ) : viewingSplit ? (
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="grid gap-1">
+                            <span className="text-[11px] font-medium text-muted-foreground">
+                              {originalProjection.inverseMapped
+                                ? "原始输入图（含逆映射框）"
+                                : "原始输入图"}
+                            </span>
+                            <PrelabelCanvas
+                              imageUrl={originalImageSrc}
+                              width={originalImageDims?.width}
+                              height={originalImageDims?.height}
+                              boxes={
+                                originalProjection.inverseMapped
+                                  ? originalProjection.boxes
+                                  : []
+                              }
+                              points={
+                                originalProjection.inverseMapped
+                                  ? originalProjection.points
+                                  : undefined
+                              }
+                            />
+                          </div>
+                          <div className="grid gap-1">
+                            <span className="text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
+                              OpenCV 输出图 + 标注框
+                            </span>
+                            <PrelabelCanvas
+                              imageUrl={outputImageSrc}
+                              width={result?.width}
+                              height={result?.height}
+                              boxes={result?.boxes ?? []}
+                              points={result?.points}
+                              maskOverlayUrl={maskOverlaySrc || null}
+                              showMaskOverlay={showMask}
+                              heatmapUrl={heatmapSrc || null}
+                              heatmapMode={heatmapSrc ? heatmapMode : "original"}
+                              heatmapOpacity={heatmapOpacity}
+                              maxScore={result?.max_score}
+                              heatmapModel="opencv"
+                              showHeatmapLegend={Boolean(heatmapSrc)}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <PrelabelCanvas
+                          imageUrl={
+                            viewingOutput ? outputImageSrc : originalImageSrc
+                          }
+                          width={
+                            viewingOutput
+                              ? result?.width
+                              : originalImageDims?.width
+                          }
+                          height={
+                            viewingOutput
+                              ? result?.height
+                              : originalImageDims?.height
+                          }
+                          boxes={
+                            viewingOutput
+                              ? (result?.boxes ?? [])
+                              : originalProjection.boxes
+                          }
+                          points={
+                            viewingOutput
+                              ? result?.points
+                              : originalProjection.points
+                          }
+                          maskOverlayUrl={activeMaskOverlaySrc || null}
+                          showMaskOverlay={showMask}
+                          heatmapUrl={activeHeatmapSrc || null}
+                          heatmapMode={
+                            activeHeatmapSrc ? heatmapMode : "original"
+                          }
+                          heatmapOpacity={heatmapOpacity}
+                          maxScore={result?.max_score}
+                          heatmapModel="opencv"
+                          showHeatmapLegend={Boolean(activeHeatmapSrc)}
+                        />
+                      )}
+                    </>
+                  )
+                })()}
               </TabsContent>
 
               <TabsContent

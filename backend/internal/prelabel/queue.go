@@ -463,19 +463,29 @@ func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, 
 		it.URL = fmt.Sprintf("/api/v1/compute/agent/prelabel/dataset-images/%d/%d/file", it.DatasetID, it.ImageID)
 
 		// Route intermediate OpenCV processed image & forward-map canonical original-space boxes/points into that step's coordinate frame.
+		// Only apply activeTF when the upstream step image actually exists on disk; otherwise the node receives the original image.
 		if curStep.ImageSourceStep != nil && *curStep.ImageSourceStep >= 0 {
+			usedStepImg := false
 			if outFile := extractStepOutputImage(stepOuts, *curStep.ImageSourceStep); outFile != "" {
-				it.URL = fmt.Sprintf("/api/v1/compute/agent/prelabel/jobs/%d/step-images/%s", jobID, outFile)
+				if fi, statErr := os.Stat(filepath.Join(s.jobDir(jobID), "step_images", outFile)); statErr == nil && fi.Mode().IsRegular() {
+					it.URL = fmt.Sprintf("/api/v1/compute/agent/prelabel/jobs/%d/step-images/%s", jobID, outFile)
+					usedStepImg = true
+				}
 			}
-			if activeTF := extractStepCumulativeTransform(stepOuts, *curStep.ImageSourceStep); !activeTF.IsIdentity() {
-				mappedBoxes := make([]Box, 0, len(it.Boxes))
-				for _, b := range it.Boxes {
-					if mb, ok := ForwardMapBox(b, activeTF); ok {
-						mappedBoxes = append(mappedBoxes, mb)
+			if usedStepImg {
+				if activeTF := extractStepCumulativeTransform(stepOuts, *curStep.ImageSourceStep); !activeTF.IsIdentity() {
+					mappedBoxes := make([]Box, 0, len(it.Boxes))
+					for _, b := range it.Boxes {
+						if mb, ok := ForwardMapBox(b, activeTF); ok {
+							mappedBoxes = append(mappedBoxes, mb)
+						}
+					}
+					it.Boxes = mappedBoxes
+					it.Points = ForwardMapPoints(it.Points, activeTF)
+					if curStep.Model == ModelOpenCV {
+						it.InputCoordTransform = activeTF
 					}
 				}
-				it.Boxes = mappedBoxes
-				it.Points = ForwardMapPoints(it.Points, activeTF)
 			}
 		}
 
@@ -579,16 +589,21 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 			continue
 		}
 
-		// Inspect existing step_outputs & original image dimensions for coordinate transform composition / inverse mapping.
+		// Inspect existing step_outputs, boxes & original image dimensions for coordinate transform composition / inverse mapping.
 		var existingStepOuts map[string]json.RawMessage
+		var existingBoxes []Box
 		var imgDSID, imgID int64
 		var origWPtr, origHPtr *int
-		_ = s.db.QueryRow(ctx, `SELECT dataset_id, image_id, width, height, step_outputs FROM prelabel_job_images WHERE id = $1 AND job_id = $2`,
-			it.ID, jobID).Scan(&imgDSID, &imgID, &origWPtr, &origHPtr, &existingStepOuts)
+		_ = s.db.QueryRow(ctx, `SELECT dataset_id, image_id, width, height, boxes, step_outputs FROM prelabel_job_images WHERE id = $1 AND job_id = $2`,
+			it.ID, jobID).Scan(&imgDSID, &imgID, &origWPtr, &origHPtr, &existingBoxes, &existingStepOuts)
 
 		var inputTF *CoordTransform
 		if curStep.ImageSourceStep != nil && *curStep.ImageSourceStep >= 0 {
-			inputTF = extractStepCumulativeTransform(existingStepOuts, *curStep.ImageSourceStep)
+			if outFile := extractStepOutputImage(existingStepOuts, *curStep.ImageSourceStep); outFile != "" {
+				if fi, statErr := os.Stat(filepath.Join(stepImagesDir, outFile)); statErr == nil && fi.Mode().IsRegular() {
+					inputTF = extractStepCumulativeTransform(existingStepOuts, *curStep.ImageSourceStep)
+				}
+			}
 		}
 		var outTF *CoordTransform
 		if modelKey == ModelOpenCV && it.CoordTransform != nil {
@@ -597,11 +612,19 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 			outTF = inputTF
 		}
 		if outTF != nil && !outTF.IsIdentity() {
-			if outTF.SrcSize[0] <= 0 && origWPtr != nil && *origWPtr > 0 {
-				outTF.SrcSize[0] = *origWPtr
+			if outTF.SrcSize[0] <= 0 {
+				if origWPtr != nil && *origWPtr > 0 {
+					outTF.SrcSize[0] = *origWPtr
+				} else if inputTF == nil && it.OrigWidth > 0 {
+					outTF.SrcSize[0] = it.OrigWidth
+				}
 			}
-			if outTF.SrcSize[1] <= 0 && origHPtr != nil && *origHPtr > 0 {
-				outTF.SrcSize[1] = *origHPtr
+			if outTF.SrcSize[1] <= 0 {
+				if origHPtr != nil && *origHPtr > 0 {
+					outTF.SrcSize[1] = *origHPtr
+				} else if inputTF == nil && it.OrigHeight > 0 {
+					outTF.SrcSize[1] = it.OrigHeight
+				}
 			}
 		}
 		needsInverseWarp := outTF != nil && !outTF.IsIdentity()
@@ -627,12 +650,18 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 					var origImg image.Image
 					if origBytes, oerr := s.readDatasetImageBytes(ctx, imgDSID, imgID); oerr == nil {
 						origImg, _ = decodeImageBytes(origBytes)
+						if origImg != nil && (outTF.SrcSize[0] <= 0 || outTF.SrcSize[1] <= 0) {
+							b := origImg.Bounds()
+							outTF.SrcSize = [2]int{b.Dx(), b.Dy()}
+						}
 					}
 					if warped, werr := InverseWarpHeatmapPNG(raw, origImg, outTF); werr == nil && len(warped) > 0 {
 						raw = warped
+					} else {
+						raw = nil
 					}
 				}
-				if os.MkdirAll(heatmapsDir, 0o755) == nil {
+				if len(raw) > 0 && os.MkdirAll(heatmapsDir, 0o755) == nil {
 					fname := fmt.Sprintf("img_%d_step_%d.png", it.ID, stepIdx)
 					if os.WriteFile(filepath.Join(heatmapsDir, fname), raw, 0o644) == nil {
 						heatmapRel = fname
@@ -648,69 +677,98 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 				if needsInverseWarp {
 					if warped, werr := InverseWarpRawHeatmap(raw, outTF); werr == nil && len(warped) > 0 {
 						raw = warped
+					} else {
+						raw = nil
 					}
 				}
-				rawHeatmapRel = s.saveRawHeatmap(jobID, it.ID, stepIdx, raw)
+				if len(raw) > 0 {
+					rawHeatmapRel = s.saveRawHeatmap(jobID, it.ID, stepIdx, raw)
+				}
 			}
 		}
 
 		// Save optional pixel masks aligned with Boxes & inverse-map boxes/masks/points back to original image coordinates.
-		rawBoxes := it.Boxes
-		if rawBoxes == nil {
-			rawBoxes = []Box{}
-		}
-		boxes := make([]Box, 0, len(rawBoxes))
-		for bi, b := range rawBoxes {
-			if b.SourceModel == "" {
-				b.SourceModel = modelKey
+		var boxes []Box
+		var finalBoxes []Box
+		if modelKey == ModelOpenCV && it.BoxesPassthrough {
+			// Pure preprocessing/passthrough OpenCV step did not modify boxes: preserve canonical original-space DB boxes
+			// (including rejected boxes, mask paths, RLEs, and VLM verdicts) without double-inverting or losing metadata.
+			finalBoxes = existingBoxes
+			if finalBoxes == nil {
+				finalBoxes = []Box{}
 			}
-			b.Sources = mergeBoxSources(b.Sources, modelKey)
-
-			if needsInverseWarp {
-				mappedBox, ok := InverseMapBox(b, outTF)
-				if !ok {
-					continue
-				}
-				b = mappedBox
-			}
-
-			if bi < len(it.MasksB64) && it.MasksB64[bi] != "" {
-				if raw, derr := base64.StdEncoding.DecodeString(it.MasksB64[bi]); derr == nil && len(raw) > 0 {
-					if needsInverseWarp {
-						if warpedPNG, newRLE, newArea, tightBB, wok := InverseWarpMaskPNG(raw, outTF); wok && len(warpedPNG) > 0 {
-							raw = warpedPNG
-							b.MaskRLE = newRLE
-							b.MaskArea = newArea
-							b.X1, b.Y1, b.X2, b.Y2 = tightBB[0], tightBB[1], tightBB[2], tightBB[3]
-						}
-					}
-					if os.MkdirAll(masksDir, 0o755) == nil {
-						fname := fmt.Sprintf("img_%d_box_%d.png", it.ID, len(boxes))
-						if os.WriteFile(filepath.Join(masksDir, fname), raw, 0o644) == nil {
-							b.MaskPath = fname
-						}
-					}
+			boxes = make([]Box, 0, len(finalBoxes))
+			for _, eb := range finalBoxes {
+				if !eb.Rejected {
+					boxes = append(boxes, eb)
 				}
 			}
-			boxes = append(boxes, b)
-		}
+		} else {
+			rawBoxes := it.Boxes
+			if rawBoxes == nil {
+				rawBoxes = []Box{}
+			}
+			boxes = make([]Box, 0, len(rawBoxes))
+			for bi, b := range rawBoxes {
+				if b.SourceModel == "" {
+					b.SourceModel = modelKey
+				}
+				b.Sources = mergeBoxSources(b.Sources, modelKey)
 
-		points := it.Points
-		if needsInverseWarp && len(points) > 0 {
-			points = InverseMapPoints(points, outTF)
-		}
+				if needsInverseWarp {
+					mappedBox, ok := InverseMapBox(b, outTF)
+					if !ok {
+						continue
+					}
+					b = mappedBox
+				}
 
-		// If this step is a downstream segmenter (SAM 2.1 / SAM 3), preserve previously rejected VLM boxes alongside newly segmented boxes.
-		finalBoxes := boxes
-		if modelKey == ModelSAM3 || modelKey == ModelSAM2 {
-			var prev []Box
-			if s.db.QueryRow(ctx, "SELECT boxes FROM prelabel_job_images WHERE id = $1", it.ID).Scan(&prev) == nil {
-				for _, pb := range prev {
+				maskSaved := false
+				if bi < len(it.MasksB64) && it.MasksB64[bi] != "" {
+					if raw, derr := base64.StdEncoding.DecodeString(it.MasksB64[bi]); derr == nil && len(raw) > 0 {
+						writeMask := true
+						if needsInverseWarp {
+							if warpedPNG, newRLE, newArea, tightBB, wok := InverseWarpMaskPNG(raw, outTF); wok && len(warpedPNG) > 0 {
+								raw = warpedPNG
+								b.MaskRLE = newRLE
+								b.MaskArea = newArea
+								b.X1, b.Y1, b.X2, b.Y2 = tightBB[0], tightBB[1], tightBB[2], tightBB[3]
+							} else {
+								writeMask = false
+							}
+						}
+						if writeMask && os.MkdirAll(masksDir, 0o755) == nil {
+							fname := fmt.Sprintf("img_%d_box_%d.png", it.ID, len(boxes))
+							if os.WriteFile(filepath.Join(masksDir, fname), raw, 0o644) == nil {
+								b.MaskPath = fname
+								maskSaved = true
+							}
+						}
+					}
+				}
+				if needsInverseWarp && !maskSaved {
+					// Never keep transformed-space RLE/mask metadata when the mask could not be inverse-warped.
+					b.MaskRLE = nil
+					b.MaskArea = 0
+					b.MaskPath = ""
+				}
+				boxes = append(boxes, b)
+			}
+
+			// If this step is a downstream segmenter (SAM 2.1 / SAM 3), preserve previously rejected VLM boxes alongside newly segmented boxes.
+			finalBoxes = boxes
+			if modelKey == ModelSAM3 || modelKey == ModelSAM2 {
+				for _, pb := range existingBoxes {
 					if pb.Rejected {
 						finalBoxes = append(finalBoxes, pb)
 					}
 				}
 			}
+		}
+
+		points := it.Points
+		if needsInverseWarp && len(points) > 0 {
+			points = InverseMapPoints(points, outTF)
 		}
 
 		stepSnapMap := map[string]any{
@@ -741,9 +799,17 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 		}
 		stepSnap, _ := json.Marshal(stepSnapMap)
 
-		// Only populate DB width/height from step output when image is still in original unwarped dimensions.
+		// Only populate DB width/height from original unwarped dimensions.
 		storeW, storeH := it.Width, it.Height
-		if needsInverseWarp {
+		if inputTF == nil && it.OrigWidth > 0 && it.OrigHeight > 0 {
+			storeW, storeH = it.OrigWidth, it.OrigHeight
+		} else if needsInverseWarp {
+			if outTF != nil && outTF.SrcSize[0] > 0 && outTF.SrcSize[1] > 0 {
+				storeW, storeH = outTF.SrcSize[0], outTF.SrcSize[1]
+			} else {
+				storeW, storeH = 0, 0
+			}
+		} else if inputTF != nil || (modelKey == ModelOpenCV && outputImgRel != "") {
 			storeW, storeH = 0, 0
 		}
 		tag, err := s.db.Exec(ctx, `UPDATE prelabel_job_images

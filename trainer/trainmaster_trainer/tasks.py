@@ -250,15 +250,20 @@ class TaskWorker:
         )
         missing_all = set(missing_modules(unique_modules, self._find_spec))
         kinds = []
+        alt_only_kinds: set[str] = set()
         for kind, modules in REQUIRED_MODULES.items():
             missing = [m for m in modules if m in missing_all]
             alt_modules = ALT_REQUIRED_MODULES.get(kind)
             alt_ok = bool(alt_modules) and all(m not in missing_all for m in alt_modules)
             if not missing or alt_ok:
                 kinds.append(kind)
+                if missing and alt_ok:
+                    alt_only_kinds.add(kind)
                 if self._kinds is not None and kind not in self._kinds:
                     enabled_mods = modules if not missing else (alt_modules or modules)
-                    log.info("%s tasks enabled: %s can be imported now", kind, ", ".join(enabled_mods))
+                    log.info(
+                        "%s tasks enabled: %s can be imported now", kind, ", ".join(enabled_mods)
+                    )
             elif self._kinds is None or kind in self._kinds:
                 log.info(
                     "not claiming %s tasks: cannot find %s (install the trainer requirements, "
@@ -267,11 +272,12 @@ class TaskWorker:
                     ", ".join(missing),
                 )
         self._kinds = kinds
+        self._alt_only_kinds = alt_only_kinds
         self._kinds_checked_at = now
         return kinds
 
     def _maybe_report_prelabel_capabilities(self, kinds: Sequence[str]) -> None:
-        if prelabel_mod.KIND_STEP not in kinds:
+        if prelabel_mod.KIND_STEP not in kinds and prelabel_mod.KIND_INVOKE not in kinds:
             return
         now = self._clock()
         if (
@@ -279,11 +285,10 @@ class TaskWorker:
             and now - self._prelabel_reported_at < CAPABILITY_RECHECK
         ):
             return
-        self._prelabel_reported_at = now
         try:
             models_dir = prelabel_mod.resolve_models_dir(self.data_dir, self.state_dir)
             caps = prelabel_mod.probe_capabilities(models_dir)
-            prelabel_mod.report_capabilities(
+            ok = prelabel_mod.report_capabilities(
                 self.client,
                 self.node_key,
                 models_dir,
@@ -292,6 +297,8 @@ class TaskWorker:
                 serve_port_min=self.prelabel_serve_port_min,
                 serve_port_max=self.prelabel_serve_port_max,
             )
+            if ok:
+                self._prelabel_reported_at = now
         except Exception:
             log.debug("failed to probe/report prelabel capabilities", exc_info=True)
 
@@ -299,9 +306,18 @@ class TaskWorker:
         epoch = self.registration.wait_registered(REGISTRATION_POLL)
         if epoch is None or self._stop.is_set():
             return
-        kinds = self.kinds()
+        kinds = list(self.kinds())
+        alt_only = getattr(self, "_alt_only_kinds", set())
+        if alt_only and self._prelabel_reported_at is None:
+            # A lightweight cv2-only node must report capabilities before claiming prelabel tasks
+            # so the server's nodeCanRunModel guard will not dispatch torch-only AI tasks to it.
+            self._maybe_report_prelabel_capabilities(kinds)
+            if self._prelabel_reported_at is None:
+                kinds = [k for k in kinds if k not in alt_only]
         if not kinds:
-            self._wait(CAPABILITY_RECHECK)
+            self._wait(
+                min(CAPABILITY_RECHECK, self._backoff.next()) if alt_only else CAPABILITY_RECHECK
+            )
             return
 
         started = self._clock()

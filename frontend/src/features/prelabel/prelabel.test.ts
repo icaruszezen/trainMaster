@@ -24,6 +24,11 @@ import {
   parseHeatmapOpacity,
 } from "@/features/prelabel/components/heatmap-controls"
 import {
+  inverseMapBoxesWithTransform,
+  inverseMapPointsWithTransform,
+  projectResultToOriginalSpace,
+} from "@/features/prelabel/coord-transform"
+import {
   AI_CONFIG_PATH,
   aiConfigPath,
   isMovedConfigTab,
@@ -41,6 +46,7 @@ import {
   pickDefaultPresetKey,
   presetProducesHeatmaps,
   presetUsesVLM,
+  remapDraftStepReferences,
   resolvePresetSteps,
   stepNeedsInputBoxes,
   stepNeedsOKSamples,
@@ -476,6 +482,106 @@ describe("industrial autolabel pipeline helpers", () => {
     expect(stepNeedsInputBoxes("box_filter", {})).toBe(true)
     expect(stepDisplayName("opencv")).toBe("OpenCV Python 脚本")
     expect(stepNeedsInputBoxes("opencv", {})).toBe(false)
+  })
+
+  it("inverse-maps OpenCV boxes/points and guards mismatched ROI overlays on original image view", () => {
+    const roiAndResize = {
+      type: "homography",
+      // ROI offset (-40, -20) then 2x scale: x' = 2*(x - 40), y' = 2*(y - 20)
+      matrix: [
+        [2, 0, -80],
+        [0, 2, -40],
+        [0, 0, 1],
+      ] as [
+        [number, number, number],
+        [number, number, number],
+        [number, number, number],
+      ],
+      src_size: [200, 100] as [number, number],
+      dst_size: [200, 120] as [number, number],
+    }
+
+    const mappedBoxes = inverseMapBoxesWithTransform(
+      [{ x1: 20, y1: 20, x2: 100, y2: 60, label: "scratch", score: 0.9 }],
+      roiAndResize
+    )
+    expect(mappedBoxes).toHaveLength(1)
+    expect(mappedBoxes![0]).toMatchObject({ x1: 50, y1: 30, x2: 90, y2: 50 })
+
+    const mappedPts = inverseMapPointsWithTransform([[40, 30]], roiAndResize)
+    expect(mappedPts).toEqual([[60, 35]])
+
+    const proj = projectResultToOriginalSpace(
+      {
+        model: "opencv",
+        width: 200,
+        height: 120,
+        boxes: [{ x1: 20, y1: 20, x2: 100, y2: 60, label: "scratch", score: 0.9 }],
+        points: [[40, 30]],
+        output_image_b64: "iVBORw==",
+        mask_overlay_b64: "iVBORw==",
+        heatmap_b64: "iVBORw==",
+        coord_transform: roiAndResize,
+      },
+      { width: 200, height: 100 }
+    )
+    expect(proj.inverseMapped).toBe(true)
+    expect(proj.maskOverlayCompatible).toBe(false)
+    expect(proj.heatmapCompatible).toBe(false)
+    expect(proj.boxes[0]).toMatchObject({ x1: 50, y1: 30, x2: 90, y2: 50 })
+    expect(proj.points).toEqual([[60, 35]])
+
+    // Output size differs from original without coord_transform -> suppress mismatched overlays
+    const unmapped = projectResultToOriginalSpace(
+      {
+        model: "opencv",
+        width: 100,
+        height: 60,
+        boxes: [{ x1: 5, y1: 5, x2: 20, y2: 20, label: "d", score: 0.8 }],
+        output_image_b64: "iVBORw==",
+      },
+      { width: 200, height: 100 }
+    )
+    expect(unmapped.unmappedGeometryWarning).toBe(true)
+    expect(unmapped.boxes).toEqual([])
+    expect(unmapped.maskOverlayCompatible).toBe(false)
+    expect(unmapped.heatmapCompatible).toBe(false)
+  })
+
+  it("remaps OpenCV image_source_step and ok_samples_source_step cleanly on step reorder and deletion", () => {
+    const initial = [
+      { uid: "s0", model: "groundingdino" as const },
+      { uid: "s1", model: "opencv" as const, process_ok_samples: true },
+      {
+        uid: "s2",
+        model: "anomalib" as const,
+        image_source_step: 1,
+        ok_samples_source_step: 1,
+      },
+      { uid: "s3", model: "vlm" as const, image_source_step: 1 },
+    ]
+
+    // 1. Removing step 0 shifts references from 1 -> 0
+    const afterRemoveFirst = remapDraftStepReferences(initial, initial.slice(1))
+    expect(afterRemoveFirst[0].process_ok_samples).toBe(true)
+    expect(afterRemoveFirst[1].image_source_step).toBe(0)
+    expect(afterRemoveFirst[1].ok_samples_source_step).toBe(0)
+    expect(afterRemoveFirst[2].image_source_step).toBe(0)
+
+    // 2. Moving OpenCV step AFTER Anomalib clears invalid backward reference and clears process_ok_samples
+    const swapped = [initial[0], initial[2], initial[1], initial[3]]
+    const afterSwap = remapDraftStepReferences(initial, swapped)
+    expect(afterSwap[1].image_source_step).toBeUndefined()
+    expect(afterSwap[1].ok_samples_source_step).toBeUndefined()
+    expect(afterSwap[2].process_ok_samples).toBeUndefined()
+    expect(afterSwap[3].image_source_step).toBe(2)
+
+    // 3. Deleting the OpenCV step clears all references pointing to it
+    const withoutCV = initial.filter((s) => s.uid !== "s1")
+    const afterDeleteCV = remapDraftStepReferences(initial, withoutCV)
+    expect(afterDeleteCV[1].image_source_step).toBeUndefined()
+    expect(afterDeleteCV[1].ok_samples_source_step).toBeUndefined()
+    expect(afterDeleteCV[2].image_source_step).toBeUndefined()
   })
 })
 

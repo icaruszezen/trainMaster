@@ -1116,5 +1116,36 @@ func TestOpenCVNodeValidationAndPrelabelCompilation(t *testing.T) {
 	if !dagRes.Valid || len(dagRes.Warnings) > 0 {
 		t.Fatalf("expected OpenCV custom scalar -> if_else DAG to be valid without warnings, got errors=%+v warnings=%+v", dagRes.Errors, dagRes.Warnings)
 	}
-}
 
+	// 4. OpenCV referencing Start.ok_reference marks Prelabel.NeedsOKSamples=true so job creation collects OK ref images.
+	refOnly := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "开始", Outputs: startOutputs(false, true, false, false)},
+			{
+				ID:      "cv",
+				Type:    NodeOpenCV,
+				Title:   "参考图差分",
+				Params:  map[string]any{"code": "def run(i,p,c): return {'boxes': []}"},
+				Inputs:  map[string]InputBinding{"image": ref("s", "image"), "ok_reference": ref("s", "ok_reference")},
+				Outputs: cvOutputs,
+			},
+			{
+				ID:      "e",
+				Type:    NodeEnd,
+				Title:   "结束",
+				Outputs: []NodeOutputField{{Key: "boxes", Label: "框", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"boxes": ref("cv", "boxes")},
+			},
+		},
+		Edges: []Edge{
+			edge("er1", "s", HandleOut, "cv"),
+			edge("er2", "cv", HandleOut, "e"),
+		},
+	}
+	refRes := ValidateGraph(refOnly)
+	if !refRes.Valid || !refRes.PrelabelCompatible || !refRes.Prelabel.NeedsOKSamples {
+		t.Fatalf("expected OpenCV ok_reference graph to compile with NeedsOKSamples=true, got valid=%v compat=%v needsOK=%v reasons=%v",
+			refRes.Valid, refRes.PrelabelCompatible, refRes.Prelabel.NeedsOKSamples, refRes.Prelabel.Reasons)
+	}
+}

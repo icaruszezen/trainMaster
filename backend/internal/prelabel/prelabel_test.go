@@ -751,5 +751,22 @@ func TestOpenCVNormalizePipeline(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected ImageSourceStep referencing groundingdino to fail")
 	}
-}
 
+	// 5. Zero-weight OpenCV model rejects weight upload/delete/download operations.
+	if _, err := validateWeightTarget(ModelOpenCV, "anything.pt"); err == nil {
+		t.Fatal("expected validateWeightTarget to reject zero-weight opencv")
+	}
+	svc := &Service{}
+	if err := svc.DeleteModelWeights(context.Background(), ModelOpenCV); err == nil {
+		t.Fatal("expected DeleteModelWeights to reject zero-weight opencv")
+	}
+	if _, err := svc.StartWeightDownload(context.Background(), ModelOpenCV, "auto"); err == nil {
+		t.Fatal("expected StartWeightDownload to reject zero-weight opencv")
+	}
+
+	// 6. stepBoundServiceID never routes an OpenCV step to a resident service.
+	cvSteps := []PipelineStep{{Model: ModelOpenCV, Params: map[string]any{"code": "def run(i,p,c): return {}"}}}
+	if got := stepBoundServiceID(cvSteps, map[string]int64{"0": 99}, 0); got != 0 {
+		t.Fatalf("expected stepBoundServiceID=0 for opencv step, got %d", got)
+	}
+}

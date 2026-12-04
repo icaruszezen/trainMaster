@@ -103,41 +103,54 @@ def decode_mask_png_b64(encoded: str) -> Any:
 
 
 def decode_mask_rle(rle: Mapping[str, Any]) -> Any:
-    """将标准 COCO RLE（支持未压缩 counts 列表或压缩字符串）解码为 uint8 (H, W) 0/255 数组。"""
+    """将标准 COCO RLE（支持未压缩 counts 列表、逗号分隔计数或 LEB128 压缩字符串）解码为 uint8 (H, W) 0/255 数组。"""
     import numpy as np
 
     size = rle.get("size")
     counts = rle.get("counts")
-    if not isinstance(size, Sequence) or len(size) != 2:
+    if isinstance(size, np.ndarray):
+        size = size.tolist()
+    if not isinstance(size, Sequence) or isinstance(size, (str, bytes)) or len(size) != 2:
         raise ValueError("无效的 mask_rle.size")
     h, w = int(size[0]), int(size[1])
     if h <= 0 or w <= 0:
         raise ValueError("无效的 mask_rle 尺寸")
 
+    if isinstance(counts, np.ndarray):
+        counts = counts.tolist()
     if isinstance(counts, list):
         runs = [int(x) for x in counts]
     elif isinstance(counts, (str, bytes)):
-        s = counts.encode("ascii") if isinstance(counts, str) else counts
-        runs = []
-        p = 0
-        m = 0
-        n = len(s)
-        while p < n:
-            x = 0
-            k = 0
-            more = True
-            while more and p < n:
-                c = s[p] - 48
-                x |= (c & 0x1F) << (5 * k)
-                more = bool(c & 0x20)
-                p += 1
-                k += 1
-                if not more and (c & 0x10):
-                    x |= -1 << (5 * k)
-            if m > 2:
-                x += runs[m - 2]
-            runs.append(x)
-            m += 1
+        if isinstance(counts, str) and "," in counts:
+            runs = [int(tok.strip()) for tok in counts.split(",") if tok.strip()]
+        else:
+            s = counts.encode("ascii") if isinstance(counts, str) else counts
+            runs = []
+            p = 0
+            m = 0
+            n = len(s)
+            while p < n:
+                x = 0
+                k = 0
+                more = True
+                while more:
+                    if p >= n:
+                        raise ValueError("mask_rle.counts 压缩数据截断")
+                    c = s[p] - 48
+                    if c < 0:
+                        raise ValueError(f"mask_rle.counts 包含非法字节：{s[p]}")
+                    x |= (c & 0x1F) << (5 * k)
+                    more = bool(c & 0x20)
+                    p += 1
+                    k += 1
+                    if not more and (c & 0x10):
+                        x |= -1 << (5 * k)
+                if m > 2:
+                    x += runs[m - 2]
+                if x < 0:
+                    raise ValueError(f"mask_rle.counts 解码得到负游程：{x}")
+                runs.append(x)
+                m += 1
     else:
         raise ValueError("无效的 mask_rle.counts")
 
@@ -163,6 +176,16 @@ def _matrix_to_list(mat: Any) -> list[list[float]]:
     return [[float(mat[r][c]) for c in range(3)] for r in range(3)]
 
 
+def _as_seq(val: Any) -> Sequence[Any] | None:
+    import numpy as np
+
+    if isinstance(val, np.ndarray):
+        return val.tolist()
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+        return val
+    return None
+
+
 def identity_transform(width: int, height: int) -> dict[str, Any]:
     return {
         "type": "identity",
@@ -181,6 +204,8 @@ def roi_crop(
 ) -> tuple[Any, dict[str, Any]]:
     """按像素坐标裁剪 ROI 区域，并返回 (裁剪后图像, 标准 coord_transform)。"""
     h, w = int(img.shape[0]), int(img.shape[1])
+    if h <= 0 or w <= 0:
+        raise ValueError(f"roi_crop 输入图像尺寸无效：{(h, w)}")
     ix1 = max(0, min(w - 1, int(round(min(x1, x2)))))
     iy1 = max(0, min(h - 1, int(round(min(y1, y2)))))
     ix2 = max(ix1 + 1, min(w, int(round(max(x1, x2)))))
@@ -211,6 +236,8 @@ def resize(
     import cv2
 
     sh, sw = int(img.shape[0]), int(img.shape[1])
+    if sh <= 0 or sw <= 0:
+        raise ValueError(f"resize 输入图像尺寸无效：{(sh, sw)}")
     dw = max(1, int(round(width)))
     dh = max(1, int(round(height)))
     interp = (
@@ -246,30 +273,48 @@ def warp_affine(
     import numpy as np
 
     sh, sw = int(img.shape[0]), int(img.shape[1])
+    if sh <= 0 or sw <= 0:
+        raise ValueError(f"warp_affine 输入图像尺寸无效：{(sh, sw)}")
     m = np.asarray(matrix, dtype=np.float64)
     if m.shape == (3, 3):
-        m23 = m[:2, :]
+        if abs(float(m[2, 2])) < 1e-12:
+            raise ValueError("warp_affine 3×3 矩阵末行无效（m[2,2] 接近 0）")
+        m_norm = m / float(m[2, 2])
+        if abs(float(m_norm[2, 0])) > 1e-7 or abs(float(m_norm[2, 1])) > 1e-7:
+            raise ValueError(
+                "warp_affine 仅支持仿射矩阵（末行须为 [0, 0, 1]）；透视变换请使用 tm_cv.warp_perspective"
+            )
+        m23 = m_norm[:2, :]
     elif m.shape == (2, 3):
         m23 = m
     else:
         raise ValueError(f"warp_affine 需要 2×3 或 3×3 矩阵，当前形状：{m.shape}")
     dw, dh = (int(dsize[0]), int(dsize[1])) if dsize is not None else (sw, sh)
     dw, dh = max(1, dw), max(1, dh)
+    eff_flags = flags if flags is not None else cv2.INTER_LINEAR
     warped = cv2.warpAffine(
         img,
         m23.astype(np.float32),
         (dw, dh),
-        flags=flags if flags is not None else cv2.INTER_LINEAR,
+        flags=eff_flags,
         borderMode=border_mode if border_mode is not None else cv2.BORDER_REPLICATE,
         borderValue=border_value,
     )
-    mat3 = [
-        [float(m23[0, 0]), float(m23[0, 1]), float(m23[0, 2])],
-        [float(m23[1, 0]), float(m23[1, 1]), float(m23[1, 2])],
-        [0.0, 0.0, 1.0],
-    ]
+    mat3 = np.array(
+        [
+            [float(m23[0, 0]), float(m23[0, 1]), float(m23[0, 2])],
+            [float(m23[1, 0]), float(m23[1, 1]), float(m23[1, 2])],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    if eff_flags & cv2.WARP_INVERSE_MAP:
+        det = float(np.linalg.det(mat3))
+        if not math.isfinite(det) or abs(det) < 1e-12:
+            raise ValueError("warp_affine 传入了 WARP_INVERSE_MAP，但矩阵奇异无法求逆")
+        mat3 = np.linalg.inv(mat3)
     tf = normalize_coord_transform(
-        {"type": "affine", "matrix": mat3}, sw, sh, dw, dh
+        {"type": "affine", "matrix": _matrix_to_list(mat3)}, sw, sh, dw, dh
     )
     return warped, tf
 
@@ -288,21 +333,30 @@ def warp_perspective(
     import numpy as np
 
     sh, sw = int(img.shape[0]), int(img.shape[1])
+    if sh <= 0 or sw <= 0:
+        raise ValueError(f"warp_perspective 输入图像尺寸无效：{(sh, sw)}")
     m = np.asarray(matrix, dtype=np.float64)
     if m.shape != (3, 3):
         raise ValueError(f"warp_perspective 需要 3×3 矩阵，当前形状：{m.shape}")
     dw, dh = (int(dsize[0]), int(dsize[1])) if dsize is not None else (sw, sh)
     dw, dh = max(1, dw), max(1, dh)
+    eff_flags = flags if flags is not None else cv2.INTER_LINEAR
     warped = cv2.warpPerspective(
         img,
         m,
         (dw, dh),
-        flags=flags if flags is not None else cv2.INTER_LINEAR,
+        flags=eff_flags,
         borderMode=border_mode if border_mode is not None else cv2.BORDER_REPLICATE,
         borderValue=border_value,
     )
+    fwd_m = m
+    if eff_flags & cv2.WARP_INVERSE_MAP:
+        det = float(np.linalg.det(m))
+        if not math.isfinite(det) or abs(det) < 1e-12:
+            raise ValueError("warp_perspective 传入了 WARP_INVERSE_MAP，但矩阵奇异无法求逆")
+        fwd_m = np.linalg.inv(m)
     tf = normalize_coord_transform(
-        {"type": "homography", "matrix": _matrix_to_list(m)}, sw, sh, dw, dh
+        {"type": "homography", "matrix": _matrix_to_list(fwd_m)}, sw, sh, dw, dh
     )
     return warped, tf
 
@@ -318,18 +372,34 @@ def rotate(
 ) -> tuple[Any, dict[str, Any]]:
     """旋转图像并返回 (旋转后图像, 标准 coord_transform)。"""
     import cv2
+    import numpy as np
 
     sh, sw = int(img.shape[0]), int(img.shape[1])
+    if sh <= 0 or sw <= 0:
+        raise ValueError(f"rotate 输入图像尺寸无效：{(sh, sw)}")
     cx, cy = center if center is not None else (sw / 2.0, sh / 2.0)
     m = cv2.getRotationMatrix2D((float(cx), float(cy)), float(angle_deg), float(scale))
     dw, dh = sw, sh
     if keep_bounds:
-        cos_v = abs(float(m[0, 0]))
-        sin_v = abs(float(m[0, 1]))
-        dw = max(1, int(round(sh * sin_v + sw * cos_v)))
-        dh = max(1, int(round(sh * cos_v + sw * sin_v)))
-        m[0, 2] += (dw / 2.0) - cx
-        m[1, 2] += (dh / 2.0) - cy
+        # Compute exact bounding box of all 4 rotated image corners so arbitrary center/scale never clips.
+        corners = np.array(
+            [
+                [0.0, 0.0, 1.0],
+                [float(sw), 0.0, 1.0],
+                [float(sw), float(sh), 1.0],
+                [0.0, float(sh), 1.0],
+            ],
+            dtype=np.float64,
+        )
+        transformed = corners @ m.T
+        min_x = float(np.min(transformed[:, 0]))
+        max_x = float(np.max(transformed[:, 0]))
+        min_y = float(np.min(transformed[:, 1]))
+        max_y = float(np.max(transformed[:, 1]))
+        dw = max(1, int(math.ceil(max_x - min_x)))
+        dh = max(1, int(math.ceil(max_y - min_y)))
+        m[0, 2] -= min_x
+        m[1, 2] -= min_y
     return warp_affine(img, m, dsize=(dw, dh), border_value=border_value)
 
 
@@ -383,22 +453,25 @@ def normalize_coord_transform(
         elif tf_type == "identity":
             mat3 = np.eye(3, dtype=np.float64)
         elif tf_type == "roi":
-            if "offset" in raw and isinstance(raw["offset"], Sequence) and len(raw["offset"]) >= 2:
-                ox, oy = float(raw["offset"][0]), float(raw["offset"][1])
+            offset_seq = _as_seq(raw.get("offset"))
+            if offset_seq is not None and len(offset_seq) >= 2:
+                ox, oy = float(offset_seq[0]), float(offset_seq[1])
             elif "x1" in raw and "y1" in raw:
                 ox, oy = float(raw["x1"]), float(raw["y1"])
             else:
                 raise ValueError("coord_transform (roi) 缺少 offset=[x, y] 或 x1/y1 字段")
             sx, sy = 1.0, 1.0
-            if "scale" in raw and isinstance(raw["scale"], Sequence) and len(raw["scale"]) >= 2:
-                sx, sy = float(raw["scale"][0]), float(raw["scale"][1])
+            scale_seq = _as_seq(raw.get("scale"))
+            if scale_seq is not None and len(scale_seq) >= 2:
+                sx, sy = float(scale_seq[0]), float(scale_seq[1])
             mat3 = np.array(
                 [[sx, 0.0, -ox * sx], [0.0, sy, -oy * sy], [0.0, 0.0, 1.0]],
                 dtype=np.float64,
             )
         elif tf_type == "resize":
-            if "scale" in raw and isinstance(raw["scale"], Sequence) and len(raw["scale"]) >= 2:
-                sx, sy = float(raw["scale"][0]), float(raw["scale"][1])
+            scale_seq = _as_seq(raw.get("scale"))
+            if scale_seq is not None and len(scale_seq) >= 2:
+                sx, sy = float(scale_seq[0]), float(scale_seq[1])
             elif src_w > 0 and src_h > 0 and dst_w > 0 and dst_h > 0:
                 sx, sy = float(dst_w) / float(src_w), float(dst_h) / float(src_h)
             else:
@@ -408,12 +481,14 @@ def normalize_coord_transform(
             raise ValueError(
                 "coord_transform 缺少有效的 matrix 字段或支持的 type（roi/resize/affine/homography/identity）"
             )
-        if isinstance(raw.get("src_size"), Sequence) and len(raw["src_size"]) == 2:
-            sw, sh = int(raw["src_size"][0]), int(raw["src_size"][1])
+        src_seq = _as_seq(raw.get("src_size"))
+        if src_seq is not None and len(src_seq) == 2:
+            sw, sh = int(src_seq[0]), int(src_seq[1])
             if sw > 0 and sh > 0:
                 src_w, src_h = sw, sh
-        if isinstance(raw.get("dst_size"), Sequence) and len(raw["dst_size"]) == 2:
-            dw, dh = int(raw["dst_size"][0]), int(raw["dst_size"][1])
+        dst_seq = _as_seq(raw.get("dst_size"))
+        if dst_seq is not None and len(dst_seq) == 2:
+            dw, dh = int(dst_seq[0]), int(dst_seq[1])
             if dw > 0 and dh > 0:
                 dst_w, dst_h = dw, dh
     else:
@@ -428,9 +503,7 @@ def normalize_coord_transform(
             mat3 = arr
             tf_type = "homography"
         else:
-            raise ValueError(
-                f"coord_transform 必须为字典或 2×3/3×3 矩阵，当前形状：{arr.shape}"
-            )
+            raise ValueError(f"coord_transform 必须为字典或 2×3/3×3 矩阵，当前形状：{arr.shape}")
 
     if not np.all(np.isfinite(mat3)):
         raise ValueError("coord_transform.matrix 包含 NaN 或 Inf 非法数值")
@@ -497,9 +570,7 @@ def boxes_from_mask(
         sm = np.asarray(score_map, dtype=np.float32)
         if sm.ndim == 2 and sm.size > 0:
             score_grid = (
-                sm
-                if sm.shape == (h, w)
-                else cv2.resize(sm, (w, h), interpolation=cv2.INTER_LINEAR)
+                sm if sm.shape == (h, w) else cv2.resize(sm, (w, h), interpolation=cv2.INTER_LINEAR)
             )
 
     candidates: list[tuple[float, dict[str, Any], Any]] = []
@@ -653,7 +724,9 @@ def _normalize_single_mask(mask: Any, target_w: int, target_h: int, idx: int) ->
     import numpy as np
 
     if not isinstance(mask, np.ndarray):
-        raise ValueError(f"输出字段 masks[{idx}] 必须为 numpy.ndarray，当前类型：{type(mask).__name__}")
+        raise ValueError(
+            f"输出字段 masks[{idx}] 必须为 numpy.ndarray，当前类型：{type(mask).__name__}"
+        )
     arr = mask
     if arr.ndim == 3 and arr.shape[2] == 1:
         arr = arr[:, :, 0]
@@ -674,31 +747,40 @@ def _normalize_single_box(
     max_h: int,
     default_label: str,
 ) -> dict[str, Any]:
-    if isinstance(raw_box, Sequence) and not isinstance(raw_box, (str, bytes)):
-        if len(raw_box) < 4:
+    seq = _as_seq(raw_box)
+    if seq is not None:
+        if len(seq) < 4:
             raise ValueError(f"输出字段 boxes[{idx}] 坐标序列至少需要 4 个数值 [x1, y1, x2, y2]")
-        x1, y1, x2, y2 = (float(raw_box[0]), float(raw_box[1]), float(raw_box[2]), float(raw_box[3]))
-        label = str(raw_box[4]) if len(raw_box) >= 5 and raw_box[4] else default_label
-        score = float(raw_box[5]) if len(raw_box) >= 6 and raw_box[5] is not None else 1.0
+        x1, y1, x2, y2 = (float(seq[0]), float(seq[1]), float(seq[2]), float(seq[3]))
+        label = str(seq[4]) if len(seq) >= 5 and seq[4] else default_label
+        score = float(seq[5]) if len(seq) >= 6 and seq[5] is not None else 1.0
         extra: dict[str, Any] = {}
     elif isinstance(raw_box, Mapping):
+        xyxy_seq = _as_seq(raw_box.get("xyxy"))
+        bbox_seq = _as_seq(raw_box.get("bbox"))
         if all(k in raw_box for k in ("x1", "y1", "x2", "y2")):
             x1 = float(raw_box["x1"])
             y1 = float(raw_box["y1"])
             x2 = float(raw_box["x2"])
             y2 = float(raw_box["y2"])
-        elif "xyxy" in raw_box and isinstance(raw_box["xyxy"], Sequence) and len(raw_box["xyxy"]) >= 4:
-            c = raw_box["xyxy"]
-            x1, y1, x2, y2 = float(c[0]), float(c[1]), float(c[2]), float(c[3])
-        elif "bbox" in raw_box and isinstance(raw_box["bbox"], Sequence) and len(raw_box["bbox"]) >= 4:
+        elif xyxy_seq is not None and len(xyxy_seq) >= 4:
+            x1, y1, x2, y2 = (
+                float(xyxy_seq[0]),
+                float(xyxy_seq[1]),
+                float(xyxy_seq[2]),
+                float(xyxy_seq[3]),
+            )
+        elif bbox_seq is not None and len(bbox_seq) >= 4:
             # COCO [x, y, w, h] shorthand
-            c = raw_box["bbox"]
-            bx, by, bw, bh = float(c[0]), float(c[1]), float(c[2]), float(c[3])
+            bx, by, bw, bh = (
+                float(bbox_seq[0]),
+                float(bbox_seq[1]),
+                float(bbox_seq[2]),
+                float(bbox_seq[3]),
+            )
             x1, y1, x2, y2 = bx, by, bx + bw, by + bh
         else:
-            raise ValueError(
-                f"输出字段 boxes[{idx}] 缺少标准坐标键 (x1, y1, x2, y2) 或 bbox/xyxy"
-            )
+            raise ValueError(f"输出字段 boxes[{idx}] 缺少标准坐标键 (x1, y1, x2, y2) 或 bbox/xyxy")
         label = str(raw_box.get("label") or default_label or "defect")
         raw_sc = raw_box.get("score")
         score = float(raw_sc) if raw_sc is not None else 1.0
@@ -708,6 +790,7 @@ def _normalize_single_box(
             "sources",
             "review_status",
             "rejected",
+            "mask_path",
             "mask_rle",
             "mask_area",
             "mask_score",
@@ -788,13 +871,15 @@ def _render_heatmap_b64(score_map: Any, base_bgr: Any) -> tuple[str, str, list[i
         norm = np.clip(resized, 0.0, 1.0)
     elif max_score > min_score:
         norm = np.clip((resized - min_score) / (max_score - min_score), 0.0, 1.0)
+    elif max_score > 0.0:
+        norm = np.ones_like(resized, dtype=np.float32)
     else:
         norm = np.zeros_like(resized, dtype=np.float32)
 
     heat_u8 = np.clip(norm * 255.0, 0, 255).astype(np.uint8)
+    # Emit pure JET pseudocolor PNG matching DINOv2/Anomalib/MuSc for PrelabelCanvas blending.
     heat_color = cv2.applyColorMap(heat_u8, cv2.COLORMAP_JET)
-    blended = cv2.addWeighted(base_bgr, 0.55, heat_color, 0.45, 0)
-    heatmap_b64 = encode_png_b64(blended)
+    heatmap_b64 = encode_png_b64(heat_color)
     raw_b64, raw_shape = industrial_ops.encode_raw_heatmap_b64(arr)
     return heatmap_b64, raw_b64, raw_shape, max_score
 
@@ -843,14 +928,18 @@ def normalize_opencv_output(
             raw_out["heatmap"], out_bgr
         )
 
-    # 4. Optional masks (single 2D ndarray OR list of 2D ndarrays)
+    # 4. Optional masks (single 2D ndarray, 3D (N, H, W) stack, OR list of 2D ndarrays)
     raw_masks = raw_out.get("masks")
     single_mask_passed = False
     norm_masks: list[Any] = []
     if raw_masks is not None:
         if isinstance(raw_masks, np.ndarray):
-            single_mask_passed = True
-            norm_masks = [_normalize_single_mask(raw_masks, out_w, out_h, 0)]
+            if raw_masks.ndim == 3 and raw_masks.shape[2] != 1:
+                for mi in range(int(raw_masks.shape[0])):
+                    norm_masks.append(_normalize_single_mask(raw_masks[mi], out_w, out_h, mi))
+            else:
+                single_mask_passed = True
+                norm_masks = [_normalize_single_mask(raw_masks, out_w, out_h, 0)]
         elif isinstance(raw_masks, Sequence) and not isinstance(raw_masks, (str, bytes)):
             for mi, m in enumerate(raw_masks):
                 if m is None:
@@ -859,29 +948,41 @@ def normalize_opencv_output(
                     norm_masks.append(_normalize_single_mask(m, out_w, out_h, mi))
         else:
             raise ValueError(
-                f"输出字段 masks 必须为 2D numpy.ndarray 或其列表，当前类型：{type(raw_masks).__name__}"
+                f"输出字段 masks 必须为 2D/3D numpy.ndarray 或其列表，当前类型：{type(raw_masks).__name__}"
             )
 
     # 5. Boxes (explicit OR derived from masks OR pass-through from inputs["boxes"])
     boxes: list[dict[str, Any]] = []
     aligned_masks: list[Any | None] = []
+    boxes_passthrough = False
     if "boxes" in raw_out:
         raw_boxes = raw_out["boxes"]
         if raw_boxes is None:
             boxes = []
-        elif isinstance(raw_boxes, Sequence) and not isinstance(raw_boxes, (str, bytes)):
-            for bi, rb in enumerate(raw_boxes):
+        else:
+            box_seq = _as_seq(raw_boxes)
+            if box_seq is None:
+                raise ValueError(
+                    f"输出字段 boxes 必须为列表或二维坐标数组，当前类型：{type(raw_boxes).__name__}"
+                )
+            for bi, rb in enumerate(box_seq):
                 nb = _normalize_single_box(rb, bi, out_w, out_h, default_label)
                 if nb["x2"] > nb["x1"] and nb["y2"] > nb["y1"]:
                     boxes.append(nb)
-                    if bi < len(norm_masks):
+                    if single_mask_passed and len(box_seq) > 1:
+                        # Crop a shared semantic mask per box rather than assigning it only to box 0.
+                        cropped_m = np.zeros((out_h, out_w), dtype=np.uint8)
+                        ix1 = max(0, min(out_w, int(math.floor(nb["x1"]))))
+                        iy1 = max(0, min(out_h, int(math.floor(nb["y1"]))))
+                        ix2 = max(ix1, min(out_w, int(math.ceil(nb["x2"]))))
+                        iy2 = max(iy1, min(out_h, int(math.ceil(nb["y2"]))))
+                        if ix2 > ix1 and iy2 > iy1:
+                            cropped_m[iy1:iy2, ix1:ix2] = norm_masks[0][iy1:iy2, ix1:ix2]
+                        aligned_masks.append(cropped_m if np.any(cropped_m > 0) else None)
+                    elif bi < len(norm_masks):
                         aligned_masks.append(norm_masks[bi])
                     else:
                         aligned_masks.append(None)
-        else:
-            raise ValueError(
-                f"输出字段 boxes 必须为列表，当前类型：{type(raw_boxes).__name__}"
-            )
     elif norm_masks:
         # User returned masks without boxes -> automatically derive tight boxes!
         if single_mask_passed:
@@ -910,9 +1011,11 @@ def normalize_opencv_output(
                 )
                 aligned_masks.append(m_bin)
     else:
-        # Pass-through upstream boxes unchanged.
+        # Pass-through upstream boxes unchanged in INPUT (orig_w x orig_h) coordinates.
+        # Mark boxes_passthrough so the backend never double-inverts them by this step's coord_transform.
+        boxes_passthrough = True
         for bi, rb in enumerate(input_boxes or []):
-            nb = _normalize_single_box(rb, bi, out_w, out_h, default_label)
+            nb = _normalize_single_box(rb, bi, orig_w, orig_h, default_label)
             if nb["x2"] > nb["x1"] and nb["y2"] > nb["y1"]:
                 boxes.append(nb)
                 aligned_masks.append(None)
@@ -938,18 +1041,20 @@ def normalize_opencv_output(
             overlay[fg] = (overlay[fg].astype(np.float32) * 0.55 + color * 0.45).astype(np.uint8)
         mask_overlay_b64 = encode_png_b64(overlay)
 
-    # 6. Optional points
+    # 6. Optional points (supports list of [x, y] OR NumPy (N, 2) ndarray)
     points: list[list[float]] = []
     if "points" in raw_out and raw_out["points"] is not None:
         raw_pts = raw_out["points"]
-        if not isinstance(raw_pts, Sequence) or isinstance(raw_pts, (str, bytes)):
+        pts_seq = _as_seq(raw_pts)
+        if pts_seq is None:
             raise ValueError(
-                f"输出字段 points 必须为 [[x, y], ...] 列表，当前类型：{type(raw_pts).__name__}"
+                f"输出字段 points 必须为 [[x, y], ...] 列表或 (N, 2) 数组，当前类型：{type(raw_pts).__name__}"
             )
-        for pi, pt in enumerate(raw_pts):
-            if not isinstance(pt, Sequence) or isinstance(pt, (str, bytes)) or len(pt) < 2:
+        for pi, pt in enumerate(pts_seq):
+            pt_seq = _as_seq(pt)
+            if pt_seq is None or len(pt_seq) < 2:
                 raise ValueError(f"输出字段 points[{pi}] 必须为二元坐标 [x, y]")
-            px, py = float(pt[0]), float(pt[1])
+            px, py = float(pt_seq[0]), float(pt_seq[1])
             if not (math.isfinite(px) and math.isfinite(py)):
                 raise ValueError(f"输出字段 points[{pi}] 包含非法数值")
             points.append(
@@ -1003,6 +1108,8 @@ def normalize_opencv_output(
         "max_score": max_score,
         "scalars": scalars,
     }
+    if boxes_passthrough:
+        res["boxes_passthrough"] = True
     if points:
         res["points"] = points
     if masks_b64:

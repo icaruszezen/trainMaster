@@ -4016,6 +4016,7 @@ def _invoke_runner_infer(
     ok_reference_path: str | None = None,
     mask_paths: list[str] | None = None,
     heatmap_path: str | None = None,
+    input_coord_transform: dict[str, Any] | None = None,
     role: str | None = None,
     image_id: Any = None,
 ) -> dict[str, Any]:
@@ -4032,6 +4033,8 @@ def _invoke_runner_infer(
         kwargs["mask_paths"] = mask_paths
     if "heatmap_path" in sig.parameters and heatmap_path is not None:
         kwargs["heatmap_path"] = heatmap_path
+    if "input_coord_transform" in sig.parameters and input_coord_transform is not None:
+        kwargs["input_coord_transform"] = input_coord_transform
     if "role" in sig.parameters and role is not None:
         kwargs["role"] = role
     if "image_id" in sig.parameters and image_id is not None:
@@ -4127,6 +4130,9 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
                                 if isinstance(it.get("mask_paths"), list)
                                 else None,
                                 heatmap_path=it.get("heatmap_path"),
+                                input_coord_transform=it.get("input_coord_transform")
+                                if isinstance(it.get("input_coord_transform"), dict)
+                                else None,
                                 role=it.get("role"),
                                 image_id=it.get("id"),
                             )
@@ -4146,8 +4152,15 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
             req_params = req.get("params") if isinstance(req.get("params"), dict) else None
             req_ok_paths = req.get("ok_paths") if isinstance(req.get("ok_paths"), list) else None
             req_ok_ref = req.get("ok_reference_path")
-            req_mask_paths = req.get("mask_paths") if isinstance(req.get("mask_paths"), list) else None
+            req_mask_paths = (
+                req.get("mask_paths") if isinstance(req.get("mask_paths"), list) else None
+            )
             req_heatmap_path = req.get("heatmap_path")
+            req_input_tf = (
+                req.get("input_coord_transform")
+                if isinstance(req.get("input_coord_transform"), dict)
+                else None
+            )
             req_role = req.get("role")
         except Exception as exc:
             return fail(f"推理请求格式无效：{exc}")
@@ -4162,6 +4175,7 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
                 ok_reference_path=str(req_ok_ref) if req_ok_ref else None,
                 mask_paths=req_mask_paths,
                 heatmap_path=str(req_heatmap_path) if req_heatmap_path else None,
+                input_coord_transform=req_input_tf,
                 role=str(req_role) if req_role else None,
                 image_id=item_id,
             )
@@ -4173,8 +4187,13 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m trainmaster_trainer.prelabel.worker")
-    parser.add_argument("--spec", required=True, help="JSON spec")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--spec", help="JSON spec")
+    group.add_argument("--spec-file", help="Path to JSON spec file")
     args = parser.parse_args(argv)
+    spec_text = (
+        Path(args.spec_file).read_text(encoding="utf-8") if args.spec_file else str(args.spec or "")
+    )
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
@@ -4182,7 +4201,7 @@ def main(argv: list[str] | None = None) -> int:
     json_out = os.fdopen(os.dup(1), "w", encoding="utf-8")
     os.dup2(2, 1)
     with contextlib.redirect_stdout(sys.stderr):
-        return serve(args.spec, sys.stdin.buffer, json_out)
+        return serve(spec_text, sys.stdin.buffer, json_out)
 
 
 if __name__ == "__main__":

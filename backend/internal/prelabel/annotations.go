@@ -868,6 +868,7 @@ func (j Job) GeneratedReviewIDPtr() *int64 {
 }
 
 type okRefCandidate struct {
+	jobImgID  int64
 	datasetID int64
 	imageID   int64
 	fileName  string
@@ -875,8 +876,18 @@ type okRefCandidate struct {
 	desc      []float64
 }
 
-func (s *Service) loadOKRefPool(ctx context.Context, jobID int64) []okRefCandidate {
-	rows, err := s.db.Query(ctx, `SELECT dataset_id, image_id, file_name
+func (s *Service) readOKSampleBytes(ctx context.Context, jobID, jobImgID, datasetID, imageID int64, okSrcStep *int) ([]byte, error) {
+	if okSrcStep != nil && *okSrcStep >= 0 && jobImgID > 0 {
+		p := filepath.Join(s.jobDir(jobID), "step_ok_images", stepOKImageFileName(*okSrcStep, jobImgID))
+		if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
+			return raw, nil
+		}
+	}
+	return s.readDatasetImageBytes(ctx, datasetID, imageID)
+}
+
+func (s *Service) loadOKRefPool(ctx context.Context, jobID int64, okSrcStep *int) []okRefCandidate {
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, file_name
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role <> 'target'
 		ORDER BY CASE WHEN role = 'ok_reference' THEN 0 ELSE 1 END, position
@@ -888,10 +899,10 @@ func (s *Service) loadOKRefPool(ctx context.Context, jobID int64) []okRefCandida
 	var pool []okRefCandidate
 	for rows.Next() {
 		var c okRefCandidate
-		if rows.Scan(&c.datasetID, &c.imageID, &c.fileName) != nil {
+		if rows.Scan(&c.jobImgID, &c.datasetID, &c.imageID, &c.fileName) != nil {
 			continue
 		}
-		raw, rerr := s.readDatasetImageBytes(ctx, c.datasetID, c.imageID)
+		raw, rerr := s.readOKSampleBytes(ctx, jobID, c.jobImgID, c.datasetID, c.imageID, okSrcStep)
 		if rerr != nil {
 			continue
 		}
@@ -911,6 +922,7 @@ func (s *Service) loadOKRefPool(ctx context.Context, jobID int64) []okRefCandida
 func (s *Service) resolveNearestOKForTarget(
 	ctx context.Context,
 	jobID int64,
+	okSrcStep *int,
 	pool []okRefCandidate,
 	targetImg image.Image,
 	preferredOKDatasetID, preferredOKImageID *int64,
@@ -925,12 +937,13 @@ func (s *Service) resolveNearestOKForTarget(
 		}
 		// Preferred OK image exceeded the 120-image pool cap; load it on demand so DINOv2 match is honored.
 		if preferredOKDatasetID != nil && *preferredOKDatasetID > 0 {
-			if raw, err := s.readDatasetImageBytes(ctx, *preferredOKDatasetID, *preferredOKImageID); err == nil {
+			var jobImgID int64
+			var fname string
+			_ = s.db.QueryRow(ctx, `SELECT id, file_name FROM prelabel_job_images
+				WHERE job_id = $1 AND dataset_id = $2 AND image_id = $3 LIMIT 1`,
+				jobID, *preferredOKDatasetID, *preferredOKImageID).Scan(&jobImgID, &fname)
+			if raw, err := s.readOKSampleBytes(ctx, jobID, jobImgID, *preferredOKDatasetID, *preferredOKImageID, okSrcStep); err == nil {
 				if img, derr := decodeImageBytes(raw); derr == nil {
-					var fname string
-					_ = s.db.QueryRow(ctx, `SELECT file_name FROM prelabel_job_images
-						WHERE job_id = $1 AND dataset_id = $2 AND image_id = $3 LIMIT 1`,
-						jobID, *preferredOKDatasetID, *preferredOKImageID).Scan(&fname)
 					did, iid := *preferredOKDatasetID, *preferredOKImageID
 					return resizeProportionalRGBA(img, vlmFullMaxSide), fname, &did, &iid, nil
 				}
@@ -984,7 +997,7 @@ func (s *Service) runStandaloneVLMRelabel(
 	defer release()
 
 	// Load OK reference pool once for nearest-OK selection.
-	okPool := s.loadOKRefPool(ctx, jobID)
+	okPool := s.loadOKRefPool(ctx, jobID, nil)
 
 	type targetRow struct {
 		id                 int64
@@ -1097,7 +1110,7 @@ func (s *Service) runStandaloneVLMRelabel(
 					continue
 				}
 
-				refImg, refFile, matchedDID, matchedIID, matchedScore := s.resolveNearestOKForTarget(ctx, jobID, okPool, targetImg, tr.nearestOKDatasetID, tr.nearestOKImageID)
+				refImg, refFile, matchedDID, matchedIID, matchedScore := s.resolveNearestOKForTarget(ctx, jobID, nil, okPool, targetImg, tr.nearestOKDatasetID, tr.nearestOKImageID)
 				if tr.nearestOKImageID == nil && matchedIID != nil {
 					_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET nearest_ok_dataset_id = $2, nearest_ok_image_id = $3, nearest_ok_score = $4 WHERE id = $1`,
 						tr.id, matchedDID, matchedIID, matchedScore)

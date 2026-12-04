@@ -904,6 +904,11 @@ func compilePrelabel(
 				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的 OK 正样本输入仅支持绑定「开始」节点或上游 OpenCV 节点的「预处理 OK 图集 (ok_samples)」输出", n.Title))
 			}
 		}
+		if n.Type == NodeOpenCV {
+			if okRefB, ok := n.Inputs["ok_reference"]; ok && okRefB.Mode == BindRef && okRefB.SourceNodeID == startNode.ID {
+				comp.NeedsOKSamples = true
+			}
+		}
 
 		// Verify box binding aligns with linear step semantics (allow skipping intermediate OpenCV pass-through nodes).
 		if b, ok := n.Inputs["boxes"]; ok && b.Mode == BindRef && b.SourceNodeID != "" {

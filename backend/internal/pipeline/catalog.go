@@ -24,7 +24,7 @@ var PortTypeCatalog = []PortTypeMeta{
 	{Type: PortBoolean, Label: "布尔值", Color: "rose"},
 }
 
-// NodeCatalog lists all 17 built-in node specifications for visual pipeline authoring.
+// NodeCatalog lists all 18 built-in node specifications for visual pipeline authoring.
 var NodeCatalog = []NodeSpec{
 	{
 		Type:          NodeStart,

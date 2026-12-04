@@ -37,7 +37,7 @@ func (s *Service) weightUploadPath(uploadID int64) string {
 // validateWeightTarget ensures targetPath matches one of the allowed weight paths of model.
 func validateWeightTarget(modelKey, targetPath string) (WeightFileSpec, error) {
 	spec, ok := FindModelSpec(modelKey)
-	if !ok || !IsLocalModel(modelKey) {
+	if !ok || !IsLocalModel(modelKey) || len(spec.Weights) == 0 {
 		return WeightFileSpec{}, &Error{Kind: ErrInvalid, Message: "该模型不需要本地权重文件"}
 	}
 	clean := path.Clean("/" + strings.TrimSpace(targetPath))
@@ -245,7 +245,7 @@ func (s *Service) CancelWeightUpload(ctx context.Context, modelKey string, uploa
 // DeleteModelWeights removes all weight files for a local model from /data/prelabel/models/.
 func (s *Service) DeleteModelWeights(_ context.Context, modelKey string) error {
 	spec, ok := FindModelSpec(modelKey)
-	if !ok || !IsLocalModel(modelKey) {
+	if !ok || !IsLocalModel(modelKey) || len(spec.Weights) == 0 {
 		return &Error{Kind: ErrNotFound, Message: "模型不存在或没有本地权重"}
 	}
 	for _, w := range spec.Weights {
@@ -261,8 +261,9 @@ func (s *Service) DeleteModelWeights(_ context.Context, modelKey string) error {
 
 // StartWeightDownload queues a weight download job (claimed by an online training node with internet/mirror access).
 func (s *Service) StartWeightDownload(ctx context.Context, modelKey, source string) (WeightDownload, error) {
-	if _, ok := FindModelSpec(modelKey); !ok || !IsLocalModel(modelKey) {
-		return WeightDownload{}, &Error{Kind: ErrInvalid, Message: "该模型不支持权重下载"}
+	spec, ok := FindModelSpec(modelKey)
+	if !ok || !IsLocalModel(modelKey) || len(spec.Weights) == 0 {
+		return WeightDownload{}, &Error{Kind: ErrInvalid, Message: "该模型不需要下载权重文件"}
 	}
 	source = strings.TrimSpace(source)
 	if source == "" {

@@ -273,11 +273,23 @@ func InverseWarpMaskPNG(pngBytes []byte, fwd *CoordTransform) ([]byte, *MaskRLE,
 	}
 	// Flatten transformed mask to fast boolean grid.
 	dstMask := make([]uint8, dstW*dstH)
-	for y := 0; y < dstH; y++ {
-		for x := 0; x < dstW; x++ {
-			r, g, b, _ := srcImg.At(sb.Min.X+x, sb.Min.Y+y).RGBA()
-			if r > 0x7fff || g > 0x7fff || b > 0x7fff {
-				dstMask[y*dstW+x] = 1
+	if graySrc, ok := srcImg.(*image.Gray); ok {
+		for y := 0; y < dstH; y++ {
+			srcRow := graySrc.Pix[(y)*graySrc.Stride : (y)*graySrc.Stride+dstW]
+			dstRow := dstMask[y*dstW : (y+1)*dstW]
+			for x := 0; x < dstW; x++ {
+				if srcRow[x] > 127 {
+					dstRow[x] = 1
+				}
+			}
+		}
+	} else {
+		for y := 0; y < dstH; y++ {
+			for x := 0; x < dstW; x++ {
+				r, g, b, _ := srcImg.At(sb.Min.X+x, sb.Min.Y+y).RGBA()
+				if r > 0x7fff || g > 0x7fff || b > 0x7fff {
+					dstMask[y*dstW+x] = 1
+				}
 			}
 		}
 	}
@@ -301,6 +313,7 @@ func InverseWarpMaskPNG(pngBytes []byte, fwd *CoordTransform) ([]byte, *MaskRLE,
 	for oy := 0; oy < origH; oy++ {
 		fy := float64(oy) + 0.5
 		rowOff := oy * origW
+		pixOff := oy * outGray.Stride
 		for ox := 0; ox < origW; ox++ {
 			fx := float64(ox) + 0.5
 			dx, dy, ok := ApplyHomographyPoint(m, fx, fy)
@@ -314,7 +327,7 @@ func InverseWarpMaskPNG(pngBytes []byte, fwd *CoordTransform) ([]byte, *MaskRLE,
 			}
 			if dstMask[iy*dstW+ix] == 1 {
 				outBin[rowOff+ox] = 1
-				outGray.SetGray(ox, oy, color.Gray{Y: 255})
+				outGray.Pix[pixOff+ox] = 255
 				area++
 				if ox < minX {
 					minX = ox

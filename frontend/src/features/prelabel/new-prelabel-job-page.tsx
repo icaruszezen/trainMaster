@@ -97,6 +97,7 @@ import {
   pickDefaultPresetKey,
   presetProducesHeatmaps,
   presetUsesVLM,
+  remapDraftStepReferences,
   resolvePresetSteps,
   stepNeedsInputBoxes,
   stepNeedsOKSamples,
@@ -615,7 +616,12 @@ export function NewPrelabelJobPage() {
         ]
       })
     } else {
-      setPipeline((prev) => prev.filter((s) => s.model !== optModel))
+      setPipeline((prev) =>
+        remapDraftStepReferences(
+          prev,
+          prev.filter((s) => s.model !== optModel)
+        )
+      )
     }
   }
 
@@ -684,7 +690,7 @@ export function NewPrelabelJobPage() {
       const copy = [...prev]
       const [item] = copy.splice(idx, 1)
       copy.splice(next, 0, item)
-      return copy
+      return remapDraftStepReferences(prev, copy)
     })
   }
 
@@ -692,7 +698,12 @@ export function NewPrelabelJobPage() {
     setUserTouchedPreset(true)
     setSelectedPipelineTemplate(null)
     setPresetKey("custom")
-    setPipeline((prev) => prev.filter((_, i) => i !== idx))
+    setPipeline((prev) =>
+      remapDraftStepReferences(
+        prev,
+        prev.filter((_, i) => i !== idx)
+      )
+    )
   }
 
   const handleSubmit = async () => {
