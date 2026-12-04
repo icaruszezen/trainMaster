@@ -50,10 +50,46 @@ const OUTPUT_ANCHOR_Y = 44
 const IF_TRUE_ANCHOR_Y = 66
 const IF_FALSE_ANCHOR_Y = 100
 
-type Viewport = {
+export type CanvasViewport = {
   x: number
   y: number
   zoom: number
+}
+
+export type CanvasPanState = {
+  startClientX: number
+  startClientY: number
+  origX: number
+  origY: number
+}
+
+type Viewport = CanvasViewport
+
+/**
+ * Builds a pure React state updater for canvas panning by snapshotting target
+ * coordinates eagerly, so clearing `panStateRef.current` on pointerup/cancel
+ * before React flushes batched updates can never dereference null.
+ */
+export function createPanViewportUpdater(
+  pan: CanvasPanState,
+  clientX: number,
+  clientY: number
+): (vp: CanvasViewport) => CanvasViewport {
+  const nextX = pan.origX + (clientX - pan.startClientX)
+  const nextY = pan.origY + (clientY - pan.startClientY)
+  return (vp) =>
+    vp.x === nextX && vp.y === nextY ? vp : { ...vp, x: nextX, y: nextY }
+}
+
+/**
+ * Allows canvas panning only on middle-button press or primary-button press
+ * directly on the canvas background (preventing right-click from sticking).
+ */
+export function shouldStartCanvasPan(
+  button: number,
+  isCanvasBackground: boolean
+): boolean {
+  return button === 1 || (button === 0 && isCanvasBackground)
 }
 
 type PendingConnection = {
@@ -150,12 +186,7 @@ export function PipelineCanvas({
   const onCancelMoveNodeRef = useRef(onCancelMoveNode)
   const onConnectNodesRef = useRef(onConnectNodes)
 
-  const panStateRef = useRef<{
-    startClientX: number
-    startClientY: number
-    origX: number
-    origY: number
-  } | null>(null)
+  const panStateRef = useRef<CanvasPanState | null>(null)
 
   const nodeDragRef = useRef<{
     nodeId: string
@@ -342,14 +373,9 @@ export function PipelineCanvas({
     }
 
     const onPointerMove = (e: PointerEvent) => {
-      if (panStateRef.current) {
-        const dx = e.clientX - panStateRef.current.startClientX
-        const dy = e.clientY - panStateRef.current.startClientY
-        setViewport((vp) => ({
-          ...vp,
-          x: panStateRef.current!.origX + dx,
-          y: panStateRef.current!.origY + dy,
-        }))
+      const pan = panStateRef.current
+      if (pan) {
+        setViewport(createPanViewportUpdater(pan, e.clientX, e.clientY))
         return
       }
       if (nodeDragRef.current) {
@@ -403,10 +429,12 @@ export function PipelineCanvas({
       }
       const conn = pendingConnRef.current
       if (conn) {
+        pendingConnRef.current = null
         const targetId = resolveTargetNodeAt(e.clientX, e.clientY)
         if (targetId && targetId !== conn.sourceId) {
           onConnectNodesRef.current(conn.sourceId, conn.sourceHandle, targetId)
         }
+        hoveredTargetNodeIdRef.current = null
         setPendingConn(null)
         setHoveredTargetNodeId(null)
       }
@@ -425,6 +453,8 @@ export function PipelineCanvas({
         }
       }
       if (pendingConnRef.current) {
+        pendingConnRef.current = null
+        hoveredTargetNodeIdRef.current = null
         setPendingConn(null)
         setHoveredTargetNodeId(null)
       }
@@ -443,8 +473,14 @@ export function PipelineCanvas({
   }, [clientToWorld])
 
   const handleCanvasPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    // Only pan when pressing directly on the canvas background or middle button.
-    if (e.button === 1 || e.target === e.currentTarget || (e.target as HTMLElement).dataset.canvasBg === "true") {
+    const isCanvasBg =
+      e.target === e.currentTarget ||
+      (e.target as HTMLElement | null)?.dataset?.canvasBg === "true"
+    // Only pan when pressing middle button or left button directly on the canvas background.
+    if (shouldStartCanvasPan(e.button, isCanvasBg)) {
+      if (e.button === 1) {
+        e.preventDefault()
+      }
       onSelectNode(null)
       onSelectEdge(null)
       panStateRef.current = {
@@ -482,16 +518,18 @@ export function PipelineCanvas({
   ) => {
     e.stopPropagation()
     e.preventDefault()
-    if (readOnly) return
+    if (readOnly || e.button !== 0) return
     const anchor = getOutputAnchor(node, handle)
-    setPendingConn({
+    const nextConn: PendingConnection = {
       sourceId: node.id,
       sourceHandle: handle,
       startX: anchor.x,
       startY: anchor.y,
       curX: anchor.x + 20,
       curY: anchor.y,
-    })
+    }
+    pendingConnRef.current = nextConn
+    setPendingConn(nextConn)
   }
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
@@ -866,12 +904,18 @@ export function PipelineCanvas({
               data-node-id={node.id}
               onPointerDown={(e) => handleNodePointerDown(e, node)}
               onPointerEnter={() => {
-                if (pendingConn && node.type !== "start" && pendingConn.sourceId !== node.id) {
+                const conn = pendingConnRef.current ?? pendingConn
+                if (conn && node.type !== "start" && conn.sourceId !== node.id) {
+                  hoveredTargetNodeIdRef.current = node.id
                   setHoveredTargetNodeId(node.id)
                 }
               }}
               onPointerLeave={() => {
-                if (hoveredTargetNodeId === node.id) {
+                if (
+                  hoveredTargetNodeIdRef.current === node.id ||
+                  hoveredTargetNodeId === node.id
+                ) {
+                  hoveredTargetNodeIdRef.current = null
                   setHoveredTargetNodeId(null)
                 }
               }}
