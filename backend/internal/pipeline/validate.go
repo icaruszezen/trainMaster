@@ -612,6 +612,17 @@ func ValidateGraph(raw Graph) ValidationResult {
 				}
 				validateRef(n, inp.Key, inp.Type, b, req, inp.Label)
 			}
+			if n.Type == NodeOpenCV {
+				if strings.TrimSpace(stringParam(n.Params, "code", "")) == "" {
+					addErr("opencv_empty_code", n.ID, "", "", fmt.Sprintf("OpenCV 节点「%s」的 Python 代码不能为空", n.Title))
+				}
+				if ts, okTS := floatParam(n.Params, "timeout_seconds"); okTS && (ts < 1 || ts > 120) {
+					addErr("invalid_param_range", n.ID, "", "", fmt.Sprintf("OpenCV 节点「%s」的单图超时时间 (%.0f 秒) 需在 1–120 秒之间", n.Title, ts))
+				}
+				if n.Binding.Mode == "service" {
+					addErr("opencv_service_not_supported", n.ID, "", "", fmt.Sprintf("OpenCV 节点「%s」不支持绑定常驻模型服务，请使用自动调度或指定算力节点", n.Title))
+				}
+			}
 			if n.Type == NodeBoxFilter {
 				minScore, okMin := floatParam(n.Params, "min_score")
 				maxScore, okMax := floatParam(n.Params, "max_score")
@@ -838,7 +849,11 @@ func compilePrelabel(
 		return comp
 	}
 
-	// Verify sequential image/box dataflow & build PipelineStep list.
+	// Verify sequential image/ok_samples/box dataflow & build PipelineStep list.
+	chainIdxByID := make(map[string]int, len(chain))
+	for i, n := range chain {
+		chainIdxByID[n.ID] = i
+	}
 	steps := make([]prelabel.PipelineStep, 0, len(chain))
 	for i, n := range chain {
 		spec, _ := FindNodeSpec(n.Type)
@@ -853,15 +868,44 @@ func compilePrelabel(
 				delete(params, "preset_id")
 			}
 		}
-
-		// Verify image input references the Start node's primary input image.
-		if imgB, ok := n.Inputs["image"]; ok && imgB.Mode == BindRef && imgB.SourceNodeID != "" {
-			if imgB.SourceNodeID != startNode.ID {
-				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的目标图片输入引用了中间节点产物，线性预标注引擎固定对原始目标图片执行推理", n.Title))
+		if n.Type == NodeOpenCV {
+			if pB, ok := n.Inputs["prompt"]; ok && pB.Mode == BindStatic && pB.StaticValue != nil {
+				params["prompt"] = fmt.Sprint(pB.StaticValue)
 			}
 		}
 
-		// Verify box binding aligns with linear step semantics.
+		// Verify image input references Start's original image OR an upstream OpenCV node's output image.
+		var imageSourceStep *int
+		if imgB, ok := n.Inputs["image"]; ok && imgB.Mode == BindRef && imgB.SourceNodeID != "" {
+			if imgB.SourceNodeID != startNode.ID {
+				srcIdx, inChain := chainIdxByID[imgB.SourceNodeID]
+				if inChain && srcIdx < i && chain[srcIdx].Type == NodeOpenCV && imgB.SourceOutput == "image" {
+					idxCopy := srcIdx
+					imageSourceStep = &idxCopy
+				} else {
+					comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的目标图片输入仅支持绑定「开始」原图或上游 OpenCV 节点的「处理后图片 (image)」输出", n.Title))
+				}
+			}
+		}
+
+		// Verify ok_samples input references Start's OK samples OR an upstream OpenCV node's ok_samples output.
+		var okSourceStep *int
+		if okB, ok := n.Inputs["ok_samples"]; ok && okB.Mode == BindRef && okB.SourceNodeID != "" {
+			if okB.SourceNodeID == startNode.ID {
+				if n.Type == NodeOpenCV {
+					comp.NeedsOKSamples = true
+				}
+			} else if srcIdx, inChain := chainIdxByID[okB.SourceNodeID]; inChain && srcIdx < i && chain[srcIdx].Type == NodeOpenCV && okB.SourceOutput == "ok_samples" {
+				idxCopy := srcIdx
+				okSourceStep = &idxCopy
+				steps[srcIdx].ProcessOKSamples = true
+				comp.NeedsOKSamples = true
+			} else {
+				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的 OK 正样本输入仅支持绑定「开始」节点或上游 OpenCV 节点的「预处理 OK 图集 (ok_samples)」输出", n.Title))
+			}
+		}
+
+		// Verify box binding aligns with linear step semantics (allow skipping intermediate OpenCV pass-through nodes).
 		if b, ok := n.Inputs["boxes"]; ok && b.Mode == BindRef && b.SourceNodeID != "" {
 			if i == 0 {
 				if b.SourceNodeID == startNode.ID {
@@ -871,7 +915,19 @@ func compilePrelabel(
 					}
 				}
 			} else if b.SourceNodeID != chain[i-1].ID {
-				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的检测框输入未连接紧邻上游节点「%s」，线性预标注引擎按顺序传递检测框", n.Title, chain[i-1].Title))
+				srcIdx, inChain := chainIdxByID[b.SourceNodeID]
+				onlyOpenCVBetween := inChain && srcIdx < i
+				if onlyOpenCVBetween {
+					for mid := srcIdx + 1; mid < i; mid++ {
+						if chain[mid].Type != NodeOpenCV {
+							onlyOpenCVBetween = false
+							break
+						}
+					}
+				}
+				if !onlyOpenCVBetween {
+					comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的检测框输入未连接紧邻上游节点「%s」，线性预标注引擎按顺序传递检测框", n.Title, chain[i-1].Title))
+				}
 			}
 		}
 
@@ -889,14 +945,23 @@ func compilePrelabel(
 		if prelabel.StepRequiresOKSamples(n.Type, params) {
 			comp.NeedsOKSamples = true
 		}
-		if prelabel.ModelProducesHeatmaps(n.Type) {
-			comp.ProducesHeatmaps = true
+		if n.Type == NodeOpenCV {
+			if outHm, ok := nodeOutputs[n.ID]["heatmap"]; ok && outHm.Enabled {
+				comp.ProducesHeatmaps = true
+			}
+			if outMask, ok := nodeOutputs[n.ID]["masks"]; ok && outMask.Enabled {
+				comp.ProducesMasks = true
+			}
+		} else {
+			if prelabel.ModelProducesHeatmaps(n.Type) {
+				comp.ProducesHeatmaps = true
+			}
+			if prelabel.ModelProducesMasks(n.Type) {
+				comp.ProducesMasks = true
+			}
 		}
 		if n.Type == NodeVLM {
 			comp.UsesVLM = true
-		}
-		if prelabel.ModelProducesMasks(n.Type) {
-			comp.ProducesMasks = true
 		}
 		if i == 0 && prelabel.StepRequiresInputBoxes(n.Type, params) {
 			comp.NeedsInputBoxes = true
@@ -904,14 +969,16 @@ func compilePrelabel(
 		}
 
 		step := prelabel.PipelineStep{
-			StepIndex: i,
-			Model:     n.Type,
-			Params:    params,
+			StepIndex:           i,
+			Model:               n.Type,
+			Params:              params,
+			ImageSourceStep:     imageSourceStep,
+			OKSamplesSourceStep: okSourceStep,
 		}
 		if spec.IsLocalModel {
 			switch n.Binding.Mode {
 			case "service":
-				if n.Binding.ServiceID != nil && *n.Binding.ServiceID > 0 {
+				if n.Type != NodeOpenCV && n.Binding.ServiceID != nil && *n.Binding.ServiceID > 0 {
 					sid := *n.Binding.ServiceID
 					step.ServiceID = &sid
 				}

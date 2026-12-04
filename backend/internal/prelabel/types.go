@@ -27,6 +27,7 @@ const (
 	ModelSAM2           = "sam2"
 	ModelSAM3           = "sam3"
 	ModelVLM            = "vlm"
+	ModelOpenCV         = "opencv"
 	ModelBoxFilter      = "box_filter" // deterministic server-side box post-processing step
 )
 
@@ -361,12 +362,15 @@ type InputBoxSource struct {
 
 // PipelineStep is one ordered step in a pre-annotation job.
 type PipelineStep struct {
-	StepIndex int            `json:"step_index"`
-	Model     string         `json:"model"`
-	Params    map[string]any `json:"params"`
-	ServiceID *int64         `json:"service_id,omitempty"` // optional pinned resident model service
-	NodeID    *int64         `json:"node_id,omitempty"`    // optional pinned compute node (on-demand)
-	Device    string         `json:"device,omitempty"`     // optional GPU device ("cuda:0", "cpu", etc.)
+	StepIndex           int            `json:"step_index"`
+	Model               string         `json:"model"`
+	Params              map[string]any `json:"params"`
+	ServiceID           *int64         `json:"service_id,omitempty"`             // optional pinned resident model service
+	NodeID              *int64         `json:"node_id,omitempty"`                // optional pinned compute node (on-demand)
+	Device              string         `json:"device,omitempty"`                 // optional GPU device ("cuda:0", "cpu", etc.)
+	ImageSourceStep     *int           `json:"image_source_step,omitempty"`      // nil/-1 => original image; >=0 => output image from step N
+	OKSamplesSourceStep *int           `json:"ok_samples_source_step,omitempty"` // nil/-1 => original OK samples; >=0 => processed OK samples from step N
+	ProcessOKSamples    bool           `json:"process_ok_samples,omitempty"`     // true when downstream binds this opencv step's ok_samples output
 }
 
 // ProjectRef names a project associated with a pre-annotation job.
@@ -743,18 +747,22 @@ type InvokeInput struct {
 
 // InvokeResult holds the structured output of a single-model invocation.
 type InvokeResult struct {
-	Model          string         `json:"model"`
-	Width          int            `json:"width,omitempty"`
-	Height         int            `json:"height,omitempty"`
-	Boxes          []Box          `json:"boxes"`
-	Points         [][2]float64   `json:"points,omitempty"`
-	ImageVerdict   *ImageVerdict  `json:"image_verdict,omitempty"`
-	MaxScore       *float64       `json:"max_score,omitempty"`
-	HeatmapB64     string         `json:"heatmap_b64,omitempty"`
-	MaskOverlayB64 string         `json:"mask_overlay_b64,omitempty"`
-	ElapsedSeconds float64        `json:"elapsed_seconds,omitempty"`
-	Device         string         `json:"device,omitempty"`
-	Meta           map[string]any `json:"meta,omitempty"`
+	Model          string          `json:"model"`
+	Width          int             `json:"width,omitempty"`
+	Height         int             `json:"height,omitempty"`
+	Boxes          []Box           `json:"boxes"`
+	Points         [][2]float64    `json:"points,omitempty"`
+	ImageVerdict   *ImageVerdict   `json:"image_verdict,omitempty"`
+	MaxScore       *float64        `json:"max_score,omitempty"`
+	HeatmapB64     string          `json:"heatmap_b64,omitempty"`
+	MaskOverlayB64 string          `json:"mask_overlay_b64,omitempty"`
+	OutputImageB64 string          `json:"output_image_b64,omitempty"`
+	CoordTransform *CoordTransform `json:"coord_transform,omitempty"`
+	Scalars        map[string]any  `json:"scalars,omitempty"`
+	Logs           string          `json:"logs,omitempty"`
+	ElapsedSeconds float64         `json:"elapsed_seconds,omitempty"`
+	Device         string          `json:"device,omitempty"`
+	Meta           map[string]any  `json:"meta,omitempty"`
 }
 
 // Invocation records one standalone single-model call.
@@ -841,37 +849,49 @@ type NodeCapabilitiesInput struct {
 
 // StepTaskImage describes an image sent to the training node during a prelabel_step.
 type StepTaskImage struct {
-	ID        int64        `json:"id"` // prelabel_job_images.id
-	DatasetID int64        `json:"dataset_id"`
-	ImageID   int64        `json:"image_id"`
-	RelPath   string       `json:"rel_path"`
-	FileName  string       `json:"file_name"`
-	Role      string       `json:"role"`
-	Width     *int         `json:"width"`
-	Height    *int         `json:"height"`
-	Boxes     []Box        `json:"boxes,omitempty"`
-	Points    [][2]float64 `json:"points,omitempty"`
-	URL       string       `json:"url"`
+	ID            int64        `json:"id"` // prelabel_job_images.id
+	DatasetID     int64        `json:"dataset_id"`
+	ImageID       int64        `json:"image_id"`
+	RelPath       string       `json:"rel_path"`
+	FileName      string       `json:"file_name"`
+	Role          string       `json:"role"`
+	Width         *int         `json:"width"`
+	Height        *int         `json:"height"`
+	Boxes         []Box        `json:"boxes,omitempty"`
+	Points        [][2]float64 `json:"points,omitempty"`
+	URL           string       `json:"url"`
+	RawHeatmapURL string       `json:"raw_heatmap_url,omitempty"`
+	MaskURLs      []string     `json:"mask_urls,omitempty"`
 }
 
 // StepTask is handed to a training node when it claims a prelabel_step task.
 type StepTask struct {
-	Kind         string          `json:"kind"` // TaskKindStep
-	ID           int64           `json:"id"`   // job ID
-	StepIndex    int             `json:"step_index"`
-	Model        string          `json:"model"`
-	Device       string          `json:"device,omitempty"`
-	Params       map[string]any  `json:"params"`
-	LeaseSeconds int             `json:"lease_seconds"`
-	OKImages     []StepTaskImage `json:"ok_images"`
-	TargetCount  int             `json:"target_count"`
-	Remaining    int             `json:"remaining"`
-	ImagesURL    string          `json:"images_url"`
-	WeightsURL   string          `json:"weights_url"`
-	ProgressURL  string          `json:"progress_url"`
-	ResultsURL   string          `json:"results_url"`
-	CompleteURL  string          `json:"complete_url"`
-	FailURL      string          `json:"fail_url"`
+	Kind             string          `json:"kind"` // TaskKindStep
+	ID               int64           `json:"id"`   // job ID
+	StepIndex        int             `json:"step_index"`
+	Model            string          `json:"model"`
+	Device           string          `json:"device,omitempty"`
+	Params           map[string]any  `json:"params"`
+	LeaseSeconds     int             `json:"lease_seconds"`
+	OKImages         []StepTaskImage `json:"ok_images"`
+	ProcessOKSamples bool            `json:"process_ok_samples,omitempty"`
+	OKResultsURL     string          `json:"ok_results_url,omitempty"`
+	TargetCount      int             `json:"target_count"`
+	Remaining        int             `json:"remaining"`
+	ImagesURL        string          `json:"images_url"`
+	WeightsURL       string          `json:"weights_url"`
+	ProgressURL      string          `json:"progress_url"`
+	ResultsURL       string          `json:"results_url"`
+	CompleteURL      string          `json:"complete_url"`
+	FailURL          string          `json:"fail_url"`
+}
+
+// StepOKResultItem is one preprocessed OK sample image uploaded by an OpenCV step.
+type StepOKResultItem struct {
+	ID             int64  `json:"id"` // prelabel_job_images.id
+	OK             bool   `json:"ok"`
+	OutputImageB64 string `json:"output_image_b64,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 // StepTaskImagesPage is a paginated list of remaining target images for a step.
@@ -882,22 +902,26 @@ type StepTaskImagesPage struct {
 
 // StepResultItem is one target image's output uploaded by the training node.
 type StepResultItem struct {
-	ID                 int64        `json:"id"` // prelabel_job_images.id
-	OK                 bool         `json:"ok"`
-	Width              int          `json:"width,omitempty"`
-	Height             int          `json:"height,omitempty"`
-	Boxes              []Box        `json:"boxes"`
-	Points             [][2]float64 `json:"points,omitempty"`
-	MasksB64           []string     `json:"masks_b64,omitempty"`             // aligned with Boxes for mask-producing models (SAM 2.1/3, YOLOE-26, WeVisOne-VL)
-	HeatmapB64         string       `json:"heatmap_b64,omitempty"`           // optional PNG heatmap from DINOv2 / Anomalib / MuSc
-	RawHeatmapB64      string       `json:"raw_heatmap_b64,omitempty"`       // gzip-compressed float32 raw score map for instant re-thresholding
-	RawHeatmapShape    [2]int       `json:"raw_heatmap_shape,omitempty"`     // [grid_h, grid_w]
-	NearestOKDatasetID *int64       `json:"nearest_ok_dataset_id,omitempty"` // matched OK reference dataset ID
-	NearestOKImageID   *int64       `json:"nearest_ok_image_id,omitempty"`   // matched OK reference dataset_images.id
-	NearestOKScore     *float64     `json:"nearest_ok_score,omitempty"`      // cosine similarity with nearest OK
-	Aligned            bool         `json:"aligned,omitempty"`
-	MaxScore           *float64     `json:"max_score,omitempty"`
-	Error              string       `json:"error,omitempty"`
+	ID                 int64           `json:"id"` // prelabel_job_images.id
+	OK                 bool            `json:"ok"`
+	Width              int             `json:"width,omitempty"`
+	Height             int             `json:"height,omitempty"`
+	Boxes              []Box           `json:"boxes"`
+	Points             [][2]float64    `json:"points,omitempty"`
+	MasksB64           []string        `json:"masks_b64,omitempty"`             // aligned with Boxes for mask-producing models (SAM 2.1/3, YOLOE-26, WeVisOne-VL, OpenCV)
+	HeatmapB64         string          `json:"heatmap_b64,omitempty"`           // optional PNG heatmap from DINOv2 / Anomalib / MuSc / OpenCV
+	RawHeatmapB64      string          `json:"raw_heatmap_b64,omitempty"`       // gzip-compressed float32 raw score map for instant re-thresholding
+	RawHeatmapShape    [2]int          `json:"raw_heatmap_shape,omitempty"`     // [grid_h, grid_w]
+	OutputImageB64     string          `json:"output_image_b64,omitempty"`      // optional processed image PNG emitted by OpenCV node
+	CoordTransform     *CoordTransform `json:"coord_transform,omitempty"`       // optional 3x3 forward coordinate transform emitted by OpenCV node
+	Scalars            map[string]any  `json:"scalars,omitempty"`               // optional scalar outputs emitted by OpenCV node
+	Logs               string          `json:"logs,omitempty"`                  // optional captured stdout logs from OpenCV node
+	NearestOKDatasetID *int64          `json:"nearest_ok_dataset_id,omitempty"` // matched OK reference dataset ID
+	NearestOKImageID   *int64          `json:"nearest_ok_image_id,omitempty"`   // matched OK reference dataset_images.id
+	NearestOKScore     *float64        `json:"nearest_ok_score,omitempty"`      // cosine similarity with nearest OK
+	Aligned            bool            `json:"aligned,omitempty"`
+	MaxScore           *float64        `json:"max_score,omitempty"`
+	Error              string          `json:"error,omitempty"`
 }
 
 // StepResultsReceipt acknowledges a batch of step results.
@@ -916,6 +940,8 @@ type InvokeTask struct {
 	Params       map[string]any  `json:"params"`
 	ImageURL     string          `json:"image_url,omitempty"`
 	ImageB64     string          `json:"image_b64,omitempty"`
+	ReferenceURL string          `json:"reference_url,omitempty"`
+	ReferenceB64 string          `json:"reference_b64,omitempty"`
 	OKImages     []StepTaskImage `json:"ok_images,omitempty"`
 	Boxes        []Box           `json:"boxes,omitempty"`
 	Points       [][2]float64    `json:"points,omitempty"`

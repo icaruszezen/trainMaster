@@ -953,3 +953,168 @@ func TestServiceValidationAndLongCloneName(t *testing.T) {
 		t.Errorf("expected ListTemplates(ALL) to include builtins + created + cloned, got %d", len(allList))
 	}
 }
+
+func TestOpenCVNodeValidationAndPrelabelCompilation(t *testing.T) {
+	cvSpec, ok := FindNodeSpec(NodeOpenCV)
+	if !ok {
+		t.Fatal("missing opencv node spec in NodeCatalog")
+	}
+	if !cvSpec.IsPrelabelModel || !cvSpec.IsLocalModel {
+		t.Fatalf("expected opencv to be local prelabel model, got %+v", cvSpec)
+	}
+
+	// 1. OpenCV(image + ok_samples) -> Anomalib -> SAM 3 -> VLM(start.image) compiles cleanly!
+	cvOutputs := []NodeOutputField{
+		{Key: "image", Label: "处理后图片", Type: PortImage, Enabled: true, Builtin: true},
+		{Key: "ok_samples", Label: "预处理 OK 图集", Type: PortImageList, Enabled: true, Builtin: true},
+		{Key: "boxes", Label: "输出检测框", Type: PortBoxes, Enabled: true, Builtin: true},
+		{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, Enabled: true, Builtin: true},
+		{Key: "masks", Label: "像素级掩码", Type: PortMasks, Enabled: false, Builtin: true},
+		{Key: "max_score", Label: "最高得分", Type: PortNumber, Enabled: true, Builtin: true},
+		{Key: "box_count", Label: "输出框数量", Type: PortNumber, Enabled: true, Builtin: true},
+		{Key: "blur_var", Label: "清晰度", Type: PortNumber, Enabled: true, Builtin: false},
+	}
+	g := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "开始", Outputs: startOutputs(true, true, false, false)},
+			{
+				ID:      "cv",
+				Type:    NodeOpenCV,
+				Title:   "ROI预处理",
+				Params:  map[string]any{"code": "def run(inputs, params, ctx):\n    return {'image': inputs['image']}\n", "timeout_seconds": 20},
+				Inputs:  map[string]InputBinding{"image": ref("s", "image"), "ok_samples": ref("s", "ok_samples"), "prompt": {Mode: BindStatic, StaticValue: "roi"}},
+				Outputs: cvOutputs,
+			},
+			{
+				ID:     "anom",
+				Type:   NodeAnomalib,
+				Title:  "Anomalib",
+				Params: map[string]any{"algorithm": "patchcore"},
+				Inputs: map[string]InputBinding{"image": ref("cv", "image"), "ok_samples": ref("cv", "ok_samples")},
+				Outputs: []NodeOutputField{
+					{Key: "boxes", Label: "框", Type: PortBoxes, Enabled: true, Builtin: true},
+					{Key: "heatmap", Label: "热图", Type: PortHeatmap, Enabled: true, Builtin: true},
+				},
+			},
+			{
+				ID:     "vlm",
+				Type:   NodeVLM,
+				Title:  "VLM审核",
+				Params: map[string]any{"mode": "review"},
+				Inputs: map[string]InputBinding{"image": ref("s", "image"), "boxes": ref("anom", "boxes"), "ok_reference": ref("s", "ok_reference")},
+				Outputs: []NodeOutputField{
+					{Key: "boxes", Label: "框", Type: PortBoxes, Enabled: true, Builtin: true},
+					{Key: "verdicts", Label: "结论", Type: PortVerdict, Enabled: true, Builtin: true},
+				},
+			},
+			{
+				ID:      "e",
+				Type:    NodeEnd,
+				Title:   "结束",
+				Outputs: []NodeOutputField{{Key: "final_boxes", Label: "最终框", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"final_boxes": ref("vlm", "boxes")},
+			},
+		},
+		Edges: []Edge{
+			edge("e1", "s", HandleOut, "cv"),
+			edge("e2", "cv", HandleOut, "anom"),
+			edge("e3", "anom", HandleOut, "vlm"),
+			edge("e4", "vlm", HandleOut, "e"),
+		},
+	}
+	res := ValidateGraph(g)
+	if !res.Valid || !res.PrelabelCompatible {
+		t.Fatalf("expected OpenCV+Anomalib+VLM graph valid & compatible, got valid=%v errors=%+v reasons=%v", res.Valid, res.Errors, res.Prelabel.Reasons)
+	}
+	if len(res.Prelabel.Steps) != 3 {
+		t.Fatalf("expected 3 compiled steps, got %d", len(res.Prelabel.Steps))
+	}
+	if !res.Prelabel.Steps[0].ProcessOKSamples {
+		t.Fatal("expected OpenCV step 0 to have ProcessOKSamples=true")
+	}
+	if res.Prelabel.Steps[0].Params["prompt"] != "roi" {
+		t.Fatalf("expected static prompt folded into OpenCV params, got %+v", res.Prelabel.Steps[0].Params)
+	}
+	if res.Prelabel.Steps[1].ImageSourceStep == nil || *res.Prelabel.Steps[1].ImageSourceStep != 0 {
+		t.Fatalf("expected Anomalib step 1 ImageSourceStep=0, got %v", res.Prelabel.Steps[1].ImageSourceStep)
+	}
+	if res.Prelabel.Steps[1].OKSamplesSourceStep == nil || *res.Prelabel.Steps[1].OKSamplesSourceStep != 0 {
+		t.Fatalf("expected Anomalib step 1 OKSamplesSourceStep=0, got %v", res.Prelabel.Steps[1].OKSamplesSourceStep)
+	}
+	if res.Prelabel.Steps[2].ImageSourceStep != nil {
+		t.Fatalf("expected VLM step 2 bound to start.image to have nil ImageSourceStep, got %v", *res.Prelabel.Steps[2].ImageSourceStep)
+	}
+	if !res.Prelabel.NeedsOKSamples || !res.Prelabel.ProducesHeatmaps || !res.Prelabel.UsesVLM {
+		t.Fatalf("unexpected prelabel flags: %+v", res.Prelabel)
+	}
+
+	// 2. Empty code, invalid timeout, and service binding are caught by ValidateGraph.
+	bad := g
+	bad.Nodes = append([]Node(nil), g.Nodes...)
+	bad.Nodes[1].Params = map[string]any{"code": "   ", "timeout_seconds": 300}
+	bad.Nodes[1].Binding = NodeBinding{Mode: "service"}
+	badRes := ValidateGraph(bad)
+	if badRes.Valid {
+		t.Fatal("expected invalid OpenCV params/binding to fail validation")
+	}
+	if !hasIssueCode(badRes.Errors, "opencv_empty_code") || !hasIssueCode(badRes.Errors, "invalid_param_range") || !hasIssueCode(badRes.Errors, "opencv_service_not_supported") {
+		t.Fatalf("expected opencv_empty_code + invalid_param_range + opencv_service_not_supported, got %+v", badRes.Errors)
+	}
+
+	// 3. Custom OpenCV scalar output wired into if_else validates cleanly (DAG mode).
+	dag := Graph{
+		Version: 1,
+		Nodes: []Node{
+			{ID: "s", Type: NodeStart, Title: "开始", Outputs: startOutputs(false, false, false, false)},
+			{
+				ID:      "cv",
+				Type:    NodeOpenCV,
+				Title:   "清晰度筛选",
+				Params:  map[string]any{"code": "def run(i,p,c): return {'blur_var': 120.5}"},
+				Inputs:  map[string]InputBinding{"image": ref("s", "image")},
+				Outputs: cvOutputs,
+			},
+			{
+				ID:    "cond",
+				Type:  NodeIfElse,
+				Title: "清晰度判定",
+				Params: map[string]any{
+					"logical_operator": "and",
+					"conditions": []map[string]any{{
+						"id":             "c1",
+						"source_node_id": "cv",
+						"source_output":  "blur_var",
+						"operator":       "gte",
+						"value":          "100",
+					}},
+				},
+			},
+			{
+				ID:      "e1",
+				Type:    NodeEnd,
+				Title:   "放行",
+				Outputs: []NodeOutputField{{Key: "boxes", Label: "框", Type: PortBoxes, Enabled: true}},
+				Inputs:  map[string]InputBinding{"boxes": ref("cv", "boxes")},
+			},
+			{
+				ID:      "e2",
+				Type:    NodeEnd,
+				Title:   "复检",
+				Outputs: []NodeOutputField{{Key: "score", Label: "清晰度", Type: PortNumber, Enabled: true}},
+				Inputs:  map[string]InputBinding{"score": ref("cv", "blur_var")},
+			},
+		},
+		Edges: []Edge{
+			edge("ed1", "s", HandleOut, "cv"),
+			edge("ed2", "cv", HandleOut, "cond"),
+			edge("ed3", "cond", HandleTrue, "e1"),
+			edge("ed4", "cond", HandleFalse, "e2"),
+		},
+	}
+	dagRes := ValidateGraph(dag)
+	if !dagRes.Valid || len(dagRes.Warnings) > 0 {
+		t.Fatalf("expected OpenCV custom scalar -> if_else DAG to be valid without warnings, got errors=%+v warnings=%+v", dagRes.Errors, dagRes.Warnings)
+	}
+}
+

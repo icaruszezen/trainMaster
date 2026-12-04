@@ -55,6 +55,11 @@ REQUIRED_MODULES: dict[str, tuple[str, ...]] = {
     prelabel_mod.KIND_STEP: ("torch", "ultralytics"),
     prelabel_mod.KIND_WEIGHT_DOWNLOAD: ("torch", "ultralytics"),
 }
+# 轻量视觉脚本节点（仅安装 OpenCV + NumPy，无 PyTorch/Ultralytics）也可领取预标注调用/步骤以执行 OpenCV 节点。
+ALT_REQUIRED_MODULES: dict[str, tuple[str, ...]] = {
+    prelabel_mod.KIND_INVOKE: ("cv2", "numpy"),
+    prelabel_mod.KIND_STEP: ("cv2", "numpy"),
+}
 # 各类任务在状态目录 work/ 中的工作目录；任务线程启动时删除上次运行（进程崩溃、被强制结束）的残留。
 WORK_DIR_PATTERNS = (
     "model-export-*",
@@ -237,15 +242,23 @@ class TaskWorker:
         if self._kinds is not None and checked is not None and now - checked < CAPABILITY_RECHECK:
             return self._kinds
         # 同一轮检查里对每个模块只查一次，确保共享相同依赖的多类任务看到一致的快照。
-        unique_modules = list(dict.fromkeys(m for mods in REQUIRED_MODULES.values() for m in mods))
+        unique_modules = list(
+            dict.fromkeys(
+                [m for mods in REQUIRED_MODULES.values() for m in mods]
+                + [m for mods in ALT_REQUIRED_MODULES.values() for m in mods]
+            )
+        )
         missing_all = set(missing_modules(unique_modules, self._find_spec))
         kinds = []
         for kind, modules in REQUIRED_MODULES.items():
             missing = [m for m in modules if m in missing_all]
-            if not missing:
+            alt_modules = ALT_REQUIRED_MODULES.get(kind)
+            alt_ok = bool(alt_modules) and all(m not in missing_all for m in alt_modules)
+            if not missing or alt_ok:
                 kinds.append(kind)
                 if self._kinds is not None and kind not in self._kinds:
-                    log.info("%s tasks enabled: %s can be imported now", kind, ", ".join(modules))
+                    enabled_mods = modules if not missing else (alt_modules or modules)
+                    log.info("%s tasks enabled: %s can be imported now", kind, ", ".join(enabled_mods))
             elif self._kinds is None or kind in self._kinds:
                 log.info(
                     "not claiming %s tasks: cannot find %s (install the trainer requirements, "

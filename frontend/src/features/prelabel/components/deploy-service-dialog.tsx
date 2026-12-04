@@ -91,7 +91,7 @@ export function DeployServiceDialog({
 }: Props) {
   const qc = useQueryClient()
   const localModels = useMemo(
-    () => models.filter((m) => m.execution === "trainer"),
+    () => models.filter((m) => m.execution === "trainer" && m.key !== "opencv"),
     [models]
   )
   const nodesQ = useQuery({ ...prelabelServeNodesQuery(), enabled: open })

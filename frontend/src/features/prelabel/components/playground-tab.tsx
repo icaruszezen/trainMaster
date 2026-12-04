@@ -100,6 +100,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
   const [heatmapMode, setHeatmapMode] = useState<HeatmapViewMode>("overlay")
   const [heatmapOpacity, setHeatmapOpacity] = useState(DEFAULT_HEATMAP_OPACITY)
   const [showMask, setShowMask] = useState(true)
+  const [showOutputImage, setShowOutputImage] = useState(true)
   const [showRejected, setShowRejected] = useState(true)
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
 
@@ -122,7 +123,10 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
   const activeDatasetId = datasetId ?? datasets[0]?.id ?? null
 
   const matchingRunningServices = useMemo(
-    () => services.filter((s) => s.model === selectedModel && s.status === "running"),
+    () =>
+      selectedModel === "opencv"
+        ? []
+        : services.filter((s) => s.model === selectedModel && s.status === "running"),
     [services, selectedModel]
   )
   const onlineNodes = useMemo(
@@ -136,11 +140,12 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     selectedModel === "sam2" ||
     selectedModel === "sam3" ||
     selectedModel === "vlm" ||
+    selectedModel === "opencv" ||
     (selectedModel === "yoloe26" &&
       String(params.prompt_mode ?? "text").toLowerCase() === "visual")
 
   const effectiveService = useMemo(() => {
-    if (currentSpec?.execution === "server") return null
+    if (currentSpec?.execution === "server" || selectedModel === "opencv") return null
     if (executionTarget.startsWith("service:")) {
       const id = Number(executionTarget.slice("service:".length))
       return matchingRunningServices.find((s) => s.id === id) ?? null
@@ -154,6 +159,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     return null
   }, [
     currentSpec?.execution,
+    selectedModel,
     needsOKNow,
     executionTarget,
     matchingRunningServices,
@@ -213,7 +219,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     try {
       let routing: Pick<InvokeInput, "service_id" | "prefer_service" | "node_id" | "device"> = {}
       if (currentSpec?.execution !== "server") {
-        if (executionTarget.startsWith("service:")) {
+        if (selectedModel !== "opencv" && executionTarget.startsWith("service:")) {
           routing = { service_id: Number(executionTarget.slice("service:".length)) }
         } else if (executionTarget.startsWith("node:")) {
           const rest = executionTarget.slice("node:".length)
@@ -222,7 +228,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
           const device = rest.slice(sep + 1)
           routing = { prefer_service: false, node_id: nodeId, device }
         } else {
-          routing = { prefer_service: true }
+          routing = { prefer_service: selectedModel !== "opencv" }
         }
       }
 
@@ -264,6 +270,9 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     : null
   const maskUrl = invocation?.result?.mask_overlay_b64
     ? `data:image/png;base64,${invocation.result.mask_overlay_b64}`
+    : null
+  const outputImageUrl = invocation?.result?.output_image_b64
+    ? `data:image/png;base64,${invocation.result.output_image_b64}`
     : null
   const invokedService = invocation?.service_id
     ? services.find((s) => s.id === invocation.service_id) ?? null
@@ -327,9 +336,11 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="auto">
-                    自动（优先复用常驻服务，否则自动选空闲卡）
+                    {selectedModel === "opencv"
+                      ? "自动调度至空闲算力节点（默认 CPU，零权重）"
+                      : "自动（优先复用常驻服务，否则自动选空闲卡）"}
                   </SelectItem>
-                  {matchingRunningServices.length > 0 && (
+                  {selectedModel !== "opencv" && matchingRunningServices.length > 0 && (
                     <SelectGroup>
                       <SelectLabel>运行中的常驻服务（毫秒级直连）</SelectLabel>
                       {matchingRunningServices.map((svc) => (
@@ -344,17 +355,18 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                   {onlineNodes.map((node) => (
                     <SelectGroup key={node.id}>
                       <SelectLabel>按需执行 · {node.name}</SelectLabel>
-                      {node.gpus.map((g) => (
-                        <SelectItem
-                          key={`${node.id}-cuda-${g.index}`}
-                          value={`node:${node.id}:cuda:${g.index}`}
-                        >
-                          {node.name} · GPU #{g.index} {g.name}
-                          {g.memory_free_bytes != null
-                            ? `（空闲 ${formatBytes(g.memory_free_bytes)}）`
-                            : ""}
-                        </SelectItem>
-                      ))}
+                      {selectedModel !== "opencv" &&
+                        node.gpus.map((g) => (
+                          <SelectItem
+                            key={`${node.id}-cuda-${g.index}`}
+                            value={`node:${node.id}:cuda:${g.index}`}
+                          >
+                            {node.name} · GPU #{g.index} {g.name}
+                            {g.memory_free_bytes != null
+                              ? `（空闲 ${formatBytes(g.memory_free_bytes)}）`
+                              : ""}
+                          </SelectItem>
+                        ))}
                       <SelectItem value={`node:${node.id}:cpu`}>
                         {node.name} · CPU
                       </SelectItem>
@@ -372,6 +384,10 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
               ) : executionTarget.startsWith("node:") ? (
                 <p className="text-[11px] text-muted-foreground">
                   将跳过常驻服务，按需调度至指定节点与计算设备执行。
+                </p>
+              ) : selectedModel === "opencv" ? (
+                <p className="text-[11px] text-muted-foreground">
+                  OpenCV 脚本无需模型权重，将自动派发至在线算力节点独立 Python 子进程（CPU）执行。
                 </p>
               ) : (
                 <p className="text-[11px] text-muted-foreground">
@@ -410,10 +426,14 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
 
             {(currentSpec?.needs_ok_samples ||
               selectedModel === "musc" ||
-              selectedModel === "vlm") && (
+              selectedModel === "vlm" ||
+              selectedModel === "opencv") && (
               <div className="grid min-w-0 gap-1.5">
                 <Label className="truncate text-xs">
-                  {selectedModel === "vlm" || selectedModel === "musc" || !needsOKNow
+                  {selectedModel === "vlm" ||
+                  selectedModel === "musc" ||
+                  selectedModel === "opencv" ||
+                  !needsOKNow
                     ? "OK 对照参考数据集（可选）"
                     : serviceHasMemoryBank
                       ? `OK 正样本（常驻已载 ${effectiveService?.memory_bank_size} 张）`
@@ -466,7 +486,9 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                 }
                 tileClassName={(img) => {
                   const selected = activeImage?.id === img.id
-                  const isRef = selectedModel === "vlm" && refImageId === img.id
+                  const isRef =
+                    (selectedModel === "vlm" || selectedModel === "opencv") &&
+                    refImageId === img.id
                   return selected
                     ? "rounded border-primary ring-2 ring-primary/40"
                     : isRef
@@ -474,7 +496,9 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                       : "rounded border-transparent opacity-85 hover:opacity-100 hover:border-muted-foreground/40"
                 }}
                 renderOverlay={(img, _, openPreview) => {
-                  const isRef = selectedModel === "vlm" && refImageId === img.id
+                  const isRef =
+                    (selectedModel === "vlm" || selectedModel === "opencv") &&
+                    refImageId === img.id
                   return (
                     <>
                       {isRef && (
@@ -518,7 +542,8 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                   ) : undefined
                 }
               />
-              {selectedModel === "vlm" && images.length > 1 && (
+              {(selectedModel === "vlm" || selectedModel === "opencv") &&
+                images.length > 1 && (
                 <div className="flex items-center gap-2 pt-1 text-xs">
                   <Label className="shrink-0 text-xs">正常对照图：</Label>
                   <Select
@@ -627,6 +652,16 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
                   清空手动框 ({manualBoxes.length})
                 </Button>
               )}
+              {outputImageUrl && (
+                <label className="flex items-center gap-1.5">
+                  <Switch
+                    size="sm"
+                    checked={showOutputImage}
+                    onCheckedChange={setShowOutputImage}
+                  />
+                  处理后图像
+                </label>
+              )}
               {maskUrl && (
                 <label className="flex items-center gap-1.5">
                   <Switch size="sm" checked={showMask} onCheckedChange={setShowMask} />
@@ -659,9 +694,21 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
           {activeImage ? (
             <div className="flex justify-center rounded-lg bg-zinc-950/90 p-2">
               <PrelabelCanvas
-                imageUrl={fileUrl(activeImage.dataset_id, activeImage)}
-                width={activeImage.width}
-                height={activeImage.height}
+                imageUrl={
+                  showOutputImage && outputImageUrl
+                    ? outputImageUrl
+                    : fileUrl(activeImage.dataset_id, activeImage)
+                }
+                width={
+                  showOutputImage && outputImageUrl
+                    ? invocation?.result?.width
+                    : activeImage.width
+                }
+                height={
+                  showOutputImage && outputImageUrl
+                    ? invocation?.result?.height
+                    : activeImage.height
+                }
                 boxes={displayBoxes}
                 points={invocation?.result?.points}
                 showRejected={showRejected}
@@ -739,7 +786,55 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
               </div>
 
               {invocation.error && (
-                <p className="text-destructive">{invocation.error}</p>
+                <div className="grid gap-1.5">
+                  <p className="text-destructive">{invocation.error}</p>
+                  {invocation.error_detail && (
+                    <pre className="max-h-52 overflow-auto whitespace-pre-wrap rounded bg-slate-950 p-2.5 font-mono text-[11px] text-rose-300">
+                      {invocation.error_detail}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {invocation.result?.scalars &&
+                Object.keys(invocation.result.scalars).length > 0 && (
+                  <div className="grid gap-1.5 rounded-md border bg-background p-2.5">
+                    <div className="font-medium">标准化标量输出（scalars）</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {Object.entries(invocation.result.scalars).map(([k, v]) => (
+                        <Badge
+                          key={k}
+                          variant="outline"
+                          className="font-mono text-[11px]"
+                        >
+                          {k}: {String(v)}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+              {invocation.result?.coord_transform && (
+                <div className="grid gap-1 rounded-md border border-cyan-500/30 bg-cyan-500/5 p-2.5">
+                  <div className="flex items-center justify-between font-medium text-cyan-800 dark:text-cyan-200">
+                    <span>坐标变换矩阵（coord_transform）</span>
+                    <Badge variant="outline" className="text-[10px]">
+                      {invocation.result.coord_transform.type}
+                    </Badge>
+                  </div>
+                  <pre className="overflow-x-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-cyan-200">
+                    {JSON.stringify(invocation.result.coord_transform)}
+                  </pre>
+                </div>
+              )}
+
+              {invocation.result?.logs && (
+                <div className="grid gap-1 rounded-md border bg-background p-2.5">
+                  <div className="font-medium">脚本运行日志（stdout）</div>
+                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-slate-950 p-2 font-mono text-[11px] text-emerald-300">
+                    {invocation.result.logs}
+                  </pre>
+                </div>
               )}
 
               {invocation.result?.image_verdict && (

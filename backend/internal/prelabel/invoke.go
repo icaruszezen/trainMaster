@@ -38,6 +38,22 @@ func (s *Service) InvokeModel(ctx context.Context, modelKey string, in InvokeInp
 	if in.ImageB64 == "" && (in.DatasetID <= 0 || in.ImageID <= 0) {
 		return Invocation{}, &Error{Kind: ErrInvalid, Message: "请提供 dataset_id + image_id 或 image_b64"}
 	}
+	if modelKey == ModelOpenCV {
+		if strings.TrimSpace(strParam(in.Params, "code", "")) == "" {
+			return Invocation{}, &Error{Kind: ErrInvalid, Message: "OpenCV 节点缺少 Python 代码（params.code 不能为空）"}
+		}
+		ts := intParam(in.Params, "timeout_seconds", 30)
+		if ts < 1 {
+			ts = 1
+		}
+		if ts > 120 {
+			ts = 120
+		}
+		in.Params["timeout_seconds"] = ts
+		if in.ServiceID != nil && *in.ServiceID > 0 {
+			return Invocation{}, &Error{Kind: ErrInvalid, Message: "OpenCV 脚本不支持绑定常驻模型服务，请使用自动调度或指定算力节点"}
+		}
+	}
 	if StepRequiresInputBoxes(modelKey, in.Params) && len(in.Boxes) == 0 && len(in.Points) == 0 {
 		switch modelKey {
 		case ModelSAM3:
@@ -54,7 +70,7 @@ func (s *Service) InvokeModel(ctx context.Context, modelKey string, in InvokeInp
 	var targetSvcKey string
 	explicitSvc := in.ServiceID != nil && *in.ServiceID > 0
 	preferSvc := in.PreferService == nil || *in.PreferService
-	if IsLocalModel(modelKey) {
+	if IsLocalModel(modelKey) && modelKey != ModelOpenCV {
 		if explicitSvc {
 			svc, key, err := s.getServiceWithSecret(ctx, *in.ServiceID)
 			if err != nil {

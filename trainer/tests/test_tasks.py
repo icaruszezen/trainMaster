@@ -820,7 +820,20 @@ def test_kinds_checks_each_module_once_per_scan(tmp_path):
         clock=FakeClock(),
     )
     assert worker.kinds() == []
-    assert calls == ["torch", "ultralytics", "onnx"]
+    assert calls == ["torch", "ultralytics", "onnx", "cv2", "numpy"]
+
+    # Pure OpenCV node (only cv2 + numpy, no torch/ultralytics) claims prelabel_invoke & prelabel_step.
+    cv_only_worker = TaskWorker(
+        client=None,  # type: ignore[arg-type]
+        node_key=NODE_KEY,
+        registration=None,  # type: ignore[arg-type]
+        state_dir=tmp_path,
+        node_name="node-cv",
+        export_timeout=60,
+        find_spec=lambda name: object() if name in {"cv2", "numpy"} else None,
+        clock=FakeClock(),
+    )
+    assert cv_only_worker.kinds() == ["prelabel_invoke", "prelabel_step"]
 
 
 def test_missing_modules_does_not_import(monkeypatch):

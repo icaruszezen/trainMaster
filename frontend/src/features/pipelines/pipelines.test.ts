@@ -506,6 +506,87 @@ describe("pipeline graph utilities", () => {
     expect(resNonAdj.valid).toBe(true)
     expect(resNonAdj.prelabel_compatible).toBe(false)
   })
+
+  it("validates OpenCV node contract, compiles intermediate image/ok_samples routing, and supports custom scalars in if_else", () => {
+    const cvSpec = getNodeSpec("opencv")
+    expect(cvSpec.is_prelabel_model).toBe(true)
+    expect(cvSpec.is_local_model).toBe(true)
+
+    // 1. OpenCV(image + ok_samples) -> Anomalib -> VLM(start.image) compiles with image_source_step & process_ok_samples
+    const start = createNode("start", { x: 60, y: 180 }, [])
+    start.outputs = start.outputs.map((o) =>
+      o.key === "ok_samples" || o.key === "ok_reference" ? { ...o, enabled: true } : o
+    )
+    const cv = createNode("opencv", { x: 360, y: 180 }, [start])
+    cv.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
+    cv.inputs.ok_samples = { mode: "ref", source_node_id: start.id, source_output: "ok_samples" }
+    cv.inputs.prompt = { mode: "static", static_value: "crop_center" }
+    cv.outputs = cv.outputs.map((o) =>
+      o.key === "ok_samples" || o.key === "heatmap" ? { ...o, enabled: true } : o
+    )
+    cv.outputs.push({
+      key: "blur_var",
+      label: "清晰度",
+      type: "number",
+      enabled: true,
+      builtin: false,
+    })
+
+    const anom = createNode("anomalib", { x: 660, y: 180 }, [start, cv])
+    anom.inputs.image = { mode: "ref", source_node_id: cv.id, source_output: "image" }
+    anom.inputs.ok_samples = { mode: "ref", source_node_id: cv.id, source_output: "ok_samples" }
+
+    const end = createNode("end", { x: 960, y: 180 }, [start, cv, anom])
+    end.inputs.final_boxes = { mode: "ref", source_node_id: anom.id, source_output: "boxes" }
+
+    const g: PipelineGraph = {
+      version: 1,
+      nodes: [start, cv, anom, end],
+      edges: [
+        { id: "e1", source: start.id, source_handle: "out", target: cv.id, target_handle: "in" },
+        { id: "e2", source: cv.id, source_handle: "out", target: anom.id, target_handle: "in" },
+        { id: "e3", source: anom.id, source_handle: "out", target: end.id, target_handle: "in" },
+      ],
+    }
+    const res = validateGraphClient(g)
+    expect(res.valid).toBe(true)
+    expect(res.prelabel_compatible).toBe(true)
+    expect(res.prelabel.steps).toHaveLength(2)
+    expect(res.prelabel.steps[0].model).toBe("opencv")
+    expect(res.prelabel.steps[0].process_ok_samples).toBe(true)
+    expect(res.prelabel.steps[0].params.prompt).toBe("crop_center")
+    expect(res.prelabel.steps[1].image_source_step).toBe(0)
+    expect(res.prelabel.steps[1].ok_samples_source_step).toBe(0)
+    expect(res.prelabel.needs_ok_samples).toBe(true)
+    expect(res.prelabel.produces_heatmaps).toBe(true)
+
+    // 2. Roundtrip via buildGraphFromPrelabelSteps preserves image_source_step & ok_samples_source_step
+    const rebuilt = buildGraphFromPrelabelSteps(res.prelabel.steps)
+    const rebuiltVal = validateGraphClient(rebuilt)
+    expect(rebuiltVal.valid).toBe(true)
+    expect(rebuiltVal.prelabel_compatible).toBe(true)
+    expect(rebuiltVal.prelabel.steps[0].process_ok_samples).toBe(true)
+    expect(rebuiltVal.prelabel.steps[1].image_source_step).toBe(0)
+    expect(rebuiltVal.prelabel.steps[1].ok_samples_source_step).toBe(0)
+
+    // 3. Invalid empty code, timeout > 120, and service binding are caught
+    const badCv = createNode("opencv", { x: 360, y: 180 }, [start])
+    badCv.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
+    badCv.params = { code: "   ", timeout_seconds: 180 }
+    badCv.binding = { mode: "service", service_id: 1 }
+    const badVal = validateGraphClient({
+      version: 1,
+      nodes: [start, badCv, end],
+      edges: [
+        { id: "e1", source: start.id, source_handle: "out", target: badCv.id, target_handle: "in" },
+        { id: "e2", source: badCv.id, source_handle: "out", target: end.id, target_handle: "in" },
+      ],
+    })
+    const codes = new Set(badVal.errors.map((e) => e.code))
+    expect(codes.has("opencv_empty_code")).toBe(true)
+    expect(codes.has("invalid_param_range")).toBe(true)
+    expect(codes.has("opencv_service_not_supported")).toBe(true)
+  })
 })
 
 describe("pipeline canvas interaction helpers", () => {

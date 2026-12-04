@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 )
 
 // PortTypeCatalog lists all supported port data types with labels and accent hues.
@@ -406,6 +408,38 @@ var NodeCatalog = []NodeSpec{
 			"imgsz":   640,
 			"max_det": 100,
 		},
+	},
+	{
+		Type:            NodeOpenCV,
+		Name:            "OpenCV Python 视觉脚本",
+		ShortName:       "OpenCV",
+		Category:        NodeCategoryControl,
+		Description:     "在算力节点独立 Python 子进程中运行自定义 Python + OpenCV 代码，标准化输入输出（支持前处理产图、OK 样本同步预处理、ROI/仿射自动坐标还原、传统视觉检出与后处理），内置常用算法模板库。",
+		AccentColor:     "cyan",
+		IsPrelabelModel: true,
+		IsLocalModel:    true,
+		OutputHandles:   []string{HandleOut},
+		Inputs: []PortSpec{
+			{Key: "image", Label: "目标图片", Type: PortImage, Required: true, Description: "待处理的输入图像（BGR uint8）"},
+			{Key: "ok_reference", Label: "正常参考图", Type: PortImage, Required: false, Description: "可选：供模板匹配、图像差分或轮廓对齐使用的正常品参考图"},
+			{Key: "ok_samples", Label: "OK 正样本图集", Type: PortImageList, Required: false, Description: "可选：供 setup() 统计背景模板，或与输出 ok_samples 联动对正样本做同步预处理"},
+			{Key: "boxes", Label: "上游检测框", Type: PortBoxes, Required: false, Description: "可选：接收上游检测框做过滤、裁剪或后处理（未修改时默认透传）"},
+			{Key: "masks", Label: "上游像素掩码", Type: PortMasks, Required: false, Description: "可选：接收上游二值掩码做形态学精修或连通域拆分"},
+			{Key: "heatmap", Label: "上游异常热图", Type: PortHeatmap, Required: false, Description: "可选：接收上游原始 float32 异常分数图进行自定义阈值或区域分析"},
+			{Key: "points", Label: "上游目标点位", Type: PortPoints, Required: false, Description: "可选：接收上游目标坐标点"},
+			{Key: "prompt", Label: "文本参数 / 提示词", Type: PortText, Required: false, Description: "可选：传入脚本 inputs[\"prompt\"] 的动态文本"},
+		},
+		Outputs: []PortSpec{
+			{Key: "image", Label: "处理后图片", Type: PortImage, DefaultEnabled: true, Description: "OpenCV 处理后的图像，可直接连给下游 AI 模型或后续 OpenCV 节点"},
+			{Key: "ok_samples", Label: "预处理 OK 图集", Type: PortImageList, DefaultEnabled: false, Description: "启用并连给下游异常检测模型时，引擎自动对所有 OK 样本应用同一脚本"},
+			{Key: "boxes", Label: "输出检测框", Type: PortBoxes, DefaultEnabled: true, Description: "传统视觉检出或精修后的标准检测框列表"},
+			{Key: "masks", Label: "像素级掩码", Type: PortMasks, DefaultEnabled: false, Description: "二值掩码（自动编码为 PNG + COCO RLE，仅返回 masks 时自动推导检测框）"},
+			{Key: "heatmap", Label: "异常热力图", Type: PortHeatmap, DefaultEnabled: false, Description: "float32 分数图（自动渲染彩色热图与 TMHM 原始热图）"},
+			{Key: "points", Label: "目标点位", Type: PortPoints, DefaultEnabled: false, Description: "标准 [[x, y], ...] 目标坐标点列表"},
+			{Key: "max_score", Label: "最高得分", Type: PortNumber, DefaultEnabled: true, Description: "图像级得分，可供条件分支或排序使用"},
+			{Key: "box_count", Label: "输出框数量", Type: PortNumber, DefaultEnabled: true, Description: "输出检测框总数，便于接入条件分支"},
+		},
+		DefaultParams: prelabel.OpenCVDefaultParams(),
 	},
 	{
 		Type:          NodeBoxFilter,

@@ -39,6 +39,7 @@ import {
   ModelParamsEditor,
   NumericParamInput,
 } from "@/features/prelabel/components/model-params-editor"
+import { OpenCVParamsEditor } from "@/features/prelabel/components/opencv-params-editor"
 import {
   compareMultiInputKeys,
   CONDITION_OPERATORS,
@@ -951,8 +952,40 @@ export function NodeInspector({
                 节点参数配置
               </div>
 
-              {/* 6 AI Prelabel models reuse ModelParamsEditor */}
-              {isPrelabelModelType(node.type) && (() => {
+              {/* OpenCV Python visual script editor + built-in templates + single-image test dialog */}
+              {node.type === "opencv" && (
+                <OpenCVParamsEditor
+                  params={node.params ?? {}}
+                  compact
+                  disabled={readOnly}
+                  nodeTitle={node.title || spec.short_name}
+                  serveNodes={serveNodes}
+                  defaultNodeId={
+                    node.binding?.mode === "node"
+                      ? node.binding.node_id ?? null
+                      : null
+                  }
+                  onTemplateApplied={(recommendedOutputs) => {
+                    if (!recommendedOutputs || recommendedOutputs.length === 0) return
+                    const recSet = new Set(recommendedOutputs)
+                    patchNode((prev) => ({
+                      ...prev,
+                      outputs: prev.outputs.map((o) =>
+                        recSet.has(o.key) ? { ...o, enabled: true } : o
+                      ),
+                    }))
+                  }}
+                  onChange={(nextParams) => {
+                    patchNode((prev) => ({
+                      ...prev,
+                      params: nextParams,
+                    }))
+                  }}
+                />
+              )}
+
+              {/* Built-in AI Prelabel models reuse ModelParamsEditor */}
+              {isPrelabelModelType(node.type) && node.type !== "opencv" && (() => {
                 const effectiveParams =
                   node.type === "vlm"
                     ? (() => {
@@ -1532,43 +1565,160 @@ export function NodeInspector({
 
             {/* ========== OUTPUTS TOGGLE SECTION ========== */}
             <div className="grid gap-2.5">
-              <div className="flex items-center gap-1.5 text-xs font-semibold">
-                <ArrowUpFromLine className="size-3.5 text-emerald-600" />
-                节点输出产物（Outputs）
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold">
+                  <ArrowUpFromLine className="size-3.5 text-emerald-600" />
+                  节点输出产物（Outputs）
+                </div>
+                {node.type === "opencv" && !readOnly && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 gap-1 px-2 text-[11px]"
+                    onClick={() => {
+                      patchNode((prev) => {
+                        const nextKey = nextMultiInputKey(
+                          prev.outputs.map((o) => o.key),
+                          "metric_"
+                        )
+                        const suffix = nextKey.slice("metric_".length)
+                        return {
+                          ...prev,
+                          outputs: [
+                            ...prev.outputs,
+                            {
+                              key: nextKey,
+                              label: `自定义指标 ${suffix}`,
+                              type: "number",
+                              enabled: true,
+                              builtin: false,
+                            },
+                          ],
+                        }
+                      })
+                    }}
+                  >
+                    <Plus className="size-3" />
+                    自定义标量输出
+                  </Button>
+                )}
               </div>
               <p className="text-[11px] text-muted-foreground">
-                勾选本节点向下游暴露的输出字段；关闭后下游节点将不可引用该字段。
+                {node.type === "opencv"
+                  ? "勾选本节点暴露给下游的标准输出；也可声明脚本返回的自定义标量字段（数值 / 文本 / 布尔）供条件分支或结束节点引用。"
+                  : "勾选本节点向下游暴露的输出字段；关闭后下游节点将不可引用该字段。"}
               </p>
               <div className="grid gap-1.5">
                 {node.outputs.map((outField, idx) => (
                   <div
-                    key={`${outField.key}-${idx}`}
-                    className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-2.5 py-2"
+                    key={`${outField.builtin ? outField.key : "custom"}-${idx}`}
+                    className="grid gap-2 rounded-lg border bg-muted/20 px-2.5 py-2"
                   >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-medium">
-                          {outField.label || outField.key}
-                        </span>
-                        <PortTypeBadge type={outField.type} />
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-medium">
+                            {outField.label || outField.key}
+                          </span>
+                          <PortTypeBadge type={outField.type} />
+                        </div>
+                        <code className="mt-0.5 block truncate text-[10px] text-muted-foreground">
+                          {`{{${node.title || node.id}.${outField.key}}}`}
+                        </code>
                       </div>
-                      <code className="mt-0.5 block truncate text-[10px] text-muted-foreground">
-                        {`{{${node.title || node.id}.${outField.key}}}`}
-                      </code>
+                      <div className="flex items-center gap-1.5">
+                        <Switch
+                          size="sm"
+                          disabled={readOnly}
+                          checked={outField.enabled}
+                          onCheckedChange={(checked) => {
+                            patchNode((prev) => ({
+                              ...prev,
+                              outputs: prev.outputs.map((o, i) =>
+                                i === idx ? { ...o, enabled: checked } : o
+                              ),
+                            }))
+                          }}
+                        />
+                        {node.type === "opencv" && !outField.builtin && !readOnly && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-6 text-muted-foreground hover:text-destructive"
+                            onClick={() => {
+                              patchNode((prev) => ({
+                                ...prev,
+                                outputs: prev.outputs.filter((_, i) => i !== idx),
+                              }))
+                            }}
+                          >
+                            <Trash2 className="size-3" />
+                          </Button>
+                        )}
+                      </div>
                     </div>
-                    <Switch
-                      size="sm"
-                      disabled={readOnly}
-                      checked={outField.enabled}
-                      onCheckedChange={(checked) => {
-                        patchNode((prev) => ({
-                          ...prev,
-                          outputs: prev.outputs.map((o, i) =>
-                            i === idx ? { ...o, enabled: checked } : o
-                          ),
-                        }))
-                      }}
-                    />
+
+                    {node.type === "opencv" && !outField.builtin && (
+                      <div className="grid grid-cols-3 gap-1.5">
+                        <Input
+                          disabled={readOnly}
+                          className="h-7 font-mono text-[11px]"
+                          value={outField.key}
+                          placeholder="返回字典 key"
+                          onChange={(e) => {
+                            const val = e.target.value
+                              .replace(/\s+/g, "_")
+                              .replace(/::/g, "_")
+                            patchNode((prev) => ({
+                              ...prev,
+                              outputs: prev.outputs.map((o, i) =>
+                                i === idx ? { ...o, key: val } : o
+                              ),
+                            }))
+                          }}
+                        />
+                        <Input
+                          disabled={readOnly}
+                          className="h-7 text-[11px]"
+                          value={outField.label}
+                          placeholder="显示名称"
+                          onChange={(e) => {
+                            const val = e.target.value
+                            patchNode((prev) => ({
+                              ...prev,
+                              outputs: prev.outputs.map((o, i) =>
+                                i === idx ? { ...o, label: val } : o
+                              ),
+                            }))
+                          }}
+                        />
+                        <Select
+                          disabled={readOnly}
+                          value={outField.type}
+                          onValueChange={(t) => {
+                            patchNode((prev) => ({
+                              ...prev,
+                              outputs: prev.outputs.map((o, i) =>
+                                i === idx
+                                  ? { ...o, type: t as PipelinePortType }
+                                  : o
+                              ),
+                            }))
+                          }}
+                        >
+                          <SelectTrigger className="h-7 text-[11px]">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="number">数值</SelectItem>
+                            <SelectItem value="text">文本</SelectItem>
+                            <SelectItem value="boolean">布尔值</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1576,6 +1726,7 @@ export function NodeInspector({
 
             {/* ========== OPTIONAL RUNTIME BINDING FOR LOCAL AI MODELS ========== */}
             {spec.is_prelabel_model && spec.is_local_model && (() => {
+              const isOpenCV = node.type === "opencv"
               const boundSvcId =
                 node.binding?.mode === "service" && node.binding.service_id
                   ? node.binding.service_id
@@ -1609,10 +1760,14 @@ export function NodeInspector({
                   <div className="grid gap-2.5">
                     <div className="flex items-center gap-1.5 text-xs font-semibold">
                       <Radio className="size-3.5 text-emerald-600" />
-                      运行时算力 / 服务绑定（可选）
+                      {isOpenCV
+                        ? "运行算力节点绑定（可选）"
+                        : "运行时算力 / 服务绑定（可选）"}
                     </div>
                     <p className="text-[11px] text-muted-foreground">
-                      默认「自动调度」：执行时自动复用兼容在线服务或排队分发至空闲算力节点；也可按需固定实例。
+                      {isOpenCV
+                        ? "OpenCV 脚本无需模型权重，默认自动派发至在线算力节点以独立 CPU Python 子进程运行；也可固定执行节点。"
+                        : "默认「自动调度」：执行时自动复用兼容在线服务或排队分发至空闲算力节点；也可按需固定实例。"}
                     </p>
                     <Select
                       disabled={readOnly}
@@ -1644,18 +1799,24 @@ export function NodeInspector({
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="auto">
-                          自动调度 / 优先复用在线服务（推荐）
+                          {isOpenCV
+                            ? "自动调度至空闲算力节点（默认 CPU，推荐）"
+                            : "自动调度 / 优先复用在线服务（推荐）"}
                         </SelectItem>
-                        <SelectItem value="service">
-                          固定到已部署的模型在线服务 ({matchingServices.length})
-                        </SelectItem>
+                        {(!isOpenCV || node.binding?.mode === "service") && (
+                          <SelectItem value="service" disabled={isOpenCV}>
+                            固定到已部署的模型在线服务 ({matchingServices.length})
+                          </SelectItem>
+                        )}
                         <SelectItem value="node">
-                          指定算力节点与 GPU 设备 ({onlineNodes.length} 在线)
+                          {isOpenCV
+                            ? `指定算力节点 (${onlineNodes.length} 在线)`
+                            : `指定算力节点与 GPU 设备 (${onlineNodes.length} 在线)`}
                         </SelectItem>
                       </SelectContent>
                     </Select>
 
-                    {node.binding?.mode === "service" && (
+                    {!isOpenCV && node.binding?.mode === "service" && (
                       <Select
                         disabled={readOnly}
                         value={boundSvcId ? String(boundSvcId) : AUTO_SENTINEL}
@@ -1730,10 +1891,14 @@ export function NodeInspector({
                           }
                         >
                           <SelectTrigger className="h-8 text-xs">
-                            <SelectValue placeholder="自动选卡" />
+                            <SelectValue
+                              placeholder={isOpenCV ? "默认 CPU" : "自动选卡"}
+                            />
                           </SelectTrigger>
                           <SelectContent>
-                            <SelectItem value={AUTO_SENTINEL}>自动选择设备</SelectItem>
+                            <SelectItem value={AUTO_SENTINEL}>
+                              {isOpenCV ? "默认 CPU（推荐）" : "自动选择设备"}
+                            </SelectItem>
                             {deviceCustom && (
                               <SelectItem value={boundDevice}>
                                 {boundDevice}（已配置）

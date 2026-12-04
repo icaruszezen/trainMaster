@@ -56,6 +56,19 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 		for k, v := range st.Params {
 			params[k] = v
 		}
+		if st.Model == ModelOpenCV {
+			if strings.TrimSpace(strParam(params, "code", "")) == "" {
+				return nil, newError(ErrInvalid, "步骤 %d（OpenCV 节点）缺少 Python 代码（params.code 不能为空）", i+1)
+			}
+			ts := intParam(params, "timeout_seconds", 30)
+			if ts < 1 {
+				ts = 1
+			}
+			if ts > 120 {
+				ts = 120
+			}
+			params["timeout_seconds"] = ts
+		}
 		if st.Model == ModelVLM && len(strSliceParam(st.Params, "types")) == 0 {
 			if dt := strSliceParam(st.Params, "defect_types"); len(dt) > 0 {
 				params["types"] = dt
@@ -73,6 +86,9 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 		}
 		var svcID *int64
 		if st.ServiceID != nil && *st.ServiceID > 0 {
+			if st.Model == ModelOpenCV {
+				return nil, newError(ErrInvalid, "步骤 %d（OpenCV 节点）不支持绑定常驻模型服务，请使用自动调度或指定算力节点", i+1)
+			}
 			v := *st.ServiceID
 			svcID = &v
 		}
@@ -81,13 +97,33 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 			v := *st.NodeID
 			nodeID = &v
 		}
+		var imgSrcStep *int
+		if st.ImageSourceStep != nil && *st.ImageSourceStep >= 0 {
+			src := *st.ImageSourceStep
+			if src >= i || out[src].Model != ModelOpenCV {
+				return nil, newError(ErrInvalid, "步骤 %d 的 image_source_step (%d) 必须指向上游 OpenCV 步骤", i+1, src)
+			}
+			imgSrcStep = &src
+		}
+		var okSrcStep *int
+		if st.OKSamplesSourceStep != nil && *st.OKSamplesSourceStep >= 0 {
+			src := *st.OKSamplesSourceStep
+			if src >= i || out[src].Model != ModelOpenCV {
+				return nil, newError(ErrInvalid, "步骤 %d 的 ok_samples_source_step (%d) 必须指向上游 OpenCV 步骤", i+1, src)
+			}
+			okSrcStep = &src
+			out[src].ProcessOKSamples = true
+		}
 		out[i] = PipelineStep{
-			StepIndex: i,
-			Model:     st.Model,
-			Params:    params,
-			ServiceID: svcID,
-			NodeID:    nodeID,
-			Device:    dev,
+			StepIndex:           i,
+			Model:               st.Model,
+			Params:              params,
+			ServiceID:           svcID,
+			NodeID:              nodeID,
+			Device:              dev,
+			ImageSourceStep:     imgSrcStep,
+			OKSamplesSourceStep: okSrcStep,
+			ProcessOKSamples:    st.ProcessOKSamples,
 		}
 	}
 	return out, nil
@@ -284,7 +320,7 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 	preferSvc := in.PreferService == nil || *in.PreferService
 	for i := range steps {
 		st := &steps[i]
-		if !IsLocalModel(st.Model) {
+		if !IsLocalModel(st.Model) || st.Model == ModelOpenCV {
 			continue
 		}
 		key := strconv.Itoa(i)
@@ -1251,9 +1287,22 @@ func (s *Service) ListJobImages(ctx context.Context, jobID int64, q JobImagesQue
 
 // OpenJobArtifact opens a mask PNG, heatmap PNG, or 3-image VLM review panel JPEG belonging to a job.
 func (s *Service) OpenJobArtifact(jobID int64, kind, file string) (*os.File, os.FileInfo, error) {
-	if kind != "masks" && kind != "heatmaps" && kind != "review_panels" {
+	if kind != "masks" && kind != "heatmaps" && kind != "review_panels" && kind != "step_images" {
 		return nil, nil, &Error{Kind: ErrBadRequest, Message: "不支持的产物类型"}
 	}
+	return s.openJobSubdirFile(jobID, kind, file)
+}
+
+// OpenAgentJobArtifact opens a job artifact needed by a downstream compute node step
+// (including step_images, step_ok_images, masks, and raw_heatmaps).
+func (s *Service) OpenAgentJobArtifact(jobID int64, kind, file string) (*os.File, os.FileInfo, error) {
+	if kind != "masks" && kind != "heatmaps" && kind != "raw_heatmaps" && kind != "step_images" && kind != "step_ok_images" {
+		return nil, nil, &Error{Kind: ErrBadRequest, Message: "不支持的产物类型"}
+	}
+	return s.openJobSubdirFile(jobID, kind, file)
+}
+
+func (s *Service) openJobSubdirFile(jobID int64, kind, file string) (*os.File, os.FileInfo, error) {
 	clean := path.Base(strings.TrimSpace(file))
 	if clean == "" || clean == "." || clean == ".." || strings.ContainsAny(clean, `/\`) {
 		return nil, nil, &Error{Kind: ErrBadRequest, Message: "文件名无效"}
@@ -1416,18 +1465,18 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 
 	// If anomaly model and job provides OK images while the bound service has an empty bank, seed its memory bank.
 	spec, _ := FindModelSpec(step.Model)
-	type okRef struct{ did, iid int64 }
+	type okRef struct{ id, did, iid int64 }
 	var seededRefs []okRef
 	var perReqOKBytes [][]byte
 	var stepCalib *CalibrationInfo
 	if spec.NeedsOKSamples {
-		okRows, okErr := s.db.Query(ctx, `SELECT dataset_id, image_id FROM prelabel_job_images
+		okRows, okErr := s.db.Query(ctx, `SELECT id, dataset_id, image_id FROM prelabel_job_images
 			WHERE job_id = $1 AND role <> 'target' ORDER BY position LIMIT 200`, jobID)
 		if okErr == nil {
 			var refs []okRef
 			for okRows.Next() {
 				var r okRef
-				if okRows.Scan(&r.did, &r.iid) == nil {
+				if okRows.Scan(&r.id, &r.did, &r.iid) == nil {
 					refs = append(refs, r)
 				}
 			}
@@ -1436,7 +1485,16 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 				var okBytes [][]byte
 				var loadedRefs []okRef
 				for _, r := range refs {
-					if raw, rerr := s.readDatasetImageBytes(ctx, r.did, r.iid); rerr == nil {
+					var raw []byte
+					var rerr error
+					if step.OKSamplesSourceStep != nil && *step.OKSamplesSourceStep >= 0 {
+						p := filepath.Join(s.jobDir(jobID), "step_ok_images", stepOKImageFileName(*step.OKSamplesSourceStep, r.id))
+						raw, rerr = os.ReadFile(p)
+					}
+					if rerr != nil || len(raw) == 0 {
+						raw, rerr = s.readDatasetImageBytes(ctx, r.did, r.iid)
+					}
+					if rerr == nil {
 						okBytes = append(okBytes, raw)
 						loadedRefs = append(loadedRefs, r)
 					}
@@ -1460,7 +1518,7 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		}
 	}
 
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, boxes, step_outputs
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, width, height, boxes, step_outputs
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2
 		ORDER BY position`, jobID, stepIdx)
@@ -1470,14 +1528,17 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 	}
 	type workItem struct {
 		id, datasetID, imageID int64
+		width, height          *int
 		boxes                  []Box
 		points                 [][2]float64
+		stepImageFile          string
+		activeTF               *CoordTransform
 	}
 	items := []workItem{}
 	for rows.Next() {
 		var w workItem
 		var stepOuts map[string]json.RawMessage
-		if rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.boxes, &stepOuts) == nil {
+		if rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.width, &w.height, &w.boxes, &stepOuts) == nil {
 			if stepIdx > 0 && len(stepOuts) > 0 {
 				if rawPrev, ok := stepOuts[strconv.Itoa(stepIdx-1)]; ok && len(rawPrev) > 0 {
 					var prevSnap struct {
@@ -1485,6 +1546,18 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 					}
 					if json.Unmarshal(rawPrev, &prevSnap) == nil && len(prevSnap.Points) > 0 {
 						w.points = prevSnap.Points
+					}
+				}
+			}
+			if step.ImageSourceStep != nil && *step.ImageSourceStep >= 0 {
+				w.stepImageFile = extractStepOutputImage(stepOuts, *step.ImageSourceStep)
+				w.activeTF = extractStepCumulativeTransform(stepOuts, *step.ImageSourceStep)
+				if w.activeTF != nil && !w.activeTF.IsIdentity() {
+					if w.activeTF.SrcSize[0] <= 0 && w.width != nil && *w.width > 0 {
+						w.activeTF.SrcSize[0] = *w.width
+					}
+					if w.activeTF.SrcSize[1] <= 0 && w.height != nil && *w.height > 0 {
+						w.activeTF.SrcSize[1] = *w.height
 					}
 				}
 			}
@@ -1504,7 +1577,14 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		if ctx.Err() != nil {
 			return
 		}
-		imgBytes, rerr := s.readDatasetImageBytes(ctx, it.datasetID, it.imageID)
+		var imgBytes []byte
+		var rerr error
+		if it.stepImageFile != "" {
+			imgBytes, rerr = os.ReadFile(filepath.Join(s.jobDir(jobID), "step_images", it.stepImageFile))
+		}
+		if rerr != nil || len(imgBytes) == 0 {
+			imgBytes, rerr = s.readDatasetImageBytes(ctx, it.datasetID, it.imageID)
+		}
 		if rerr != nil {
 			_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET status = 'failed', last_step_index = $2, error = $3, updated_at = now() WHERE id = $1`,
 				it.id, stepIdx, "读取图片失败："+rerr.Error())
@@ -1513,15 +1593,26 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 			continue
 		}
 
+		needsWarp := it.activeTF != nil && !it.activeTF.IsIdentity()
 		activeIn := make([]Box, 0, len(it.boxes))
 		for _, b := range it.boxes {
 			if !b.Rejected {
-				activeIn = append(activeIn, b)
+				if needsWarp {
+					if mb, ok := ForwardMapBox(b, it.activeTF); ok {
+						activeIn = append(activeIn, mb)
+					}
+				} else {
+					activeIn = append(activeIn, b)
+				}
 			}
+		}
+		inputPoints := it.points
+		if needsWarp && len(inputPoints) > 0 {
+			inputPoints = ForwardMapPoints(inputPoints, it.activeTF)
 		}
 		inputBoxesTotal += len(activeIn)
 
-		resp, cerr := s.callServicePredictWithPoints(ctx, svc, apiKey, imgBytes, activeIn, it.points, step.Params, perReqOKBytes)
+		resp, cerr := s.callServicePredictWithPoints(ctx, svc, apiKey, imgBytes, activeIn, inputPoints, step.Params, perReqOKBytes)
 		if cerr != nil {
 			_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET status = 'failed', last_step_index = $2, error = $3, updated_at = now() WHERE id = $1`,
 				it.id, stepIdx, truncateString(cerr.Error(), maxErrorRunes))
@@ -1533,6 +1624,15 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		heatmapRel := ""
 		if resp.HeatmapB64 != "" {
 			if raw, derr := base64.StdEncoding.DecodeString(resp.HeatmapB64); derr == nil && len(raw) > 0 {
+				if needsWarp {
+					var origImg image.Image
+					if origBytes, oerr := s.readDatasetImageBytes(ctx, it.datasetID, it.imageID); oerr == nil {
+						origImg, _ = decodeImageBytes(origBytes)
+					}
+					if warped, werr := InverseWarpHeatmapPNG(raw, origImg, it.activeTF); werr == nil && len(warped) > 0 {
+						raw = warped
+					}
+				}
 				if os.MkdirAll(heatmapsDir, 0o755) == nil {
 					fname := fmt.Sprintf("img_%d_step_%d.png", it.id, stepIdx)
 					if os.WriteFile(filepath.Join(heatmapsDir, fname), raw, 0o644) == nil {
@@ -1544,6 +1644,11 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		rawHeatmapRel := ""
 		if resp.RawHeatmapB64 != "" {
 			if raw, derr := base64.StdEncoding.DecodeString(resp.RawHeatmapB64); derr == nil && len(raw) > 0 {
+				if needsWarp {
+					if warped, werr := InverseWarpRawHeatmap(raw, it.activeTF); werr == nil && len(warped) > 0 {
+						raw = warped
+					}
+				}
 				rawHeatmapRel = s.saveRawHeatmap(jobID, it.id, stepIdx, raw)
 			}
 		}
@@ -1554,28 +1659,50 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 			nearestOKIID = &r.iid
 		}
 
-		boxes := resp.Boxes
-		if boxes == nil {
-			boxes = []Box{}
+		rawBoxes := resp.Boxes
+		if rawBoxes == nil {
+			rawBoxes = []Box{}
 		}
-		for bi := range boxes {
-			if boxes[bi].SourceModel == "" {
-				boxes[bi].SourceModel = step.Model
+		boxes := make([]Box, 0, len(rawBoxes))
+		for bi, b := range rawBoxes {
+			if b.SourceModel == "" {
+				b.SourceModel = step.Model
 			}
-			boxes[bi].Sources = mergeBoxSources(boxes[bi].Sources, boxes[bi].SourceModel)
+			b.Sources = mergeBoxSources(b.Sources, b.SourceModel)
+			if needsWarp {
+				mb, ok := InverseMapBox(b, it.activeTF)
+				if !ok {
+					continue
+				}
+				b = mb
+			}
 			if bi < len(resp.MasksB64) && resp.MasksB64[bi] != "" {
 				if raw, derr := base64.StdEncoding.DecodeString(resp.MasksB64[bi]); derr == nil && len(raw) > 0 {
+					if needsWarp {
+						if warpedPNG, newRLE, newArea, tightBB, wok := InverseWarpMaskPNG(raw, it.activeTF); wok && len(warpedPNG) > 0 {
+							raw = warpedPNG
+							b.MaskRLE = newRLE
+							b.MaskArea = newArea
+							b.X1, b.Y1, b.X2, b.Y2 = tightBB[0], tightBB[1], tightBB[2], tightBB[3]
+						}
+					}
 					if os.MkdirAll(masksDir, 0o755) == nil {
-						fname := fmt.Sprintf("img_%d_box_%d.png", it.id, bi)
+						fname := fmt.Sprintf("img_%d_box_%d.png", it.id, len(boxes))
 						if os.WriteFile(filepath.Join(masksDir, fname), raw, 0o644) == nil {
-							boxes[bi].MaskPath = fname
+							b.MaskPath = fname
 							masksTotal++
 						}
 					}
 				}
 			}
+			boxes = append(boxes, b)
 		}
 		outputBoxesTotal += len(boxes)
+
+		outPoints := resp.Points
+		if needsWarp && len(outPoints) > 0 {
+			outPoints = InverseMapPoints(outPoints, it.activeTF)
+		}
 
 		finalBoxes := boxes
 		if step.Model == ModelSAM3 || step.Model == ModelSAM2 {
@@ -1592,10 +1719,14 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 			"boxes":      boxes,
 			"max_score":  resp.MaxScore,
 		}
-		if len(resp.Points) > 0 {
-			stepSnapMap["points"] = resp.Points
+		if len(outPoints) > 0 {
+			stepSnapMap["points"] = outPoints
 		}
 		stepSnap, _ := json.Marshal(stepSnapMap)
+		storeW, storeH := resp.Width, resp.Height
+		if needsWarp {
+			storeW, storeH = 0, 0
+		}
 		_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images
 			SET status = 'done', last_step_index = $2, error = '', boxes = $3,
 				step_outputs = jsonb_set(coalesce(step_outputs, '{}'::jsonb), ARRAY[$4], $5::jsonb, true),
@@ -1609,7 +1740,7 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 				updated_at = now()
 			WHERE id = $1 AND job_id = $13`,
 			it.id, stepIdx, finalBoxes, strconv.Itoa(stepIdx), stepSnap, heatmapRel, rawHeatmapRel,
-			nearestOKDID, nearestOKIID, resp.NearestOKScore, resp.Width, resp.Height, jobID)
+			nearestOKDID, nearestOKIID, resp.NearestOKScore, storeW, storeH, jobID)
 
 		doneCount++
 		s.updateJobProgress(jobID, doneCount)
@@ -1771,7 +1902,7 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	_ = os.MkdirAll(panelsDir, 0o755)
 
 	// Load target images needing this step.
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, boxes, nearest_ok_dataset_id, nearest_ok_image_id
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, width, height, boxes, step_outputs, nearest_ok_dataset_id, nearest_ok_image_id
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2
 		ORDER BY position`, jobID, stepIdx)
@@ -1781,14 +1912,30 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	}
 	type workItem struct {
 		id, datasetID, imageID int64
+		width, height          *int
 		boxes                  []Box
 		nearestOKDatasetID     *int64
 		nearestOKImageID       *int64
+		stepImageFile          string
+		activeTF               *CoordTransform
 	}
 	items := []workItem{}
 	for rows.Next() {
 		var w workItem
-		if scanErr := rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.boxes, &w.nearestOKDatasetID, &w.nearestOKImageID); scanErr == nil {
+		var stepOuts map[string]json.RawMessage
+		if scanErr := rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.width, &w.height, &w.boxes, &stepOuts, &w.nearestOKDatasetID, &w.nearestOKImageID); scanErr == nil {
+			if step.ImageSourceStep != nil && *step.ImageSourceStep >= 0 {
+				w.stepImageFile = extractStepOutputImage(stepOuts, *step.ImageSourceStep)
+				w.activeTF = extractStepCumulativeTransform(stepOuts, *step.ImageSourceStep)
+				if w.activeTF != nil && !w.activeTF.IsIdentity() {
+					if w.activeTF.SrcSize[0] <= 0 && w.width != nil && *w.width > 0 {
+						w.activeTF.SrcSize[0] = *w.width
+					}
+					if w.activeTF.SrcSize[1] <= 0 && w.height != nil && *w.height > 0 {
+						w.activeTF.SrcSize[1] = *w.height
+					}
+				}
+			}
 			items = append(items, w)
 		}
 	}
@@ -1813,7 +1960,14 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 			if ctx.Err() != nil {
 				return
 			}
-			imgBytes, err := s.readDatasetImageBytes(ctx, it.datasetID, it.imageID)
+			var imgBytes []byte
+			var err error
+			if it.stepImageFile != "" {
+				imgBytes, err = os.ReadFile(filepath.Join(s.jobDir(jobID), "step_images", it.stepImageFile))
+			}
+			if err != nil || len(imgBytes) == 0 {
+				imgBytes, err = s.readDatasetImageBytes(ctx, it.datasetID, it.imageID)
+			}
 			if err != nil {
 				_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET status = 'failed', last_step_index = $2, error = $3, updated_at = now() WHERE id = $1`,
 					it.id, stepIdx, "读取图片失败："+err.Error())
@@ -1836,11 +1990,19 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 				continue
 			}
 
+			needsWarp := it.activeTF != nil && !it.activeTF.IsIdentity()
+
 			// Active non-rejected input boxes.
 			activeIn := make([]Box, 0, len(it.boxes))
 			for _, b := range it.boxes {
 				if !b.Rejected {
-					activeIn = append(activeIn, b)
+					if needsWarp {
+						if mb, ok := ForwardMapBox(b, it.activeTF); ok {
+							activeIn = append(activeIn, mb)
+						}
+					} else {
+						activeIn = append(activeIn, b)
+					}
 				}
 			}
 
@@ -1971,6 +2133,19 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 					imgFlags, poseSum, compSum = AggregateImageFlags(vlmRecs)
 				} else {
 					outBoxes = []Box{}
+				}
+			}
+
+			if needsWarp {
+				mappedOut := make([]Box, 0, len(outBoxes))
+				for _, b := range outBoxes {
+					if mb, ok := InverseMapBox(b, it.activeTF); ok {
+						mappedOut = append(mappedOut, mb)
+					}
+				}
+				outBoxes = mappedOut
+				if len(outPoints) > 0 {
+					outPoints = InverseMapPoints(outPoints, it.activeTF)
 				}
 			}
 

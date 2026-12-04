@@ -193,9 +193,12 @@ def test_probe_capabilities(tmp_path: Path) -> None:
         "locateanything",
         "sam2",
         "sam3",
+        "opencv",
     }
     assert caps["dinov2"]["runtime_ready"] is True
     assert caps["dinov2"]["weights_ready"] is True
+    assert caps["opencv"]["runtime_ready"] is True
+    assert caps["opencv"]["weights_ready"] is True
     assert caps["sam3"]["runtime_ready"] is True
     assert caps["sam3"]["weights_ready"] is True
     assert caps["yoloe26"]["weights_ready"] is True

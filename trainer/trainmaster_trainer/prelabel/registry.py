@@ -110,6 +110,12 @@ MODEL_SPECS: dict[str, LocalModelSpec] = {
             ),
         ),
     ),
+    "opencv": LocalModelSpec(
+        key="opencv",
+        venv="prelabel-core",
+        required_modules=("cv2", "numpy"),
+        weight_paths=(),
+    ),
 }
 
 LOCAL_MODELS = tuple(MODEL_SPECS.keys())

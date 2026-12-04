@@ -474,6 +474,9 @@ describe("industrial autolabel pipeline helpers", () => {
       "/api/v1/prelabel/jobs/15/images/88/compare5?panel_width=360&v=v2"
     )
     expect(stepNeedsInputBoxes("box_filter", {})).toBe(true)
+    expect(stepDisplayName("opencv")).toBe("OpenCV Python 脚本")
+    expect(stepNeedsInputBoxes("opencv", {})).toBe(false)
   })
 })
+
 

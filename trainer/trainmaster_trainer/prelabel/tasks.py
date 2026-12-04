@@ -266,6 +266,10 @@ class PrelabelWorkerProcess:
         params: dict[str, Any] | None = None,
         ok_paths: list[str] | None = None,
         points: list[list[float]] | None = None,
+        ok_reference_path: str | None = None,
+        mask_paths: list[str] | None = None,
+        heatmap_path: str | None = None,
+        role: str | None = None,
     ) -> dict[str, Any]:
         req: dict[str, Any] = {"id": item_id, "path": path, "boxes": boxes or []}
         if points:
@@ -274,6 +278,14 @@ class PrelabelWorkerProcess:
             req["params"] = params
         if ok_paths:
             req["ok_paths"] = ok_paths
+        if ok_reference_path:
+            req["ok_reference_path"] = ok_reference_path
+        if mask_paths:
+            req["mask_paths"] = mask_paths
+        if heatmap_path:
+            req["heatmap_path"] = heatmap_path
+        if role:
+            req["role"] = role
         return self._roundtrip(req, timeout=self.image_timeout)
 
     def infer_batch(
@@ -398,6 +410,7 @@ class PrelabelStepTask:
             ok_dir = work_dir / "ok"
             ok_paths: list[str] = []
             ok_meta: list[dict[str, Any]] = []
+            ok_reference_path: str | None = None
             for idx, ok_item in enumerate(self.task.get("ok_images") or []):
                 if self._cancel.is_set():
                     raise TaskFailed("训练节点正在停止，预标注已中断", retryable=True)
@@ -406,12 +419,18 @@ class PrelabelStepTask:
                 dst = ok_dir / f"{idx:04d}_{fname}"
                 _download_file(self.client, self.node_key, url, dst)
                 ok_paths.append(str(dst))
+                if ok_item.get("role") == "ok_reference" and ok_reference_path is None:
+                    ok_reference_path = str(dst)
                 ok_meta.append(
                     {
+                        "id": ok_item.get("id"),
                         "dataset_id": ok_item.get("dataset_id"),
                         "image_id": ok_item.get("image_id"),
+                        "path": str(dst),
                     }
                 )
+            if ok_reference_path is None and ok_paths:
+                ok_reference_path = ok_paths[0]
 
             def enrich_nearest_ok(res_item: dict[str, Any]) -> dict[str, Any]:
                 nidx = res_item.get("nearest_ok_index")
@@ -425,23 +444,93 @@ class PrelabelStepTask:
 
             self._heartbeat("loading_model")
             requested_device = str(self.task.get("device") or "").strip() or None
-            if requested_device is None and self.device_selector is not None:
+            if model_key == "opencv":
+                requested_device = requested_device or "cpu"
+            elif requested_device is None and self.device_selector is not None:
                 requested_device = self.device_selector()
-            worker = PrelabelWorkerProcess(
-                model_key=model_key,
-                state_dir=self.state_dir,
-                device=requested_device,
-                command=self.command,
-            )
-            self._worker = worker
-            ready = worker.start(
-                {
-                    "model": model_key,
-                    "models_dir": str(models_dir),
-                    "params": params,
-                    "ok_paths": ok_paths,
-                }
-            )
+
+            image_timeout = DEFAULT_IMAGE_TIMEOUT
+            if model_key == "opencv":
+                try:
+                    t_sec = float(params.get("timeout_seconds", 30.0) or 30.0)
+                except (TypeError, ValueError):
+                    t_sec = 30.0
+                image_timeout = max(1.0, min(120.0, t_sec))
+
+            worker_spec: dict[str, Any] = {
+                "model": model_key,
+                "models_dir": str(models_dir),
+                "params": params,
+                "ok_paths": ok_paths,
+            }
+            if ok_reference_path:
+                worker_spec["ok_reference_path"] = ok_reference_path
+
+            def start_worker() -> tuple[PrelabelWorkerProcess, dict[str, Any]]:
+                w = PrelabelWorkerProcess(
+                    model_key=model_key,
+                    state_dir=self.state_dir,
+                    device=requested_device,
+                    command=self.command,
+                    image_timeout=image_timeout,
+                )
+                self._worker = w
+                r = w.start(worker_spec)
+                return w, r
+
+            worker, ready = start_worker()
+
+            # Optional OK positive sample synchronous preprocessing for OpenCV nodes wired to downstream anomaly models.
+            if (
+                model_key == "opencv"
+                and self.task.get("process_ok_samples")
+                and ok_meta
+                and self.task.get("ok_results_url")
+            ):
+                self._heartbeat("preprocessing_ok")
+                ok_results_url = str(self.task["ok_results_url"])
+                ok_batch: list[dict[str, Any]] = []
+                for om in ok_meta:
+                    if self._cancel.is_set():
+                        raise TaskFailed("训练节点正在停止，预标注已中断", retryable=True)
+                    ok_id = om.get("id")
+                    ok_p = str(om["path"])
+                    try:
+                        ok_res = worker.infer(
+                            f"ok_{ok_id}",
+                            ok_p,
+                            [],
+                            ok_reference_path=ok_reference_path,
+                            role="ok_sample",
+                        )
+                    except Exception as exc:
+                        ok_res = {"ok": False, "error": str(exc)}
+                        if not worker.alive and not self._cancel.is_set():
+                            worker.close()
+                            worker, _ = start_worker()
+                    ok_batch.append(
+                        {
+                            "id": ok_id,
+                            "ok": bool(ok_res.get("ok")),
+                            "output_image_b64": ok_res.get("output_image_b64") or "",
+                            "error": ok_res.get("error") or "",
+                        }
+                    )
+                    if len(ok_batch) >= FLUSH_COUNT:
+                        self.client.post(
+                            ok_results_url,
+                            {"results": list(ok_batch)},
+                            headers=self._headers(),
+                            timeout=120.0,
+                        )
+                        ok_batch.clear()
+                if ok_batch:
+                    self.client.post(
+                        ok_results_url,
+                        {"results": list(ok_batch)},
+                        headers=self._headers(),
+                        timeout=120.0,
+                    )
 
             self._heartbeat("inferring")
             images_url = str(self.task["images_url"])
@@ -571,26 +660,74 @@ class PrelabelStepTask:
                             in_boxes = item.get("boxes") or []
                             in_points = item.get("points") or []
                             input_boxes_total += len(in_boxes)
+                            aux_files: list[Path] = []
+                            local_hm_path: str | None = None
+                            local_mask_paths: list[str] | None = None
                             try:
                                 _download_file(
                                     self.client, self.node_key, str(item["url"]), local_img
                                 )
+                                if model_key == "opencv":
+                                    raw_hm_url = str(item.get("raw_heatmap_url") or "").strip()
+                                    if raw_hm_url:
+                                        hm_dst = img_dir / f"{item_id}_raw.tmhm.gz"
+                                        with contextlib.suppress(Exception):
+                                            _download_file(
+                                                self.client, self.node_key, raw_hm_url, hm_dst
+                                            )
+                                            aux_files.append(hm_dst)
+                                            local_hm_path = str(hm_dst)
+                                    m_urls = item.get("mask_urls") or []
+                                    if isinstance(m_urls, list) and any(m_urls):
+                                        local_mask_paths = []
+                                        for mi, mu in enumerate(m_urls):
+                                            if not mu:
+                                                local_mask_paths.append("")
+                                                continue
+                                            mdst = img_dir / f"{item_id}_m{mi}.png"
+                                            try:
+                                                _download_file(
+                                                    self.client, self.node_key, str(mu), mdst
+                                                )
+                                                aux_files.append(mdst)
+                                                local_mask_paths.append(str(mdst))
+                                            except Exception:
+                                                local_mask_paths.append("")
                                 res = worker.infer(
                                     item_id,
                                     str(local_img),
                                     in_boxes,
                                     points=in_points or None,
+                                    ok_reference_path=ok_reference_path
+                                    if model_key == "opencv"
+                                    else None,
+                                    mask_paths=local_mask_paths,
+                                    heatmap_path=local_hm_path,
+                                    role="target" if model_key == "opencv" else None,
                                 )
                             except Exception as exc:
                                 res = {"id": item_id, "ok": False, "error": str(exc)}
+                                if model_key == "opencv" and not worker.alive and not self._cancel.is_set():
+                                    # Single-image timeout or crash: respawn clean worker so remaining images proceed.
+                                    worker.close()
+                                    worker, _ = start_worker()
                             finally:
                                 with contextlib.suppress(OSError):
                                     local_img.unlink()
+                                for af in aux_files:
+                                    with contextlib.suppress(OSError):
+                                        af.unlink()
 
                             if res.get("ok"):
                                 enrich_nearest_ok(res)
                                 output_boxes_total += len(res.get("boxes") or [])
                                 masks_total += sum(1 for m in (res.get("masks_b64") or []) if m)
+                            elif model_key == "opencv" and res.get("detail"):
+                                # Keep traceback context on per-image failure.
+                                err_txt = str(res.get("error") or "OpenCV 执行失败")
+                                detail_txt = str(res.get("detail") or "").strip()
+                                if detail_txt and detail_txt not in err_txt:
+                                    res["error"] = f"{err_txt}\n{detail_txt}"
                             batch.append(res)
 
                             now = time.monotonic()
@@ -719,39 +856,79 @@ class PrelabelInvokeTask:
                 _download_file(self.client, self.node_key, str(ok_item["url"]), dst)
                 ok_paths.append(str(dst))
 
+            ok_reference_path: str | None = None
+            ref_b64 = str(self.task.get("reference_b64") or "")
+            ref_url = str(self.task.get("reference_url") or "")
+            if ref_b64:
+                if ref_b64.startswith("data:") and "," in ref_b64:
+                    ref_b64 = ref_b64.split(",", 1)[1]
+                ref_path = work_dir / "reference.img"
+                ref_path.write_bytes(base64.b64decode(ref_b64))
+                ok_reference_path = str(ref_path)
+            elif ref_url:
+                ref_path = work_dir / "reference.img"
+                _download_file(self.client, self.node_key, ref_url, ref_path)
+                ok_reference_path = str(ref_path)
+            elif ok_paths:
+                ok_reference_path = ok_paths[0]
+
             requested_device = str(self.task.get("device") or "").strip() or None
-            if requested_device is None and self.device_selector is not None:
+            if model_key == "opencv":
+                requested_device = requested_device or "cpu"
+            elif requested_device is None and self.device_selector is not None:
                 requested_device = self.device_selector()
+
+            image_timeout = DEFAULT_IMAGE_TIMEOUT
+            if model_key == "opencv":
+                try:
+                    t_sec = float(params.get("timeout_seconds", 30.0) or 30.0)
+                except (TypeError, ValueError):
+                    t_sec = 30.0
+                image_timeout = max(1.0, min(120.0, t_sec))
+
             worker = PrelabelWorkerProcess(
                 model_key=model_key,
                 state_dir=self.state_dir,
                 device=requested_device,
                 command=self.command,
+                image_timeout=image_timeout,
             )
             self._worker = worker
             try:
-                ready = worker.start(
-                    {
-                        "model": model_key,
-                        "models_dir": str(models_dir),
-                        "params": params,
-                        "ok_paths": ok_paths,
-                    }
-                )
+                spec: dict[str, Any] = {
+                    "model": model_key,
+                    "models_dir": str(models_dir),
+                    "params": params,
+                    "ok_paths": ok_paths,
+                }
+                if ok_reference_path:
+                    spec["ok_reference_path"] = ok_reference_path
+                ready = worker.start(spec)
                 out = worker.infer(
                     inv_id,
                     str(target_path),
                     self.task.get("boxes") or [],
                     points=self.task.get("points") or None,
+                    ok_reference_path=ok_reference_path if model_key == "opencv" else None,
+                    role="target" if model_key == "opencv" else None,
                 )
             finally:
                 worker.close()
                 self._worker = None
 
             if not out.get("ok"):
-                raise RuntimeError(str(out.get("error") or "单图推理失败"))
+                detail_parts: list[str] = []
+                if out.get("logs"):
+                    detail_parts.append(f"--- stdout/stderr ---\n{out['logs']}")
+                if out.get("detail"):
+                    detail_parts.append(str(out["detail"]))
+                raise TaskFailed(
+                    str(out.get("error") or "单图推理失败"),
+                    detail="\n\n".join(detail_parts) or None,
+                    retryable=False,
+                )
 
-            result_payload = {
+            result_payload: dict[str, Any] = {
                 "model": model_key,
                 "width": int(out.get("width", 0)),
                 "height": int(out.get("height", 0)),
@@ -763,6 +940,14 @@ class PrelabelInvokeTask:
                 "elapsed_seconds": round(time.monotonic() - started, 3),
                 "device": requested_device or str(ready.get("device") or "cpu"),
             }
+            if out.get("output_image_b64"):
+                result_payload["output_image_b64"] = out["output_image_b64"]
+            if out.get("coord_transform") is not None:
+                result_payload["coord_transform"] = out["coord_transform"]
+            if out.get("scalars") is not None:
+                result_payload["scalars"] = out["scalars"]
+            if out.get("logs"):
+                result_payload["logs"] = out["logs"]
             self.client.post(
                 str(self.task["complete_url"]),
                 result_payload,
@@ -770,6 +955,11 @@ class PrelabelInvokeTask:
                 timeout=60.0,
             )
             return "succeeded"
+        except TaskFailed as exc:
+            url = fail_url_of(self.task)
+            if url:
+                report_failure(self.client, self.node_key, url, exc, attempts=1)
+            return "failed"
         except Exception as exc:
             url = fail_url_of(self.task)
             if url:

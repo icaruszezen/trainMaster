@@ -32,13 +32,13 @@ func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 }
 
 func TestCatalogAndPresets(t *testing.T) {
-	if len(ModelCatalog) != 11 {
-		t.Fatalf("ModelCatalog has %d entries, want 11", len(ModelCatalog))
+	if len(ModelCatalog) != 12 {
+		t.Fatalf("ModelCatalog has %d entries, want 12", len(ModelCatalog))
 	}
 	allModels := []string{
 		ModelDINOv2, ModelAnomalib, ModelMuSc,
 		ModelLLMDet, ModelGroundingDINO, ModelYOLOE26, ModelWeVisOne, ModelLocateAnything,
-		ModelSAM2, ModelSAM3, ModelVLM,
+		ModelSAM2, ModelSAM3, ModelVLM, ModelOpenCV,
 	}
 	for _, key := range allModels {
 		spec, ok := FindModelSpec(key)
@@ -46,11 +46,11 @@ func TestCatalogAndPresets(t *testing.T) {
 			t.Errorf("missing model %q in catalog", key)
 			continue
 		}
-		wantHeatmap := key == ModelDINOv2 || key == ModelAnomalib || key == ModelMuSc
+		wantHeatmap := key == ModelDINOv2 || key == ModelAnomalib || key == ModelMuSc || key == ModelOpenCV
 		if spec.ProducesHeatmaps != wantHeatmap {
 			t.Errorf("model %q ProducesHeatmaps=%v want %v", key, spec.ProducesHeatmaps, wantHeatmap)
 		}
-		wantMasks := key == ModelSAM2 || key == ModelSAM3 || key == ModelYOLOE26 || key == ModelWeVisOne
+		wantMasks := key == ModelSAM2 || key == ModelSAM3 || key == ModelYOLOE26 || key == ModelWeVisOne || key == ModelOpenCV
 		if ModelProducesMasks(key) != wantMasks {
 			t.Errorf("model %q ModelProducesMasks=%v want %v", key, ModelProducesMasks(key), wantMasks)
 		}
@@ -708,3 +708,48 @@ func TestVLMDetectRescalingAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected actionable finish_reason=length diagnostic error, got %v", err)
 	}
 }
+
+func TestOpenCVNormalizePipeline(t *testing.T) {
+	// 1. Valid OpenCV preprocessing -> Anomalib consuming preprocessed image & ok_samples.
+	imgSrc := 0
+	okSrc := 0
+	norm, err := normalizePipeline([]PipelineStep{
+		{
+			Model:            ModelOpenCV,
+			Params:           map[string]any{"code": "def run(inputs, params, ctx):\n    return {'image': inputs['image']}\n", "timeout_seconds": 25},
+			ProcessOKSamples: true,
+		},
+		{
+			Model:               ModelAnomalib,
+			Params:              map[string]any{"algorithm": "patchcore"},
+			ImageSourceStep:     &imgSrc,
+			OKSamplesSourceStep: &okSrc,
+		},
+	})
+	if err != nil {
+		t.Fatalf("normalizePipeline valid OpenCV+Anomalib failed: %v", err)
+	}
+	if len(norm) != 2 || !norm[0].ProcessOKSamples || norm[1].ImageSourceStep == nil || *norm[1].ImageSourceStep != 0 || norm[1].OKSamplesSourceStep == nil || *norm[1].OKSamplesSourceStep != 0 {
+		t.Fatalf("unexpected normalized steps: %+v", norm)
+	}
+
+	// 2. Empty code fails validation.
+	if _, err := normalizePipeline([]PipelineStep{{Model: ModelOpenCV, Params: map[string]any{"code": "   "}}}); err == nil {
+		t.Fatal("expected empty OpenCV code to fail normalizePipeline")
+	}
+
+	// 3. Resident service binding fails validation for OpenCV.
+	sid := int64(7)
+	if _, err := normalizePipeline([]PipelineStep{{Model: ModelOpenCV, ServiceID: &sid, Params: map[string]any{"code": "def run(i,p,c): return {}"}}}); err == nil {
+		t.Fatal("expected OpenCV step with service_id to fail normalizePipeline")
+	}
+
+	// 4. ImageSourceStep pointing to a non-OpenCV step fails validation.
+	if _, err := normalizePipeline([]PipelineStep{
+		{Model: ModelGroundingDINO, Params: map[string]any{"caption": "defect"}},
+		{Model: ModelSAM2, ImageSourceStep: &imgSrc},
+	}); err == nil {
+		t.Fatal("expected ImageSourceStep referencing groundingdino to fail")
+	}
+}
+

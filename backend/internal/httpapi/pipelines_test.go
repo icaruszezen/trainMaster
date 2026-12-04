@@ -30,8 +30,8 @@ func TestPipelineCatalogAndValidateWithoutDB(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &cat); err != nil {
 		t.Fatalf("decode catalog: %v", err)
 	}
-	if len(cat.Nodes) != 17 {
-		t.Fatalf("expected 17 node specs, got %d", len(cat.Nodes))
+	if len(cat.Nodes) != 18 {
+		t.Fatalf("expected 18 node specs, got %d", len(cat.Nodes))
 	}
 
 	// POST /api/v1/pipelines/validate
