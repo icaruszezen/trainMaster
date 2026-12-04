@@ -47,6 +47,7 @@ const (
 	NodeSAM2           = prelabel.ModelSAM2
 	NodeSAM3           = prelabel.ModelSAM3
 	NodeVLM            = prelabel.ModelVLM
+	NodeOpenCV         = prelabel.ModelOpenCV
 	NodeYOLO           = "yolo"
 	NodeBoxFilter      = "box_filter"
 	NodeResultMerge    = "result_merge"

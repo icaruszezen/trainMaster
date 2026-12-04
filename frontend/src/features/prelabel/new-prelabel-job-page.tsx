@@ -97,6 +97,7 @@ import {
   pickDefaultPresetKey,
   presetProducesHeatmaps,
   presetUsesVLM,
+  remapDraftStepReferences,
   resolvePresetSteps,
   stepNeedsInputBoxes,
   stepNeedsOKSamples,
@@ -116,6 +117,9 @@ type DraftStep = {
   service_id?: number | null
   node_id?: number | null
   device?: string
+  image_source_step?: number | null
+  ok_samples_source_step?: number | null
+  process_ok_samples?: boolean
 }
 
 let stepUidSeq = 1
@@ -362,6 +366,7 @@ export function NewPrelabelJobPage() {
     modelProducesHeatmaps(s.model)
   )
   const pipelineNeedsOK = pipeline.some((s) => {
+    if (s.process_ok_samples) return true
     if (!stepNeedsOKSamples(s.model, s.params)) return false
     if (s.service_id) {
       const svc = runningServices.find((x) => x.id === s.service_id)
@@ -369,7 +374,10 @@ export function NewPrelabelJobPage() {
     }
     return true
   })
-  const showOKSection = pipelineHasAnomalyModel || pipelineUsesVLM
+  const showOKSection =
+    pipelineHasAnomalyModel ||
+    pipelineUsesVLM ||
+    pipeline.some((s) => s.model === "opencv")
 
   const toggleDataset = (id: number) => {
     setSelectedDatasetIds((prev) => {
@@ -441,6 +449,13 @@ export function NewPrelabelJobPage() {
           ...(serviceId ? { service_id: serviceId } : {}),
           ...(st.node_id ? { node_id: st.node_id } : {}),
           ...(st.device ? { device: st.device } : {}),
+          ...(typeof st.image_source_step === "number"
+            ? { image_source_step: st.image_source_step }
+            : {}),
+          ...(typeof st.ok_samples_source_step === "number"
+            ? { ok_samples_source_step: st.ok_samples_source_step }
+            : {}),
+          ...(st.process_ok_samples ? { process_ok_samples: true } : {}),
         }
       })
     )
@@ -523,6 +538,13 @@ export function NewPrelabelJobPage() {
           ...(s.service_id ? { service_id: s.service_id } : {}),
           ...(s.node_id ? { node_id: s.node_id } : {}),
           ...(s.device ? { device: s.device } : {}),
+          ...(s.image_source_step != null
+            ? { image_source_step: s.image_source_step }
+            : {}),
+          ...(s.ok_samples_source_step != null
+            ? { ok_samples_source_step: s.ok_samples_source_step }
+            : {}),
+          ...(s.process_ok_samples ? { process_ok_samples: true } : {}),
         })),
         {
           hasInputBoxSource: boxSourceKind !== "none",
@@ -594,7 +616,12 @@ export function NewPrelabelJobPage() {
         ]
       })
     } else {
-      setPipeline((prev) => prev.filter((s) => s.model !== optModel))
+      setPipeline((prev) =>
+        remapDraftStepReferences(
+          prev,
+          prev.filter((s) => s.model !== optModel)
+        )
+      )
     }
   }
 
@@ -663,7 +690,7 @@ export function NewPrelabelJobPage() {
       const copy = [...prev]
       const [item] = copy.splice(idx, 1)
       copy.splice(next, 0, item)
-      return copy
+      return remapDraftStepReferences(prev, copy)
     })
   }
 
@@ -671,7 +698,12 @@ export function NewPrelabelJobPage() {
     setUserTouchedPreset(true)
     setSelectedPipelineTemplate(null)
     setPresetKey("custom")
-    setPipeline((prev) => prev.filter((_, i) => i !== idx))
+    setPipeline((prev) =>
+      remapDraftStepReferences(
+        prev,
+        prev.filter((_, i) => i !== idx)
+      )
+    )
   }
 
   const handleSubmit = async () => {
@@ -731,6 +763,13 @@ export function NewPrelabelJobPage() {
           ...(s.service_id ? { service_id: s.service_id } : {}),
           ...(s.node_id ? { node_id: s.node_id } : {}),
           ...(s.device ? { device: s.device } : {}),
+          ...(typeof s.image_source_step === "number"
+            ? { image_source_step: s.image_source_step }
+            : {}),
+          ...(typeof s.ok_samples_source_step === "number"
+            ? { ok_samples_source_step: s.ok_samples_source_step }
+            : {}),
+          ...(s.process_ok_samples ? { process_ok_samples: true } : {}),
         })),
       })
       toast.success("预标注任务已创建并开始执行")
@@ -1199,9 +1238,11 @@ export function NewPrelabelJobPage() {
               {pipeline.map((st, idx) => {
                 const spec = models.find((m) => m.key === st.model)
                 const isBoxFilter = st.model === "box_filter"
-                const matchingServices = isBoxFilter
-                  ? []
-                  : runningServices.filter((s) => s.model === st.model)
+                const isOpenCV = st.model === "opencv"
+                const matchingServices =
+                  isBoxFilter || isOpenCV
+                    ? []
+                    : runningServices.filter((s) => s.model === st.model)
                 const boundSvc = st.service_id
                   ? matchingServices.find((s) => s.id === st.service_id) ?? null
                   : null
@@ -1222,6 +1263,38 @@ export function NewPrelabelJobPage() {
                             className="border-sky-500/40 bg-sky-500/10 text-[10px] text-sky-700 dark:text-sky-300"
                           >
                             确定性后处理 · 免 GPU
+                          </Badge>
+                        )}
+                        {isOpenCV && (
+                          <Badge
+                            variant="outline"
+                            className="border-cyan-500/40 bg-cyan-500/10 text-[10px] text-cyan-700 dark:text-cyan-300"
+                          >
+                            Python + OpenCV · 零权重
+                          </Badge>
+                        )}
+                        {st.process_ok_samples && (
+                          <Badge
+                            variant="outline"
+                            className="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300"
+                          >
+                            同步预处理 OK 图集
+                          </Badge>
+                        )}
+                        {st.image_source_step != null && (
+                          <Badge
+                            variant="outline"
+                            className="border-sky-500/40 bg-sky-500/10 text-[10px] text-sky-700 dark:text-sky-300"
+                          >
+                            输入图 ← 步骤 {st.image_source_step + 1}
+                          </Badge>
+                        )}
+                        {st.ok_samples_source_step != null && (
+                          <Badge
+                            variant="outline"
+                            className="border-cyan-500/40 bg-cyan-500/10 text-[10px] text-cyan-700 dark:text-cyan-300"
+                          >
+                            OK 图集 ← 步骤 {st.ok_samples_source_step + 1}
                           </Badge>
                         )}
                         {(spec?.produces_heatmaps || modelProducesHeatmaps(st.model)) && (
@@ -1309,7 +1382,7 @@ export function NewPrelabelJobPage() {
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {!isBoxFilter && spec?.execution !== "server" && matchingServices.length > 0 && (
+                        {!isBoxFilter && !isOpenCV && spec?.execution !== "server" && matchingServices.length > 0 && (
                           <Select
                             value={st.service_id ? String(st.service_id) : "auto"}
                             onValueChange={(v) =>

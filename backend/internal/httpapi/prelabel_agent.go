@@ -19,12 +19,18 @@ func (s *server) agentPrelabelRoutes(r chi.Router) {
 		r.Get("/weights/{modelKey}", s.agentPrelabelWeightList)
 		r.Get("/weights/{modelKey}/file", s.agentPrelabelWeightFile)
 
-		r.Route("/jobs/{jobID}/steps/{stepIndex}", func(r chi.Router) {
-			r.Get("/images", s.agentPrelabelStepImages)
-			r.Post("/progress", s.agentPrelabelStepProgress)
-			r.Post("/results", s.agentPrelabelStepResults)
-			r.Post("/complete", s.agentPrelabelStepComplete)
-			r.Post("/fail", s.agentPrelabelStepFail)
+		r.Route("/jobs/{jobID}", func(r chi.Router) {
+			r.Get("/step-images/{file}", s.agentPrelabelStepImageFile)
+			r.Get("/step-ok-images/{file}", s.agentPrelabelStepOKImageFile)
+			r.Get("/artifacts/{kind}/{file}", s.agentPrelabelJobArtifact)
+			r.Route("/steps/{stepIndex}", func(r chi.Router) {
+				r.Get("/images", s.agentPrelabelStepImages)
+				r.Post("/progress", s.agentPrelabelStepProgress)
+				r.Post("/ok-results", s.agentPrelabelStepOKResults)
+				r.Post("/results", s.agentPrelabelStepResults)
+				r.Post("/complete", s.agentPrelabelStepComplete)
+				r.Post("/fail", s.agentPrelabelStepFail)
+			})
 		})
 
 		r.Route("/invocations/{invocationID}", func(r chi.Router) {
@@ -178,6 +184,87 @@ func (s *server) agentPrelabelStepProgress(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, leaseResponse{LeaseSeconds: lease})
+}
+
+func (s *server) agentPrelabelStepImageFile(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.agentPrelabelNode(w, r); !ok {
+		return
+	}
+	jobID, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	file := chi.URLParam(r, "file")
+	f, fi, err := s.prelabel.OpenAgentJobArtifact(jobID, "step_images", file)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "image/png")
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+}
+
+func (s *server) agentPrelabelStepOKImageFile(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.agentPrelabelNode(w, r); !ok {
+		return
+	}
+	jobID, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	file := chi.URLParam(r, "file")
+	f, fi, err := s.prelabel.OpenAgentJobArtifact(jobID, "step_ok_images", file)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "image/png")
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+}
+
+func (s *server) agentPrelabelJobArtifact(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.agentPrelabelNode(w, r); !ok {
+		return
+	}
+	jobID, ok := pathIDOr404(w, r, "jobID", "预标注任务不存在")
+	if !ok {
+		return
+	}
+	kind := chi.URLParam(r, "kind")
+	file := chi.URLParam(r, "file")
+	f, fi, err := s.prelabel.OpenAgentJobArtifact(jobID, kind, file)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	defer f.Close()
+	if kind == "masks" || kind == "heatmaps" {
+		w.Header().Set("Content-Type", "image/png")
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+}
+
+func (s *server) agentPrelabelStepOKResults(w http.ResponseWriter, r *http.Request) {
+	jobID, stepIdx, nodeID, ok := s.agentPrelabelStepParams(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Results []prelabel.StepOKResultItem `json:"results"`
+	}
+	if !decodeJSONWithLimit(w, r, &req, maxPrelabelPayloadBytes) {
+		return
+	}
+	receipt, err := s.prelabel.SubmitStepOKResults(r.Context(), jobID, stepIdx, nodeID, req.Results)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, receipt)
 }
 
 func (s *server) agentPrelabelStepResults(w http.ResponseWriter, r *http.Request) {

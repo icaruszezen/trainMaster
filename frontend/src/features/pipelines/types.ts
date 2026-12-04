@@ -18,6 +18,7 @@ export type PipelineNodeType =
   | "sam3"
   | "vlm"
   | "yolo"
+  | "opencv"
   | "box_filter"
   | "result_merge"
   | "if_else"
@@ -252,6 +253,7 @@ export function isPrelabelModelType(t: PipelineNodeType): t is PrelabelModelKey 
     t === "locateanything" ||
     t === "sam2" ||
     t === "sam3" ||
-    t === "vlm"
+    t === "vlm" ||
+    t === "opencv"
   )
 }

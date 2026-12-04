@@ -22,6 +22,7 @@ const PRELABEL_MODEL_KEYS = new Set<string>([
   "sam2",
   "sam3",
   "vlm",
+  "opencv",
 ])
 
 export function isPrelabelModelKey(

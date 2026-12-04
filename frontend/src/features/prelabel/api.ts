@@ -14,8 +14,20 @@ export type PrelabelModelKey =
   | "sam2"
   | "sam3"
   | "vlm"
+  | "opencv"
 
 export type PrelabelStepModelKey = PrelabelModelKey | "box_filter"
+
+export type CoordTransform = {
+  type: "identity" | "roi" | "resize" | "affine" | "homography" | string
+  matrix: [
+    [number, number, number],
+    [number, number, number],
+    [number, number, number],
+  ]
+  src_size?: [number, number]
+  dst_size?: [number, number]
+}
 
 export const DEFAULT_INDUSTRIAL_DEFECT_TYPES: readonly string[] = [
   "边缘不完整/缺损",
@@ -89,7 +101,7 @@ export type WeightDownload = {
 export type ModelStatus = {
   key: PrelabelModelKey
   name: string
-  category: "anomaly" | "detection" | "review" | "segmentation"
+  category: "anomaly" | "detection" | "review" | "segmentation" | "vision"
   description: string
   execution: "trainer" | "server"
   venv: string
@@ -286,6 +298,9 @@ export type PipelineStep = {
   service_id?: number | null
   node_id?: number | null
   device?: string
+  image_source_step?: number | null
+  ok_samples_source_step?: number | null
+  process_ok_samples?: boolean
 }
 
 export type DataCheckSummary = {
@@ -539,6 +554,9 @@ export type CreateJobInput = {
     service_id?: number | null
     node_id?: number | null
     device?: string
+    image_source_step?: number | null
+    ok_samples_source_step?: number | null
+    process_ok_samples?: boolean
   }[]
   target_node_id?: number | null
   target_device?: string
@@ -574,6 +592,10 @@ export type InvokeResult = {
   max_score?: number | null
   heatmap_b64?: string
   mask_overlay_b64?: string
+  output_image_b64?: string
+  coord_transform?: CoordTransform | null
+  scalars?: Record<string, number | string | boolean>
+  logs?: string
   elapsed_seconds?: number
   device?: string
   meta?: Record<string, unknown>
@@ -759,6 +781,7 @@ export const MODEL_LABELS: Record<PrelabelModelKey, string> = {
   sam2: "SAM 2.1",
   sam3: "SAM 3",
   vlm: "VLM 视觉大模型",
+  opencv: "OpenCV Python 脚本",
 }
 
 export const STEP_LABELS: Record<PrelabelStepModelKey, string> = {
