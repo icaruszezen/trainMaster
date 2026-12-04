@@ -7,6 +7,11 @@ import {
   nextMultiInputKey,
 } from "@/features/pipelines/catalog"
 import {
+  createPanViewportUpdater,
+  shouldStartCanvasPan,
+  type CanvasPanState,
+} from "@/features/pipelines/components/pipeline-canvas"
+import {
   autoLayoutGraph,
   buildGraphFromPrelabelSteps,
   connectNodesWithAutoBind,
@@ -500,5 +505,59 @@ describe("pipeline graph utilities", () => {
     const resNonAdj = validateGraphClient(gNonAdj)
     expect(resNonAdj.valid).toBe(true)
     expect(resNonAdj.prelabel_compatible).toBe(false)
+  })
+})
+
+describe("pipeline canvas interaction helpers", () => {
+  it("createPanViewportUpdater snapshots target coordinates eagerly so clearing panStateRef before React flushes never crashes", () => {
+    const panStateRef: { current: CanvasPanState | null } = {
+      current: {
+        startClientX: 100,
+        startClientY: 200,
+        origX: 48,
+        origY: 56,
+      },
+    }
+
+    const updater = createPanViewportUpdater(panStateRef.current!, 135, 240)
+
+    // Simulate pointerup / pointercancel / blur clearing the ref before React invokes the queued updater.
+    panStateRef.current = null
+
+    const prevViewport = { x: 48, y: 56, zoom: 0.92 }
+    const nextViewport = updater(prevViewport)
+    expect(nextViewport).toEqual({ x: 83, y: 96, zoom: 0.92 })
+
+    // StrictMode / repeated invocation remains pure and returns the same reference when unchanged.
+    expect(updater(prevViewport)).toEqual({ x: 83, y: 96, zoom: 0.92 })
+    expect(updater(nextViewport)).toBe(nextViewport)
+  })
+
+  it("createPanViewportUpdater preserves concurrent zoom updates and ignores later mutations to the pan object", () => {
+    const pan: CanvasPanState = {
+      startClientX: 10,
+      startClientY: 20,
+      origX: 0,
+      origY: 0,
+    }
+    const updater = createPanViewportUpdater(pan, 60, 80)
+    pan.origX = 9999
+    pan.origY = 9999
+
+    expect(updater({ x: 0, y: 0, zoom: 1.25 })).toEqual({
+      x: 50,
+      y: 60,
+      zoom: 1.25,
+    })
+  })
+
+  it("shouldStartCanvasPan only enables panning for primary button on background or middle button", () => {
+    expect(shouldStartCanvasPan(0, true)).toBe(true)
+    expect(shouldStartCanvasPan(0, false)).toBe(false)
+    expect(shouldStartCanvasPan(1, true)).toBe(true)
+    expect(shouldStartCanvasPan(1, false)).toBe(true)
+    // Right-click must not enter panning mode (contextmenu swallows pointerup).
+    expect(shouldStartCanvasPan(2, true)).toBe(false)
+    expect(shouldStartCanvasPan(2, false)).toBe(false)
   })
 })
