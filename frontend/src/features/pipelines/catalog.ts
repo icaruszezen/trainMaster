@@ -1,6 +1,7 @@
 import {
   Bot,
   Boxes,
+  Code2,
   Crosshair,
   Eye,
   Filter,
@@ -27,6 +28,7 @@ import type {
   PipelineTemplateCategory,
   PortTypeMeta,
 } from "@/features/pipelines/types"
+import { DEFAULT_OPENCV_PARAMS } from "@/features/prelabel/components/opencv-templates"
 
 export const PORT_TYPES: PortTypeMeta[] = [
   { type: "image", label: "图片", color: "sky" },
@@ -101,7 +103,7 @@ export const NODE_CATEGORY_META: Record<
   },
   control: {
     label: "处理与逻辑控制",
-    description: "过滤、融合与条件分流等编排节点",
+    description: "OpenCV 视觉脚本、框过滤、融合与条件分流等编排节点",
   },
 }
 
@@ -146,6 +148,7 @@ export const NODE_ICONS: Record<PipelineNodeType, LucideIcon> = {
   sam3: Scissors,
   vlm: Bot,
   yolo: Boxes,
+  opencv: Code2,
   box_filter: Filter,
   result_merge: GitMerge,
   if_else: GitBranch,
@@ -637,6 +640,39 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
       imgsz: 640,
       max_det: 100,
     },
+  },
+  {
+    type: "opencv",
+    name: "OpenCV Python 视觉脚本",
+    short_name: "OpenCV",
+    category: "control",
+    description:
+      "在算力节点独立 Python 子进程中运行自定义 Python + OpenCV 代码，标准化输入输出（支持前处理产图、OK 样本同步预处理、ROI/仿射自动坐标还原、传统视觉检出与后处理），内置常用算法模板库。",
+    accent_color: "cyan",
+    is_prelabel_model: true,
+    is_local_model: true,
+    output_handles: ["out"],
+    inputs: [
+      { key: "image", label: "目标图片", type: "image", required: true, description: "待处理的输入图像（BGR uint8）" },
+      { key: "ok_reference", label: "正常参考图", type: "image", required: false, description: "可选：供模板匹配、图像差分或轮廓对齐使用的正常品参考图" },
+      { key: "ok_samples", label: "OK 正样本图集", type: "image_list", required: false, description: "可选：供 setup() 统计背景模板，或与输出 ok_samples 联动对正样本做同步预处理" },
+      { key: "boxes", label: "上游检测框", type: "boxes", required: false, description: "可选：接收上游检测框做过滤、裁剪或后处理（未修改时默认透传）" },
+      { key: "masks", label: "上游像素掩码", type: "masks", required: false, description: "可选：接收上游二值掩码做形态学精修或连通域拆分" },
+      { key: "heatmap", label: "上游异常热图", type: "heatmap", required: false, description: "可选：接收上游原始 float32 异常分数图进行自定义阈值或区域分析" },
+      { key: "points", label: "上游目标点位", type: "points", required: false, description: "可选：接收上游目标坐标点" },
+      { key: "prompt", label: "文本参数 / 提示词", type: "text", required: false, description: "可选：传入脚本 inputs[\"prompt\"] 的动态文本" },
+    ],
+    outputs: [
+      { key: "image", label: "处理后图片", type: "image", default_enabled: true, description: "OpenCV 处理后的图像，可直接连给下游 AI 模型或后续 OpenCV 节点" },
+      { key: "ok_samples", label: "预处理 OK 图集", type: "image_list", default_enabled: false, description: "启用并连给下游异常检测模型时，引擎自动对所有 OK 样本应用同一脚本" },
+      { key: "boxes", label: "输出检测框", type: "boxes", default_enabled: true, description: "传统视觉检出或精修后的标准检测框列表" },
+      { key: "masks", label: "像素级掩码", type: "masks", default_enabled: false, description: "二值掩码（自动编码为 PNG + COCO RLE，仅返回 masks 时自动推导检测框）" },
+      { key: "heatmap", label: "异常热力图", type: "heatmap", default_enabled: false, description: "float32 分数图（自动渲染彩色热图与 TMHM 原始热图）" },
+      { key: "points", label: "目标点位", type: "points", default_enabled: false, description: "标准 [[x, y], ...] 目标坐标点列表" },
+      { key: "max_score", label: "最高得分", type: "number", default_enabled: true, description: "图像级得分，可供条件分支或排序使用" },
+      { key: "box_count", label: "输出框数量", type: "number", default_enabled: true, description: "输出检测框总数，便于接入条件分支" },
+    ],
+    default_params: DEFAULT_OPENCV_PARAMS,
   },
   {
     type: "box_filter",

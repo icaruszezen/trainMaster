@@ -820,7 +820,63 @@ def test_kinds_checks_each_module_once_per_scan(tmp_path):
         clock=FakeClock(),
     )
     assert worker.kinds() == []
-    assert calls == ["torch", "ultralytics", "onnx"]
+    assert calls == ["torch", "ultralytics", "onnx", "cv2", "numpy"]
+
+    # Pure OpenCV node (only cv2 + numpy, no torch/ultralytics) claims prelabel_invoke & prelabel_step.
+    cv_only_worker = TaskWorker(
+        client=None,  # type: ignore[arg-type]
+        node_key=NODE_KEY,
+        registration=None,  # type: ignore[arg-type]
+        state_dir=tmp_path,
+        node_name="node-cv",
+        export_timeout=60,
+        find_spec=lambda name: object() if name in {"cv2", "numpy"} else None,
+        clock=FakeClock(),
+    )
+    assert cv_only_worker.kinds() == ["prelabel_invoke", "prelabel_step"]
+
+
+def test_cv_only_node_waits_for_capability_report_before_claiming(tmp_path, monkeypatch):
+    """仅有 cv2+numpy 的节点需在能力上报成功后才领取 prelabel 任务，避免被误派 GPU 任务。"""
+    claims: list[dict[str, Any]] = []
+    cap_attempts = {"n": 0, "succeed": False}
+
+    def fake_report_caps(*_args, **_kwargs) -> bool:
+        cap_attempts["n"] += 1
+        return cap_attempts["succeed"]
+
+    monkeypatch.setattr("trainmaster_trainer.prelabel.report_capabilities", fake_report_caps)
+
+    class Scripted:
+        def post(self, path, payload, *, timeout=None, headers=None):
+            claims.append({"path": path, "payload": payload})
+            return {"task": None}
+
+    clock = FakeClock()
+    waits = Waits(clock)
+    worker = TaskWorker(
+        client=Scripted(),  # type: ignore[arg-type]
+        node_key=NODE_KEY,
+        registration=type("R", (), {"wait_registered": lambda self, t: 1})(),  # type: ignore[arg-type]
+        state_dir=tmp_path,
+        node_name="node-cv-only",
+        export_timeout=60,
+        find_spec=lambda name: object() if name in {"cv2", "numpy"} else None,
+        wait=waits,
+        clock=clock,
+    )
+    # 1. Capability report fails -> must NOT claim prelabel tasks yet.
+    worker._step()
+    assert cap_attempts["n"] == 1
+    assert claims == []
+
+    # 2. Capability report succeeds -> now claims prelabel_invoke & prelabel_step.
+    cap_attempts["succeed"] = True
+    worker._step()
+    assert cap_attempts["n"] == 2
+    assert len(claims) == 1
+    assert claims[0]["path"] == CLAIM
+    assert claims[0]["payload"]["kinds"] == ["prelabel_invoke", "prelabel_step"]
 
 
 def test_missing_modules_does_not_import(monkeypatch):

@@ -173,3 +173,100 @@ export function stepNeedsInputBoxes(
   }
   return false
 }
+
+export type RemappableDraftStep = {
+  uid: string
+  model: PrelabelStepModelKey
+  image_source_step?: number | null
+  ok_samples_source_step?: number | null
+  process_ok_samples?: boolean
+}
+
+/**
+ * Re-indexes OpenCV step reference pointers (`image_source_step`, `ok_samples_source_step`,
+ * and `process_ok_samples`) after reordering or deleting steps in the New Prelabel Job editor
+ * so downstream steps never point to missing, non-OpenCV, or later steps.
+ */
+export function remapDraftStepReferences<T extends RemappableDraftStep>(
+  prevSteps: readonly T[],
+  nextSteps: readonly T[]
+): T[] {
+  const newIndexByUid = new Map<string, number>()
+  nextSteps.forEach((s, idx) => newIndexByUid.set(s.uid, idx))
+
+  const prevOkConsumers = new Set<string>()
+  for (const s of prevSteps) {
+    if (
+      typeof s.ok_samples_source_step === "number" &&
+      s.ok_samples_source_step >= 0 &&
+      s.ok_samples_source_step < prevSteps.length
+    ) {
+      prevOkConsumers.add(prevSteps[s.ok_samples_source_step].uid)
+    }
+  }
+
+  const nextOkConsumers = new Set<number>()
+  const remapped = nextSteps.map((step, newIdx) => {
+    let nextImgSrc: number | undefined
+    if (
+      typeof step.image_source_step === "number" &&
+      step.image_source_step >= 0 &&
+      step.image_source_step < prevSteps.length
+    ) {
+      const srcUid = prevSteps[step.image_source_step].uid
+      const mapped = newIndexByUid.get(srcUid)
+      if (
+        mapped !== undefined &&
+        mapped < newIdx &&
+        nextSteps[mapped].model === "opencv"
+      ) {
+        nextImgSrc = mapped
+      }
+    }
+
+    let nextOkSrc: number | undefined
+    if (
+      typeof step.ok_samples_source_step === "number" &&
+      step.ok_samples_source_step >= 0 &&
+      step.ok_samples_source_step < prevSteps.length
+    ) {
+      const srcUid = prevSteps[step.ok_samples_source_step].uid
+      const mapped = newIndexByUid.get(srcUid)
+      if (
+        mapped !== undefined &&
+        mapped < newIdx &&
+        nextSteps[mapped].model === "opencv"
+      ) {
+        nextOkSrc = mapped
+        nextOkConsumers.add(mapped)
+      }
+    }
+
+    const updated: T = { ...step }
+    if (nextImgSrc !== undefined) {
+      updated.image_source_step = nextImgSrc
+    } else {
+      delete updated.image_source_step
+    }
+    if (nextOkSrc !== undefined) {
+      updated.ok_samples_source_step = nextOkSrc
+    } else {
+      delete updated.ok_samples_source_step
+    }
+    return updated
+  })
+
+  return remapped.map((step, idx) => {
+    if (step.model !== "opencv") return step
+    if (nextOkConsumers.has(idx)) {
+      return step.process_ok_samples ? step : { ...step, process_ok_samples: true }
+    }
+    if (step.process_ok_samples && prevOkConsumers.has(step.uid)) {
+      const copy = { ...step }
+      delete copy.process_ok_samples
+      return copy
+    }
+    return step
+  })
+}
+

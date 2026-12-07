@@ -17,6 +17,7 @@ import {
   type PrelabelStepModelKey,
   type VLMPreset,
 } from "@/features/prelabel/api"
+import { OpenCVParamsEditor } from "@/features/prelabel/components/opencv-params-editor"
 import { cn } from "@/lib/utils"
 
 type Props = {
@@ -1053,6 +1054,17 @@ export function ModelParamsEditor({
           />
         </div>
       </div>
+    )
+  }
+
+  if (model === "opencv") {
+    return (
+      <OpenCVParamsEditor
+        params={params}
+        onChange={onChange}
+        compact={compact}
+        disabled={disabled}
+      />
     )
   }
 

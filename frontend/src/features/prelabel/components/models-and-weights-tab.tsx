@@ -44,6 +44,7 @@ const CATEGORY_LABELS: Record<ModelStatus["category"], string> = {
   detection: "开放定位",
   review: "大模型审核",
   segmentation: "像素分割",
+  vision: "视觉脚本",
 }
 
 export function ModelsAndWeightsTab({
@@ -160,9 +161,11 @@ export function ModelsAndWeightsTab({
                           ? m.weights_ready
                             ? `已配 ${m.vlm_presets_count ?? 0} 个预设`
                             : "待配置预设"
-                          : m.weights_ready
-                            ? "权重已就绪"
-                            : "缺少权重"}
+                          : m.key === "opencv"
+                            ? "零权重即开即用"
+                            : m.weights_ready
+                              ? "权重已就绪"
+                              : "缺少权重"}
                       </Badge>
                       {!isServer && runningServices > 0 && (
                         <button
@@ -262,6 +265,10 @@ export function ModelsAndWeightsTab({
                       <Button size="xs" variant="outline" onClick={onGoVLMTab}>
                         前往 LLM配置
                       </Button>
+                    ) : m.key === "opencv" ? (
+                      <span className="text-[11px] text-muted-foreground">
+                        无需下载权重或部署常驻服务，直接在 AI 流水线与单图试跑中按需执行
+                      </span>
                     ) : (
                       <>
                         <Button
@@ -309,7 +316,7 @@ export function ModelsAndWeightsTab({
                     )}
                   </div>
                   <div className="flex items-center gap-1.5">
-                    {!isServer && onDeployModel && (
+                    {!isServer && m.key !== "opencv" && onDeployModel && (
                       <Button
                         size="xs"
                         variant="secondary"

@@ -1135,6 +1135,32 @@ export function validateGraphClient(
           inp.label
         )
       }
+      if (n.type === "opencv") {
+        if (String(n.params?.code ?? "").trim() === "") {
+          addErr(
+            "opencv_empty_code",
+            `OpenCV 节点「${n.title}」的 Python 代码不能为空`,
+            { node_id: id }
+          )
+        }
+        if (n.params?.timeout_seconds !== undefined && n.params?.timeout_seconds !== null) {
+          const ts = Number(n.params.timeout_seconds)
+          if (Number.isFinite(ts) && (ts < 1 || ts > 120)) {
+            addErr(
+              "invalid_param_range",
+              `OpenCV 节点「${n.title}」的单图超时时间 (${ts} 秒) 需在 1–120 秒之间`,
+              { node_id: id }
+            )
+          }
+        }
+        if (n.binding?.mode === "service") {
+          addErr(
+            "opencv_service_not_supported",
+            `OpenCV 节点「${n.title}」不支持绑定常驻模型服务，请使用自动调度或指定算力节点`,
+            { node_id: id }
+          )
+        }
+      }
       if (n.type === "box_filter") {
         const minScore = Number(n.params?.min_score)
         const maxScore = Number(n.params?.max_score)
@@ -1318,6 +1344,9 @@ function compilePrelabelClient(
   }
   if (comp.reasons.length > 0 || !isLinear) return comp
 
+  const chainIdxByID = new Map<string, number>()
+  chain.forEach((n, i) => chainIdxByID.set(n.id, i))
+
   const steps: PrelabelCompilation["steps"] = []
   chain.forEach((n, idx) => {
     const spec = getNodeSpec(n.type, catalog)
@@ -1337,13 +1366,65 @@ function compilePrelabelClient(
         delete params.preset_id
       }
     }
+    if (n.type === "opencv") {
+      const promptB = n.inputs?.prompt
+      if (promptB?.mode === "static" && promptB.static_value !== undefined && promptB.static_value !== null) {
+        params.prompt = String(promptB.static_value)
+      }
+    }
 
+    let imageSourceStep: number | null | undefined = undefined
     const imageBinding = n.inputs?.image
     if (imageBinding?.mode === "ref" && imageBinding.source_node_id) {
       if (imageBinding.source_node_id !== startNode!.id) {
-        comp.reasons.push(
-          `节点「${n.title}」的目标图片输入引用了中间节点产物，线性预标注引擎固定对原始目标图片执行推理`
-        )
+        const srcIdx = chainIdxByID.get(imageBinding.source_node_id)
+        if (
+          srcIdx !== undefined &&
+          srcIdx < idx &&
+          chain[srcIdx].type === "opencv" &&
+          imageBinding.source_output === "image"
+        ) {
+          imageSourceStep = srcIdx
+        } else {
+          comp.reasons.push(
+            `节点「${n.title}」的目标图片输入仅支持绑定「开始」原图或上游 OpenCV 节点的「处理后图片 (image)」输出`
+          )
+        }
+      }
+    }
+
+    let okSourceStep: number | null | undefined = undefined
+    const okBinding = n.inputs?.ok_samples
+    if (okBinding?.mode === "ref" && okBinding.source_node_id) {
+      if (okBinding.source_node_id === startNode!.id) {
+        if (n.type === "opencv") {
+          comp.needs_ok_samples = true
+        }
+      } else {
+        const srcIdx = chainIdxByID.get(okBinding.source_node_id)
+        if (
+          srcIdx !== undefined &&
+          srcIdx < idx &&
+          chain[srcIdx].type === "opencv" &&
+          okBinding.source_output === "ok_samples"
+        ) {
+          okSourceStep = srcIdx
+          steps[srcIdx].process_ok_samples = true
+          comp.needs_ok_samples = true
+        } else {
+          comp.reasons.push(
+            `节点「${n.title}」的 OK 正样本输入仅支持绑定「开始」节点或上游 OpenCV 节点的「预处理 OK 图集 (ok_samples)」输出`
+          )
+        }
+      }
+    }
+    if (n.type === "opencv") {
+      const okRefBinding = n.inputs?.ok_reference
+      if (
+        okRefBinding?.mode === "ref" &&
+        okRefBinding.source_node_id === startNode!.id
+      ) {
+        comp.needs_ok_samples = true
       }
     }
 
@@ -1360,9 +1441,21 @@ function compilePrelabelClient(
           }
         }
       } else if (boxBinding.source_node_id !== chain[idx - 1].id) {
-        comp.reasons.push(
-          `节点「${n.title}」的检测框输入未连接紧邻上游节点「${chain[idx - 1].title}」，线性预标注引擎按顺序传递检测框`
-        )
+        const srcIdx = chainIdxByID.get(boxBinding.source_node_id)
+        let onlyOpenCVBetween = srcIdx !== undefined && srcIdx < idx
+        if (onlyOpenCVBetween && srcIdx !== undefined) {
+          for (let mid = srcIdx + 1; mid < idx; mid++) {
+            if (chain[mid].type !== "opencv") {
+              onlyOpenCVBetween = false
+              break
+            }
+          }
+        }
+        if (!onlyOpenCVBetween) {
+          comp.reasons.push(
+            `节点「${n.title}」的检测框输入未连接紧邻上游节点「${chain[idx - 1].title}」，线性预标注引擎按顺序传递检测框`
+          )
+        }
       }
     }
 
@@ -1385,13 +1478,23 @@ function compilePrelabelClient(
     if (stepNeedsOKSamples(modelKey, params)) {
       comp.needs_ok_samples = true
     }
-    if (modelProducesHeatmaps(modelKey)) {
-      comp.produces_heatmaps = true
+    if (n.type === "opencv") {
+      const outs = nodeOutputs.get(n.id)
+      if (outs?.get("heatmap")?.enabled) {
+        comp.produces_heatmaps = true
+      }
+      if (outs?.get("masks")?.enabled) {
+        comp.produces_masks = true
+      }
+    } else {
+      if (modelProducesHeatmaps(modelKey)) {
+        comp.produces_heatmaps = true
+      }
+      if (modelProducesMasks(modelKey)) {
+        comp.produces_masks = true
+      }
     }
     if (n.type === "vlm") comp.uses_vlm = true
-    if (modelProducesMasks(modelKey)) {
-      comp.produces_masks = true
-    }
     if (idx === 0 && stepNeedsInputBoxes(modelKey, params)) {
       comp.needs_input_boxes = true
       comp.suggested_box_source = "dataset_base"
@@ -1401,9 +1504,12 @@ function compilePrelabelClient(
       step_index: idx,
       model: modelKey,
       params,
+      ...(imageSourceStep !== undefined ? { image_source_step: imageSourceStep } : {}),
+      ...(okSourceStep !== undefined ? { ok_samples_source_step: okSourceStep } : {}),
     }
     if (spec.is_local_model) {
       if (
+        n.type !== "opencv" &&
         bindingMode === "service" &&
         typeof n.binding?.service_id === "number" &&
         n.binding.service_id > 0
@@ -1447,6 +1553,9 @@ export function buildGraphFromPrelabelSteps(
     service_id?: number | null
     node_id?: number | null
     device?: string
+    image_source_step?: number | null
+    ok_samples_source_step?: number | null
+    process_ok_samples?: boolean
   }[],
   options?: {
     hasInputBoxSource?: boolean
@@ -1455,7 +1564,12 @@ export function buildGraphFromPrelabelSteps(
   },
   catalog?: NodeSpec[]
 ): PipelineGraph {
-  const needsOK = steps.some((s) => stepNeedsOKSamples(s.model, s.params))
+  const needsOK = steps.some(
+    (s) =>
+      stepNeedsOKSamples(s.model, s.params) ||
+      Boolean(s.process_ok_samples) ||
+      (s.ok_samples_source_step != null && s.ok_samples_source_step >= 0)
+  )
   const usesVLM = steps.some((s) => s.model === "vlm")
   const firstNeedsBoxes =
     steps.length > 0 &&
@@ -1475,6 +1589,7 @@ export function buildGraphFromPrelabelSteps(
   nodes.push(start)
 
   let prevId = start.id
+  const stepNodeByIndex: PipelineNode[] = []
   let lastBoxNodeId = firstNeedsBoxes ? start.id : ""
   let lastBoxKey = firstNeedsBoxes ? "input_boxes" : ""
   let heatmapNodeId = ""
@@ -1496,13 +1611,61 @@ export function buildGraphFromPrelabelSteps(
 
     // Bind image + required/relevant inputs cleanly.
     if (st.model !== "box_filter") {
-      node.inputs.image = {
-        mode: "ref",
-        source_node_id: start.id,
-        source_output: "image",
+      const imgSrcNode =
+        st.image_source_step != null &&
+        st.image_source_step >= 0 &&
+        st.image_source_step < stepNodeByIndex.length
+          ? stepNodeByIndex[st.image_source_step]
+          : null
+      if (imgSrcNode && imgSrcNode.type === "opencv") {
+        node.inputs.image = {
+          mode: "ref",
+          source_node_id: imgSrcNode.id,
+          source_output: "image",
+        }
+      } else {
+        node.inputs.image = {
+          mode: "ref",
+          source_node_id: start.id,
+          source_output: "image",
+        }
       }
     }
-    if (stepNeedsOKSamples(st.model, clonedParams)) {
+
+    if (st.model === "opencv" && st.process_ok_samples) {
+      node.inputs.ok_samples = {
+        mode: "ref",
+        source_node_id: start.id,
+        source_output: "ok_samples",
+      }
+      node.outputs = node.outputs.map((o) =>
+        o.key === "ok_samples" ? { ...o, enabled: true } : o
+      )
+    }
+
+    if (
+      st.ok_samples_source_step != null &&
+      st.ok_samples_source_step >= 0 &&
+      st.ok_samples_source_step < stepNodeByIndex.length &&
+      stepNodeByIndex[st.ok_samples_source_step].type === "opencv"
+    ) {
+      const okSrcNode = stepNodeByIndex[st.ok_samples_source_step]
+      okSrcNode.outputs = okSrcNode.outputs.map((o) =>
+        o.key === "ok_samples" ? { ...o, enabled: true } : o
+      )
+      if (!okSrcNode.inputs.ok_samples || okSrcNode.inputs.ok_samples.mode === "none") {
+        okSrcNode.inputs.ok_samples = {
+          mode: "ref",
+          source_node_id: start.id,
+          source_output: "ok_samples",
+        }
+      }
+      node.inputs.ok_samples = {
+        mode: "ref",
+        source_node_id: okSrcNode.id,
+        source_output: "ok_samples",
+      }
+    } else if (stepNeedsOKSamples(st.model, clonedParams)) {
       node.inputs.ok_samples = {
         mode: "ref",
         source_node_id: start.id,
@@ -1515,6 +1678,7 @@ export function buildGraphFromPrelabelSteps(
     if (
       (st.model === "sam2" ||
         st.model === "box_filter" ||
+        (st.model === "opencv" && idx > 0) ||
         (st.model === "sam3" &&
           String(clonedParams.prompt_mode ?? "box").toLowerCase() !== "text") ||
         (st.model === "vlm" &&
@@ -1544,7 +1708,7 @@ export function buildGraphFromPrelabelSteps(
       }
     } else if (st.model === "box_filter") {
       // Pure post-processing step; no service or GPU node binding.
-    } else if (st.service_id && st.service_id > 0) {
+    } else if (st.model !== "opencv" && st.service_id && st.service_id > 0) {
       node.binding = { mode: "service", service_id: st.service_id }
     } else {
       const resolvedNodeId = st.node_id ?? options?.targetNodeId ?? null
@@ -1563,6 +1727,7 @@ export function buildGraphFromPrelabelSteps(
 
     lastBoxNodeId = node.id
     lastBoxKey = "boxes"
+    stepNodeByIndex.push(node)
     nodes.push(node)
     edges.push({
       id: `e_${idx + 1}_${prevId}_${node.id}`,

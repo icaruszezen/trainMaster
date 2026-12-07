@@ -384,6 +384,21 @@ var ModelCatalog = []ModelSpec{
 			"max_boxes":            20,
 		},
 	},
+	{
+		Key:              ModelOpenCV,
+		Name:             "OpenCV Python 图像处理与视觉脚本",
+		Category:         "vision",
+		Description:      "在算力节点隔离 Python 子进程中运行自定义 Python + OpenCV 代码，标准化输入输出（image / ok_reference / ok_samples / boxes / masks / heatmap / points / prompt），支持内置算法模板库、ROI/仿射坐标自动逆映射与 OK 正样本同步预处理，零权重依赖。",
+		Execution:        "trainer",
+		Venv:             "prelabel-core",
+		License:          "Apache-2.0",
+		NeedsOKSamples:   false,
+		ProducesBoxes:    true,
+		ProducesMasks:    true,
+		ProducesHeatmaps: true,
+		Weights:          []WeightFileSpec{},
+		DefaultParams:    OpenCVDefaultParams(),
+	},
 }
 
 // RecommendedPresets defines built-in recommended workflows grouped into
@@ -889,7 +904,42 @@ func BoxFilterDefaultParams() map[string]any {
 	}
 }
 
-// LocalModelKeys lists the 10 models that run on training nodes.
+// DefaultOpenCVStarterCode is the default runnable Python+OpenCV node script
+// demonstrating the standardized TrainMaster inputs/params/ctx -> dict contract.
+const DefaultOpenCVStarterCode = `import cv2
+import numpy as np
+import tm_cv
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    """标准化 OpenCV 节点入口：
+    inputs: image (BGR uint8), ok_reference, ok_samples, boxes, masks, heatmap, points, prompt
+    params: 节点自定义参数字典 (user_params)
+    ctx:    image_id, width, height, role, ok_paths, state
+    """
+    img = inputs["image"]
+    # 示例：直接返回原图与上游检测框（可在上方一键切换内置 OpenCV 算法模板）
+    return {
+        "image": img,
+        "boxes": inputs["boxes"],
+        "scalars": {
+            "mean_luma": round(float(np.mean(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))), 2),
+        },
+    }
+`
+
+// OpenCVDefaultParams returns the default parameters for an OpenCV Python script node.
+func OpenCVDefaultParams() map[string]any {
+	return map[string]any{
+		"template_key":    "passthrough",
+		"code":            DefaultOpenCVStarterCode,
+		"user_params":     map[string]any{},
+		"timeout_seconds": 30,
+		"default_label":   "defect",
+	}
+}
+
+// LocalModelKeys lists the 11 models that run on training nodes (10 AI models + OpenCV Python runner).
 var LocalModelKeys = []string{
 	ModelDINOv2,
 	ModelAnomalib,
@@ -901,6 +951,7 @@ var LocalModelKeys = []string{
 	ModelLocateAnything,
 	ModelSAM2,
 	ModelSAM3,
+	ModelOpenCV,
 }
 
 // IsLocalModel reports whether model executes on a GPU/CPU training node.

@@ -156,12 +156,31 @@ def test_resolve_models_dir_and_venv(tmp_path: Path) -> None:
     core_py.parent.mkdir(parents=True)
     core_py.write_text("#!/bin/sh\n", encoding="utf-8")
 
-    assert registry.resolve_python_for_model("locateanything", venvs_dir=venvs) == str(locate_py)
+    def always_ok(_p: str, _m: tuple[str, ...]) -> list[str]:
+        return []
+
+    assert registry.resolve_python_for_model(
+        "locateanything", venvs_dir=venvs, module_probe=always_ok
+    ) == str(locate_py)
     # wevisone falls back to prelabel-core when prelabel-vlm is absent.
-    assert registry.resolve_python_for_model("wevisone", venvs_dir=venvs) == str(core_py)
+    assert registry.resolve_python_for_model(
+        "wevisone", venvs_dir=venvs, module_probe=always_ok
+    ) == str(core_py)
     assert (
-        registry.resolve_python_for_model("anomalib", venvs_dir=venvs, fallback="/usr/bin/py")
+        registry.resolve_python_for_model(
+            "anomalib", venvs_dir=venvs, fallback="/usr/bin/py", module_probe=always_ok
+        )
         == "/usr/bin/py"
+    )
+    # When prelabel-core exists on disk but lacks cv2, opencv must skip it and pick the working fallback.
+    assert (
+        registry.resolve_python_for_model(
+            "opencv",
+            venvs_dir=venvs,
+            fallback="/usr/bin/py-cv",
+            module_probe=lambda py, mods: [] if py == "/usr/bin/py-cv" else list(mods),
+        )
+        == "/usr/bin/py-cv"
     )
 
 
@@ -193,9 +212,12 @@ def test_probe_capabilities(tmp_path: Path) -> None:
         "locateanything",
         "sam2",
         "sam3",
+        "opencv",
     }
     assert caps["dinov2"]["runtime_ready"] is True
     assert caps["dinov2"]["weights_ready"] is True
+    assert caps["opencv"]["runtime_ready"] is True
+    assert caps["opencv"]["weights_ready"] is True
     assert caps["sam3"]["runtime_ready"] is True
     assert caps["sam3"]["weights_ready"] is True
     assert caps["yoloe26"]["weights_ready"] is True
