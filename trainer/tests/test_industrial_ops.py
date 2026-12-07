@@ -341,3 +341,102 @@ def test_worker_param_helpers_preserve_zero_and_auto_calibrate() -> None:
     assert worker._resolve_calibration_mode(eff) == "manual"
     assert worker._resolve_calibration_mode({"calibration_mode": "fixed"}) == "manual"
     assert worker._resolve_calibration_mode({"calibration_mode": "mean_sigma"}) == "mean_sigma"
+
+
+def test_min_core_ratio_and_vis_threshold_extraction() -> None:
+    raw = np.zeros((40, 40), dtype=np.float32)
+    # Region A: strong core covering 16/64 = 0.25 >= 0.20
+    raw[6:14, 6:14] = 6.0
+    raw[8:12, 8:12] = 10.0
+    # Region B: tiny 1px spike inside broad 12x12 plateau (1/144 < 0.20)
+    raw[22:34, 22:34] = 5.5
+    raw[28, 28] = 10.0
+
+    boxes, masks, _, _ = industrial_ops.extract_boxes_from_raw_heatmap(
+        raw,
+        400,
+        400,
+        threshold=5.0,
+        peak_window=3,
+        box_source="heat",
+        heat_ratio=0.80,
+        min_core_ratio=0.20,
+        min_area=10,
+        max_boxes=10,
+    )
+    assert len(boxes) == 1
+    assert len(masks) == 1 and masks[0]
+    assert boxes[0]["x1"] < 150 and boxes[0]["y1"] < 150
+
+    vis_boxes, vis_masks, vis_max = industrial_ops.extract_vis_boxes_from_raw_heatmap(
+        raw,
+        400,
+        400,
+        vis_thr=200,
+        min_area=100,
+        max_boxes=10,
+    )
+    # At vis_thr=200, only >= 7.84 pixels survive (Region A 40x40=1600px^2; Region B 10x10=100px^2)
+    assert vis_max == pytest.approx(10.0, abs=0.1)
+    assert len(vis_boxes) >= 1
+    assert len(vis_masks) == len(vis_boxes) and all(int(np.count_nonzero(m)) > 0 for m in vis_masks)
+    assert vis_boxes[0]["heat_stats"]["max"] >= 9.5
+
+
+def test_sam_fallback_to_input_mask_and_union_masks() -> None:
+    base_box = {"x1": 10.0, "y1": 10.0, "x2": 50.0, "y2": 50.0, "label": "defect", "score": 0.9}
+    fallback_mask = np.zeros((100, 100), dtype=np.uint8)
+    fallback_mask[15:45, 15:45] = 1
+
+    # SAM fails (score=0.05 < conf=0.20) -> fallback_to_input_mask=True preserves heat-core mask!
+    fb_boxes, fb_masks = industrial_ops.refine_sam_mask_boxes(
+        base_box,
+        None,
+        100,
+        100,
+        mask_score=0.05,
+        conf_thresh=0.20,
+        tighten=True,
+        drop_invalid_mask=True,
+        split_components=True,
+        min_area=10,
+        fallback_to_input_mask=True,
+        input_mask_bin=fallback_mask,
+    )
+    assert len(fb_boxes) == 1
+    assert len(fb_masks) == 1 and fb_masks[0]
+    assert fb_boxes[0]["mask_area"] == 900.0
+    assert fb_boxes[0]["x1"] == pytest.approx(15.0, abs=1.0)
+
+    # union_sam_masks_to_boxes merges overlapping masks into 1 connected component + keeps disjoint mask
+    def _enc(arr: np.ndarray) -> str:
+        import base64 as _b64
+
+        import cv2 as _cv2
+
+        ok, buf = _cv2.imencode(".png", arr * 255)
+        assert ok
+        return _b64.b64encode(buf.tobytes()).decode("ascii")
+
+    m1 = np.zeros((100, 100), dtype=np.uint8)
+    m1[10:30, 10:30] = 1
+    m2 = np.zeros((100, 100), dtype=np.uint8)
+    m2[10:30, 20:40] = 1
+    m3 = np.zeros((100, 100), dtype=np.uint8)
+    m3[70:85, 70:85] = 1
+    u_boxes, u_masks = industrial_ops.union_sam_masks_to_boxes(
+        [
+            {"x1": 10.0, "y1": 10.0, "x2": 30.0, "y2": 30.0, "label": "defect", "score": 0.9},
+            {"x1": 20.0, "y1": 10.0, "x2": 40.0, "y2": 30.0, "label": "defect", "score": 0.7},
+            {"x1": 70.0, "y1": 70.0, "x2": 85.0, "y2": 85.0, "label": "scratch", "score": 0.8},
+        ],
+        [_enc(m1), _enc(m2), _enc(m3)],
+        100,
+        100,
+        min_area=20,
+        source_model="sam3",
+    )
+    assert len(u_boxes) == 2
+    assert len(u_masks) == 2 and all(u_masks)
+    areas = sorted(int(b["mask_area"]) for b in u_boxes)
+    assert areas == [225, 600]

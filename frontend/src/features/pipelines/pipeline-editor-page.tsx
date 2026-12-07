@@ -867,12 +867,24 @@ export function PipelineEditorPage() {
               {validation.prelabel_compatible ? (
                 <div className="grid gap-1.5 text-muted-foreground">
                   <p className="text-emerald-700 dark:text-emerald-300">
-                    已编译为 {validation.prelabel.steps.length} 步顺序预标注流程，可直接用于「新建预标注任务」。
+                    已编译为 {validation.prelabel.steps.length} 步
+                    {validation.prelabel.steps.some((s) => s.model === "result_merge")
+                      ? "多路并行 DAG "
+                      : "顺序"}
+                    预标注流程，可直接用于「新建预标注任务」。
                   </p>
                   <div className="flex flex-wrap gap-1 pt-1">
                     {validation.prelabel.steps.map((st, idx) => (
-                      <Badge key={idx} variant="secondary" className="text-[10px]">
-                        {idx + 1}. {getNodeSpec(st.model, catalog).short_name}
+                      <Badge
+                        key={idx}
+                        variant={st.disabled ? "outline" : "secondary"}
+                        className={cn(
+                          "text-[10px]",
+                          st.disabled && "border-dashed text-muted-foreground line-through"
+                        )}
+                      >
+                        {idx + 1}. {st.title || getNodeSpec(st.model, catalog).short_name}
+                        {st.disabled ? "（默认跳过）" : ""}
                       </Badge>
                     ))}
                   </div>

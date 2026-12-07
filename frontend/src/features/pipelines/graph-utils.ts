@@ -1013,10 +1013,12 @@ export function validateGraphClient(
         .filter((k) => k.startsWith(prefix))
         .sort((a, b) => compareMultiInputKeys(a, b, prefix))
       let bound = 0
+      const boundKeys: string[] = []
       keys.forEach((k, idx) => {
         const b = n.inputs[k]
         if (b?.mode === "ref" && b.source_node_id?.trim() && b.source_output?.trim()) {
           bound++
+          boundKeys.push(k)
         }
         validateRef(n, k, "boxes", b, false, `检测框路 ${idx + 1}`)
       })
@@ -1027,6 +1029,42 @@ export function validateGraphClient(
           `多路结果合并节点「${n.title}」至少需要绑定 ${minIn} 路检测框输入（当前 ${bound} 路）`,
           { node_id: id, port_key: "boxes_1" }
         )
+      }
+      const strat = String(n.params?.strategy ?? "mask_union").trim().toLowerCase()
+      const validStrats = new Set([
+        "mask_union",
+        "mask_intersection",
+        "union",
+        "intersection",
+        "nms",
+        "wbf",
+        "concat",
+      ])
+      if (!validStrats.has(strat)) {
+        addErr(
+          "merge_invalid_strategy",
+          `多路结果合并节点「${n.title}」的融合策略无效：${strat}`,
+          { node_id: id }
+        )
+      }
+      if (boundKeys.length > 0) {
+        const enabledFlags = parseEnabledMergeBranches(n.params, keys.length)
+        const anyActive = keys.some((k, idx) => {
+          const b = n.inputs[k]
+          return (
+            b?.mode === "ref" &&
+            b.source_node_id?.trim() &&
+            b.source_output?.trim() &&
+            enabledFlags[idx] !== false
+          )
+        })
+        if (!anyActive) {
+          addErr(
+            "merge_all_disabled",
+            `多路结果合并节点「${n.title}」至少需要启用 1 路输入分支`,
+            { node_id: id, port_key: "boxes_1" }
+          )
+        }
       }
     } else if (n.type === "if_else") {
       const rawLogic = n.params?.logical_operator
@@ -1199,12 +1237,16 @@ export function validateGraphClient(
   }
 
   const valid = errors.length === 0
+  const topoOrder = topo.length === nodeMap.size ? topo : []
   const prelabel = compilePrelabelClient(
     graph,
     nodeMap,
     nodeOutputs,
     outEdges,
     inEdges,
+    topoOrder,
+    reachableFromStart,
+    canReachEnd,
     valid,
     catalog
   )
@@ -1213,10 +1255,133 @@ export function validateGraphClient(
     valid,
     errors,
     warnings,
-    topological_order: topo.length === nodeMap.size ? topo : [],
+    topological_order: topoOrder,
     prelabel_compatible: prelabel.compatible,
     prelabel,
   }
+}
+
+export function parseEnabledMergeBranches(
+  params: Record<string, unknown> | undefined,
+  branchCount: number
+): boolean[] {
+  const enabled = Array.from({ length: Math.max(0, branchCount) }, () => true)
+  if (!params || branchCount <= 0) return enabled
+  const rawMap = params.enabled_inputs
+  if (rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)) {
+    const rec = rawMap as Record<string, unknown>
+    for (let i = 0; i < branchCount; i++) {
+      const key = `boxes_${i + 1}`
+      if (key in rec && rec[key] !== undefined && rec[key] !== null) {
+        const v = rec[key]
+        if (typeof v === "boolean") enabled[i] = v
+        else if (typeof v === "number") enabled[i] = v !== 0
+        else {
+          const s = String(v).trim().toLowerCase()
+          enabled[i] = !(s === "false" || s === "0" || s === "no" || s === "off")
+        }
+      }
+    }
+  }
+  if (Array.isArray(params.disabled_inputs)) {
+    const dis = new Set(params.disabled_inputs.map((x) => String(x).trim()))
+    for (let i = 0; i < branchCount; i++) {
+      if (dis.has(`boxes_${i + 1}`)) enabled[i] = false
+    }
+  }
+  return enabled
+}
+
+export function resolveDisabledDAGSteps<
+  T extends {
+    model: PrelabelStepModelKey
+    params: Record<string, unknown>
+    image_source_step?: number | null
+    ok_samples_source_step?: number | null
+    boxes_source_step?: number | null
+    masks_source_step?: number | null
+    heatmap_source_step?: number | null
+    points_source_step?: number | null
+    merge_source_steps?: number[]
+    disabled?: boolean
+  },
+>(steps: T[]): T[] {
+  const n = steps.length
+  if (n === 0) return steps
+  const hasMerge = steps.some(
+    (s) => s.model === "result_merge" && (s.merge_source_steps?.length ?? 0) > 0
+  )
+  if (!hasMerge) return steps
+
+  const needed = new Array<boolean>(n).fill(false)
+  const markNeeded = (idx: number) => {
+    if (idx < 0 || idx >= n || needed[idx]) return
+    needed[idx] = true
+    const st = steps[idx]
+    if (typeof st.image_source_step === "number" && st.image_source_step >= 0 && st.image_source_step < idx) {
+      markNeeded(st.image_source_step)
+    }
+    if (typeof st.ok_samples_source_step === "number" && st.ok_samples_source_step >= 0 && st.ok_samples_source_step < idx) {
+      markNeeded(st.ok_samples_source_step)
+    }
+    if (typeof st.boxes_source_step === "number" && st.boxes_source_step >= 0 && st.boxes_source_step < idx) {
+      markNeeded(st.boxes_source_step)
+    }
+    if (typeof st.masks_source_step === "number" && st.masks_source_step >= 0 && st.masks_source_step < idx) {
+      markNeeded(st.masks_source_step)
+    }
+    if (typeof st.heatmap_source_step === "number" && st.heatmap_source_step >= 0 && st.heatmap_source_step < idx) {
+      markNeeded(st.heatmap_source_step)
+    }
+    if (typeof st.points_source_step === "number" && st.points_source_step >= 0 && st.points_source_step < idx) {
+      markNeeded(st.points_source_step)
+    }
+    if (st.model === "result_merge" && (st.merge_source_steps?.length ?? 0) > 0) {
+      const enabled = parseEnabledMergeBranches(st.params, st.merge_source_steps!.length)
+      st.merge_source_steps!.forEach((src, bi) => {
+        if (enabled[bi] !== false && src >= 0 && src < idx) {
+          markNeeded(src)
+        }
+      })
+      return
+    }
+    if (
+      idx > 0 &&
+      st.image_source_step == null &&
+      st.ok_samples_source_step == null &&
+      st.boxes_source_step == null &&
+      st.masks_source_step == null &&
+      st.heatmap_source_step == null &&
+      st.points_source_step == null
+    ) {
+      markNeeded(idx - 1)
+    }
+  }
+
+  const consumed = new Array<boolean>(n).fill(false)
+  steps.forEach((st, i) => {
+    const markRef = (ref?: number | null) => {
+      if (typeof ref === "number" && ref >= 0 && ref < i) consumed[ref] = true
+    }
+    markRef(st.image_source_step)
+    markRef(st.ok_samples_source_step)
+    markRef(st.boxes_source_step)
+    markRef(st.masks_source_step)
+    markRef(st.heatmap_source_step)
+    markRef(st.points_source_step)
+    for (const src of st.merge_source_steps ?? []) {
+      if (src >= 0 && src < i) consumed[src] = true
+    }
+  })
+
+  markNeeded(n - 1)
+  for (let i = 0; i < n - 1; i++) {
+    if (!consumed[i]) markNeeded(i)
+  }
+  return steps.map((st, i) => ({
+    ...st,
+    disabled: !needed[i],
+  }))
 }
 
 export function isNodeInputRequired(
@@ -1249,12 +1414,17 @@ export function isNodeInputRequired(
   return isRequired
 }
 
+const MAX_PRELABEL_COMPILED_STEPS = 16
+
 function compilePrelabelClient(
   graph: PipelineGraph,
   nodeMap: Map<string, PipelineNode>,
   nodeOutputs: Map<string, Map<string, NodeOutputField>>,
   outEdges: Map<string, PipelineEdge[]>,
   inEdges: Map<string, PipelineEdge[]>,
+  topo: string[],
+  reachableFromStart: Set<string>,
+  canReachEnd: Set<string>,
   graphValid: boolean,
   catalog?: NodeSpec[]
 ): PrelabelCompilation {
@@ -1274,78 +1444,109 @@ function compilePrelabelClient(
   }
 
   let startNode: PipelineNode | undefined
+  let endNode: PipelineNode | undefined
   let endCount = 0
   const nonPrelabel: string[] = []
   for (const n of graph.nodes) {
     if (n.type === "start") startNode = n
-    else if (n.type === "end") endCount++
-    else if (!isPrelabelModelType(n.type) && n.type !== "box_filter") {
+    else if (n.type === "end") {
+      endCount++
+      endNode = n
+    } else if (
+      !isPrelabelModelType(n.type) &&
+      n.type !== "box_filter" &&
+      n.type !== "result_merge"
+    ) {
       const label = getNodeSpec(n.type, catalog).short_name
       if (!nonPrelabel.includes(label)) nonPrelabel.push(label)
     }
   }
   if (nonPrelabel.length > 0) {
     comp.reasons.push(
-      `包含非预标注扩展节点（${nonPrelabel.join("、")}），当前智能预标注批量引擎暂仅支持内置 AI 预标注模型与框后处理节点`
+      `包含非预标注扩展节点（${nonPrelabel.join("、")}），当前智能预标注批量引擎仅支持内置 AI 模型、OpenCV Python、框后处理与多路结果合并节点`
     )
   }
-  if (endCount !== 1) {
+  if (endCount !== 1 || !endNode) {
     comp.reasons.push(
-      `包含 ${endCount} 个结束节点（智能预标注批量任务仅支持单终点的线性链路）`
+      `包含 ${endCount} 个结束节点（智能预标注批量任务仅支持单终点汇总交付）`
     )
   }
   if (!startNode) {
     comp.reasons.push("缺少开始节点")
     return comp
   }
-
-  const chain: PipelineNode[] = []
-  const visited = new Set<string>([startNode.id])
-  let cur = startNode
-  let isLinear = true
-  while (cur.type !== "end") {
-    const outs = outEdges.get(cur.id) ?? []
-    if (outs.length !== 1) {
-      isLinear = false
-      comp.reasons.push(
-        outs.length > 1
-          ? `节点「${cur.title}」存在并行分支，智能预标注批量引擎暂仅支持线性顺序链路`
-          : `节点「${cur.title}」未连向结束节点`
-      )
-      break
-    }
-    const next = nodeMap.get(outs[0].target)
-    if (!next || (inEdges.get(next.id) ?? []).length !== 1) {
-      isLinear = false
-      comp.reasons.push(
-        `节点「${next?.title ?? ""}」存在多路汇聚输入，智能预标注批量引擎暂仅支持线性顺序链路`
-      )
-      break
-    }
-    if (visited.has(next.id)) {
-      isLinear = false
-      comp.reasons.push("存在循环连线")
-      break
-    }
-    visited.add(next.id)
-    if (next.type !== "end") chain.push(next)
-    cur = next
+  if (endNode && (inEdges.get(endNode.id)?.length ?? 0) !== 1) {
+    comp.reasons.push(
+      "多路并行分支需先经「多路结果合并 (result_merge)」汇聚后再连向唯一「结束」节点"
+    )
   }
 
-  if (isLinear && visited.size !== graph.nodes.length) {
-    isLinear = false
-    comp.reasons.push("画布存在游离或未参与主链路的节点")
+  for (const n of graph.nodes) {
+    if (n.type !== "start" && !reachableFromStart.has(n.id)) {
+      comp.reasons.push(`节点「${n.title}」未从「开始」节点连入，存在游离节点`)
+      break
+    }
+    if (n.type !== "end" && !canReachEnd.has(n.id)) {
+      comp.reasons.push(`节点「${n.title}」未连向「结束」节点，存在死分支`)
+      break
+    }
   }
+
+  let chain: PipelineNode[] = []
+  for (const id of topo) {
+    const n = nodeMap.get(id)
+    if (!n || n.type === "start" || n.type === "end") continue
+    chain.push(n)
+  }
+
   if (chain.length === 0) {
     comp.reasons.push("请至少在开始与结束节点之间放置 1 个 AI 模型节点")
   }
-  if (chain.length > 8) {
-    comp.reasons.push("模型步骤超过预标注单任务上限（最多 8 步）")
+  if (chain.length > MAX_PRELABEL_COMPILED_STEPS) {
+    comp.reasons.push(
+      `模型步骤超过预标注单任务上限（最多 ${MAX_PRELABEL_COMPILED_STEPS} 步）`
+    )
   }
-  if (comp.reasons.length > 0 || !isLinear) return comp
+  if (comp.reasons.length > 0) return comp
+
+  if (endNode && (inEdges.get(endNode.id)?.length ?? 0) === 1) {
+    const endPredID = inEdges.get(endNode.id)![0].source
+    if (chain[chain.length - 1]?.id !== endPredID) {
+      const predOuts = outEdges.get(endPredID) ?? []
+      if (predOuts.length === 1 && predOuts[0].target === endNode.id) {
+        const tail = chain.find((c) => c.id === endPredID)
+        if (tail) {
+          chain = [...chain.filter((c) => c.id !== endPredID), tail]
+        }
+      }
+    }
+  }
+
+  const isDAG = chain.some(
+    (n) =>
+      (outEdges.get(n.id)?.length ?? 0) > 1 ||
+      (inEdges.get(n.id)?.length ?? 0) > 1 ||
+      n.type === "result_merge"
+  )
 
   const chainIdxByID = new Map<string, number>()
   chain.forEach((n, i) => chainIdxByID.set(n.id, i))
+
+  const isAncestor = (srcID: string, dstID: string): boolean => {
+    const seen = new Set<string>([dstID])
+    const q = [dstID]
+    while (q.length > 0) {
+      const cur = q.shift()!
+      for (const e of inEdges.get(cur) ?? []) {
+        if (e.source === srcID) return true
+        if (!seen.has(e.source)) {
+          seen.add(e.source)
+          q.push(e.source)
+        }
+      }
+    }
+    return false
+  }
 
   const steps: PrelabelCompilation["steps"] = []
   chain.forEach((n, idx) => {
@@ -1368,12 +1569,16 @@ function compilePrelabelClient(
     }
     if (n.type === "opencv") {
       const promptB = n.inputs?.prompt
-      if (promptB?.mode === "static" && promptB.static_value !== undefined && promptB.static_value !== null) {
+      if (
+        promptB?.mode === "static" &&
+        promptB.static_value !== undefined &&
+        promptB.static_value !== null
+      ) {
         params.prompt = String(promptB.static_value)
       }
     }
 
-    let imageSourceStep: number | null | undefined = undefined
+    let imageSourceStep: number | undefined
     const imageBinding = n.inputs?.image
     if (imageBinding?.mode === "ref" && imageBinding.source_node_id) {
       if (imageBinding.source_node_id !== startNode!.id) {
@@ -1393,7 +1598,7 @@ function compilePrelabelClient(
       }
     }
 
-    let okSourceStep: number | null | undefined = undefined
+    let okSourceStep: number | undefined
     const okBinding = n.inputs?.ok_samples
     if (okBinding?.mode === "ref" && okBinding.source_node_id) {
       if (okBinding.source_node_id === startNode!.id) {
@@ -1428,10 +1633,18 @@ function compilePrelabelClient(
       }
     }
 
+    let boxesSourceStep: number | undefined
     const boxBinding = n.inputs?.boxes
     if (boxBinding?.mode === "ref" && boxBinding.source_node_id) {
-      if (idx === 0) {
-        if (boxBinding.source_node_id === startNode!.id) {
+      if (boxBinding.source_node_id === startNode!.id) {
+        let onlyOpenCVBefore = true
+        for (let prev = 0; prev < idx; prev++) {
+          if (chain[prev].type !== "opencv") {
+            onlyOpenCVBefore = false
+            break
+          }
+        }
+        if (idx === 0 || onlyOpenCVBefore) {
           const srcOut = nodeOutputs
             .get(startNode!.id)
             ?.get(boxBinding.source_output ?? "")
@@ -1439,38 +1652,122 @@ function compilePrelabelClient(
             comp.needs_input_boxes = true
             comp.suggested_box_source = "dataset_base"
           }
-        }
-      } else if (boxBinding.source_node_id !== chain[idx - 1].id) {
-        const srcIdx = chainIdxByID.get(boxBinding.source_node_id)
-        let onlyOpenCVBetween = srcIdx !== undefined && srcIdx < idx
-        if (onlyOpenCVBetween && srcIdx !== undefined) {
-          for (let mid = srcIdx + 1; mid < idx; mid++) {
-            if (chain[mid].type !== "opencv") {
-              onlyOpenCVBetween = false
-              break
-            }
-          }
-        }
-        if (!onlyOpenCVBetween) {
+        } else {
           comp.reasons.push(
-            `节点「${n.title}」的检测框输入未连接紧邻上游节点「${chain[idx - 1].title}」，线性预标注引擎按顺序传递检测框`
+            `节点「${n.title}」在非首步直接引用「开始」已有候选框，请改用上游检测或汇总节点的输出框`
           )
+        }
+      } else {
+        const srcIdx = chainIdxByID.get(boxBinding.source_node_id)
+        if (srcIdx !== undefined && srcIdx < idx && (isDAG || srcIdx !== idx - 1)) {
+          boxesSourceStep = srcIdx
         }
       }
     }
 
+    let masksSourceStep: number | undefined
+    const masksBinding = n.inputs?.masks
+    if (masksBinding?.mode === "ref" && masksBinding.source_node_id) {
+      const srcIdx = chainIdxByID.get(masksBinding.source_node_id)
+      if (srcIdx !== undefined && srcIdx < idx) {
+        masksSourceStep = srcIdx
+      }
+    }
+
+    let heatmapSourceStep: number | undefined
+    const hmBinding = n.inputs?.heatmap
+    if (hmBinding?.mode === "ref" && hmBinding.source_node_id) {
+      const srcIdx = chainIdxByID.get(hmBinding.source_node_id)
+      if (srcIdx !== undefined && srcIdx < idx) {
+        heatmapSourceStep = srcIdx
+      }
+    }
+
+    let pointsSourceStep: number | undefined
     const pointsBinding = n.inputs?.points
     if (pointsBinding?.mode === "ref" && pointsBinding.source_node_id) {
-      if (idx === 0) {
+      if (pointsBinding.source_node_id === startNode!.id) {
         comp.reasons.push(
-          `节点「${n.title}」在首步绑定了点位输入，线性预标注引擎不支持从开始节点导入外部点位`
+          `节点「${n.title}」绑定了开始节点的外部点位输入，预标注引擎暂不支持从开始节点导入外部点位`
         )
-      } else if (pointsBinding.source_node_id !== chain[idx - 1].id) {
-        comp.reasons.push(
-          `节点「${n.title}」的点位输入未连接紧邻上游节点「${chain[idx - 1].title}」，线性预标注引擎按顺序传递点位`
-        )
-      } else if (n.type === "sam2") {
-        params.use_points = true
+      } else {
+        const srcIdx = chainIdxByID.get(pointsBinding.source_node_id)
+        if (srcIdx !== undefined && srcIdx < idx) {
+          if (isDAG || srcIdx !== idx - 1) {
+            pointsSourceStep = srcIdx
+          }
+          if (n.type === "sam2") {
+            params.use_points = true
+          }
+        }
+      }
+    }
+
+    let mergeSourceSteps: number[] | undefined
+    let mergeSourceLabels: string[] | undefined
+    if (n.type === "result_merge") {
+      const prefix = spec.multi_input_prefix ?? "boxes_"
+      const slotKeys = Object.keys(n.inputs ?? {})
+        .filter((k) => k.startsWith(prefix))
+        .sort((a, b) => compareMultiInputKeys(a, b, prefix))
+      const origEnabled = parseEnabledMergeBranches(params, slotKeys.length)
+      const origLabels =
+        params.branch_labels && typeof params.branch_labels === "object"
+          ? (params.branch_labels as Record<string, unknown>)
+          : {}
+      const normEnabled: Record<string, boolean> = {}
+      const normLabels: Record<string, string> = {}
+      const srcList: number[] = []
+      const lblList: string[] = []
+
+      slotKeys.forEach((k, slotIdx) => {
+        const b = n.inputs[k]
+        if (b?.mode !== "ref" || !b.source_node_id || !b.source_output) return
+        if (b.source_node_id === startNode!.id) {
+          comp.reasons.push(
+            `多路结果合并节点「${n.title}」的输入「${k}」暂不支持直接引用「开始」节点`
+          )
+          return
+        }
+        const srcIdx = chainIdxByID.get(b.source_node_id)
+        if (srcIdx === undefined || srcIdx >= idx) {
+          comp.reasons.push(
+            `多路结果合并节点「${n.title}」的输入「${k}」未指向有效上游步骤`
+          )
+          return
+        }
+        const normKey = `boxes_${srcList.length + 1}`
+        normEnabled[normKey] = origEnabled[slotIdx] !== false
+        const lbl =
+          String(origLabels[k] ?? "").trim() || chain[srcIdx].title
+        normLabels[normKey] = lbl
+        srcList.push(srcIdx)
+        lblList.push(lbl)
+      })
+      params.enabled_inputs = normEnabled
+      params.branch_labels = normLabels
+      mergeSourceSteps = srcList
+      mergeSourceLabels = lblList
+
+      for (let prev = idx - 1; prev >= 0; prev--) {
+        const pm = chain[prev].type
+        const emitsHM =
+          pm === "opencv"
+            ? Boolean(nodeOutputs.get(chain[prev].id)?.get("heatmap")?.enabled)
+            : modelProducesHeatmaps(pm as PrelabelStepModelKey)
+        if (emitsHM && isAncestor(chain[prev].id, n.id)) {
+          heatmapSourceStep = prev
+          break
+        }
+      }
+      const strat = String(params.strategy ?? "mask_union").trim().toLowerCase()
+      if (
+        strat === "mask_union" ||
+        strat === "mask_intersection" ||
+        strat === "union" ||
+        strat === "intersection"
+      ) {
+        comp.produces_masks = true
       }
     }
 
@@ -1480,19 +1777,11 @@ function compilePrelabelClient(
     }
     if (n.type === "opencv") {
       const outs = nodeOutputs.get(n.id)
-      if (outs?.get("heatmap")?.enabled) {
-        comp.produces_heatmaps = true
-      }
-      if (outs?.get("masks")?.enabled) {
-        comp.produces_masks = true
-      }
-    } else {
-      if (modelProducesHeatmaps(modelKey)) {
-        comp.produces_heatmaps = true
-      }
-      if (modelProducesMasks(modelKey)) {
-        comp.produces_masks = true
-      }
+      if (outs?.get("heatmap")?.enabled) comp.produces_heatmaps = true
+      if (outs?.get("masks")?.enabled) comp.produces_masks = true
+    } else if (n.type !== "result_merge") {
+      if (modelProducesHeatmaps(modelKey)) comp.produces_heatmaps = true
+      if (modelProducesMasks(modelKey)) comp.produces_masks = true
     }
     if (n.type === "vlm") comp.uses_vlm = true
     if (idx === 0 && stepNeedsInputBoxes(modelKey, params)) {
@@ -1502,10 +1791,18 @@ function compilePrelabelClient(
 
     const step: PrelabelCompilation["steps"][number] = {
       step_index: idx,
+      node_key: n.id,
+      title: n.title,
       model: modelKey,
       params,
       ...(imageSourceStep !== undefined ? { image_source_step: imageSourceStep } : {}),
       ...(okSourceStep !== undefined ? { ok_samples_source_step: okSourceStep } : {}),
+      ...(boxesSourceStep !== undefined ? { boxes_source_step: boxesSourceStep } : {}),
+      ...(masksSourceStep !== undefined ? { masks_source_step: masksSourceStep } : {}),
+      ...(heatmapSourceStep !== undefined ? { heatmap_source_step: heatmapSourceStep } : {}),
+      ...(pointsSourceStep !== undefined ? { points_source_step: pointsSourceStep } : {}),
+      ...(mergeSourceSteps?.length ? { merge_source_steps: mergeSourceSteps } : {}),
+      ...(mergeSourceLabels?.length ? { merge_source_labels: mergeSourceLabels } : {}),
     }
     if (spec.is_local_model) {
       if (
@@ -1538,17 +1835,18 @@ function compilePrelabelClient(
 
   if (comp.reasons.length > 0) return comp
   comp.compatible = true
-  comp.steps = steps
+  comp.steps = resolveDisabledDAGSteps(steps)
   return comp
 }
 
 /**
- * Converts a linear prelabel step list from NewPrelabelJobPage into a valid
- * visual node-based PipelineGraph so users can 1-click "另存为流水线模板".
+ * Converts a prelabel step list (linear or multi-branch DAG) from NewPrelabelJobPage
+ * into a valid visual node-based PipelineGraph so users can 1-click "另存为流水线模板".
  */
 export function buildGraphFromPrelabelSteps(
   steps: {
     model: PrelabelStepModelKey
+    title?: string
     params: Record<string, unknown>
     service_id?: number | null
     node_id?: number | null
@@ -1556,6 +1854,12 @@ export function buildGraphFromPrelabelSteps(
     image_source_step?: number | null
     ok_samples_source_step?: number | null
     process_ok_samples?: boolean
+    boxes_source_step?: number | null
+    masks_source_step?: number | null
+    heatmap_source_step?: number | null
+    points_source_step?: number | null
+    merge_source_steps?: number[]
+    merge_source_labels?: string[]
   }[],
   options?: {
     hasInputBoxSource?: boolean
@@ -1576,8 +1880,31 @@ export function buildGraphFromPrelabelSteps(
     (stepNeedsInputBoxes(steps[0].model, steps[0].params) ||
       (steps[0].model === "vlm" && Boolean(options?.hasInputBoxSource)))
 
+  const isDAG = steps.some(
+    (s) =>
+      s.model === "result_merge" ||
+      (s.merge_source_steps && s.merge_source_steps.length > 0) ||
+      s.boxes_source_step != null ||
+      s.masks_source_step != null ||
+      s.heatmap_source_step != null ||
+      s.points_source_step != null
+  )
+
   const nodes: PipelineNode[] = []
   const edges: PipelineEdge[] = []
+  const edgeSeen = new Set<string>()
+  const addEdge = (source: string, target: string) => {
+    const key = `${source}->${target}`
+    if (source === target || edgeSeen.has(key)) return
+    edgeSeen.add(key)
+    edges.push({
+      id: `e_${edges.length + 1}_${source}_${target}`,
+      source,
+      source_handle: "out",
+      target,
+      target_handle: "in",
+    })
+  }
 
   const start = createNode("start", { x: 60, y: 200 }, nodes, catalog)
   start.outputs = start.outputs.map((o) => {
@@ -1603,14 +1930,18 @@ export function buildGraphFromPrelabelSteps(
       nodes,
       catalog
     )
+    if (st.title?.trim()) {
+      node.title = st.title.trim()
+    }
     const clonedParams = JSON.parse(JSON.stringify(st.params ?? {})) as Record<
       string,
       unknown
     >
     node.params = { ...node.params, ...clonedParams }
+    const stepParentIds = new Set<string>()
 
     // Bind image + required/relevant inputs cleanly.
-    if (st.model !== "box_filter") {
+    if (st.model !== "box_filter" && st.model !== "result_merge") {
       const imgSrcNode =
         st.image_source_step != null &&
         st.image_source_step >= 0 &&
@@ -1623,12 +1954,14 @@ export function buildGraphFromPrelabelSteps(
           source_node_id: imgSrcNode.id,
           source_output: "image",
         }
+        stepParentIds.add(imgSrcNode.id)
       } else {
         node.inputs.image = {
           mode: "ref",
           source_node_id: start.id,
           source_output: "image",
         }
+        if (idx === 0) stepParentIds.add(start.id)
       }
     }
 
@@ -1641,6 +1974,7 @@ export function buildGraphFromPrelabelSteps(
       node.outputs = node.outputs.map((o) =>
         o.key === "ok_samples" ? { ...o, enabled: true } : o
       )
+      stepParentIds.add(start.id)
     }
 
     if (
@@ -1665,6 +1999,7 @@ export function buildGraphFromPrelabelSteps(
         source_node_id: okSrcNode.id,
         source_output: "ok_samples",
       }
+      stepParentIds.add(okSrcNode.id)
     } else if (stepNeedsOKSamples(st.model, clonedParams)) {
       node.inputs.ok_samples = {
         mode: "ref",
@@ -1672,13 +2007,93 @@ export function buildGraphFromPrelabelSteps(
         source_output: "ok_samples",
       }
     }
+
     if (modelProducesHeatmaps(st.model)) {
       heatmapNodeId = node.id
     }
+
+    // Explicit DAG heatmap / masks / points sources.
     if (
+      st.heatmap_source_step != null &&
+      st.heatmap_source_step >= 0 &&
+      st.heatmap_source_step < stepNodeByIndex.length &&
+      st.model !== "result_merge"
+    ) {
+      const hmNode = stepNodeByIndex[st.heatmap_source_step]
+      node.inputs.heatmap = {
+        mode: "ref",
+        source_node_id: hmNode.id,
+        source_output: "heatmap",
+      }
+      stepParentIds.add(hmNode.id)
+    }
+    if (
+      st.masks_source_step != null &&
+      st.masks_source_step >= 0 &&
+      st.masks_source_step < stepNodeByIndex.length
+    ) {
+      const mNode = stepNodeByIndex[st.masks_source_step]
+      mNode.outputs = mNode.outputs.map((o) =>
+        o.key === "masks" ? { ...o, enabled: true } : o
+      )
+      node.inputs.masks = {
+        mode: "ref",
+        source_node_id: mNode.id,
+        source_output: "masks",
+      }
+      stepParentIds.add(mNode.id)
+    }
+    if (
+      st.points_source_step != null &&
+      st.points_source_step >= 0 &&
+      st.points_source_step < stepNodeByIndex.length
+    ) {
+      const pNode = stepNodeByIndex[st.points_source_step]
+      pNode.outputs = pNode.outputs.map((o) =>
+        o.key === "points" ? { ...o, enabled: true } : o
+      )
+      node.inputs.points = {
+        mode: "ref",
+        source_node_id: pNode.id,
+        source_output: "points",
+      }
+      stepParentIds.add(pNode.id)
+    }
+
+    if (st.model === "result_merge") {
+      node.inputs = {}
+      const mergeSources = (st.merge_source_steps ?? []).filter(
+        (sIdx) => sIdx >= 0 && sIdx < stepNodeByIndex.length
+      )
+      mergeSources.forEach((sIdx, mi) => {
+        const srcNode = stepNodeByIndex[sIdx]
+        node.inputs[`boxes_${mi + 1}`] = {
+          mode: "ref",
+          source_node_id: srcNode.id,
+          source_output: "boxes",
+        }
+        stepParentIds.add(srcNode.id)
+      })
+      const strat = String(clonedParams.strategy ?? "mask_union").toLowerCase()
+      if (strat === "mask_union" || strat === "mask_intersection") {
+        maskNodeId = node.id
+      }
+    } else if (
+      st.boxes_source_step != null &&
+      st.boxes_source_step >= 0 &&
+      st.boxes_source_step < stepNodeByIndex.length
+    ) {
+      const boxSrcNode = stepNodeByIndex[st.boxes_source_step]
+      node.inputs.boxes = {
+        mode: "ref",
+        source_node_id: boxSrcNode.id,
+        source_output: "boxes",
+      }
+      stepParentIds.add(boxSrcNode.id)
+    } else if (
       (st.model === "sam2" ||
         st.model === "box_filter" ||
-        (st.model === "opencv" && idx > 0) ||
+        (st.model === "opencv" && idx > 0 && st.heatmap_source_step == null) ||
         (st.model === "sam3" &&
           String(clonedParams.prompt_mode ?? "box").toLowerCase() !== "text") ||
         (st.model === "vlm" &&
@@ -1690,7 +2105,9 @@ export function buildGraphFromPrelabelSteps(
         source_node_id: lastBoxNodeId,
         source_output: lastBoxKey,
       }
+      stepParentIds.add(lastBoxNodeId)
     }
+
     if (st.model === "vlm") {
       node.inputs.ok_reference = {
         mode: "ref",
@@ -1706,8 +2123,8 @@ export function buildGraphFromPrelabelSteps(
           vlm_preset_id: pid,
         }
       }
-    } else if (st.model === "box_filter") {
-      // Pure post-processing step; no service or GPU node binding.
+    } else if (st.model === "box_filter" || st.model === "result_merge") {
+      // Pure server-side step; no service or GPU node binding.
     } else if (st.model !== "opencv" && st.service_id && st.service_id > 0) {
       node.binding = { mode: "service", service_id: st.service_id }
     } else {
@@ -1721,6 +2138,13 @@ export function buildGraphFromPrelabelSteps(
         }
       }
     }
+
+    if (st.model === "opencv" && st.heatmap_source_step != null) {
+      // OpenCV branch extracting masks from heatmap enables masks output by default.
+      node.outputs = node.outputs.map((o) =>
+        o.key === "masks" ? { ...o, enabled: true } : o
+      )
+    }
     if (modelProducesMasks(st.model)) {
       maskNodeId = node.id
     }
@@ -1729,13 +2153,20 @@ export function buildGraphFromPrelabelSteps(
     lastBoxKey = "boxes"
     stepNodeByIndex.push(node)
     nodes.push(node)
-    edges.push({
-      id: `e_${idx + 1}_${prevId}_${node.id}`,
-      source: prevId,
-      source_handle: "out",
-      target: node.id,
-      target_handle: "in",
-    })
+
+    if (isDAG) {
+      // Avoid redundant direct edges from start when an intermediate ancestor already connects.
+      if (stepParentIds.size === 0) {
+        addEdge(prevId, node.id)
+      } else {
+        for (const pid of stepParentIds) {
+          if (pid === start.id && stepParentIds.size > 1) continue
+          addEdge(pid, node.id)
+        }
+      }
+    } else {
+      addEdge(prevId, node.id)
+    }
     prevId = node.id
   })
 
@@ -1800,13 +2231,8 @@ export function buildGraphFromPrelabelSteps(
     }
   }
   nodes.push(end)
-  edges.push({
-    id: `e_end_${prevId}_${end.id}`,
-    source: prevId,
-    source_handle: "out",
-    target: end.id,
-    target_handle: "in",
-  })
+  addEdge(prevId, end.id)
 
-  return { version: 1, nodes, edges }
+  const graph: PipelineGraph = { version: 1, nodes, edges }
+  return isDAG ? autoLayoutGraph(graph) : graph
 }

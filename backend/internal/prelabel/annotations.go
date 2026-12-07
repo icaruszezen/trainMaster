@@ -502,16 +502,47 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 		in.ThresholdOverride = in.Threshold
 	}
 
-	boxSource := strings.ToLower(strings.TrimSpace(in.BoxSource))
-	if boxSource == "" {
+	// Normalize multi-source selection (mask / heat / vis), preserving single box_source compatibility.
+	rawSources := in.BoxSources
+	if len(rawSources) == 0 && strings.TrimSpace(in.BoxSource) != "" {
+		rawSources = []string{in.BoxSource}
+	}
+	if len(rawSources) == 0 {
 		if j.Counts.RawHeatmapCount > 0 {
-			boxSource = "heat"
+			rawSources = []string{"heat"}
 		} else {
-			boxSource = "mask"
+			rawSources = []string{"mask"}
 		}
 	}
-	if boxSource != "heat" && boxSource != "mask" {
-		return AnnotationVersion{}, &Error{Kind: ErrInvalid, Message: "box_source 只能是 heat 或 mask"}
+	seenSrc := map[string]bool{}
+	boxSources := make([]string, 0, len(rawSources))
+	needsRawHeatmap := false
+	for _, rs := range rawSources {
+		s := strings.ToLower(strings.TrimSpace(rs))
+		if s == "" {
+			continue
+		}
+		if s != "heat" && s != "mask" && s != "vis" {
+			return AnnotationVersion{}, &Error{Kind: ErrInvalid, Message: "box_source / box_sources 仅支持 mask、heat 或 vis"}
+		}
+		if !seenSrc[s] {
+			seenSrc[s] = true
+			boxSources = append(boxSources, s)
+			if s == "heat" || s == "vis" {
+				needsRawHeatmap = true
+			}
+		}
+	}
+	if len(boxSources) == 0 {
+		return AnnotationVersion{}, &Error{Kind: ErrInvalid, Message: "请至少选择一种出框来源（mask / heat / vis）"}
+	}
+	boxSource := boxSources[0]
+	combineMode := strings.ToLower(strings.TrimSpace(in.CombineMode))
+	if combineMode == "" {
+		combineMode = "union"
+	}
+	if combineMode != "union" && combineMode != "intersection" {
+		return AnnotationVersion{}, &Error{Kind: ErrInvalid, Message: "combine_mode 只能是 union 或 intersection"}
 	}
 
 	// Determine effective raw threshold.
@@ -531,9 +562,17 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 		}
 	}
 
-	heatRatio := 0.55
+	heatRatio := 0.80
 	if in.HeatRatio != nil {
 		heatRatio = clampFloat(*in.HeatRatio, 0.01, 1.0)
+	}
+	minCoreRatio := 0.0
+	if in.MinCoreRatio != nil {
+		minCoreRatio = clampFloat(*in.MinCoreRatio, 0.0, 0.99)
+	}
+	visThr := 200
+	if in.VisThr != nil {
+		visThr = max(0, min(255, *in.VisThr))
 	}
 	peakWin := 3
 	if in.PeakWindow == 5 {
@@ -593,7 +632,7 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 		srows.Close()
 	}
 
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, width, height, boxes, raw_heatmap_path
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, width, height, boxes, raw_heatmap_path, step_outputs
 		FROM prelabel_job_images WHERE job_id = $1 AND role = 'target' ORDER BY position`, jobID)
 	if err != nil {
 		return AnnotationVersion{}, err
@@ -605,23 +644,37 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 		w, h           *int
 		boxes          []Box
 		rawHeatmapPath string
+		stepOutputs    map[string]json.RawMessage
 	}
 	var imgs []imgRow
 	for rows.Next() {
 		var r imgRow
-		if rows.Scan(&r.id, &r.datasetID, &r.imageID, &r.w, &r.h, &r.boxes, &r.rawHeatmapPath) == nil {
+		if rows.Scan(&r.id, &r.datasetID, &r.imageID, &r.w, &r.h, &r.boxes, &r.rawHeatmapPath, &r.stepOutputs) == nil {
 			imgs = append(imgs, r)
 		}
 	}
 	rows.Close()
 
-	if boxSource == "heat" && j.Counts.RawHeatmapCount == 0 {
+	samStepIdx := -1
+	for idx := len(j.Pipeline) - 1; idx >= 0; idx-- {
+		st := j.Pipeline[idx]
+		if !st.Disabled && (st.Model == ModelSAM3 || st.Model == ModelSAM2) {
+			samStepIdx = idx
+			break
+		}
+	}
+
+	if needsRawHeatmap && j.Counts.RawHeatmapCount == 0 {
 		return AnnotationVersion{}, &Error{Kind: ErrConflict, Message: "当前任务没有保存原始异常热图（raw_heatmaps），请改用 mask 模式对已有候选框做后处理重算"}
 	}
 
 	rawDir := filepath.Join(s.jobDir(jobID), "raw_heatmaps")
 	masksDir := filepath.Join(s.jobDir(jobID), "masks")
 	tsSuffix := time.Now().UnixNano() % 1_000_000
+	srcModel := "anomalib"
+	if j.Calibration != nil && j.Calibration.Model != "" {
+		srcModel = j.Calibration.Model
+	}
 
 	snaps := make([]annotationImageRow, 0, len(imgs))
 	decodedHeatmaps := 0
@@ -640,46 +693,132 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 				}
 			}
 		}
-		var newBoxes []Box
-		if boxSource == "heat" && im.rawHeatmapPath != "" {
-			rawBytes, rerr := os.ReadFile(filepath.Join(rawDir, path.Base(im.rawHeatmapPath)))
-			if rerr == nil {
+		srcBoxes := im.boxes
+		if sb, ok := sourceBoxesByID[im.id]; ok {
+			srcBoxes = sb
+		}
+
+		var rawHM *RawHeatmap
+		if needsRawHeatmap && im.rawHeatmapPath != "" {
+			if rawBytes, rerr := os.ReadFile(filepath.Join(rawDir, path.Base(im.rawHeatmapPath))); rerr == nil {
 				if hm, derr := DecodeRawHeatmap(rawBytes); derr == nil {
 					decodedHeatmaps++
-					srcModel := "anomalib"
-					if j.Calibration != nil && j.Calibration.Model != "" {
-						srcModel = j.Calibration.Model
-					}
-					extracted, maskPNGs, eerr := ExtractBoxesFromRawHeatmap(hm, iw, ih, HeatmapExtractOptions{
-						Threshold:    effThr,
-						PeakWindow:   peakWin,
-						HeatRatio:    heatRatio,
-						DefaultLabel: defLabel,
-						SourceModel:  srcModel,
-						Post:         postOpts,
-					})
-					if eerr == nil {
-						for bi := range extracted {
-							if bi < len(maskPNGs) && len(maskPNGs[bi]) > 0 {
-								if os.MkdirAll(masksDir, 0o755) == nil {
-									fname := fmt.Sprintf("img_%d_rc%d_b%d.png", im.id, tsSuffix, bi)
-									if os.WriteFile(filepath.Join(masksDir, fname), maskPNGs[bi], 0o644) == nil {
-										extracted[bi].MaskPath = fname
-									}
+					rawHM = &hm
+				}
+			}
+		}
+
+		var newBoxes []Box
+		if len(boxSources) == 1 && boxSources[0] == "mask" {
+			kept, _ := FilterAndPostprocessBoxes(srcBoxes, iw, ih, postOpts)
+			newBoxes = kept
+		} else if len(boxSources) == 1 && boxSources[0] == "heat" {
+			if rawHM != nil {
+				extracted, maskPNGs, eerr := ExtractBoxesFromRawHeatmap(*rawHM, iw, ih, HeatmapExtractOptions{
+					Threshold:    effThr,
+					PeakWindow:   peakWin,
+					HeatRatio:    heatRatio,
+					MinCoreRatio: minCoreRatio,
+					DefaultLabel: defLabel,
+					SourceModel:  srcModel,
+					Post:         postOpts,
+				})
+				if eerr == nil {
+					for bi := range extracted {
+						if bi < len(maskPNGs) && len(maskPNGs[bi]) > 0 {
+							if os.MkdirAll(masksDir, 0o755) == nil {
+								fname := fmt.Sprintf("img_%d_rc%d_b%d.png", im.id, tsSuffix, bi)
+								if os.WriteFile(filepath.Join(masksDir, fname), maskPNGs[bi], 0o644) == nil {
+									extracted[bi].MaskPath = fname
 								}
 							}
 						}
-						newBoxes = extracted
 					}
+					newBoxes = extracted
 				}
 			}
 		} else {
-			src := im.boxes
-			if sb, ok := sourceBoxesByID[im.id]; ok {
-				src = sb
+			// Single "vis" OR multi-source (mask / heat / vis) combined via pixel-level union/intersection!
+			if iw <= 0 || ih <= 0 {
+				if rawHM != nil {
+					iw, ih = rawHM.Width, rawHM.Height
+				}
 			}
-			kept, _ := FilterAndPostprocessBoxes(src, iw, ih, postOpts)
-			newBoxes = kept
+			if iw > 0 && ih > 0 {
+				sourceMasks := make([][]uint8, 0, len(boxSources))
+				for _, mode := range boxSources {
+					switch mode {
+					case "mask":
+						maskBoxes := srcBoxes
+						if (in.SourceAnnID == nil || *in.SourceAnnID <= 0) && samStepIdx >= 0 {
+							if sb, ok := extractStepBoxes(im.stepOutputs, samStepIdx); ok {
+								maskBoxes = sb
+							}
+						}
+						sourceMasks = append(sourceMasks, UnionBoxesToBinaryMask(maskBoxes, masksDir, iw, ih))
+					case "heat":
+						if rawHM == nil {
+							sourceMasks = append(sourceMasks, make([]uint8, iw*ih))
+							continue
+						}
+						heatBoxes, _, herr := ExtractBoxesFromRawHeatmap(*rawHM, iw, ih, HeatmapExtractOptions{
+							Threshold:    effThr,
+							PeakWindow:   peakWin,
+							HeatRatio:    heatRatio,
+							MinCoreRatio: minCoreRatio,
+							DefaultLabel: defLabel,
+							SourceModel:  "heat",
+							Post: BoxPostprocessOptions{
+								MinArea:      max(16, postOpts.MinArea/2),
+								DropRejected: true,
+							},
+						})
+						if herr == nil && len(heatBoxes) > 0 {
+							sourceMasks = append(sourceMasks, UnionBoxesToBinaryMask(heatBoxes, "", iw, ih))
+						} else {
+							sourceMasks = append(sourceMasks, make([]uint8, iw*ih))
+						}
+					case "vis":
+						if rawHM == nil {
+							sourceMasks = append(sourceMasks, make([]uint8, iw*ih))
+							continue
+						}
+						if vm, verr := ExtractVisMaskFromRawHeatmap(*rawHM, iw, ih, visThr); verr == nil {
+							sourceMasks = append(sourceMasks, vm)
+						} else {
+							sourceMasks = append(sourceMasks, make([]uint8, iw*ih))
+						}
+					}
+				}
+				combined := CombineBinaryMasks(sourceMasks, iw, ih, combineMode)
+				rawCands, candPNGs := ExtractBoxesFromBinaryMask(
+					combined,
+					iw,
+					ih,
+					rawHM,
+					effThr,
+					max(16, int(postOpts.MinArea)),
+					defLabel,
+					srcModel,
+					boxSources,
+					srcBoxes,
+				)
+				keptIdx, _ := filterAndPostprocessIndexed(rawCands, iw, ih, postOpts)
+				extracted := make([]Box, 0, len(keptIdx))
+				for bi, origI := range keptIdx {
+					kb := rawCands[origI]
+					if origI < len(candPNGs) && len(candPNGs[origI]) > 0 {
+						if os.MkdirAll(masksDir, 0o755) == nil {
+							fname := fmt.Sprintf("img_%d_rc%d_b%d.png", im.id, tsSuffix, bi)
+							if os.WriteFile(filepath.Join(masksDir, fname), candPNGs[origI], 0o644) == nil {
+								kb.MaskPath = fname
+							}
+						}
+					}
+					extracted = append(extracted, kb)
+				}
+				newBoxes = extracted
+			}
 		}
 		if newBoxes == nil {
 			newBoxes = []Box{}
@@ -692,15 +831,19 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 		})
 	}
 
-	if boxSource == "heat" && len(imgs) > 0 && decodedHeatmaps == 0 {
+	if needsRawHeatmap && len(imgs) > 0 && decodedHeatmaps == 0 {
 		return AnnotationVersion{}, &Error{Kind: ErrConflict, Message: "无法读取或解码原始异常热图文件，请改用 mask 模式对已有候选框做后处理重算"}
 	}
 
 	params := map[string]any{
 		"box_source":           boxSource,
+		"box_sources":          boxSources,
+		"combine_mode":         combineMode,
 		"threshold":            math.Round(effThr*10000) / 10000,
 		"threshold_multiplier": math.Round(mult*100) / 100,
 		"heat_ratio":           heatRatio,
+		"min_core_ratio":       minCoreRatio,
+		"vis_thr":              visThr,
 		"peak_window":          peakWin,
 		"nms_iou":              postOpts.NMSIoU,
 		"contain_thr":          postOpts.ContainThr,
@@ -711,8 +854,16 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
-		if boxSource == "heat" {
+		if len(boxSources) > 1 {
+			opLabel := "并集"
+			if combineMode == "intersection" {
+				opLabel = "交集"
+			}
+			name = fmt.Sprintf("多源融合（%s %s · %.2f×）", strings.Join(boxSources, "+"), opLabel, mult)
+		} else if boxSource == "heat" {
 			name = fmt.Sprintf("阈值 %.2f×（%s=%.3g）热核重算", mult, "T", effThr)
+		} else if boxSource == "vis" {
+			name = fmt.Sprintf("整图阈值重算（vis_thr=%d）", visThr)
 		} else {
 			name = fmt.Sprintf("后处理重算（NMS=%.2f / 包含=%.2f）", postOpts.NMSIoU, postOpts.ContainThr)
 		}
@@ -720,6 +871,8 @@ func (s *Service) RecomputeJobBoxes(ctx context.Context, jobID int64, in Recompu
 	return s.persistAnnotationSnapshot(ctx, jobID, AnnotationKindThresholdRecompute, name, in.SourceAnnID, false, params, map[string]any{
 		"recomputed_threshold": effThr,
 		"threshold_multiplier": mult,
+		"box_sources":          boxSources,
+		"combine_mode":         combineMode,
 	}, snaps, nil, true)
 }
 

@@ -28,7 +28,8 @@ const (
 	ModelSAM3           = "sam3"
 	ModelVLM            = "vlm"
 	ModelOpenCV         = "opencv"
-	ModelBoxFilter      = "box_filter" // deterministic server-side box post-processing step
+	ModelBoxFilter      = "box_filter"   // deterministic server-side box post-processing step
+	ModelResultMerge    = "result_merge" // deterministic server-side multi-branch mask/box merge step
 )
 
 // Per-box VLM review statuses.
@@ -52,6 +53,7 @@ const (
 	StatusSucceeded = "succeeded"
 	StatusFailed    = "failed"
 	StatusCanceled  = "canceled"
+	StatusSkipped   = "skipped"
 )
 
 // Job image roles.
@@ -153,10 +155,21 @@ type NodeModelReadiness struct {
 
 // PresetStep is one step in a recommended workflow preset.
 type PresetStep struct {
-	Model    string         `json:"model"`
-	Optional bool           `json:"optional,omitempty"`
-	Title    string         `json:"title"`
-	Params   map[string]any `json:"params"`
+	Model               string         `json:"model"`
+	Optional            bool           `json:"optional,omitempty"`
+	Title               string         `json:"title"`
+	NodeKey             string         `json:"node_key,omitempty"`
+	Params              map[string]any `json:"params"`
+	ImageSourceStep     *int           `json:"image_source_step,omitempty"`
+	OKSamplesSourceStep *int           `json:"ok_samples_source_step,omitempty"`
+	ProcessOKSamples    bool           `json:"process_ok_samples,omitempty"`
+	BoxesSourceStep     *int           `json:"boxes_source_step,omitempty"`
+	MasksSourceStep     *int           `json:"masks_source_step,omitempty"`
+	HeatmapSourceStep   *int           `json:"heatmap_source_step,omitempty"`
+	PointsSourceStep    *int           `json:"points_source_step,omitempty"`
+	MergeSourceSteps    []int          `json:"merge_source_steps,omitempty"`
+	MergeSourceLabels   []string       `json:"merge_source_labels,omitempty"`
+	Disabled            bool           `json:"disabled,omitempty"`
 }
 
 // WorkflowPreset describes one recommended flow template (users can customize or run any single model).
@@ -360,9 +373,11 @@ type InputBoxSource struct {
 	ReviewID   int64           `json:"review_id,omitempty"`
 }
 
-// PipelineStep is one ordered step in a pre-annotation job.
+// PipelineStep is one ordered step in a pre-annotation job (supports linear and fan-out/fan-in DAG execution).
 type PipelineStep struct {
 	StepIndex           int            `json:"step_index"`
+	NodeKey             string         `json:"node_key,omitempty"` // optional canvas node ID
+	Title               string         `json:"title,omitempty"`    // optional human-readable step title
 	Model               string         `json:"model"`
 	Params              map[string]any `json:"params"`
 	ServiceID           *int64         `json:"service_id,omitempty"`             // optional pinned resident model service
@@ -371,6 +386,13 @@ type PipelineStep struct {
 	ImageSourceStep     *int           `json:"image_source_step,omitempty"`      // nil/-1 => original image; >=0 => output image from step N
 	OKSamplesSourceStep *int           `json:"ok_samples_source_step,omitempty"` // nil/-1 => original OK samples; >=0 => processed OK samples from step N
 	ProcessOKSamples    bool           `json:"process_ok_samples,omitempty"`     // true when downstream binds this opencv step's ok_samples output
+	BoxesSourceStep     *int           `json:"boxes_source_step,omitempty"`      // nil => previous step (linear default); >=0 => boxes from step N
+	MasksSourceStep     *int           `json:"masks_source_step,omitempty"`      // nil => previous/boxes step; >=0 => masks from step N
+	HeatmapSourceStep   *int           `json:"heatmap_source_step,omitempty"`    // nil => latest raw heatmap; >=0 => raw heatmap from step N
+	PointsSourceStep    *int           `json:"points_source_step,omitempty"`     // nil => previous step; >=0 => points from step N
+	MergeSourceSteps    []int          `json:"merge_source_steps,omitempty"`     // ordered upstream step indices for result_merge
+	MergeSourceLabels   []string       `json:"merge_source_labels,omitempty"`    // optional branch labels aligned with merge_source_steps
+	Disabled            bool           `json:"disabled,omitempty"`               // true when exclusive upstream of disabled merge branch (auto-skipped)
 }
 
 // ProjectRef names a project associated with a pre-annotation job.
@@ -563,8 +585,12 @@ type RecomputeBoxesInput struct {
 	ThresholdMultiplier *float64 `json:"threshold_multiplier,omitempty"` // 0..3x calibrated threshold
 	ThresholdOverride   *float64 `json:"threshold_override,omitempty"`   // explicit raw threshold
 	Threshold           *float64 `json:"threshold,omitempty"`            // alias for threshold_override
-	BoxSource           string   `json:"box_source,omitempty"`           // "heat" (default instant) | "mask" (filter existing masks)
-	HeatRatio           *float64 `json:"heat_ratio,omitempty"`           // 0..1, smaller => larger box
+	BoxSource           string   `json:"box_source,omitempty"`           // legacy single source: "heat" | "mask" | "vis"
+	BoxSources          []string `json:"box_sources,omitempty"`          // multi-source subset of ["mask", "heat", "vis"]
+	CombineMode         string   `json:"combine_mode,omitempty"`         // "union" (default) | "intersection"
+	HeatRatio           *float64 `json:"heat_ratio,omitempty"`           // 0..1, smaller => larger box (default 0.80)
+	MinCoreRatio        *float64 `json:"min_core_ratio,omitempty"`       // 0..1, filter tiny heat cores (default 0.20)
+	VisThr              *int     `json:"vis_thr,omitempty"`              // 0..255, whole-image min-max binary threshold (default 200)
 	PeakWindow          int      `json:"peak_window,omitempty"`          // 3 or 5
 	NMSIoU              *float64 `json:"nms_iou,omitempty"`              // 0 = off, 0.3-0.5
 	ContainThr          *float64 `json:"contain_thr,omitempty"`          // 0 = off, e.g. 0.9
@@ -867,24 +893,25 @@ type StepTaskImage struct {
 
 // StepTask is handed to a training node when it claims a prelabel_step task.
 type StepTask struct {
-	Kind             string          `json:"kind"` // TaskKindStep
-	ID               int64           `json:"id"`   // job ID
-	StepIndex        int             `json:"step_index"`
-	Model            string          `json:"model"`
-	Device           string          `json:"device,omitempty"`
-	Params           map[string]any  `json:"params"`
-	LeaseSeconds     int             `json:"lease_seconds"`
-	OKImages         []StepTaskImage `json:"ok_images"`
-	ProcessOKSamples bool            `json:"process_ok_samples,omitempty"`
-	OKResultsURL     string          `json:"ok_results_url,omitempty"`
-	TargetCount      int             `json:"target_count"`
-	Remaining        int             `json:"remaining"`
-	ImagesURL        string          `json:"images_url"`
-	WeightsURL       string          `json:"weights_url"`
-	ProgressURL      string          `json:"progress_url"`
-	ResultsURL       string          `json:"results_url"`
-	CompleteURL      string          `json:"complete_url"`
-	FailURL          string          `json:"fail_url"`
+	Kind             string           `json:"kind"` // TaskKindStep
+	ID               int64            `json:"id"`   // job ID
+	StepIndex        int              `json:"step_index"`
+	Model            string           `json:"model"`
+	Device           string           `json:"device,omitempty"`
+	Params           map[string]any   `json:"params"`
+	Calibration      *CalibrationInfo `json:"calibration,omitempty"`
+	LeaseSeconds     int              `json:"lease_seconds"`
+	OKImages         []StepTaskImage  `json:"ok_images"`
+	ProcessOKSamples bool             `json:"process_ok_samples,omitempty"`
+	OKResultsURL     string           `json:"ok_results_url,omitempty"`
+	TargetCount      int              `json:"target_count"`
+	Remaining        int              `json:"remaining"`
+	ImagesURL        string           `json:"images_url"`
+	WeightsURL       string           `json:"weights_url"`
+	ProgressURL      string           `json:"progress_url"`
+	ResultsURL       string           `json:"results_url"`
+	CompleteURL      string           `json:"complete_url"`
+	FailURL          string           `json:"fail_url"`
 }
 
 // StepOKResultItem is one preprocessed OK sample image uploaded by an OpenCV step.

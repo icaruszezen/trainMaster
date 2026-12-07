@@ -48,6 +48,10 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 			for k, v := range BoxFilterDefaultParams() {
 				params[k] = v
 			}
+		} else if st.Model == ModelResultMerge {
+			for k, v := range ResultMergeDefaultParams() {
+				params[k] = v
+			}
 		} else if spec, ok := FindModelSpec(st.Model); ok {
 			for k, v := range spec.DefaultParams {
 				params[k] = v
@@ -55,6 +59,19 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 		}
 		for k, v := range st.Params {
 			params[k] = v
+		}
+		if st.Model == ModelResultMerge {
+			strat := strings.ToLower(strings.TrimSpace(strParam(params, "strategy", "mask_union")))
+			switch strat {
+			case "mask_union", "mask_intersection", "nms", "wbf", "concat":
+				params["strategy"] = strat
+			case "union":
+				params["strategy"] = "mask_union"
+			case "intersection":
+				params["strategy"] = "mask_intersection"
+			default:
+				return nil, newError(ErrInvalid, "步骤 %d（多路结果合并）的融合策略无效：%s", i+1, strat)
+			}
 		}
 		if st.Model == ModelOpenCV {
 			if strings.TrimSpace(strParam(params, "code", "")) == "" {
@@ -86,8 +103,8 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 		}
 		var svcID *int64
 		if st.ServiceID != nil && *st.ServiceID > 0 {
-			if st.Model == ModelOpenCV {
-				return nil, newError(ErrInvalid, "步骤 %d（OpenCV 节点）不支持绑定常驻模型服务，请使用自动调度或指定算力节点", i+1)
+			if st.Model == ModelOpenCV || st.Model == ModelBoxFilter || st.Model == ModelResultMerge {
+				return nil, newError(ErrInvalid, "步骤 %d（%s）不支持绑定常驻模型服务，请使用自动调度或指定算力节点", i+1, st.Model)
 			}
 			v := *st.ServiceID
 			svcID = &v
@@ -114,8 +131,69 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 			okSrcStep = &src
 			out[src].ProcessOKSamples = true
 		}
+		var boxesSrcStep *int
+		if st.BoxesSourceStep != nil && *st.BoxesSourceStep >= 0 {
+			src := *st.BoxesSourceStep
+			if src >= i {
+				return nil, newError(ErrInvalid, "步骤 %d 的 boxes_source_step (%d) 必须指向上游步骤", i+1, src)
+			}
+			boxesSrcStep = &src
+		}
+		var masksSrcStep *int
+		if st.MasksSourceStep != nil && *st.MasksSourceStep >= 0 {
+			src := *st.MasksSourceStep
+			if src >= i {
+				return nil, newError(ErrInvalid, "步骤 %d 的 masks_source_step (%d) 必须指向上游步骤", i+1, src)
+			}
+			masksSrcStep = &src
+		}
+		var hmSrcStep *int
+		if st.HeatmapSourceStep != nil && *st.HeatmapSourceStep >= 0 {
+			src := *st.HeatmapSourceStep
+			if src >= i {
+				return nil, newError(ErrInvalid, "步骤 %d 的 heatmap_source_step (%d) 必须指向上游步骤", i+1, src)
+			}
+			hmSrcStep = &src
+		}
+		var ptsSrcStep *int
+		if st.PointsSourceStep != nil && *st.PointsSourceStep >= 0 {
+			src := *st.PointsSourceStep
+			if src >= i {
+				return nil, newError(ErrInvalid, "步骤 %d 的 points_source_step (%d) 必须指向上游步骤", i+1, src)
+			}
+			ptsSrcStep = &src
+		}
+		var mergeSrcs []int
+		if len(st.MergeSourceSteps) > 0 {
+			mergeSrcs = make([]int, 0, len(st.MergeSourceSteps))
+			for _, src := range st.MergeSourceSteps {
+				if src < 0 || src >= i {
+					return nil, newError(ErrInvalid, "步骤 %d 的 merge_source_steps 包含无效上游索引：%d", i+1, src)
+				}
+				mergeSrcs = append(mergeSrcs, src)
+			}
+		}
+		if st.Model == ModelResultMerge && len(mergeSrcs) > 0 {
+			enabled := ParseEnabledMergeBranches(params, len(mergeSrcs))
+			anyEnabled := false
+			for _, en := range enabled {
+				if en {
+					anyEnabled = true
+					break
+				}
+			}
+			if !anyEnabled {
+				return nil, newError(ErrInvalid, "步骤 %d（多路结果合并）至少需要启用 1 条输入分支", i+1)
+			}
+		}
+		var mergeLabels []string
+		if len(st.MergeSourceLabels) > 0 {
+			mergeLabels = append([]string(nil), st.MergeSourceLabels...)
+		}
 		out[i] = PipelineStep{
 			StepIndex:           i,
+			NodeKey:             strings.TrimSpace(st.NodeKey),
+			Title:               strings.TrimSpace(st.Title),
 			Model:               st.Model,
 			Params:              params,
 			ServiceID:           svcID,
@@ -124,8 +202,16 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 			ImageSourceStep:     imgSrcStep,
 			OKSamplesSourceStep: okSrcStep,
 			ProcessOKSamples:    st.ProcessOKSamples,
+			BoxesSourceStep:     boxesSrcStep,
+			MasksSourceStep:     masksSrcStep,
+			HeatmapSourceStep:   hmSrcStep,
+			PointsSourceStep:    ptsSrcStep,
+			MergeSourceSteps:    mergeSrcs,
+			MergeSourceLabels:   mergeLabels,
+			Disabled:            st.Disabled,
 		}
 	}
+	ResolveDisabledDAGSteps(out)
 	return out, nil
 }
 
@@ -535,8 +621,17 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 		}
 
 		stepSummaries := make([]StepSummary, len(steps))
+		firstActiveIdx := 0
+		foundActive := false
 		for i, st := range steps {
-			stepSummaries[i] = StepSummary{StepIndex: i, Model: st.Model, Status: StatusQueued}
+			status := StatusQueued
+			if st.Disabled {
+				status = StatusSkipped
+			} else if !foundActive {
+				firstActiveIdx = i
+				foundActive = true
+			}
+			stepSummaries[i] = StepSummary{StepIndex: i, Model: st.Model, Status: status}
 		}
 		initSummary := JobSummary{Steps: stepSummaries, LabelCounts: map[string]int{}}
 
@@ -562,11 +657,11 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 				input_box_source, pipeline,
 				reference_dataset_id, reference_image_id, target_node_id, target_device, service_bindings,
 				status, current_step_index, stage, progress_done, progress_total, summary, data_check
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'queued', 0, '', 0, $14, $15, $16) RETURNING id`,
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'queued', $14, '', 0, $15, $16, $17) RETURNING id`,
 			name, desc, projectID, presetKey, pipelineTemplateID, pipelineTemplateName,
 			boxSrc, steps,
 			resolvedRefDatasetID, resolvedRefImageID, targetNodeID, targetDevice, serviceBindings,
-			targetCount, initSummary, dataCheck).Scan(&jobID); err != nil {
+			firstActiveIdx, targetCount, initSummary, dataCheck).Scan(&jobID); err != nil {
 			return err
 		}
 
@@ -607,7 +702,14 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 		return Job{}, err
 	}
 
-	s.dispatchStep(jobID, 0, steps, serviceBindings)
+	firstIdx := 0
+	for i, st := range steps {
+		if !st.Disabled {
+			firstIdx = i
+			break
+		}
+	}
+	s.dispatchStep(jobID, firstIdx, steps, serviceBindings)
 
 	return s.GetJob(ctx, jobID)
 }
@@ -1332,7 +1434,10 @@ func (s *Service) openJobSubdirFile(jobID int64, kind, file string) (*os.File, o
 // ---- Go-side VLM, box_filter & resident-service batch runners & step advancement ----
 
 func stepBoundServiceID(steps []PipelineStep, bindings map[string]int64, stepIdx int) int64 {
-	if stepIdx < 0 || stepIdx >= len(steps) || steps[stepIdx].Model == ModelOpenCV {
+	if stepIdx < 0 || stepIdx >= len(steps) ||
+		steps[stepIdx].Model == ModelOpenCV ||
+		steps[stepIdx].Model == ModelBoxFilter ||
+		steps[stepIdx].Model == ModelResultMerge {
 		return 0
 	}
 	if steps[stepIdx].ServiceID != nil && *steps[stepIdx].ServiceID > 0 {
@@ -1351,12 +1456,24 @@ func (s *Service) dispatchStep(jobID int64, stepIdx int, steps []PipelineStep, b
 		return
 	}
 	st := steps[stepIdx]
+	if st.Disabled {
+		s.launchJobRunner(jobID, func(ctx context.Context, release func()) {
+			summary := StepSummary{StepIndex: stepIdx, Model: st.Model, Status: StatusSkipped}
+			release()
+			s.advanceStep(context.Background(), jobID, stepIdx, summary)
+		})
+		return
+	}
 	if st.Model == ModelVLM {
 		s.launchVLMStep(jobID, stepIdx)
 		return
 	}
 	if st.Model == ModelBoxFilter {
 		s.launchBoxFilterStep(jobID, stepIdx)
+		return
+	}
+	if st.Model == ModelResultMerge {
+		s.launchResultMergeStep(jobID, stepIdx)
 		return
 	}
 	if sid := stepBoundServiceID(steps, bindings, stepIdx); sid > 0 {
@@ -1389,10 +1506,14 @@ func (s *Service) resumeServerVLMJobs(ctx context.Context) {
 			continue
 		}
 		if idx >= 0 && idx < len(steps) {
-			if steps[idx].Model == ModelVLM {
+			if steps[idx].Disabled {
+				s.dispatchStep(id, idx, steps, bindings)
+			} else if steps[idx].Model == ModelVLM {
 				s.launchVLMStep(id, idx)
 			} else if steps[idx].Model == ModelBoxFilter {
 				s.launchBoxFilterStep(id, idx)
+			} else if steps[idx].Model == ModelResultMerge {
+				s.launchResultMergeStep(id, idx)
 			} else if sid := stepBoundServiceID(steps, bindings, idx); sid > 0 {
 				s.launchServedStep(id, idx, sid)
 			}
@@ -1548,15 +1669,17 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		var w workItem
 		var stepOuts map[string]json.RawMessage
 		if rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.width, &w.height, &w.boxes, &stepOuts) == nil {
-			if stepIdx > 0 && len(stepOuts) > 0 {
-				if rawPrev, ok := stepOuts[strconv.Itoa(stepIdx-1)]; ok && len(rawPrev) > 0 {
-					var prevSnap struct {
-						Points [][2]float64 `json:"points"`
-					}
-					if json.Unmarshal(rawPrev, &prevSnap) == nil && len(prevSnap.Points) > 0 {
-						w.points = prevSnap.Points
-					}
+			if step.BoxesSourceStep != nil && *step.BoxesSourceStep >= 0 {
+				if bs, ok := extractStepBoxes(stepOuts, *step.BoxesSourceStep); ok {
+					w.boxes = bs
+				} else {
+					w.boxes = []Box{}
 				}
+			}
+			if step.PointsSourceStep != nil && *step.PointsSourceStep >= 0 {
+				w.points = extractStepPoints(stepOuts, *step.PointsSourceStep)
+			} else if stepIdx > 0 && len(stepOuts) > 0 {
+				w.points = extractStepPoints(stepOuts, stepIdx-1)
 			}
 			if step.ImageSourceStep != nil && *step.ImageSourceStep >= 0 {
 				w.stepImageFile = extractStepOutputImage(stepOuts, *step.ImageSourceStep)
@@ -1714,7 +1837,7 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 						}
 					}
 					if writeMask && os.MkdirAll(masksDir, 0o755) == nil {
-						fname := fmt.Sprintf("img_%d_box_%d.png", it.id, len(boxes))
+						fname := fmt.Sprintf("img_%d_step_%d_box_%d.png", it.id, stepIdx, len(boxes))
 						if os.WriteFile(filepath.Join(masksDir, fname), raw, 0o644) == nil {
 							b.MaskPath = fname
 							masksTotal++
@@ -1754,6 +1877,12 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		}
 		if len(outPoints) > 0 {
 			stepSnapMap["points"] = outPoints
+		}
+		if heatmapRel != "" {
+			stepSnapMap["heatmap_path"] = heatmapRel
+		}
+		if rawHeatmapRel != "" {
+			stepSnapMap["raw_heatmap_path"] = rawHeatmapRel
 		}
 		stepSnap, _ := json.Marshal(stepSnapMap)
 		storeW, storeH := resp.Width, resp.Height
@@ -1975,6 +2104,13 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 		var w workItem
 		var stepOuts map[string]json.RawMessage
 		if scanErr := rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.width, &w.height, &w.boxes, &stepOuts, &w.nearestOKDatasetID, &w.nearestOKImageID); scanErr == nil {
+			if step.BoxesSourceStep != nil && *step.BoxesSourceStep >= 0 {
+				if bs, ok := extractStepBoxes(stepOuts, *step.BoxesSourceStep); ok {
+					w.boxes = bs
+				} else {
+					w.boxes = []Box{}
+				}
+			}
 			if step.ImageSourceStep != nil && *step.ImageSourceStep >= 0 {
 				w.stepImageFile = extractStepOutputImage(stepOuts, *step.ImageSourceStep)
 				w.activeTF = extractStepCumulativeTransform(stepOuts, *step.ImageSourceStep)
@@ -2329,6 +2465,25 @@ func (s *Service) advanceStep(ctx context.Context, jobID int64, stepIdx int, ste
 	}
 
 	nextIdx := stepIdx + 1
+	for nextIdx < len(j.Pipeline) && j.Pipeline[nextIdx].Disabled {
+		skipSummary := StepSummary{
+			StepIndex: nextIdx,
+			Model:     j.Pipeline[nextIdx].Model,
+			Status:    StatusSkipped,
+		}
+		skipUpdated := false
+		for i := range j.Summary.Steps {
+			if j.Summary.Steps[i].StepIndex == nextIdx {
+				j.Summary.Steps[i] = skipSummary
+				skipUpdated = true
+				break
+			}
+		}
+		if !skipUpdated {
+			j.Summary.Steps = append(j.Summary.Steps, skipSummary)
+		}
+		nextIdx++
+	}
 	if nextIdx < len(j.Pipeline) {
 		// Before entering a VLM review step, save a non-destructive pre-VLM snapshot (v1 · 初检定位结果)
 		// so users can compare candidate vs VLM-labeled boxes (5-panel view) and re-run VLM later.

@@ -401,9 +401,202 @@ var ModelCatalog = []ModelSpec{
 	},
 }
 
+func intPtr(v int) *int { return &v }
+
 // RecommendedPresets defines built-in recommended workflows grouped into
 // pure-local (no VLM required) and VLM-assisted pipelines.
 var RecommendedPresets = []WorkflowPreset{
+	{
+		Key:              "industrial_autolabel_3branch_py",
+		Name:             "工业缺陷三路并行智能标注（Python 前处理 → Anomalib → mask/heat/vis 三路汇总 → VLM）",
+		Badge:            "最新规范 · 三路并行",
+		Category:         "vlm",
+		Description:      "完整落地最新工业缺陷自动标注规范：Python 前处理（可选滤波/对齐，同步处理 OK 图）→ Anomalib (PatchCore + DINOv2) 建模与 OK 阈值校准 → 从原始异常热图分叉三路并行（路 1：Python 热核 SAM 提示框 → SAM 3 含热核兜底；路 2：Python heat 热核直出；路 3：Python vis 整图阈值二值化）→ 三路像素掩码并集/交集汇总（默认启用 mask + heat，vis 一键开关且停用支路自动跳过）→ 框后处理 → VLM 严格三图审核与闭集打标签。",
+		NeedsOKSamples:   true,
+		UsesVLM:          true,
+		ProducesHeatmaps: true,
+		Steps: []PresetStep{
+			{
+				Model:            ModelOpenCV,
+				NodeKey:          "py_preprocess",
+				Title:            "Python 前处理（去噪滤波 / 工件对齐）",
+				ProcessOKSamples: true,
+				Params: map[string]any{
+					"template_key":    "industrial_preprocess",
+					"code":            IndustrialPreprocessPyCode,
+					"timeout_seconds": 30,
+					"default_label":   "defect",
+					"user_params": map[string]any{
+						"filter_mode":   "none",
+						"filter_kernel": 3,
+						"align_mode":    "none",
+						"max_angle_deg": 45.0,
+					},
+				},
+			},
+			{
+				Model:               ModelAnomalib,
+				NodeKey:             "anomalib_1",
+				Title:               "Anomalib PatchCore 正常建模与 OK 校准",
+				ImageSourceStep:     intPtr(0),
+				OKSamplesSourceStep: intPtr(0),
+				Params: map[string]any{
+					"algorithm":            "patchcore",
+					"image_size":           518,
+					"auto_calibrate":       true,
+					"calibration_mode":     "p99",
+					"threshold_multiplier": 1.0,
+					"box_source":           "heat",
+					"heat_ratio":           0.80,
+					"min_core_ratio":       0.20,
+					"peak_window":          3,
+					"aug_filter":           "none",
+					"aug_filter_kernel":    3,
+					"align_impl":           "none",
+					"max_boxes":            2,
+					"min_area":             120,
+					"default_label":        "defect",
+				},
+			},
+			{
+				Model:             ModelOpenCV,
+				NodeKey:           "py_sam_prompt",
+				Title:             "分支 1a · Python 热核 SAM 提示框",
+				HeatmapSourceStep: intPtr(1),
+				Params: map[string]any{
+					"template_key":    "heatmap_sam_prompt",
+					"code":            IndustrialHeatSAMPromptPyCode,
+					"timeout_seconds": 30,
+					"default_label":   "defect",
+					"user_params": map[string]any{
+						"sam_ratio":            0.80,
+						"min_core_ratio":       0.20,
+						"peak_window":          3,
+						"min_area":             120,
+						"max_boxes":            2,
+						"threshold_multiplier": 1.0,
+						"label":                "defect",
+					},
+				},
+			},
+			{
+				Model:           ModelSAM3,
+				NodeKey:         "sam3_1",
+				Title:           "分支 1b · SAM 3 分割（失败热核兜底）",
+				BoxesSourceStep: intPtr(2),
+				Params: map[string]any{
+					"prompt_mode":            "box",
+					"mask_mode":              "largest",
+					"confidence_threshold":   0.20,
+					"tighten_boxes":          true,
+					"drop_invalid_mask":      false,
+					"fallback_to_input_mask": true,
+					"split_components":       true,
+					"union_masks":            true,
+				},
+			},
+			{
+				Model:             ModelOpenCV,
+				NodeKey:           "py_heat",
+				Title:             "分支 2 · Python heat 热核直出",
+				HeatmapSourceStep: intPtr(1),
+				Params: map[string]any{
+					"template_key":    "heatmap_heat_core",
+					"code":            IndustrialHeatCorePyCode,
+					"timeout_seconds": 30,
+					"default_label":   "defect",
+					"user_params": map[string]any{
+						"heat_ratio":           0.80,
+						"min_core_ratio":       0.20,
+						"peak_window":          3,
+						"min_area":             120,
+						"max_boxes":            2,
+						"threshold_multiplier": 1.0,
+						"label":                "defect",
+					},
+				},
+			},
+			{
+				Model:             ModelOpenCV,
+				NodeKey:           "py_vis",
+				Title:             "分支 3 · Python vis 整图阈值二值化",
+				HeatmapSourceStep: intPtr(1),
+				Disabled:          true,
+				Params: map[string]any{
+					"template_key":    "heatmap_vis_threshold",
+					"code":            IndustrialVisThresholdPyCode,
+					"timeout_seconds": 30,
+					"default_label":   "defect",
+					"user_params": map[string]any{
+						"vis_thr":   200,
+						"min_area":  120,
+						"max_boxes": 2,
+						"label":     "defect",
+					},
+				},
+			},
+			{
+				Model:             ModelResultMerge,
+				NodeKey:           "merge_1",
+				Title:             "三路像素掩码汇总（并集 / 交集）",
+				HeatmapSourceStep: intPtr(1),
+				MergeSourceSteps:  []int{3, 4, 5},
+				MergeSourceLabels: []string{"mask（SAM 分割）", "heat（热核直出）", "vis（整图阈值）"},
+				Params: map[string]any{
+					"strategy":       "mask_union",
+					"min_area":       40,
+					"iou_threshold":  0.50,
+					"label_conflict": "highest_score",
+					"default_label":  "defect",
+					"enabled_inputs": map[string]bool{
+						"boxes_1": true,
+						"boxes_2": true,
+						"boxes_3": false,
+					},
+					"branch_labels": map[string]string{
+						"boxes_1": "mask（SAM 分割）",
+						"boxes_2": "heat（热核直出）",
+						"boxes_3": "vis（整图阈值）",
+					},
+				},
+			},
+			{
+				Model:           ModelBoxFilter,
+				NodeKey:         "filter_1",
+				Title:           "确定性框后处理（包含 / 占比 / 上限）",
+				BoxesSourceStep: intPtr(6),
+				Params: map[string]any{
+					"min_score":     0.0,
+					"max_score":     1.0,
+					"min_area":      120,
+					"min_box_frac":  0.0002,
+					"max_box_frac":  0.70,
+					"nms_iou":       0.0,
+					"contain_thr":   0.90,
+					"max_boxes":     2,
+					"drop_rejected": true,
+				},
+			},
+			{
+				Model:           ModelVLM,
+				NodeKey:         "vlm_1",
+				Title:           "VLM 严格三图审核与闭集打标签",
+				BoxesSourceStep: intPtr(7),
+				Params: map[string]any{
+					"mode":                 "review",
+					"review_protocol":      "strict_3img",
+					"types":                []string{"边缘不完整/缺损", "凹陷", "磕碰", "开裂", "划痕", "脏污", "刮伤", "异物"},
+					"object_context":       "",
+					"disable_thinking":     true,
+					"cloud_mode":           "off",
+					"cloud_conf_threshold": 0.70,
+					"votes":                1,
+					"workers":              4,
+					"drop_rejected":        true,
+				},
+			},
+		},
+	},
 	{
 		Key:              "industrial_autolabel_full",
 		Name:             "工业缺陷预标注完整流水线（Anomalib → SAM 3 → 后处理 → VLM 严格三图审核）",
@@ -882,9 +1075,9 @@ func ValidModelKey(key string) bool {
 }
 
 // ValidStepKey reports whether key is a valid executable pre-annotation pipeline step
-// (any of the 11 AI models OR deterministic server-side box_filter).
+// (any of the 12 AI/OpenCV models OR deterministic server-side box_filter / result_merge).
 func ValidStepKey(key string) bool {
-	return ValidModelKey(key) || key == ModelBoxFilter
+	return ValidModelKey(key) || key == ModelBoxFilter || key == ModelResultMerge
 }
 
 // BoxFilterDefaultParams returns default deterministic box post-processing parameters.

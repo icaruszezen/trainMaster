@@ -158,7 +158,7 @@ func (s *Service) buildInvokeOKDatasetImages(ctx context.Context, tx pgx.Tx, dat
 func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 	var task *StepTask
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id, current_step_index, pipeline, target_node_id, target_device, service_bindings
+		rows, err := tx.Query(ctx, `SELECT id, current_step_index, pipeline, target_node_id, target_device, service_bindings, calibration
 			FROM prelabel_jobs
 			WHERE status = 'queued'
 			ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 20`)
@@ -172,11 +172,12 @@ func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 			targetNodeID    *int64
 			targetDevice    string
 			serviceBindings map[string]int64
+			calibration     *CalibrationInfo
 		}
 		var list []cand
 		for rows.Next() {
 			var c cand
-			if scanErr := rows.Scan(&c.id, &c.idx, &c.steps, &c.targetNodeID, &c.targetDevice, &c.serviceBindings); scanErr == nil {
+			if scanErr := rows.Scan(&c.id, &c.idx, &c.steps, &c.targetNodeID, &c.targetDevice, &c.serviceBindings, &c.calibration); scanErr == nil {
 				list = append(list, c)
 			}
 		}
@@ -187,6 +188,9 @@ func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 				continue
 			}
 			st := c.steps[c.idx]
+			if st.Disabled {
+				continue
+			}
 			if !IsLocalModel(st.Model) {
 				continue
 			}
@@ -259,6 +263,7 @@ func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 				Model:            st.Model,
 				Device:           dev,
 				Params:           st.Params,
+				Calibration:      c.calibration,
 				LeaseSeconds:     leaseSec(),
 				OKImages:         okImgs,
 				ProcessOKSamples: st.Model == ModelOpenCV && st.ProcessOKSamples,
@@ -442,23 +447,27 @@ func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, 
 		if err := rows.Scan(&it.ID, &it.DatasetID, &it.ImageID, &it.RelPath, &it.FileName, &it.Role, &it.Width, &it.Height, &it.Boxes, &stepOuts, &rawHeatmapPath); err != nil {
 			return StepTaskImagesPage{}, err
 		}
+		// Select boxes from explicit DAG BoxesSourceStep when configured, else fall back to canonical job_images.boxes.
+		srcBoxes := it.Boxes
+		if curStep.BoxesSourceStep != nil && *curStep.BoxesSourceStep >= 0 {
+			if bs, ok := extractStepBoxes(stepOuts, *curStep.BoxesSourceStep); ok {
+				srcBoxes = bs
+			} else {
+				srcBoxes = []Box{}
+			}
+		}
 		// Keep only non-rejected boxes as inputs to downstream step.
-		active := make([]Box, 0, len(it.Boxes))
-		for _, b := range it.Boxes {
+		active := make([]Box, 0, len(srcBoxes))
+		for _, b := range srcBoxes {
 			if !b.Rejected {
 				active = append(active, b)
 			}
 		}
 		it.Boxes = active
-		if stepIdx > 0 && len(stepOuts) > 0 {
-			if rawPrev, ok := stepOuts[strconv.Itoa(stepIdx-1)]; ok && len(rawPrev) > 0 {
-				var prevSnap struct {
-					Points [][2]float64 `json:"points"`
-				}
-				if json.Unmarshal(rawPrev, &prevSnap) == nil && len(prevSnap.Points) > 0 {
-					it.Points = prevSnap.Points
-				}
-			}
+		if curStep.PointsSourceStep != nil && *curStep.PointsSourceStep >= 0 {
+			it.Points = extractStepPoints(stepOuts, *curStep.PointsSourceStep)
+		} else if stepIdx > 0 && len(stepOuts) > 0 {
+			it.Points = extractStepPoints(stepOuts, stepIdx-1)
 		}
 		it.URL = fmt.Sprintf("/api/v1/compute/agent/prelabel/dataset-images/%d/%d/file", it.DatasetID, it.ImageID)
 
@@ -491,19 +500,31 @@ func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, 
 
 		// Provide upstream masks & raw float32 heatmap to OpenCV nodes when available.
 		if curStep.Model == ModelOpenCV {
-			if rawHeatmapPath != "" {
-				it.RawHeatmapURL = fmt.Sprintf("/api/v1/compute/agent/prelabel/jobs/%d/artifacts/raw_heatmaps/%s", jobID, rawHeatmapPath)
+			hmPath := rawHeatmapPath
+			if curStep.HeatmapSourceStep != nil && *curStep.HeatmapSourceStep >= 0 {
+				if stepHM := extractStepRawHeatmap(stepOuts, *curStep.HeatmapSourceStep); stepHM != "" {
+					hmPath = stepHM
+				}
+			}
+			if hmPath != "" {
+				it.RawHeatmapURL = fmt.Sprintf("/api/v1/compute/agent/prelabel/jobs/%d/artifacts/raw_heatmaps/%s", jobID, hmPath)
+			}
+			maskBoxes := it.Boxes
+			if curStep.MasksSourceStep != nil && *curStep.MasksSourceStep >= 0 {
+				if mbs, ok := extractStepBoxes(stepOuts, *curStep.MasksSourceStep); ok {
+					maskBoxes = mbs
+				}
 			}
 			hasMasks := false
-			for _, b := range it.Boxes {
+			for _, b := range maskBoxes {
 				if b.MaskPath != "" {
 					hasMasks = true
 					break
 				}
 			}
 			if hasMasks {
-				murls := make([]string, len(it.Boxes))
-				for bi, b := range it.Boxes {
+				murls := make([]string, len(maskBoxes))
+				for bi, b := range maskBoxes {
 					if b.MaskPath != "" {
 						murls[bi] = fmt.Sprintf("/api/v1/compute/agent/prelabel/jobs/%d/artifacts/masks/%s", jobID, b.MaskPath)
 					}
@@ -738,7 +759,7 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 							}
 						}
 						if writeMask && os.MkdirAll(masksDir, 0o755) == nil {
-							fname := fmt.Sprintf("img_%d_box_%d.png", it.ID, len(boxes))
+							fname := fmt.Sprintf("img_%d_step_%d_box_%d.png", it.ID, stepIdx, len(boxes))
 							if os.WriteFile(filepath.Join(masksDir, fname), raw, 0o644) == nil {
 								b.MaskPath = fname
 								maskSaved = true
@@ -781,6 +802,12 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 		}
 		if it.Aligned {
 			stepSnapMap["aligned"] = true
+		}
+		if heatmapRel != "" {
+			stepSnapMap["heatmap_path"] = heatmapRel
+		}
+		if rawHeatmapRel != "" {
+			stepSnapMap["raw_heatmap_path"] = rawHeatmapRel
 		}
 		if outputImgRel != "" {
 			stepSnapMap["output_image_path"] = outputImgRel

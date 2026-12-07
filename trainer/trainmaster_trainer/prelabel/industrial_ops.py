@@ -617,6 +617,7 @@ def extract_boxes_from_raw_heatmap(
     peak_window: int = 3,
     box_source: str = "heat",
     heat_ratio: float = 0.55,
+    min_core_ratio: float = 0.0,
     min_area: int = 120,
     min_box_frac: float = 0.0002,
     max_box_frac: float = 0.70,
@@ -676,6 +677,7 @@ def extract_boxes_from_raw_heatmap(
 
     use_heat_core = str(box_source or "heat").strip().lower() == "heat"
     ratio = min(0.99, max(0.01, float(heat_ratio if heat_ratio is not None else 0.55)))
+    min_core = min(0.99, max(0.0, float(min_core_ratio or 0.0)))
 
     raw_boxes: list[dict[str, Any]] = []
     # Defer expensive full-res mask RLE/PNG encoding until after post-processing filtering!
@@ -707,13 +709,16 @@ def extract_boxes_from_raw_heatmap(
             core_thr = max(thr, c_max * ratio)
             core_local = comp_mask & (resized[y : y + bh, x : x + bw] >= core_thr)
             ys_l, xs_l = np.where(core_local)
-            if xs_l.size > 0:
-                bx1 = float(x + int(xs_l.min()))
-                by1 = float(y + int(ys_l.min()))
-                bx2 = float(x + int(xs_l.max()) + 1)
-                by2 = float(y + int(ys_l.max()) + 1)
-                mask_area = float(int(xs_l.size))
-                core_spec = (x, y, bw, bh, core_local)
+            if xs_l.size == 0:
+                continue
+            if min_core > 0.0 and (float(xs_l.size) / float(max(1, area))) < min_core:
+                continue
+            bx1 = float(x + int(xs_l.min()))
+            by1 = float(y + int(ys_l.min()))
+            bx2 = float(x + int(xs_l.max()) + 1)
+            by2 = float(y + int(ys_l.max()) + 1)
+            mask_area = float(int(xs_l.size))
+            core_spec = (x, y, bw, bh, core_local)
 
         box_obj: dict[str, Any] = {
             "x1": bx1,
@@ -764,6 +769,76 @@ def extract_boxes_from_raw_heatmap(
     return kept_boxes, kept_masks, heatmap_b64, round(max_score, 6)
 
 
+def extract_vis_boxes_from_raw_heatmap(
+    score_map: Any,
+    width: int,
+    height: int,
+    *,
+    vis_thr: int = 200,
+    min_area: int = 120,
+    max_boxes: int = 10,
+    default_label: str = "defect",
+    source_model: str = "vis",
+) -> tuple[list[dict[str, Any]], list[Any], float]:
+    """vis 模式（整图 0~255 min-max 归一化 + vis_thr 二值化 + 8-连通域出框与掩码）。"""
+    import cv2
+    import numpy as np
+
+    raw = np.nan_to_num(np.asarray(score_map, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if raw.size == 0 or width <= 0 or height <= 0:
+        return [], [], 0.0
+
+    resized = cv2.resize(raw, (width, height), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    hi = float(np.max(resized))
+    lo = float(np.min(resized))
+    if hi - lo < 1e-8:
+        return [], [], round(hi, 6)
+
+    thr_u8 = max(0, min(255, int(round(vis_thr))))
+    norm_u8 = np.clip((resized - lo) / (hi - lo) * 255.0, 0.0, 255.0).astype(np.uint8)
+    binary = (norm_u8 >= thr_u8).astype(np.uint8)
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    cands: list[tuple[float, dict[str, Any], Any]] = []
+    for cid in range(1, num_labels):
+        x, y, bw, bh, area = (int(stats[cid, i]) for i in range(5))
+        if area < max(16, int(min_area)) or bw <= 1 or bh <= 1:
+            continue
+        comp_local = labels[y : y + bh, x : x + bw] == cid
+        vals = resized[y : y + bh, x : x + bw][comp_local]
+        if vals.size == 0:
+            continue
+        c_max = float(np.max(vals))
+        c_min = float(np.min(vals))
+        c_mean = float(np.mean(vals))
+        norm_conf = round(min(1.0, max(0.0, (c_max - lo) / max(hi - lo, 1e-6))), 4)
+        full_mask = np.zeros((height, width), dtype=np.uint8)
+        full_mask[y : y + bh, x : x + bw][comp_local] = 255
+        box_obj: dict[str, Any] = {
+            "x1": float(x),
+            "y1": float(y),
+            "x2": float(x + bw),
+            "y2": float(y + bh),
+            "label": default_label or "defect",
+            "score": norm_conf,
+            "source_model": source_model,
+            "mask_area": float(area),
+            "mask_score": norm_conf,
+            "heat_stats": {
+                "min": round(c_min, 6),
+                "mean": round(c_mean, 6),
+                "max": round(c_max, 6),
+            },
+        }
+        cands.append((c_max, box_obj, full_mask))
+
+    cands.sort(key=lambda item: (item[0], float(item[1].get("mask_area", 0.0))), reverse=True)
+    if max_boxes > 0:
+        cands = cands[: int(max_boxes)]
+
+    return [c[1] for c in cands], [c[2] for c in cands], round(hi, 6)
+
+
 def refine_sam_mask_boxes(
     box: dict[str, Any],
     mask_bin: Any | None,
@@ -775,31 +850,70 @@ def refine_sam_mask_boxes(
     tighten: bool,
     drop_invalid_mask: bool,
     split_components: bool,
+    fallback_to_input_mask: bool = False,
+    input_mask_bin: Any | None = None,
     min_area: int = 40,
     attach_fn: Any = None,
     overlay: Any = None,
     color_offset: int = 0,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """对单框 SAM 输出掩码执行工业级有效性检查与连通域拆框。"""
-    if mask_bin is None:
+    """对单框 SAM 输出掩码执行工业级有效性检查、失败热核兜底与连通域拆框。"""
+    import cv2
+    import numpy as np
+
+    def _emit_fallback() -> tuple[list[dict[str, Any]], list[str]]:
+        if fallback_to_input_mask and input_mask_bin is not None:
+            fb = (np.asarray(input_mask_bin) > 0).astype(np.uint8)
+            if fb.shape != (h, w):
+                fb = cv2.resize(fb, (w, h), interpolation=cv2.INTER_NEAREST)
+            fb_area = int(np.sum(fb))
+            if fb_area > 0:
+                fb_box = dict(box)
+                srcs = list(fb_box.get("sources") or [])
+                if "heat_fallback" not in srcs:
+                    srcs.append("heat_fallback")
+                fb_box["sources"] = srcs
+                fb_score = float(fb_box.get("mask_score") or fb_box.get("score") or 0.5)
+                if attach_fn is not None:
+                    nb, m_b64 = attach_fn(
+                        fb_box,
+                        fb,
+                        w,
+                        h,
+                        mask_score=fb_score,
+                        tighten=tighten,
+                        overlay=overlay,
+                        color_idx=color_offset,
+                    )
+                    return [nb], [m_b64]
+                ys, xs = np.where(fb > 0)
+                if tighten and xs.size > 0:
+                    fb_box["x1"] = float(int(xs.min()))
+                    fb_box["y1"] = float(int(ys.min()))
+                    fb_box["x2"] = float(int(xs.max()) + 1)
+                    fb_box["y2"] = float(int(ys.max()) + 1)
+                fb_box["mask_area"] = float(fb_area)
+                fb_box["mask_score"] = round(fb_score, 4)
+                fb_box["mask_rle"] = _encode_rle_pure(fb)
+                ok_enc, buf = cv2.imencode(".png", fb * 255)
+                return [fb_box], [base64.b64encode(buf.tobytes()).decode("ascii") if ok_enc else ""]
         if drop_invalid_mask:
             return [], []
         return [dict(box)], [""]
-    import cv2
-    import numpy as np
+
+    if mask_bin is None:
+        return _emit_fallback()
 
     m = (mask_bin > 0).astype(np.uint8)
     if m.shape != (h, w):
         m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
     area = int(np.sum(m))
-    if drop_invalid_mask and (
+    if (drop_invalid_mask or fallback_to_input_mask) and (
         area < max(16, int(min_area)) or float(mask_score) < float(conf_thresh)
     ):
-        return [], []
+        return _emit_fallback()
     if area <= 0:
-        if drop_invalid_mask:
-            return [], []
-        return [dict(box)], [""]
+        return _emit_fallback()
 
     components: list[np.ndarray] = []
     if split_components:
@@ -810,6 +924,8 @@ def refine_sam_mask_boxes(
                 continue
             components.append((labels == cid).astype(np.uint8))
         if not components:
+            if fallback_to_input_mask and input_mask_bin is not None:
+                return _emit_fallback()
             if drop_invalid_mask:
                 return [], []
             components = [m]
@@ -846,4 +962,80 @@ def refine_sam_mask_boxes(
             ok_enc, buf = cv2.imencode(".png", comp * 255)
             out_boxes.append(nb)
             out_masks.append(base64.b64encode(buf.tobytes()).decode("ascii") if ok_enc else "")
+    return out_boxes, out_masks
+
+
+def union_sam_masks_to_boxes(
+    boxes: Sequence[dict[str, Any]],
+    masks_b64: Sequence[str],
+    w: int,
+    h: int,
+    *,
+    min_area: int = 40,
+    default_label: str = "defect",
+    source_model: str = "sam3",
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """将所有框对应的分割掩码先取并集，再按 8-连通域拆分为统一像素掩码与外接框（规范 4.2(1)）。"""
+    import cv2
+    import numpy as np
+
+    if not boxes or w <= 0 or h <= 0:
+        return list(boxes), list(masks_b64)
+
+    union_mask = np.zeros((h, w), dtype=np.uint8)
+    decoded_pairs: list[tuple[dict[str, Any], Any]] = []
+    for idx, b in enumerate(boxes):
+        m_item: Any = masks_b64[idx] if idx < len(masks_b64) else ""
+        arr = None
+        if isinstance(m_item, str):
+            if m_item:
+                try:
+                    raw = base64.b64decode(m_item)
+                    g = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+                    if g is not None:
+                        if g.shape != (h, w):
+                            g = cv2.resize(g, (w, h), interpolation=cv2.INTER_NEAREST)
+                        arr = (g > 0).astype(np.uint8)
+                except Exception:
+                    arr = None
+        elif m_item is not None:
+            g = np.asarray(m_item)
+            if g.ndim == 2 and g.size > 0:
+                if g.shape != (h, w):
+                    g = cv2.resize(g.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+                arr = (g > 0).astype(np.uint8)
+        if arr is not None and np.any(arr):
+            union_mask |= arr
+            decoded_pairs.append((b, arr))
+
+    if not np.any(union_mask):
+        return list(boxes), list(masks_b64)
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(union_mask, connectivity=8)
+    out_boxes: list[dict[str, Any]] = []
+    out_masks: list[str] = []
+    for cid in range(1, num_labels):
+        x, y, bw, bh, area = (int(stats[cid, i]) for i in range(5))
+        if area < max(16, int(min_area)) or bw <= 0 or bh <= 0:
+            continue
+        comp = (labels == cid).astype(np.uint8)
+        best_box: dict[str, Any] | None = None
+        best_overlap = -1
+        for src_b, src_m in decoded_pairs:
+            ov = int(np.count_nonzero(comp & src_m))
+            if ov > best_overlap:
+                best_overlap = ov
+                best_box = src_b
+        nb = dict(best_box) if best_box is not None else {"label": default_label, "score": 0.8}
+        nb["x1"] = float(x)
+        nb["y1"] = float(y)
+        nb["x2"] = float(x + bw)
+        nb["y2"] = float(y + bh)
+        nb["label"] = str(nb.get("label") or default_label or "defect")
+        nb["source_model"] = str(nb.get("source_model") or source_model)
+        nb["mask_area"] = float(area)
+        nb["mask_rle"] = _encode_rle_pure(comp)
+        ok_enc, buf = cv2.imencode(".png", comp * 255)
+        out_boxes.append(nb)
+        out_masks.append(base64.b64encode(buf.tobytes()).decode("ascii") if ok_enc else "")
     return out_boxes, out_masks

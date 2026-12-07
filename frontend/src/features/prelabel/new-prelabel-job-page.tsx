@@ -14,6 +14,7 @@ import {
   Database,
   ExternalLink,
   Flame,
+  GitMerge,
   Layers,
   Maximize2,
   Plus,
@@ -66,7 +67,10 @@ import {
   pipelineKeys,
   pipelineTemplatesQuery,
 } from "@/features/pipelines/api"
-import { buildGraphFromPrelabelSteps } from "@/features/pipelines/graph-utils"
+import {
+  buildGraphFromPrelabelSteps,
+  resolveDisabledDAGSteps,
+} from "@/features/pipelines/graph-utils"
 import { pipelineEditorPath, PIPELINES_PATH } from "@/features/pipelines/paths"
 import type { PipelineTemplate } from "@/features/pipelines/types"
 import {
@@ -81,6 +85,7 @@ import {
   type PrelabelBoxSourceKind,
   type PrelabelModelKey,
   type PrelabelStepModelKey,
+  type PresetStep,
   type WorkflowPreset,
 } from "@/features/prelabel/api"
 import { ModelParamsEditor } from "@/features/prelabel/components/model-params-editor"
@@ -112,6 +117,8 @@ import { cn } from "@/lib/utils"
 
 type DraftStep = {
   uid: string
+  node_key?: string
+  title?: string
   model: PrelabelStepModelKey
   params: Record<string, unknown>
   service_id?: number | null
@@ -120,11 +127,70 @@ type DraftStep = {
   image_source_step?: number | null
   ok_samples_source_step?: number | null
   process_ok_samples?: boolean
+  boxes_source_step?: number | null
+  masks_source_step?: number | null
+  heatmap_source_step?: number | null
+  points_source_step?: number | null
+  merge_source_steps?: number[]
+  merge_source_labels?: string[]
+  disabled?: boolean
 }
 
 let stepUidSeq = 1
 function nextUid() {
   return `step-${stepUidSeq++}`
+}
+
+function syncDisabledDraftSteps(steps: DraftStep[]): DraftStep[] {
+  const hasMerge = steps.some((s) => s.model === "result_merge")
+  if (!hasMerge) {
+    return steps.map((s) => (s.disabled ? { ...s, disabled: false } : s))
+  }
+  const resolved = resolveDisabledDAGSteps(
+    steps.map((s, idx) => ({ ...s, step_index: idx }))
+  )
+  return steps.map((s, idx) => ({
+    ...s,
+    disabled: Boolean(resolved[idx]?.disabled),
+  }))
+}
+
+function draftStepsFromPreset(presetSteps: PresetStep[]): DraftStep[] {
+  return syncDisabledDraftSteps(
+    presetSteps.map((st) => ({
+      uid: nextUid(),
+      ...(st.node_key ? { node_key: st.node_key } : {}),
+      ...(st.title ? { title: st.title } : {}),
+      model: st.model,
+      params: JSON.parse(JSON.stringify(st.params ?? {})) as Record<string, unknown>,
+      ...(typeof st.image_source_step === "number"
+        ? { image_source_step: st.image_source_step }
+        : {}),
+      ...(typeof st.ok_samples_source_step === "number"
+        ? { ok_samples_source_step: st.ok_samples_source_step }
+        : {}),
+      ...(st.process_ok_samples ? { process_ok_samples: true } : {}),
+      ...(typeof st.boxes_source_step === "number"
+        ? { boxes_source_step: st.boxes_source_step }
+        : {}),
+      ...(typeof st.masks_source_step === "number"
+        ? { masks_source_step: st.masks_source_step }
+        : {}),
+      ...(typeof st.heatmap_source_step === "number"
+        ? { heatmap_source_step: st.heatmap_source_step }
+        : {}),
+      ...(typeof st.points_source_step === "number"
+        ? { points_source_step: st.points_source_step }
+        : {}),
+      ...(st.merge_source_steps?.length
+        ? { merge_source_steps: [...st.merge_source_steps] }
+        : {}),
+      ...(st.merge_source_labels?.length
+        ? { merge_source_labels: [...st.merge_source_labels] }
+        : {}),
+      ...(st.disabled ? { disabled: true } : {}),
+    }))
+  )
 }
 
 export function NewPrelabelJobPage() {
@@ -275,7 +341,7 @@ export function NewPrelabelJobPage() {
   )
 
   // 当预设与 VLM 预设加载完毕且用户尚未主动切换时，自动选用最合适的默认预设
-  // （无 VLM 预设时默认纯本地流程 dinov2_local；有 VLM 预设时默认 defect_recommended，可选步骤默认关闭）。
+  // （无 VLM 预设时默认纯本地流程 dinov2_local；有 VLM 预设时默认推荐工业流程，可选步骤默认关闭）。
   if (
     !defaultSynced &&
     !userTouchedPreset &&
@@ -288,13 +354,7 @@ export function NewPrelabelJobPage() {
     const found = presets.find((p) => p.key === defaultKey)
     if (found) {
       setPresetKey(found.key)
-      setPipeline(
-        resolvePresetSteps(found, [], projectClasses).map((st) => ({
-          uid: nextUid(),
-          model: st.model,
-          params: { ...st.params },
-        }))
-      )
+      setPipeline(draftStepsFromPreset(resolvePresetSteps(found, [], projectClasses)))
     }
   }
 
@@ -358,14 +418,15 @@ export function NewPrelabelJobPage() {
         (firstStep.model === "vlm" &&
           String(firstStep.params.mode ?? "review") === "review"))
   )
-  const pipelineUsesVLM = pipeline.some((s) => s.model === "vlm")
-  const pipelineProducesHeatmaps = pipeline.some((s) =>
-    modelProducesHeatmaps(s.model)
+  const pipelineUsesVLM = pipeline.some((s) => !s.disabled && s.model === "vlm")
+  const pipelineProducesHeatmaps = pipeline.some(
+    (s) => !s.disabled && modelProducesHeatmaps(s.model)
   )
-  const pipelineHasAnomalyModel = pipeline.some((s) =>
-    modelProducesHeatmaps(s.model)
+  const pipelineHasAnomalyModel = pipeline.some(
+    (s) => !s.disabled && modelProducesHeatmaps(s.model)
   )
   const pipelineNeedsOK = pipeline.some((s) => {
+    if (s.disabled) return false
     if (s.process_ok_samples) return true
     if (!stepNeedsOKSamples(s.model, s.params)) return false
     if (s.service_id) {
@@ -377,7 +438,7 @@ export function NewPrelabelJobPage() {
   const showOKSection =
     pipelineHasAnomalyModel ||
     pipelineUsesVLM ||
-    pipeline.some((s) => s.model === "opencv")
+    pipeline.some((s) => !s.disabled && s.model === "opencv")
 
   const toggleDataset = (id: number) => {
     setSelectedDatasetIds((prev) => {
@@ -420,7 +481,7 @@ export function NewPrelabelJobPage() {
     const compiled = tpl.validation?.prelabel
     if (!compiled?.compatible || compiled.steps.length === 0) {
       if (!opts?.suppressToast) {
-        toast.error("该流水线模板暂不兼容线性预标注任务")
+        toast.error("该流水线模板暂不兼容智能预标注批量任务")
       }
       return null
     }
@@ -431,33 +492,56 @@ export function NewPrelabelJobPage() {
 
     let clearedStoppedService = false
     setPipeline(
-      compiled.steps.map((st) => {
-        let serviceId: number | null | undefined = st.service_id ?? undefined
-        if (serviceId && servicesQ.isSuccess) {
-          const running = runningServices.find(
-            (s) => s.id === serviceId && s.model === st.model
-          )
-          if (!running) {
-            serviceId = null
-            clearedStoppedService = true
+      syncDisabledDraftSteps(
+        compiled.steps.map((st) => {
+          let serviceId: number | null | undefined = st.service_id ?? undefined
+          if (serviceId && servicesQ.isSuccess) {
+            const running = runningServices.find(
+              (s) => s.id === serviceId && s.model === st.model
+            )
+            if (!running) {
+              serviceId = null
+              clearedStoppedService = true
+            }
           }
-        }
-        return {
-          uid: nextUid(),
-          model: st.model,
-          params: JSON.parse(JSON.stringify(st.params ?? {})) as Record<string, unknown>,
-          ...(serviceId ? { service_id: serviceId } : {}),
-          ...(st.node_id ? { node_id: st.node_id } : {}),
-          ...(st.device ? { device: st.device } : {}),
-          ...(typeof st.image_source_step === "number"
-            ? { image_source_step: st.image_source_step }
-            : {}),
-          ...(typeof st.ok_samples_source_step === "number"
-            ? { ok_samples_source_step: st.ok_samples_source_step }
-            : {}),
-          ...(st.process_ok_samples ? { process_ok_samples: true } : {}),
-        }
-      })
+          return {
+            uid: nextUid(),
+            ...(st.node_key ? { node_key: st.node_key } : {}),
+            ...(st.title ? { title: st.title } : {}),
+            model: st.model,
+            params: JSON.parse(JSON.stringify(st.params ?? {})) as Record<string, unknown>,
+            ...(serviceId ? { service_id: serviceId } : {}),
+            ...(st.node_id ? { node_id: st.node_id } : {}),
+            ...(st.device ? { device: st.device } : {}),
+            ...(typeof st.image_source_step === "number"
+              ? { image_source_step: st.image_source_step }
+              : {}),
+            ...(typeof st.ok_samples_source_step === "number"
+              ? { ok_samples_source_step: st.ok_samples_source_step }
+              : {}),
+            ...(st.process_ok_samples ? { process_ok_samples: true } : {}),
+            ...(typeof st.boxes_source_step === "number"
+              ? { boxes_source_step: st.boxes_source_step }
+              : {}),
+            ...(typeof st.masks_source_step === "number"
+              ? { masks_source_step: st.masks_source_step }
+              : {}),
+            ...(typeof st.heatmap_source_step === "number"
+              ? { heatmap_source_step: st.heatmap_source_step }
+              : {}),
+            ...(typeof st.points_source_step === "number"
+              ? { points_source_step: st.points_source_step }
+              : {}),
+            ...(st.merge_source_steps?.length
+              ? { merge_source_steps: [...st.merge_source_steps] }
+              : {}),
+            ...(st.merge_source_labels?.length
+              ? { merge_source_labels: [...st.merge_source_labels] }
+              : {}),
+            ...(st.disabled ? { disabled: true } : {}),
+          }
+        })
+      )
     )
     if (compiled.needs_input_boxes) {
       setBoxSourceKind(
@@ -534,6 +618,7 @@ export function NewPrelabelJobPage() {
       const graph = buildGraphFromPrelabelSteps(
         pipeline.map((s) => ({
           model: s.model,
+          ...(s.title ? { title: s.title } : {}),
           params: s.params,
           ...(s.service_id ? { service_id: s.service_id } : {}),
           ...(s.node_id ? { node_id: s.node_id } : {}),
@@ -545,6 +630,24 @@ export function NewPrelabelJobPage() {
             ? { ok_samples_source_step: s.ok_samples_source_step }
             : {}),
           ...(s.process_ok_samples ? { process_ok_samples: true } : {}),
+          ...(s.boxes_source_step != null
+            ? { boxes_source_step: s.boxes_source_step }
+            : {}),
+          ...(s.masks_source_step != null
+            ? { masks_source_step: s.masks_source_step }
+            : {}),
+          ...(s.heatmap_source_step != null
+            ? { heatmap_source_step: s.heatmap_source_step }
+            : {}),
+          ...(s.points_source_step != null
+            ? { points_source_step: s.points_source_step }
+            : {}),
+          ...(s.merge_source_steps?.length
+            ? { merge_source_steps: s.merge_source_steps }
+            : {}),
+          ...(s.merge_source_labels?.length
+            ? { merge_source_labels: s.merge_source_labels }
+            : {}),
         })),
         {
           hasInputBoxSource: boxSourceKind !== "none",
@@ -556,8 +659,12 @@ export function NewPrelabelJobPage() {
         name: tplName,
         description:
           saveTplDesc.trim() ||
-          `由智能预标注编排保存（${pipeline.map((s) => stepDisplayName(s.model)).join(" → ")}）`,
-        category: pipeline.some((s) => s.model === "vlm") ? "vlm" : "local",
+          `由智能预标注编排保存（${pipeline.map((s) => s.title || stepDisplayName(s.model)).join(" → ")}）`,
+        category: pipeline.some((s) => s.model === "result_merge")
+          ? "dag"
+          : pipeline.some((s) => s.model === "vlm")
+            ? "vlm"
+            : "local",
         tags: ["预标注保存"],
         graph,
       })
@@ -586,13 +693,7 @@ export function NewPrelabelJobPage() {
     setUserTouchedPreset(true)
     setSelectedPipelineTemplate(null)
     setPresetKey(found.key)
-    setPipeline(
-      resolvePresetSteps(found, [], projectClasses).map((st) => ({
-        uid: nextUid(),
-        model: st.model,
-        params: { ...st.params },
-      }))
-    )
+    setPipeline(draftStepsFromPreset(resolvePresetSteps(found, [], projectClasses)))
     setBoxSourceKind("none")
   }
 
@@ -617,9 +718,11 @@ export function NewPrelabelJobPage() {
       })
     } else {
       setPipeline((prev) =>
-        remapDraftStepReferences(
-          prev,
-          prev.filter((s) => s.model !== optModel)
+        syncDisabledDraftSteps(
+          remapDraftStepReferences(
+            prev,
+            prev.filter((s) => s.model !== optModel)
+          )
         )
       )
     }
@@ -662,15 +765,25 @@ export function NewPrelabelJobPage() {
     const defaultParams =
       modelKey === "box_filter"
         ? {
-            nms_iou: 0.5,
-            contain_thr: 0.75,
+            nms_iou: 0,
+            contain_thr: 0.9,
             min_box_frac: 0.0002,
             max_box_frac: 0.7,
             min_area: 0,
-            max_boxes: 8,
+            max_boxes: 2,
             drop_rejected: true,
           }
-        : { ...(spec?.default_params ?? {}) }
+        : modelKey === "result_merge"
+          ? {
+              strategy: "mask_union",
+              iou_threshold: 0.5,
+              label_conflict: "highest_score",
+              min_area: 40,
+              default_label: "defect",
+              enabled_inputs: {},
+              branch_labels: {},
+            }
+          : { ...(spec?.default_params ?? {}) }
     setUserTouchedPreset(true)
     setSelectedPipelineTemplate(null)
     setPresetKey("custom")
@@ -690,7 +803,7 @@ export function NewPrelabelJobPage() {
       const copy = [...prev]
       const [item] = copy.splice(idx, 1)
       copy.splice(next, 0, item)
-      return remapDraftStepReferences(prev, copy)
+      return syncDisabledDraftSteps(remapDraftStepReferences(prev, copy))
     })
   }
 
@@ -699,9 +812,11 @@ export function NewPrelabelJobPage() {
     setSelectedPipelineTemplate(null)
     setPresetKey("custom")
     setPipeline((prev) =>
-      remapDraftStepReferences(
-        prev,
-        prev.filter((_, i) => i !== idx)
+      syncDisabledDraftSteps(
+        remapDraftStepReferences(
+          prev,
+          prev.filter((_, i) => i !== idx)
+        )
       )
     )
   }
@@ -758,6 +873,8 @@ export function NewPrelabelJobPage() {
         ...(targetNodeId ? { target_node_id: targetNodeId } : {}),
         ...(targetDevice ? { target_device: targetDevice } : {}),
         pipeline: pipeline.map((s) => ({
+          ...(s.node_key ? { node_key: s.node_key } : {}),
+          ...(s.title ? { title: s.title } : {}),
           model: s.model,
           params: s.params,
           ...(s.service_id ? { service_id: s.service_id } : {}),
@@ -770,6 +887,25 @@ export function NewPrelabelJobPage() {
             ? { ok_samples_source_step: s.ok_samples_source_step }
             : {}),
           ...(s.process_ok_samples ? { process_ok_samples: true } : {}),
+          ...(typeof s.boxes_source_step === "number"
+            ? { boxes_source_step: s.boxes_source_step }
+            : {}),
+          ...(typeof s.masks_source_step === "number"
+            ? { masks_source_step: s.masks_source_step }
+            : {}),
+          ...(typeof s.heatmap_source_step === "number"
+            ? { heatmap_source_step: s.heatmap_source_step }
+            : {}),
+          ...(typeof s.points_source_step === "number"
+            ? { points_source_step: s.points_source_step }
+            : {}),
+          ...(s.merge_source_steps?.length
+            ? { merge_source_steps: s.merge_source_steps }
+            : {}),
+          ...(s.merge_source_labels?.length
+            ? { merge_source_labels: s.merge_source_labels }
+            : {}),
+          ...(s.disabled ? { disabled: true } : {}),
         })),
       })
       toast.success("预标注任务已创建并开始执行")
@@ -785,10 +921,11 @@ export function NewPrelabelJobPage() {
     const selected = presetKey === p.key
     const usesVLM = presetUsesVLM(p)
     const makesHeatmap = presetProducesHeatmaps(p)
+    const isParallelDAG = p.steps.some((s) => s.model === "result_merge")
     const coreSteps = p.steps.filter((s) => !s.optional)
     const optSteps = p.steps.filter((s) => s.optional)
     const hasRestrictedCore = coreSteps.some(
-      (s) => models.find((m) => m.key === s.model)?.commercial_restricted
+      (s) => !s.disabled && models.find((m) => m.key === s.model)?.commercial_restricted
     )
 
     return (
@@ -822,8 +959,15 @@ export function NewPrelabelJobPage() {
           {coreSteps.map((st, idx) => (
             <span key={`${p.key}-core-${idx}`} className="inline-flex items-center gap-1">
               {idx > 0 && <ArrowRight className="size-3 text-muted-foreground/70" />}
-              <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
-                {stepDisplayName(st.model)}
+              <span
+                className={cn(
+                  "rounded px-1.5 py-0.5 font-medium",
+                  st.disabled
+                    ? "border border-dashed text-muted-foreground line-through"
+                    : "bg-muted text-foreground"
+                )}
+              >
+                {st.title || stepDisplayName(st.model)}
               </span>
             </span>
           ))}
@@ -841,6 +985,15 @@ export function NewPrelabelJobPage() {
 
         {/* 能力徽标 */}
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          {isParallelDAG && (
+            <Badge
+              variant="outline"
+              className="gap-1 border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-300"
+            >
+              <GitMerge className="size-2.5" />
+              多路并行汇总
+            </Badge>
+          )}
           {!usesVLM ? (
             <Badge
               variant="outline"
@@ -896,7 +1049,7 @@ export function NewPrelabelJobPage() {
           <div>
             <h1 className="text-xl font-semibold">新建预标注任务</h1>
             <p className="text-xs text-muted-foreground">
-              先选流程与模型（支持纯本地无 VLM 与异常热力图流程）→ 按需配置数据集与正样本 → 完成后自动生成待复核审图任务
+              先选流程与模型（支持纯本地无 VLM、异常热力图与多路并行汇总 DAG 流程）→ 按需配置数据集与正样本 → 完成后自动生成待复核审图任务
             </p>
           </div>
         </div>
@@ -984,7 +1137,7 @@ export function NewPrelabelJobPage() {
                     )}
                   </div>
                   <span className="text-xs text-muted-foreground">
-                    借助视觉大模型三栏对比投票过滤误报、归类并输出文字依据
+                    借助视觉大模型三图严格对比过滤误报、归类并输出文字依据
                   </span>
                 </div>
                 <div className="grid gap-2.5 md:grid-cols-3">
@@ -1017,6 +1170,9 @@ export function NewPrelabelJobPage() {
                     {compatiblePipelineTemplates.map((tpl) => {
                       const isSelected = selectedPipelineTemplate?.id === tpl.id
                       const compiled = tpl.validation.prelabel
+                      const tplIsParallelDAG = compiled.steps.some(
+                        (s) => s.model === "result_merge"
+                      )
                       return (
                         <button
                           key={tpl.id}
@@ -1056,13 +1212,29 @@ export function NewPrelabelJobPage() {
                                 {idx > 0 && (
                                   <ArrowRight className="size-3 text-muted-foreground/70" />
                                 )}
-                                <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
-                                  {stepDisplayName(st.model)}
+                                <span
+                                  className={cn(
+                                    "rounded px-1.5 py-0.5 font-medium",
+                                    st.disabled
+                                      ? "border border-dashed text-muted-foreground line-through"
+                                      : "bg-muted text-foreground"
+                                  )}
+                                >
+                                  {st.title || stepDisplayName(st.model)}
                                 </span>
                               </span>
                             ))}
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {tplIsParallelDAG && (
+                              <Badge
+                                variant="outline"
+                                className="gap-1 border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-300"
+                              >
+                                <GitMerge className="size-2.5" />
+                                并行汇总 DAG
+                              </Badge>
+                            )}
                             {compiled.produces_heatmaps && (
                               <Badge
                                 variant="outline"
@@ -1132,7 +1304,11 @@ export function NewPrelabelJobPage() {
                 <CardTitle className="flex flex-wrap items-center gap-2 text-base">
                   <Layers className="size-4 text-primary" />
                   <span>
-                    当前执行流水线（共 {pipeline.length} 步，可自由增删与调参）
+                    当前执行流水线（共 {pipeline.length} 步
+                    {pipeline.some((s) => s.disabled)
+                      ? ` · 启用 ${pipeline.filter((s) => !s.disabled).length} 步`
+                      : ""}
+                    ，可自由增删与调参）
                   </span>
                   {selectedPipelineTemplate && (
                     <Badge
@@ -1141,6 +1317,15 @@ export function NewPrelabelJobPage() {
                     >
                       <Workflow className="size-3" />
                       来自模板：{selectedPipelineTemplate.name}
+                    </Badge>
+                  )}
+                  {pipeline.some((s) => s.model === "result_merge") && (
+                    <Badge
+                      variant="outline"
+                      className="gap-1 border-sky-500/40 bg-sky-500/10 text-[11px] font-normal text-sky-700 dark:text-sky-300"
+                    >
+                      <GitMerge className="size-3" />
+                      多路并行汇总 DAG
                     </Badge>
                   )}
                   {pipelineProducesHeatmaps && (
@@ -1163,7 +1348,7 @@ export function NewPrelabelJobPage() {
                     onClick={() => {
                       setSaveTplName(
                         name.trim() ||
-                          `预标注流水线（${pipeline.map((s) => stepDisplayName(s.model)).join("→")}）`
+                          `预标注流水线（${pipeline.map((s) => s.title || stepDisplayName(s.model)).join("→")}）`
                       )
                       setSaveTplDesc(description.trim())
                       setSaveTplOpen(true)
@@ -1197,6 +1382,108 @@ export function NewPrelabelJobPage() {
               </div>
             </CardHeader>
             <CardContent className="grid gap-3">
+              {/* 多路并行汇总 DAG 拓扑总览与支路快捷开关 */}
+              {(() => {
+                const mergeIdx = pipeline.findIndex((s) => s.model === "result_merge")
+                if (mergeIdx < 0) return null
+                const mergeStep = pipeline[mergeIdx]
+                const sources = mergeStep.merge_source_steps ?? []
+                if (sources.length < 2) return null
+                const enabledMap =
+                  mergeStep.params?.enabled_inputs &&
+                  typeof mergeStep.params.enabled_inputs === "object"
+                    ? (mergeStep.params.enabled_inputs as Record<string, unknown>)
+                    : {}
+                const labelsMap =
+                  mergeStep.params?.branch_labels &&
+                  typeof mergeStep.params.branch_labels === "object"
+                    ? (mergeStep.params.branch_labels as Record<string, unknown>)
+                    : {}
+                const branches = sources.map((srcIdx, bi) => {
+                  const slotKey = `boxes_${bi + 1}`
+                  const label =
+                    String(labelsMap[slotKey] ?? "").trim() ||
+                    mergeStep.merge_source_labels?.[bi] ||
+                    pipeline[srcIdx]?.title ||
+                    `分支 ${bi + 1}`
+                  return {
+                    slotKey,
+                    srcIdx,
+                    label,
+                    active: enabledMap[slotKey] !== false,
+                  }
+                })
+                const activeCount = branches.filter((b) => b.active).length
+                const strategy = String(mergeStep.params?.strategy ?? "mask_union")
+                const strategyText =
+                  strategy === "mask_intersection"
+                    ? "像素交集（严过滤）"
+                    : strategy === "mask_union"
+                      ? "像素并集（推荐）"
+                      : strategy.toUpperCase()
+                return (
+                  <div className="grid gap-2.5 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
+                        <GitMerge className="size-4 text-sky-600 dark:text-sky-400" />
+                        <span>
+                          并行输出汇总拓扑（第 {mergeIdx + 1} 步 · {strategyText} · 已启用{" "}
+                          {activeCount}/{branches.length} 路）
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-muted-foreground">
+                        关闭任意支路后，系统将自动跳过该路独占的上游 Python / 分割步骤
+                      </span>
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      {branches.map((br) => (
+                        <div
+                          key={br.slotKey}
+                          className={cn(
+                            "flex items-center justify-between gap-2 rounded-md border bg-background px-3 py-2 transition",
+                            !br.active && "border-dashed opacity-65"
+                          )}
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-medium">{br.label}</div>
+                            <div className="text-[10px] text-muted-foreground">
+                              来源：步骤 {br.srcIdx + 1} ·{" "}
+                              {br.active ? "已启用" : "已停用（自动跳过）"}
+                            </div>
+                          </div>
+                          <Switch
+                            size="sm"
+                            disabled={br.active && activeCount <= 1}
+                            checked={br.active}
+                            onCheckedChange={(checked) => {
+                              if (!checked && activeCount <= 1) return
+                              setPipeline((prev) => {
+                                const next = prev.map((item, i) => {
+                                  if (i !== mergeIdx) return item
+                                  const nextEnabled: Record<string, boolean> = {}
+                                  for (const b of branches) {
+                                    nextEnabled[b.slotKey] =
+                                      b.slotKey === br.slotKey ? checked : b.active
+                                  }
+                                  return {
+                                    ...item,
+                                    params: {
+                                      ...item.params,
+                                      enabled_inputs: nextEnabled,
+                                    },
+                                  }
+                                })
+                                return syncDisabledDraftSteps(next)
+                              })
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )
+              })()}
+
               {/* 预设可选步骤一键开关（默认关闭） */}
               {activeOptionalSteps.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-primary/40 bg-primary/5 px-3.5 py-2.5 text-xs">
@@ -1238,9 +1525,10 @@ export function NewPrelabelJobPage() {
               {pipeline.map((st, idx) => {
                 const spec = models.find((m) => m.key === st.model)
                 const isBoxFilter = st.model === "box_filter"
+                const isResultMerge = st.model === "result_merge"
                 const isOpenCV = st.model === "opencv"
                 const matchingServices =
-                  isBoxFilter || isOpenCV
+                  isBoxFilter || isResultMerge || isOpenCV
                     ? []
                     : runningServices.filter((s) => s.model === st.model)
                 const boundSvc = st.service_id
@@ -1250,13 +1538,44 @@ export function NewPrelabelJobPage() {
                   ? allServeNodes.find((n) => n.id === st.node_id) ?? null
                   : null
                 return (
-                  <div key={st.uid} className="grid gap-3 rounded-lg border bg-card p-3.5">
+                  <div
+                    key={st.uid}
+                    className={cn(
+                      "grid gap-3 rounded-lg border p-3.5 transition",
+                      st.disabled
+                        ? "border-dashed bg-muted/15 opacity-70"
+                        : "bg-card"
+                    )}
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        <Badge>{idx + 1}</Badge>
-                        <span className="text-sm font-medium">
-                          {spec?.name ?? stepDisplayName(st.model)}
+                        <Badge variant={st.disabled ? "outline" : "default"}>
+                          {idx + 1}
+                        </Badge>
+                        <span
+                          className={cn(
+                            "text-sm font-medium",
+                            st.disabled && "text-muted-foreground line-through"
+                          )}
+                        >
+                          {st.title?.trim() || spec?.name || stepDisplayName(st.model)}
                         </span>
+                        {st.disabled && (
+                          <Badge
+                            variant="outline"
+                            className="border-dashed text-[10px] text-muted-foreground"
+                          >
+                            已停用 · 执行时自动跳过
+                          </Badge>
+                        )}
+                        {isResultMerge && (
+                          <Badge
+                            variant="outline"
+                            className="border-sky-500/40 bg-sky-500/10 text-[10px] text-sky-700 dark:text-sky-300"
+                          >
+                            多路掩码汇总 · 免 GPU
+                          </Badge>
+                        )}
                         {isBoxFilter && (
                           <Badge
                             variant="outline"
@@ -1297,6 +1616,39 @@ export function NewPrelabelJobPage() {
                             OK 图集 ← 步骤 {st.ok_samples_source_step + 1}
                           </Badge>
                         )}
+                        {st.heatmap_source_step != null && !isResultMerge && (
+                          <Badge
+                            variant="outline"
+                            className="border-orange-500/40 bg-orange-500/10 text-[10px] text-orange-700 dark:text-orange-300"
+                          >
+                            热图 ← 步骤 {st.heatmap_source_step + 1}
+                          </Badge>
+                        )}
+                        {st.boxes_source_step != null && (
+                          <Badge
+                            variant="outline"
+                            className="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
+                          >
+                            检测框 ← 步骤 {st.boxes_source_step + 1}
+                          </Badge>
+                        )}
+                        {st.masks_source_step != null && (
+                          <Badge
+                            variant="outline"
+                            className="border-fuchsia-500/40 bg-fuchsia-500/10 text-[10px] text-fuchsia-700 dark:text-fuchsia-300"
+                          >
+                            掩码 ← 步骤 {st.masks_source_step + 1}
+                          </Badge>
+                        )}
+                        {st.merge_source_steps && st.merge_source_steps.length > 0 && (
+                          <Badge
+                            variant="outline"
+                            className="border-sky-500/40 bg-sky-500/10 text-[10px] text-sky-700 dark:text-sky-300"
+                          >
+                            汇入 ← 步骤{" "}
+                            {st.merge_source_steps.map((s) => s + 1).join(" / ")}
+                          </Badge>
+                        )}
                         {(spec?.produces_heatmaps || modelProducesHeatmaps(st.model)) && (
                           <Badge
                             variant="outline"
@@ -1306,7 +1658,7 @@ export function NewPrelabelJobPage() {
                             输出热力图
                           </Badge>
                         )}
-                        {spec && !spec.weights_ready && (
+                        {spec && !spec.weights_ready && !st.disabled && (
                           <Badge
                             variant="outline"
                             className="border-amber-500/50 text-[11px] text-amber-600"
@@ -1382,7 +1734,7 @@ export function NewPrelabelJobPage() {
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {!isBoxFilter && !isOpenCV && spec?.execution !== "server" && matchingServices.length > 0 && (
+                        {!isBoxFilter && !isResultMerge && !isOpenCV && spec?.execution !== "server" && matchingServices.length > 0 && (
                           <Select
                             value={st.service_id ? String(st.service_id) : "auto"}
                             onValueChange={(v) =>
@@ -1460,12 +1812,17 @@ export function NewPrelabelJobPage() {
                     <ModelParamsEditor
                       model={st.model}
                       params={st.params}
+                      mergeSourceLabels={st.merge_source_labels}
+                      disabled={Boolean(st.disabled)}
                       onChange={(nextParams) =>
-                        setPipeline((prev) =>
-                          prev.map((item, i) =>
+                        setPipeline((prev) => {
+                          const updated = prev.map((item, i) =>
                             i === idx ? { ...item, params: nextParams } : item
                           )
-                        )
+                          return st.model === "result_merge"
+                            ? syncDisabledDraftSteps(updated)
+                            : updated
+                        })
                       }
                       vlmPresets={vlmPresets}
                       projectClasses={projectClasses}
@@ -1616,8 +1973,14 @@ export function NewPrelabelJobPage() {
               {pipeline.map((st, idx) => (
                 <span key={st.uid} className="inline-flex items-center gap-1">
                   {idx > 0 && <ArrowRight className="size-3 text-muted-foreground" />}
-                  <Badge variant="secondary" className="text-[11px]">
-                    {idx + 1}. {stepDisplayName(st.model)}
+                  <Badge
+                    variant={st.disabled ? "outline" : "secondary"}
+                    className={cn(
+                      "text-[11px]",
+                      st.disabled && "border-dashed text-muted-foreground line-through"
+                    )}
+                  >
+                    {idx + 1}. {st.title?.trim() || stepDisplayName(st.model)}
                   </Badge>
                 </span>
               ))}
@@ -2214,9 +2577,14 @@ export function NewPrelabelJobPage() {
                     return (
                       <span key={st.uid} className="inline-flex items-center gap-1">
                         {idx > 0 && <ArrowRight className="size-3 text-muted-foreground" />}
-                        <Badge variant="secondary">
-                          {idx + 1}. {stepDisplayName(st.model)}
-                          {boundSvc ? ` ⚡:${boundSvc.port}` : ""}
+                        <Badge
+                          variant={st.disabled ? "outline" : "secondary"}
+                          className={cn(
+                            st.disabled && "border-dashed text-muted-foreground line-through"
+                          )}
+                        >
+                          {idx + 1}. {st.title?.trim() || stepDisplayName(st.model)}
+                          {st.disabled ? "（跳过）" : boundSvc ? ` ⚡:${boundSvc.port}` : ""}
                         </Badge>
                       </span>
                     )
@@ -2378,8 +2746,15 @@ export function NewPrelabelJobPage() {
               {pipeline.map((st, idx) => (
                 <span key={st.uid} className="inline-flex items-center gap-1">
                   <ArrowRight className="size-3 text-muted-foreground" />
-                  <Badge variant="secondary" className="text-[10px]">
-                    {idx + 1}. {stepDisplayName(st.model)}
+                  <Badge
+                    variant={st.disabled ? "outline" : "secondary"}
+                    className={cn(
+                      "text-[10px]",
+                      st.disabled && "opacity-60 line-through"
+                    )}
+                  >
+                    {idx + 1}. {st.title?.trim() || stepDisplayName(st.model)}
+                    {st.disabled ? "（已跳过）" : ""}
                   </Badge>
                 </span>
               ))}
