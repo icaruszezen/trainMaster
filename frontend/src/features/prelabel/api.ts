@@ -15,8 +15,19 @@ export type PrelabelModelKey =
   | "sam3"
   | "vlm"
   | "opencv"
+  | "yolo"
+  | "domain_group"
 
-export type PrelabelStepModelKey = PrelabelModelKey | "box_filter" | "result_merge"
+export type PrelabelStepModelKey =
+  | PrelabelModelKey
+  | "box_filter"
+  | "result_merge"
+  | "if_else"
+
+export type RouteGuard = {
+  if_step_index: number
+  branch: "true" | "false"
+}
 
 export type CoordTransform = {
   type: "identity" | "roi" | "resize" | "affine" | "homography" | string
@@ -146,6 +157,7 @@ export type PresetStep = {
   points_source_step?: number | null
   merge_source_steps?: number[]
   merge_source_labels?: string[]
+  route_guards?: RouteGuard[]
   disabled?: boolean
 }
 
@@ -237,7 +249,12 @@ export type VLMBoxVerdict = {
   confidence: number
   consistency: number
   votes: number
-  review_status?: "vlm_labeled" | "vlm_dropped" | "needs_review" | string
+  review_status?:
+    | "vlm_labeled"
+    | "vlm_dropped"
+    | "needs_review"
+    | "vlm_conflict"
+    | string
   pose?: VLMPose | null
   complete?: VLMComplete | null
   panel?: string
@@ -248,7 +265,12 @@ export type VLMBoxRecord = {
   box_id: number
   bbox: [number, number, number, number]
   is_defect: boolean
-  status: "vlm_labeled" | "vlm_dropped" | "needs_review" | string
+  status:
+    | "vlm_labeled"
+    | "vlm_dropped"
+    | "needs_review"
+    | "vlm_conflict"
+    | string
   type: string
   confidence: number
   reason: string
@@ -286,7 +308,12 @@ export type PrelabelBox = {
   score: number
   source_model?: string
   sources?: string[]
-  review_status?: "vlm_labeled" | "vlm_dropped" | "needs_review" | string
+  review_status?:
+    | "vlm_labeled"
+    | "vlm_dropped"
+    | "needs_review"
+    | "vlm_conflict"
+    | string
   rejected?: boolean
   mask_path?: string
   mask_rle?: MaskRLE | null
@@ -320,6 +347,7 @@ export type PipelineStep = {
   points_source_step?: number | null
   merge_source_steps?: number[]
   merge_source_labels?: string[]
+  route_guards?: RouteGuard[]
   disabled?: boolean
 }
 
@@ -556,6 +584,10 @@ export type PrelabelJobImage = {
   complete_summary?: VLMComplete | null
   vlm_records?: VLMBoxRecord[]
   max_score?: number | null
+  domain_group?: string
+  route_flags?: Record<string, boolean>
+  triage_bucket?: string
+  risk_score?: number
   updated_at: string
 }
 
@@ -815,12 +847,15 @@ export const MODEL_LABELS: Record<PrelabelModelKey, string> = {
   sam3: "SAM 3",
   vlm: "VLM 视觉大模型",
   opencv: "OpenCV Python 脚本",
+  yolo: "YOLO 仓库模型",
+  domain_group: "自动工况分组",
 }
 
 export const STEP_LABELS: Record<PrelabelStepModelKey, string> = {
   ...MODEL_LABELS,
   box_filter: "框后处理（NMS/包含/尺寸）",
   result_merge: "多路结果合并（掩码并/交/NMS）",
+  if_else: "条件分支（IF / ELSE）",
 }
 
 export function stepDisplayName(model: PrelabelStepModelKey | string): string {
@@ -912,7 +947,7 @@ export const prelabelJobImagesQuery = (
     limit?: number
     role?: string
     filter?: string
-    sort?: "position" | "score_desc"
+    sort?: "position" | "score_desc" | "risk_desc"
     q?: string
   }
 ) => {

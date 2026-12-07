@@ -101,17 +101,55 @@ type NodeRef struct {
 	Name string `json:"name"`
 }
 
+// BucketCounts counts review images in each AI triage priority bucket.
+// Keeping it as a pointer on Counts preserves Go struct comparability and omits
+// the JSON field cleanly on non-triage reviews.
+type BucketCounts struct {
+	P0Leak    int `json:"p0_leak"`
+	P1Suspect int `json:"p1_suspect"`
+	P2YoloFP  int `json:"p2_yolo_fp"`
+	P2YoloOK  int `json:"p2_yolo_ok"`
+	P3OK      int `json:"p3_ok"`
+}
+
+func (b *BucketCounts) addBucket(bucket string, n int) {
+	switch bucket {
+	case reviewfile.AIBucketP0Leak:
+		b.P0Leak += n
+	case reviewfile.AIBucketP1Suspect:
+		b.P1Suspect += n
+	case reviewfile.AIBucketP2YoloFP:
+		b.P2YoloFP += n
+	case reviewfile.AIBucketP2YoloOK:
+		b.P2YoloOK += n
+	case reviewfile.AIBucketP3OK:
+		b.P3OK += n
+	}
+}
+
+func (b *BucketCounts) add(o *BucketCounts) {
+	if o == nil {
+		return
+	}
+	b.P0Leak += o.P0Leak
+	b.P1Suspect += o.P1Suspect
+	b.P2YoloFP += o.P2YoloFP
+	b.P2YoloOK += o.P2YoloOK
+	b.P3OK += o.P3OK
+}
+
 // Counts are the numbers of images of a review (or of one of its
 // datasets), computed when read.
 type Counts struct {
-	Total           int `json:"total"`
-	Inferred        int `json:"inferred"`
-	InferenceFailed int `json:"inference_failed"`
-	Pending         int `json:"pending"`
-	Approved        int `json:"approved"`
-	NeedsSample     int `json:"needs_sample"`
-	Edited          int `json:"edited"`
-	Merged          int `json:"merged"`
+	Total           int           `json:"total"`
+	Inferred        int           `json:"inferred"`
+	InferenceFailed int           `json:"inference_failed"`
+	Pending         int           `json:"pending"`
+	Approved        int           `json:"approved"`
+	NeedsSample     int           `json:"needs_sample"`
+	Edited          int           `json:"edited"`
+	Merged          int           `json:"merged"`
+	BucketCounts    *BucketCounts `json:"bucket_counts,omitempty"`
 }
 
 // Dataset is a dataset of a review with its folder in the review and the
@@ -152,6 +190,24 @@ type Image struct {
 	ReviewedAt        *time.Time           `json:"reviewed_at"`
 	MergedAt          *time.Time           `json:"merged_at"`
 	AnnotationVersion string               `json:"annotation_version"`
+	AIBucket          string               `json:"ai_bucket,omitempty"`
+	AIRiskScore       float64              `json:"ai_risk_score,omitempty"`
+}
+
+// BatchStatusInput updates the review status of multiple images matching filters
+// (for example, batch-approving all pending P3 high-confidence OK images).
+type BatchStatusInput struct {
+	Status        string   `json:"status"`
+	AIBucket      string   `json:"ai_bucket,omitempty"`
+	DatasetID     int64    `json:"dataset_id,omitempty"`
+	CurrentStatus string   `json:"current_status,omitempty"` // default: pending; "all" updates any status
+	MaxRiskScore  *float64 `json:"max_risk_score,omitempty"`
+	ImageIDs      []int64  `json:"image_ids,omitempty"`
+}
+
+// BatchStatusResult reports how many images changed status.
+type BatchStatusResult struct {
+	Updated int `json:"updated"`
 }
 
 // ImageDetail adds the boxes: the review annotation as it is in the VOC

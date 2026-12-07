@@ -54,6 +54,23 @@ func (s *Service) InvokeModel(ctx context.Context, modelKey string, in InvokeInp
 			return Invocation{}, &Error{Kind: ErrInvalid, Message: "OpenCV 脚本不支持绑定常驻模型服务，请使用自动调度或指定算力节点"}
 		}
 	}
+	if modelKey == ModelYOLO {
+		mid := int64(intParam(in.Params, "model_id", 0))
+		if mid <= 0 {
+			return Invocation{}, &Error{Kind: ErrInvalid, Message: "YOLO 单图调用必须指定模型仓库权重 ID（params.model_id）"}
+		}
+		if s.models != nil {
+			if _, merr := s.models.GetModel(ctx, mid); merr != nil {
+				return Invocation{}, newError(ErrInvalid, "绑定的 YOLO 模型 #%d 不存在或已被删除", mid)
+			}
+		}
+		if in.ServiceID != nil && *in.ServiceID > 0 {
+			return Invocation{}, &Error{Kind: ErrInvalid, Message: "YOLO 仓库模型不支持绑定常驻模型服务，请使用自动调度或指定算力节点"}
+		}
+	}
+	if modelKey == ModelDomainGroup && in.ServiceID != nil && *in.ServiceID > 0 {
+		return Invocation{}, &Error{Kind: ErrInvalid, Message: "自动工况分组不支持绑定常驻模型服务，请使用自动调度或指定算力节点"}
+	}
 	if StepRequiresInputBoxes(modelKey, in.Params) && len(in.Boxes) == 0 && len(in.Points) == 0 {
 		switch modelKey {
 		case ModelSAM3:
@@ -70,7 +87,7 @@ func (s *Service) InvokeModel(ctx context.Context, modelKey string, in InvokeInp
 	var targetSvcKey string
 	explicitSvc := in.ServiceID != nil && *in.ServiceID > 0
 	preferSvc := in.PreferService == nil || *in.PreferService
-	if IsLocalModel(modelKey) && modelKey != ModelOpenCV {
+	if IsLocalModel(modelKey) && modelKey != ModelOpenCV && modelKey != ModelYOLO && modelKey != ModelDomainGroup {
 		if explicitSvc {
 			svc, key, err := s.getServiceWithSecret(ctx, *in.ServiceID)
 			if err != nil {
@@ -317,12 +334,27 @@ func (s *Service) invokeVLMDirect(ctx context.Context, in, reqSnap InvokeInput) 
 	}
 
 	vlmMode := strings.ToLower(strings.TrimSpace(strParam(in.Params, "mode", "review")))
+	reviewProtocol := strings.ToLower(strings.TrimSpace(strParam(in.Params, "review_protocol", "")))
 	detectPrompt := strParam(in.Params, "detect_prompt", "")
 	coordFormat := strParam(in.Params, "coord_format", "auto")
 	multiImage := boolParam(in.Params, "multi_image", false)
 	maxBoxes := intParam(in.Params, "max_boxes", 20)
 	hint := strParam(in.Params, "hint", "")
+	objectContext := strings.TrimSpace(strParam(in.Params, "object_context", ""))
+	if objectContext == "" {
+		objectContext = strings.TrimSpace(hint)
+	}
 	allowedLabels := strSliceParam(in.Params, "allowed_labels")
+	closedTypes := strSliceParam(in.Params, "types")
+	if len(closedTypes) == 0 {
+		closedTypes = allowedLabels
+	}
+	dropRejected := boolParam(in.Params, "drop_rejected", true)
+	preserveLabels := boolParam(in.Params, "preserve_labels", false)
+	fixedLabel := strings.TrimSpace(strParam(in.Params, "fixed_label", ""))
+	cropExpand := floatParamVal(in.Params, "crop_expand", defaultCropExpand)
+	minCropPx := intParam(in.Params, "min_crop_px", defaultMinCropPx)
+	disableThinking := boolParam(in.Params, "disable_thinking", true)
 	wholeImageMode := boolParam(in.Params, "whole_image_mode", len(in.Boxes) == 0)
 
 	var invID int64
@@ -366,6 +398,26 @@ func (s *Service) invokeVLMDirect(ctx context.Context, in, reqSnap InvokeInput) 
 			} else {
 				res.ImageVerdict = &v
 			}
+		} else if reviewProtocol == ReviewProtocolStrict3Img || reviewProtocol == ReviewProtocolContext3Img {
+			strictOpts := StrictVLMOptions{
+				Primary:         cfg,
+				ReviewProtocol:  reviewProtocol,
+				CropExpand:      cropExpand,
+				MinCropPx:       minCropPx,
+				KeepRejected:    !dropRejected,
+				PreserveLabel:   preserveLabels,
+				FixedLabel:      fixedLabel,
+				Types:           ResolveDefectTypes(closedTypes),
+				ObjectContext:   objectContext,
+				Votes:           cfg.Votes,
+				DisableThinking: disableThinking,
+				MaxTokens:       600,
+			}
+			for bi, b := range in.Boxes {
+				verdict, _, _ := s.reviewBoxStrict3Image(ctx, strictOpts, targetImg, refImg, "", b, bi+1)
+				nb, _, _, _ := applyStrictVLMVerdict(b, verdict, strictOpts)
+				res.Boxes = append(res.Boxes, nb)
+			}
 		} else {
 			for _, b := range in.Boxes {
 				v, verr := s.reviewBoxWithVLMOpts(ctx, cfg, targetImg, refImg, b, hint, allowedLabels, multiImage)
@@ -377,11 +429,24 @@ func (s *Service) invokeVLMDirect(ctx context.Context, in, reqSnap InvokeInput) 
 				vcp := v
 				nb.VLM = &vcp
 				if v.IsDefect {
-					nb.Label = v.Type
-					nb.Score = v.Confidence
+					if !preserveLabels {
+						if fixedLabel != "" {
+							nb.Label = fixedLabel
+						} else {
+							nb.Label = v.Type
+						}
+						nb.Score = v.Confidence
+					}
 					nb.Rejected = false
+					nb.ReviewStatus = ReviewStatusVLMLabeled
+				} else if !dropRejected {
+					nb.Rejected = false
+					nb.ReviewStatus = ReviewStatusVLMConflict
+					vcp.ReviewStatus = ReviewStatusVLMConflict
+					nb.VLM = &vcp
 				} else {
 					nb.Rejected = true
+					nb.ReviewStatus = ReviewStatusVLMDropped
 				}
 				res.Boxes = append(res.Boxes, nb)
 			}

@@ -15,11 +15,16 @@ import {
   yoloVersionLabel,
 } from "@/features/models/yolo-versions"
 import { validateProjectName } from "@/features/projects/naming"
+import {
+  AI_BUCKET_ORDER,
+  orderedAIBuckets,
+} from "@/features/reviews/ai-triage"
 import type {
   CreateReviewInput,
   CreateReviewMergeInput,
   CreateReviewPackageInput,
   Review,
+  ReviewAIBucket,
   ReviewCounts,
   ReviewImageStatus,
   ReviewMerge,
@@ -436,11 +441,12 @@ export function reviewEntryPath(
 
 /**
  * 下载审图包的请求：选中了全部审核状态时省略 `statuses`，全部数据集
- * （`datasetId` 为 null）时省略 `dataset_ids`。
+ * （`datasetId` 为 null）时省略 `dataset_ids`，选中全部 AI 分桶时省略 `ai_buckets`。
  */
 export function packageInput(
   statuses: Iterable<ReviewImageStatus>,
-  datasetId: number | null
+  datasetId: number | null,
+  aiBuckets?: Iterable<ReviewAIBucket>
 ): CreateReviewPackageInput {
   const ordered = orderedStatuses(statuses)
   const input: CreateReviewPackageInput = {}
@@ -449,6 +455,15 @@ export function packageInput(
   }
   if (datasetId !== null) {
     input.dataset_ids = [datasetId]
+  }
+  if (aiBuckets !== undefined) {
+    const orderedBuckets = orderedAIBuckets(aiBuckets)
+    if (
+      orderedBuckets.length > 0 &&
+      orderedBuckets.length < AI_BUCKET_ORDER.length
+    ) {
+      input.ai_buckets = orderedBuckets
+    }
   }
   return input
 }

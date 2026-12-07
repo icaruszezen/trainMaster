@@ -390,10 +390,22 @@ func (s *Service) nodeCanRunModel(ctx context.Context, nodeID int64, modelKey st
 		return true
 	}
 	info, ok := caps[modelKey]
-	if !ok {
-		return false
+	if ok {
+		return info.RuntimeReady
 	}
-	return info.RuntimeReady
+	// Backward-compatible capability fallbacks for nodes that haven't restarted since
+	// yolo / domain_group were added to MODEL_SPECS:
+	if modelKey == ModelYOLO {
+		if y, yOk := caps[ModelYOLOE26]; yOk {
+			return y.RuntimeReady
+		}
+	}
+	if modelKey == ModelDomainGroup {
+		if d, dOk := caps[ModelDINOv2]; dOk {
+			return d.RuntimeReady
+		}
+	}
+	return false
 }
 
 func (s *Service) expireLeases(ctx context.Context) {

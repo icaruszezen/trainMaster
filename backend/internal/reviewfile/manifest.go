@@ -27,7 +27,33 @@ const (
 
 	KindPackage = "package" // downloaded from the platform
 	KindResults = "results" // exported by the local reviewer
+
+	// AI triage priority buckets assigned by leak-mining / triage pipelines.
+	AIBucketP0Leak    = "p0_leak"
+	AIBucketP1Suspect = "p1_suspect"
+	AIBucketP2YoloFP  = "p2_yolo_fp"
+	AIBucketP2YoloOK  = "p2_yolo_ok"
+	AIBucketP3OK      = "p3_ok"
 )
+
+// AllAIBuckets lists all valid AI triage buckets in review-priority order.
+var AllAIBuckets = []string{
+	AIBucketP0Leak,
+	AIBucketP1Suspect,
+	AIBucketP2YoloFP,
+	AIBucketP2YoloOK,
+	AIBucketP3OK,
+}
+
+// ValidAIBucket reports whether b is a known AI triage bucket identifier.
+func ValidAIBucket(b string) bool {
+	switch b {
+	case AIBucketP0Leak, AIBucketP1Suspect, AIBucketP2YoloFP, AIBucketP2YoloOK, AIBucketP3OK:
+		return true
+	default:
+		return false
+	}
+}
 
 // ModelRef describes the model of a review as it was when the review was
 // created (the model may be deleted later).
@@ -93,23 +119,28 @@ type ManifestDataset struct {
 // (Base*) and now (Status, ReviewedAt, Edited; the local reviewer updates
 // them).
 type ManifestImage struct {
-	ID                    int64        `json:"id"` // the review image
-	DatasetID             int64        `json:"dataset_id"`
-	ImageID               int64        `json:"image_id"`    // the dataset image
-	Path                  string       `json:"path"`        // the image file in the package
-	SourcePath            string       `json:"source_path"` // the image in the dataset folder
-	Annotation            string       `json:"annotation"`  // the VOC file in the package
-	HasAnnotation         bool         `json:"has_annotation"`
-	Width                 *int         `json:"width"`
-	Height                *int         `json:"height"`
-	Predictions           []Prediction `json:"predictions"`
-	InferenceError        string       `json:"inference_error"`
-	BaseStatus            string       `json:"base_status"`
-	BaseRevision          int          `json:"base_revision"`
-	BaseAnnotationVersion string       `json:"base_annotation_version"` // of the packaged VOC file ("" none)
-	Status                string       `json:"status"`
-	ReviewedAt            *time.Time   `json:"reviewed_at"`
-	Edited                bool         `json:"edited"`
+	ID                    int64             `json:"id"` // the review image
+	DatasetID             int64             `json:"dataset_id"`
+	ImageID               int64             `json:"image_id"`    // the dataset image
+	Path                  string            `json:"path"`        // the image file in the package
+	SourcePath            string            `json:"source_path"` // the image in the dataset folder
+	Annotation            string            `json:"annotation"`  // the VOC file in the package
+	HasAnnotation         bool              `json:"has_annotation"`
+	Width                 *int              `json:"width"`
+	Height                *int              `json:"height"`
+	Predictions           []Prediction      `json:"predictions"`
+	InferenceError        string            `json:"inference_error"`
+	BaseStatus            string            `json:"base_status"`
+	BaseRevision          int               `json:"base_revision"`
+	BaseAnnotationVersion string            `json:"base_annotation_version"` // of the packaged VOC file ("" none)
+	Status                string            `json:"status"`
+	ReviewedAt            *time.Time        `json:"reviewed_at"`
+	Edited                bool              `json:"edited"`
+	AIBucket              string            `json:"ai_bucket,omitempty"`
+	AIRiskScore           float64           `json:"ai_risk_score,omitempty"`
+	AIMetadata            json.RawMessage   `json:"ai_metadata,omitempty"`
+	HeatmapAsset          string            `json:"heatmap_asset,omitempty"`
+	PanelAssets           map[string]string `json:"panel_assets,omitempty"`
 }
 
 // ManifestError explains why a review.json cannot be used. Message is in
@@ -242,6 +273,22 @@ func (m *Manifest) validate() error {
 				return manifestError("路径 %q 出现了多次", p)
 			}
 			paths[key] = true
+		}
+		if img.AIBucket != "" && !ValidAIBucket(img.AIBucket) {
+			return manifestError("第 %d 张图片（%s）的 ai_bucket 无效：%q", n, img.Path, img.AIBucket)
+		}
+		if img.HeatmapAsset != "" {
+			if !ValidRelPath(img.HeatmapAsset) || !strings.HasPrefix(FoldKey(img.HeatmapAsset), FoldKey(AIAssetsDir)+"/") {
+				return manifestError("第 %d 张图片的 heatmap_asset 路径无效：%q", n, img.HeatmapAsset)
+			}
+		}
+		for _, ap := range img.PanelAssets {
+			if ap == "" {
+				continue
+			}
+			if !ValidRelPath(ap) || !strings.HasPrefix(FoldKey(ap), FoldKey(AIAssetsDir)+"/") {
+				return manifestError("第 %d 张图片的 panel_assets 路径无效：%q", n, ap)
+			}
 		}
 		ids[img.ID] = true
 	}

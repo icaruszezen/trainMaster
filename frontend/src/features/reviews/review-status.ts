@@ -199,9 +199,19 @@ export function adjustReviewCounts<
 
 /** 图片详情中列表项的部分（去掉框等只在详情中的字段）。 */
 export function toReviewImage(detail: ReviewImageDetail): ReviewImage {
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 去掉这些字段
-  const { objects, predictions, dataset_name, annotation_error, ...image } =
-    detail
+  const {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 去掉这些字段
+    objects,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 去掉这些字段
+    predictions,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 去掉这些字段
+    dataset_name,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 去掉这些字段
+    annotation_error,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 去掉这些字段
+    ai_metadata,
+    ...image
+  } = detail
   return image
 }
 

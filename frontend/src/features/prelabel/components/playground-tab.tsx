@@ -39,6 +39,7 @@ import {
   type ImageFilters,
 } from "@/features/datasets/api"
 import { flattenImagePages, loadMoreImages } from "@/features/datasets/images"
+import { modelsQuery } from "@/features/models/api"
 import {
   getPrelabelInvocation,
   invokePrelabelModel,
@@ -148,6 +149,14 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
     () => serveNodes.filter((n) => n.online),
     [serveNodes]
   )
+  const warehouseModelsQ = useQuery({
+    ...modelsQuery(),
+    enabled: selectedModel === "yolo",
+  })
+  const warehouseModels = useMemo(
+    () => warehouseModelsQ.data?.items ?? [],
+    [warehouseModelsQ.data]
+  )
 
   const needsOKNow = stepNeedsOKSamples(selectedModel, params)
   const needsBoxesNow = stepNeedsInputBoxes(selectedModel, params)
@@ -225,6 +234,10 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
   const handleRun = async () => {
     if (!activeDatasetId || !activeImage) {
       toast.error("请先选择测试数据集与图片")
+      return
+    }
+    if (selectedModel === "yolo" && !(Number(params.model_id ?? 0) > 0)) {
+      toast.error("请先在左侧参数区选择一个模型仓库 YOLO 权重")
       return
     }
     if (needsOKNow && !okDatasetId && !serviceHasMemoryBank) {
@@ -649,6 +662,7 @@ export function PlaygroundTab({ models, vlmPresets, initialModel = "groundingdin
               params={params}
               onChange={setParams}
               vlmPresets={vlmPresets}
+              warehouseModels={warehouseModels}
             />
           </div>
 

@@ -28,6 +28,12 @@ import {
   HeatmapLegendBar,
 } from "@/features/prelabel/components/heatmap-controls"
 import { prelabelJobDetailPath } from "@/features/prelabel/paths"
+import {
+  AI_BUCKET_META,
+  formatRiskScore,
+  isAIBucket,
+  isViewableAIAssetUrl,
+} from "@/features/reviews/ai-triage"
 import type {
   ReviewImageAIMetadata,
   ReviewImageDetail,
@@ -329,12 +335,28 @@ export function PrelabelAIMetadataCard({
   const maxScore = aiMetadata.max_score
   const heatmapModel = aiMetadata.heatmap_model
   const imageFlags = aiMetadata.image_flags ?? []
+  const triageBucket = isAIBucket(aiMetadata.triage_bucket)
+    ? aiMetadata.triage_bucket
+    : null
+  const riskScore = aiMetadata.risk_score
+  const domainGroup = aiMetadata.domain_group?.trim() || ""
   const jobId = aiMetadata.prelabel_job_id ?? prelabelJobId ?? null
-  if (boxes.length === 0 && !verdict && !heatmapUrl && imageFlags.length === 0) {
+  if (
+    boxes.length === 0 &&
+    !verdict &&
+    !heatmapUrl &&
+    imageFlags.length === 0 &&
+    !triageBucket &&
+    !domainGroup
+  ) {
     return null
   }
   const acceptedCount = boxes.filter((b) => !b.rejected).length
   const rejectedCount = boxes.filter((b) => b.rejected).length
+  const conflictCount = boxes.filter(
+    (b) => b.review_status === "vlm_conflict"
+  ).length
+  const canShowHeatmap = isViewableAIAssetUrl(heatmapUrl, local)
 
   return (
     <PanelSection
@@ -357,6 +379,43 @@ export function PrelabelAIMetadataCard({
       }
     >
       <div className="grid gap-2.5 rounded-lg border bg-card p-3 text-xs">
+        {(triageBucket || domainGroup) && (
+          <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border bg-muted/30 px-2.5 py-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {triageBucket && (
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium",
+                    AI_BUCKET_META[triageBucket].badge
+                  )}
+                  title={AI_BUCKET_META[triageBucket].description}
+                >
+                  <span
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      AI_BUCKET_META[triageBucket].dot
+                    )}
+                    aria-hidden
+                  />
+                  {AI_BUCKET_META[triageBucket].label}
+                </span>
+              )}
+              {typeof riskScore === "number" && Number.isFinite(riskScore) && (
+                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                  风险分 {formatRiskScore(riskScore)}
+                </span>
+              )}
+            </div>
+            {domainGroup && (
+              <span
+                className="truncate font-mono text-[11px] text-muted-foreground"
+                title={`自动工况子域：${domainGroup}`}
+              >
+                子域 {domainGroup}
+              </span>
+            )}
+          </div>
+        )}
         {imageFlags.length > 0 && (
           <div className="grid gap-1.5 rounded-md border border-red-500/40 bg-red-500/10 p-2.5 text-red-700 dark:text-red-300">
             <div className="flex items-center gap-1.5 font-semibold">
@@ -376,7 +435,7 @@ export function PrelabelAIMetadataCard({
             </div>
           </div>
         )}
-        {heatmapUrl && !local && (
+        {canShowHeatmap && heatmapUrl && (
           <div className="grid gap-2 rounded-md border border-orange-500/30 bg-orange-500/5 p-2.5">
             <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="inline-flex items-center gap-1 font-medium text-foreground">
@@ -520,19 +579,25 @@ export function PrelabelAIMetadataCard({
               <span>候选框审核明细</span>
               <span className="tabular-nums">
                 保留 {formatNumber(acceptedCount)}
+                {conflictCount > 0 ? ` · VLM存疑 ${formatNumber(conflictCount)}` : ""}
                 {rejectedCount > 0 ? ` · 剔除 ${formatNumber(rejectedCount)}` : ""}
               </span>
             </div>
             <ul className="grid max-h-80 gap-2 overflow-y-auto pr-0.5">
               {boxes.map((box, index) => {
                 const isNeedsReview = box.review_status === "needs_review"
+                const isVlmConflict = box.review_status === "vlm_conflict"
+                const canShowPanel = isViewableAIAssetUrl(
+                  box.review_panel_url,
+                  local
+                )
                 return (
                   <li
                     key={index}
                     className={cn(
                       "grid gap-1.5 rounded-md border p-2",
-                      isNeedsReview
-                        ? "border-amber-500/40 bg-amber-500/5"
+                      isVlmConflict || isNeedsReview
+                        ? "border-amber-500/50 bg-amber-500/8"
                         : box.rejected
                           ? "border-dashed bg-muted/30 text-muted-foreground"
                           : "bg-background"
@@ -551,22 +616,26 @@ export function PrelabelAIMetadataCard({
                         variant={box.rejected ? "outline" : "secondary"}
                         className={cn(
                           "ml-auto px-1.5 py-0 text-[10px]",
-                          isNeedsReview
-                            ? "bg-amber-600 text-white"
-                            : box.rejected
-                              ? "border-destructive/40 text-destructive"
-                              : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                          isVlmConflict
+                            ? "border-amber-600/40 bg-amber-500/20 text-amber-900 dark:text-amber-200"
+                            : isNeedsReview
+                              ? "bg-amber-600 text-white"
+                              : box.rejected
+                                ? "border-destructive/40 text-destructive"
+                                : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
                         )}
                       >
-                        {isNeedsReview
-                          ? "待人工复核"
-                          : box.rejected
-                            ? "VLM 已剔除"
-                            : "保留"}
+                        {isVlmConflict
+                          ? "VLM 存疑，已保留原框"
+                          : isNeedsReview
+                            ? "待人工复核"
+                            : box.rejected
+                              ? "VLM 已剔除"
+                              : "保留"}
                       </Badge>
                     </div>
 
-                    {box.review_panel_url && !local && (
+                    {canShowPanel && box.review_panel_url && (
                       <a
                         href={box.review_panel_url}
                         target="_blank"

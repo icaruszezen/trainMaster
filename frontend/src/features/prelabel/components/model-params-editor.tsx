@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import type { Model as WarehouseModel } from "@/features/models/api"
 import {
   DEFAULT_INDUSTRIAL_DEFECT_TYPES,
   type PrelabelStepModelKey,
@@ -26,6 +27,7 @@ type Props = {
   params: Record<string, unknown>
   onChange: (next: Record<string, unknown>) => void
   vlmPresets?: VLMPreset[]
+  warehouseModels?: WarehouseModel[]
   projectClasses?: string[]
   mergeSourceLabels?: string[]
   compact?: boolean
@@ -153,6 +155,7 @@ export function ModelParamsEditor({
   params,
   onChange,
   vlmPresets = [],
+  warehouseModels,
   projectClasses = [],
   mergeSourceLabels = [],
   compact = false,
@@ -506,6 +509,116 @@ export function ModelParamsEditor({
             />
           </div>
         )}
+        <div className="grid gap-2.5 rounded-md border border-cyan-500/25 bg-cyan-500/5 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <Label className="text-xs font-medium">
+              稀缺 OK 自举 & 混杂工况分域建模
+            </Label>
+            <Switch
+              size="sm"
+              disabled={disabled}
+              checked={Boolean(params.auto_bootstrap_ok ?? false)}
+              onCheckedChange={(checked) => set("auto_bootstrap_ok", checked)}
+            />
+          </div>
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            开启后自动从当前输入批次（如 YOLO 0-box 池）按子域提纯最低异常分 Bottom-K% 作为伪 OK 拟合，极少样本子域自动降级零 OK MuSc 互评。
+          </p>
+          <div className={gridClass}>
+            <div className="grid gap-1.5">
+              <Label className="text-xs">按子域分组拟合 (group_by)</Label>
+              <Select
+                disabled={disabled}
+                value={String(params.group_by ?? "none") || "none"}
+                onValueChange={(v) => set("group_by", v)}
+              >
+                <SelectTrigger className="h-8 bg-background text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">不分组（全批次统一拟合）</SelectItem>
+                  <SelectItem value="domain_group">
+                    domain_group（按上游工况分组独立建模）
+                  </SelectItem>
+                  <SelectItem value="folder">
+                    folder（按相对路径目录独立建模）
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-1.5">
+              <Label className="text-xs font-normal">
+                去反光掩码 (de_reflection)
+              </Label>
+              <Switch
+                size="sm"
+                disabled={disabled}
+                checked={Boolean(params.de_reflection ?? false)}
+                onCheckedChange={(checked) => set("de_reflection", checked)}
+              />
+            </div>
+            {Boolean(params.auto_bootstrap_ok) && (
+              <>
+                <div className="grid gap-1.5">
+                  <Label className="text-xs">伪 OK 提纯比例 (keep_ratio)</Label>
+                  <NumericParamInput
+                    disabled={disabled}
+                    className="bg-background"
+                    step="0.05"
+                    min={0.1}
+                    max={0.95}
+                    fallback={0.7}
+                    value={Number(params.bootstrap_keep_ratio ?? 0.7)}
+                    onChange={(v) => set("bootstrap_keep_ratio", v)}
+                  />
+                </div>
+                <div className="grid gap-1.5">
+                  <Label className="text-xs">子域最少伪 OK 数 (min_ok)</Label>
+                  <NumericParamInput
+                    disabled={disabled}
+                    className="bg-background"
+                    integer
+                    min={2}
+                    max={200}
+                    fallback={20}
+                    value={Number(params.bootstrap_min_ok ?? 20)}
+                    onChange={(v) => set("bootstrap_min_ok", v)}
+                  />
+                </div>
+                <div className="grid gap-1.5">
+                  <Label className="text-xs">子域上限伪 OK 数 (max_ok)</Label>
+                  <NumericParamInput
+                    disabled={disabled}
+                    className="bg-background"
+                    integer
+                    min={5}
+                    max={1000}
+                    fallback={60}
+                    value={Number(params.bootstrap_max_ok ?? 60)}
+                    onChange={(v) => set("bootstrap_max_ok", v)}
+                  />
+                </div>
+                <div className="grid gap-1.5">
+                  <Label className="text-xs">样本不足兜底 (fallback)</Label>
+                  <Select
+                    disabled={disabled}
+                    value={String(params.bootstrap_fallback ?? "musc")}
+                    onValueChange={(v) => set("bootstrap_fallback", v)}
+                  >
+                    <SelectTrigger className="h-8 bg-background text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="musc">musc（自动降级零 OK MuSc 互评）</SelectItem>
+                      <SelectItem value="external_ok">external_ok（回退外部 OK 池）</SelectItem>
+                      <SelectItem value="skip">skip（跳过该子域）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
       </div>
     )
   }
@@ -1129,6 +1242,261 @@ export function ModelParamsEditor({
     )
   }
 
+  if (model === "domain_group") {
+    const rawMode = String(params.mode ?? "folder_and_visual").trim().toLowerCase()
+    const mode =
+      rawMode === "hybrid"
+        ? "folder_and_visual"
+        : rawMode === "visual_kmeans"
+          ? "auto_visual"
+          : rawMode === "folder" || rawMode === "auto_visual" || rawMode === "folder_and_visual"
+            ? rawMode
+            : "folder_and_visual"
+    return (
+      <div className="grid gap-3">
+        <div className={gridClass}>
+          <div className="grid gap-1.5 sm:col-span-2">
+            <Label className="text-xs">工况分组策略 (mode)</Label>
+            <Select
+              disabled={disabled}
+              value={mode}
+              onValueChange={(v) => set("mode", v)}
+            >
+              <SelectTrigger className="h-8 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="folder_and_visual">
+                  folder_and_visual（先按目录初分，再按 DINOv2 特征与尺寸细分 · 推荐）
+                </SelectItem>
+                <SelectItem value="folder">
+                  folder（仅按相对路径子目录划分）
+                </SelectItem>
+                <SelectItem value="auto_visual">
+                  auto_visual（全批次纯 DINOv2 视觉特征 + 尺寸 K-Means 聚类）
+                </SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          {mode !== "folder" && (
+            <>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">
+                  {mode === "folder_and_visual" ? "单目录子簇上限" : "全局最大子域数"}
+                </Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  integer
+                  min={1}
+                  max={64}
+                  fallback={mode === "folder_and_visual" ? 3 : 24}
+                  value={Number(
+                    mode === "folder_and_visual"
+                      ? (params.clusters_per_folder ?? 3)
+                      : (params.max_clusters ?? 24)
+                  )}
+                  onChange={(v) =>
+                    set(
+                      mode === "folder_and_visual"
+                        ? "clusters_per_folder"
+                        : "max_clusters",
+                      v
+                    )
+                  }
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">最小子域样本数 (min_cluster_size)</Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  integer
+                  min={2}
+                  max={500}
+                  fallback={12}
+                  value={Number(params.min_cluster_size ?? 12)}
+                  onChange={(v) => set("min_cluster_size", v)}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">图像尺寸权重 (size_weight)</Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  step="0.05"
+                  min={0}
+                  max={2}
+                  fallback={0.35}
+                  value={Number(params.size_weight ?? 0.35)}
+                  onChange={(v) => set("size_weight", v)}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">特征输入尺寸 (image_size)</Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  integer
+                  min={112}
+                  max={518}
+                  fallback={224}
+                  value={Number(params.image_size ?? 224)}
+                  onChange={(v) => set("image_size", v)}
+                />
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  if (model === "yolo") {
+    const selectedModelId = Number(params.model_id ?? 0)
+    const hasPicker = warehouseModels !== undefined
+    const matchedModel =
+      hasPicker && selectedModelId > 0
+        ? warehouseModels.find((m) => m.id === selectedModelId) ?? null
+        : null
+    const modelMissing = hasPicker && selectedModelId > 0 && !matchedModel
+    return (
+      <div className="grid gap-3">
+        <div className={gridClass}>
+          <div className={cn("grid gap-1.5", hasPicker && "sm:col-span-2")}>
+            <Label className="text-xs">
+              {hasPicker ? "模型仓库 YOLO 权重（必选）" : "仓库模型 ID (model_id)"}
+            </Label>
+            {hasPicker ? (
+              <>
+                <Select
+                  disabled={disabled}
+                  value={selectedModelId > 0 ? String(selectedModelId) : "none"}
+                  onValueChange={(v) =>
+                    set("model_id", v === "none" ? undefined : Number(v))
+                  }
+                >
+                  <SelectTrigger className="h-8 text-xs">
+                    <SelectValue placeholder="请选择模型仓库中的 YOLO 模型" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">请选择模型仓库 YOLO 模型…</SelectItem>
+                    {modelMissing && (
+                      <SelectItem value={String(selectedModelId)}>
+                        模型 #{selectedModelId}（已删除或不可用）
+                      </SelectItem>
+                    )}
+                    {warehouseModels.map((m) => (
+                      <SelectItem
+                        key={m.id}
+                        value={String(m.id)}
+                        disabled={Boolean(m.file_missing)}
+                      >
+                        #{m.id} · {m.project.name} v{m.version} · {m.yolo_version}（
+                        {m.task || "detect"}
+                        {m.file_missing ? " · 权重文件缺失" : ""}）
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {warehouseModels.length === 0 && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                    当前模型仓库暂无可用 YOLO 模型，请先前往「模型仓库」上传或训练模型。
+                  </p>
+                )}
+                {matchedModel && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+                      {matchedModel.task || "detect"}
+                    </Badge>
+                    <span>{matchedModel.file_name}</span>
+                    {matchedModel.file_missing && (
+                      <Badge
+                        variant="outline"
+                        className="h-4 border-destructive/50 px-1.5 text-[10px] text-destructive"
+                      >
+                        权重文件缺失
+                      </Badge>
+                    )}
+                    {matchedModel.info?.class_names?.length > 0 && (
+                      <span className="truncate">
+                        · {matchedModel.info.class_names.length} 类（
+                        {matchedModel.info.class_names.slice(0, 6).join(", ")}
+                        {matchedModel.info.class_names.length > 6 ? "…" : ""}）
+                      </span>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              <NumericParamInput
+                disabled={disabled}
+                integer
+                min={1}
+                max={9999999}
+                fallback={0}
+                value={selectedModelId}
+                onChange={(v) => set("model_id", v > 0 ? v : undefined)}
+              />
+            )}
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">置信度阈值 (conf)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              step="0.01"
+              min={0.005}
+              max={0.99}
+              fallback={0.25}
+              value={Number(params.conf ?? 0.25)}
+              onChange={(v) => set("conf", v)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">NMS IoU (iou)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              step="0.05"
+              min={0.1}
+              max={0.95}
+              fallback={0.45}
+              value={Number(params.iou ?? 0.45)}
+              onChange={(v) => set("iou", v)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">推理尺寸 (imgsz)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              integer
+              min={160}
+              max={2048}
+              fallback={640}
+              value={Number(params.imgsz ?? 640)}
+              onChange={(v) => set("imgsz", v)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">单图最大框数 (max_det)</Label>
+            <NumericParamInput
+              disabled={disabled}
+              integer
+              min={1}
+              max={1000}
+              fallback={100}
+              value={Number(params.max_det ?? 100)}
+              onChange={(v) => set("max_det", v)}
+            />
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (model === "if_else") {
+    return (
+      <p className="text-xs text-muted-foreground">
+        条件分支规则在可视化流水线编排器的节点检查器中配置（按上游数值或框数自动分流）。
+      </p>
+    )
+  }
+
   if (model === "result_merge") {
     const strategy = String(params.strategy ?? "mask_union")
     const isMaskMerge = strategy === "mask_union" || strategy === "mask_intersection"
@@ -1222,6 +1590,12 @@ export function ModelParamsEditor({
                 </SelectItem>
                 <SelectItem value="nms">nms（框级 NMS 去重）</SelectItem>
                 <SelectItem value="wbf">wbf（框级加权框融合）</SelectItem>
+                <SelectItem value="prefer_consensus">
+                  prefer_consensus（优先保留多支路共识框，补足单路高分框）
+                </SelectItem>
+                <SelectItem value="triage_merge">
+                  triage_merge（漏检分级汇总 · 互斥分支透传并保留 VLM 冲突状态）
+                </SelectItem>
                 <SelectItem value="concat">concat（直接拼接保留全部框）</SelectItem>
               </SelectContent>
             </Select>
@@ -1251,7 +1625,7 @@ export function ModelParamsEditor({
                 />
               </div>
             </>
-          ) : strategy !== "concat" ? (
+          ) : strategy !== "concat" && strategy !== "triage_merge" ? (
             <>
               <div className="grid gap-1.5">
                 <Label className="text-xs">合并 IoU 阈值</Label>
@@ -1467,6 +1841,9 @@ export function ModelParamsEditor({
                 <SelectItem value="strict_3img">
                   strict_3img（严格三图独立发送 · 精确原框特写 · 工业质检推荐）
                 </SelectItem>
+                <SelectItem value="context_3img">
+                  context_3img（3×上下文特写三图 · 同域伪 OK 局部对比 · 漏检/复核推荐）
+                </SelectItem>
                 <SelectItem value="legacy_collage">
                   legacy_collage（经典三栏拼图兼容模式）
                 </SelectItem>
@@ -1585,11 +1962,83 @@ export function ModelParamsEditor({
       {isStrict3Img ? (
         <div className="grid gap-3 rounded-md border border-violet-500/25 bg-violet-500/5 p-3">
           <div className="text-[11px] leading-relaxed text-violet-800 dark:text-violet-200">
-            <strong>严格三图工业审核协议已启用：</strong>
-            系统提示词固定不可改（内置工业质检规则 + 每张 NG 自动匹配最相似 OK 正常品），3
-            张带角标图片独立发送且 <code>IMAGE 3</code> 严格使用原框零外扩特写；倾斜/物品残缺仅作红色图级提醒，绝不污染缺陷类别；VLM
-            解析失败自动保留框并标为「待人工复核」。
+            {reviewProtocol === "context_3img" ? (
+              <>
+                <strong>3× 上下文特写三图协议（context_3img）已启用：</strong>
+                自动为微小缺陷外扩上下文特写（保证最小裁剪边长）、截取同子域伪 OK 相同相对区域对照，并附带绿框全图定位；支持保留 YOLO 原类或统一归为固定标签（如 <code>Other</code>）。
+              </>
+            ) : (
+              <>
+                <strong>严格三图工业审核协议已启用：</strong>
+                系统提示词固定不可改（内置工业质检规则 + 每张 NG 自动匹配最相似 OK 正常品），3
+                张带角标图片独立发送且 <code>IMAGE 3</code> 严格使用原框零外扩特写；倾斜/物品残缺仅作红色图级提醒，绝不污染缺陷类别；VLM
+                解析失败自动保留框并标为「待人工复核」。
+              </>
+            )}
           </div>
+
+          {reviewProtocol === "context_3img" && (
+            <div className="grid gap-2.5 rounded-md border bg-background/70 p-2.5 sm:grid-cols-2">
+              <div className="grid gap-1.5">
+                <Label className="text-xs">上下文外扩倍数 (crop_expand)</Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  step="0.5"
+                  min={1}
+                  max={6}
+                  fallback={3}
+                  value={Number(params.crop_expand ?? 3)}
+                  onChange={(v) => set("crop_expand", v)}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">最小特写边长 px (min_crop_px)</Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  integer
+                  min={64}
+                  max={512}
+                  fallback={140}
+                  value={Number(params.min_crop_px ?? 140)}
+                  onChange={(v) => set("min_crop_px", v)}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">
+                  漏检固定归类标签 (fixed_label，留空则走闭集分类)
+                </Label>
+                <Input
+                  disabled={disabled || Boolean(params.preserve_labels)}
+                  className="h-8 text-xs"
+                  value={String(params.fixed_label ?? "")}
+                  onChange={(e) => set("fixed_label", e.target.value)}
+                  placeholder="例如：Other"
+                />
+              </div>
+              <div className="grid gap-2 self-center pt-1">
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Switch
+                    size="sm"
+                    disabled={disabled}
+                    checked={Boolean(params.preserve_labels ?? false)}
+                    onCheckedChange={(checked) => set("preserve_labels", checked)}
+                  />
+                  仅判真伪，保留上游 YOLO 原始类别 (preserve_labels)
+                </label>
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Switch
+                    size="sm"
+                    disabled={disabled}
+                    checked={Boolean(params.use_pseudo_ok_ref ?? false)}
+                    onCheckedChange={(checked) =>
+                      set("use_pseudo_ok_ref", checked)
+                    }
+                  />
+                  自动取同工况子域伪 OK 作为对比参考
+                </label>
+              </div>
+            </div>
+          )}
 
           <div className="grid gap-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1757,7 +2206,7 @@ export function ModelParamsEditor({
                 checked={Boolean(params.drop_rejected ?? true)}
                 onCheckedChange={(checked) => set("drop_rejected", checked)}
               />
-              生成审图任务时自动过滤 VLM 拒绝的误报框
+              过滤 VLM 拒绝的误报框（关闭则保留原框并标为「VLM 存疑」供人工快速复核）
             </label>
           </>
         )}

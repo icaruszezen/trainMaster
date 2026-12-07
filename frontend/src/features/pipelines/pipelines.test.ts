@@ -19,6 +19,7 @@ import {
   createNode,
   describeEdgeDataFlows,
   isNodeInputRequired,
+  resolveDisabledDAGSteps,
   validateGraphClient,
 } from "@/features/pipelines/graph-utils"
 import type { PipelineGraph } from "@/features/pipelines/types"
@@ -736,6 +737,259 @@ describe("pipeline graph utilities", () => {
     expect(refVal.valid).toBe(true)
     expect(refVal.prelabel_compatible).toBe(true)
     expect(refVal.prelabel.needs_ok_samples).toBe(true)
+  })
+
+  it("compiles YOLO leak-mining triage DAG with domain_group, if_else route_guards, and auto_bootstrap_ok", () => {
+    const start = createNode("start", { x: 40, y: 200 }, [])
+    const dg = createNode("domain_group", { x: 260, y: 200 }, [start])
+    dg.id = "domain"
+    dg.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
+
+    const yolo = createNode("yolo", { x: 480, y: 200 }, [start, dg])
+    yolo.id = "yolo_1"
+    yolo.inputs.image = { mode: "ref", source_node_id: dg.id, source_output: "image" }
+    yolo.binding = { mode: "warehouse_model", warehouse_model_id: 9 }
+
+    const cond = createNode("if_else", { x: 700, y: 200 }, [start, dg, yolo])
+    cond.id = "if_yolo"
+    cond.params = {
+      logical_operator: "and",
+      conditions: [
+        { id: "c1", source_node_id: yolo.id, source_output: "box_count", operator: "gt", value: "0" },
+      ],
+    }
+
+    const vlmYolo = createNode("vlm", { x: 960, y: 80 }, [start, dg, yolo, cond])
+    vlmYolo.id = "vlm_yolo"
+    vlmYolo.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
+    vlmYolo.inputs.boxes = { mode: "ref", source_node_id: yolo.id, source_output: "boxes" }
+    vlmYolo.params = { ...vlmYolo.params, review_protocol: "context_3img", drop_rejected: false, preserve_labels: true }
+
+    const dino = createNode("dinov2", { x: 960, y: 320 }, [start, dg, yolo, cond, vlmYolo])
+    dino.id = "dino_boot"
+    dino.inputs.image = { mode: "ref", source_node_id: dg.id, source_output: "image" }
+    dino.params = { ...dino.params, auto_bootstrap_ok: true, group_by: "domain_group" }
+
+    const merge = createNode("result_merge", { x: 1220, y: 200 }, [start, dg, yolo, cond, vlmYolo, dino])
+    merge.id = "triage_merge"
+    merge.inputs = {
+      boxes_1: { mode: "ref", source_node_id: vlmYolo.id, source_output: "boxes" },
+      boxes_2: { mode: "ref", source_node_id: dino.id, source_output: "boxes" },
+    }
+    merge.params = { ...merge.params, strategy: "triage_merge" }
+
+    const end = createNode("end", { x: 1460, y: 200 }, [start, dg, yolo, cond, vlmYolo, dino, merge])
+    end.inputs.final_boxes = { mode: "ref", source_node_id: merge.id, source_output: "boxes" }
+
+    const val = validateGraphClient({
+      version: 1,
+      nodes: [start, dg, yolo, cond, vlmYolo, dino, merge, end],
+      edges: [
+        { id: "e1", source: start.id, source_handle: "out", target: dg.id, target_handle: "in" },
+        { id: "e2", source: dg.id, source_handle: "out", target: yolo.id, target_handle: "in" },
+        { id: "e3", source: yolo.id, source_handle: "out", target: cond.id, target_handle: "in" },
+        { id: "e4", source: cond.id, source_handle: "true", target: vlmYolo.id, target_handle: "in" },
+        { id: "e5", source: cond.id, source_handle: "false", target: dino.id, target_handle: "in" },
+        { id: "e6", source: vlmYolo.id, source_handle: "out", target: merge.id, target_handle: "in" },
+        { id: "e7", source: dino.id, source_handle: "out", target: merge.id, target_handle: "in" },
+        { id: "e8", source: merge.id, source_handle: "out", target: end.id, target_handle: "in" },
+      ],
+    })
+
+    expect(val.valid).toBe(true)
+    expect(val.prelabel_compatible).toBe(true)
+    expect(val.prelabel.needs_ok_samples).toBe(false)
+    const yoloStep = val.prelabel.steps.find((s) => s.node_key === "yolo_1")!
+    expect(yoloStep.params.model_id).toBe(9)
+    const ifStep = val.prelabel.steps.find((s) => s.node_key === "if_yolo")!
+    expect(ifStep.params.compiled_conditions).toEqual([
+      { source_step_index: yoloStep.step_index, source_output: "box_count", operator: "gt", value: "0" },
+    ])
+    const vlmStep = val.prelabel.steps.find((s) => s.node_key === "vlm_yolo")!
+    const dinoStep = val.prelabel.steps.find((s) => s.node_key === "dino_boot")!
+    const mergeStep = val.prelabel.steps.find((s) => s.node_key === "triage_merge")!
+    expect(vlmStep.route_guards).toEqual([{ if_step_index: ifStep.step_index, branch: "true" }])
+    expect(dinoStep.route_guards).toEqual([{ if_step_index: ifStep.step_index, branch: "false" }])
+    expect(mergeStep.route_guards).toBeUndefined()
+    expect(val.prelabel.steps.every((s) => !s.disabled)).toBe(true)
+    expect(dg.params.mode).toBe("folder_and_visual")
+
+    // Round-trip: saving compiled prelabel steps back into a visual PipelineGraph preserves
+    // domain_group, YOLO warehouse_model binding, if_else conditions, and branch route_guards.
+    const rebuilt = buildGraphFromPrelabelSteps(val.prelabel.steps)
+    const rebuiltVal = validateGraphClient(rebuilt)
+    expect(rebuiltVal.valid).toBe(true)
+    expect(rebuiltVal.prelabel_compatible).toBe(true)
+    expect(rebuiltVal.prelabel.steps).toHaveLength(val.prelabel.steps.length)
+    const rebuiltYolo = rebuilt.nodes.find((n) => n.type === "yolo")!
+    expect(rebuiltYolo.binding?.mode).toBe("warehouse_model")
+    expect(rebuiltYolo.binding?.warehouse_model_id).toBe(9)
+    const rebuiltVlmStep = rebuiltVal.prelabel.steps.find((s) => s.model === "vlm")!
+    const rebuiltDinoStep = rebuiltVal.prelabel.steps.find((s) => s.model === "dinov2")!
+    const rebuiltIfStep = rebuiltVal.prelabel.steps.find((s) => s.model === "if_else")!
+    expect(rebuiltVlmStep.route_guards).toEqual([{ if_step_index: rebuiltIfStep.step_index, branch: "true" }])
+    expect(rebuiltDinoStep.route_guards).toEqual([{ if_step_index: rebuiltIfStep.step_index, branch: "false" }])
+  })
+
+  it("buildGraphFromPrelabelSteps round-trips 12-step yolo_leak_triage DAG preserving filter_a and dino_c < vlm ordering", () => {
+    const steps = [
+      { model: "domain_group" as const, title: "工况分组", params: { mode: "folder_and_visual" } },
+      { model: "yolo" as const, title: "YOLO 初检", params: { model_id: 12, conf: 0.05 } },
+      {
+        model: "if_else" as const,
+        title: "高置信分流",
+        params: {
+          logical_operator: "and",
+          compiled_conditions: [{ source_step_index: 1, source_output: "max_conf", operator: "gte", value: "0.25" }],
+        },
+      },
+      {
+        model: "box_filter" as const,
+        title: "桶 A 高置信过滤",
+        params: { min_score: 0.25, max_score: 1.0, max_boxes: 100, drop_rejected: true },
+        boxes_source_step: 1,
+        route_guards: [{ if_step_index: 2, branch: "true" as const }],
+      },
+      {
+        model: "if_else" as const,
+        title: "灰带分流",
+        params: {
+          logical_operator: "and",
+          compiled_conditions: [{ source_step_index: 1, source_output: "max_conf", operator: "gte", value: "0.05" }],
+        },
+        route_guards: [{ if_step_index: 2, branch: "false" as const }],
+      },
+      {
+        model: "dinov2" as const,
+        title: "桶 C1 记忆库",
+        params: { auto_bootstrap_ok: true, group_by: "domain_group" },
+        route_guards: [
+          { if_step_index: 2, branch: "false" as const },
+          { if_step_index: 4, branch: "false" as const },
+        ],
+      },
+      {
+        model: "opencv" as const,
+        title: "桶 C2 边缘黑帽",
+        params: { code: "def process(image, context):\n    return {'boxes': []}\n" },
+        route_guards: [
+          { if_step_index: 2, branch: "false" as const },
+          { if_step_index: 4, branch: "false" as const },
+        ],
+      },
+      {
+        model: "result_merge" as const,
+        title: "桶 C 融合",
+        params: {
+          strategy: "nms",
+          prefer_consensus: true,
+          enabled_inputs: { boxes_1: true, boxes_2: true },
+        },
+        merge_source_steps: [5, 6],
+        route_guards: [
+          { if_step_index: 2, branch: "false" as const },
+          { if_step_index: 4, branch: "false" as const },
+        ],
+      },
+      {
+        model: "vlm" as const,
+        title: "桶 A 复核",
+        params: {
+          mode: "review",
+          review_protocol: "context_3img",
+          drop_rejected: false,
+          preserve_labels: true,
+          use_pseudo_ok_ref: true,
+        },
+        boxes_source_step: 3,
+        route_guards: [{ if_step_index: 2, branch: "true" as const }],
+      },
+      {
+        model: "vlm" as const,
+        title: "桶 B 灰带",
+        params: {
+          mode: "review",
+          review_protocol: "context_3img",
+          fixed_label: "Other",
+          use_pseudo_ok_ref: true,
+        },
+        boxes_source_step: 1,
+        route_guards: [
+          { if_step_index: 2, branch: "false" as const },
+          { if_step_index: 4, branch: "true" as const },
+        ],
+      },
+      {
+        model: "vlm" as const,
+        title: "桶 C 终审",
+        params: {
+          mode: "review",
+          review_protocol: "context_3img",
+          fixed_label: "Other",
+          use_pseudo_ok_ref: true,
+        },
+        boxes_source_step: 7,
+        route_guards: [
+          { if_step_index: 2, branch: "false" as const },
+          { if_step_index: 4, branch: "false" as const },
+        ],
+      },
+      {
+        model: "result_merge" as const,
+        title: "三桶汇聚",
+        params: {
+          strategy: "concat",
+          triage_merge: true,
+          enabled_inputs: { boxes_1: true, boxes_2: true, boxes_3: true },
+        },
+        merge_source_steps: [8, 9, 10],
+      },
+    ]
+
+    const graph = buildGraphFromPrelabelSteps(steps)
+    const val = validateGraphClient(graph)
+    expect(val.valid).toBe(true)
+    expect(val.prelabel_compatible).toBe(true)
+    expect(val.prelabel.needs_ok_samples).toBe(false)
+    expect(val.prelabel.steps).toHaveLength(12)
+    // Non-mask concat/triage_merge must not falsely wire masks output on End.
+    const endNode = graph.nodes.find((n) => n.type === "end")!
+    expect(endNode.outputs.some((o) => o.key === "masks")).toBe(false)
+
+    const compiled = val.prelabel.steps
+    const filterStep = compiled.find((s) => s.model === "box_filter")!
+    const dinoStep = compiled.find((s) => s.model === "dinov2")!
+    const cvStep = compiled.find((s) => s.model === "opencv")!
+    const mergeCStep = compiled.find((s) => s.model === "result_merge" && s.title === "桶 C 融合")!
+    const finalMerge = compiled[compiled.length - 1]
+    const vlmSteps = compiled.filter((s) => s.model === "vlm")
+    expect(vlmSteps).toHaveLength(3)
+    expect(filterStep.route_guards).toHaveLength(1)
+    expect(filterStep.route_guards![0].branch).toBe("true")
+    expect(vlmSteps.find((s) => s.title === "桶 A 复核")!.boxes_source_step).toBe(filterStep.step_index)
+    // Even after autoLayoutGraph, dino_c, cv_c, and merge_c must strictly precede all three VLM steps!
+    for (const vlm of vlmSteps) {
+      expect(dinoStep.step_index).toBeLessThan(vlm.step_index)
+      expect(cvStep.step_index).toBeLessThan(vlm.step_index)
+      expect(mergeCStep.step_index).toBeLessThan(vlm.step_index)
+    }
+    expect(mergeCStep.heatmap_source_step).toBeUndefined()
+    expect(finalMerge.heatmap_source_step).toBeUndefined()
+    expect(finalMerge.model).toBe("result_merge")
+    expect(finalMerge.route_guards).toBeUndefined()
+    expect(dinoStep.route_guards).toHaveLength(2)
+    expect(dinoStep.route_guards!.map((g) => g.branch)).toEqual(["false", "false"])
+
+    // Disabling DINOv2 (boxes_1) in merge_c must cleanly disable dino_c without staying pinned.
+    const toggled = resolveDisabledDAGSteps(
+      compiled.map((s) =>
+        s.step_index === mergeCStep.step_index
+          ? { ...s, params: { ...s.params, enabled_inputs: { boxes_1: false, boxes_2: true } } }
+          : s
+      )
+    )
+    expect(toggled[dinoStep.step_index].disabled).toBe(true)
+    expect(toggled[cvStep.step_index].disabled).toBe(false)
   })
 })
 

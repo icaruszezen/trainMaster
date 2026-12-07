@@ -866,6 +866,11 @@ func (s *Service) runBoxFilterStep(ctx context.Context, jobID int64, stepIdx int
 		return
 	}
 
+	if _, _, err := s.skipUnroutedImagesForStep(ctx, jobID, stepIdx, step); err != nil {
+		s.failJob(jobID, "处理后处理步骤分支路由失败："+err.Error(), "")
+		return
+	}
+
 	var preDone int
 	_ = s.db.QueryRow(ctx, `SELECT count(*) FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index >= $2`, jobID, stepIdx).Scan(&preDone)

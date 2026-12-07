@@ -47,6 +47,13 @@ var ModelCatalog = []ModelSpec{
 			"aug_filter":           "none",
 			"aug_filter_kernel":    5,
 			"align_impl":           "none",
+			"group_by":             "none",
+			"auto_bootstrap_ok":    false,
+			"bootstrap_keep_ratio": 0.70,
+			"bootstrap_min_ok":     20,
+			"bootstrap_max_ok":     60,
+			"bootstrap_fallback":   "musc",
+			"de_reflection":        false,
 			"max_boxes":            3,
 			"score_threshold":      0.45,
 			"min_area":             120,
@@ -86,6 +93,13 @@ var ModelCatalog = []ModelSpec{
 			"aug_filter":           "none",
 			"aug_filter_kernel":    5,
 			"align_impl":           "none",
+			"group_by":             "none",
+			"auto_bootstrap_ok":    false,
+			"bootstrap_keep_ratio": 0.70,
+			"bootstrap_min_ok":     20,
+			"bootstrap_max_ok":     60,
+			"bootstrap_fallback":   "musc",
+			"de_reflection":        false,
 			"max_boxes":            2,
 			"score_threshold":      0.50,
 			"min_area":             120,
@@ -381,6 +395,11 @@ var ModelCatalog = []ModelSpec{
 			"hint":                 "",
 			"whole_image_mode":     false,
 			"drop_rejected":        true,
+			"preserve_labels":      false,
+			"fixed_label":          "",
+			"crop_expand":          3.0,
+			"min_crop_px":          140,
+			"use_pseudo_ok_ref":    false,
 			"max_boxes":            20,
 		},
 	},
@@ -398,6 +417,55 @@ var ModelCatalog = []ModelSpec{
 		ProducesHeatmaps: true,
 		Weights:          []WeightFileSpec{},
 		DefaultParams:    OpenCVDefaultParams(),
+	},
+	{
+		Key:            ModelYOLO,
+		Name:           "YOLO 模型仓库推理",
+		Category:       "detection",
+		Description:    "加载 TrainMaster 模型仓库中已训练或上传的 Ultralytics YOLO 权重执行高速检测/分割，支持极低阈值初筛（如 conf=0.05）并输出最高置信度 max_conf 供下游条件分流。",
+		Execution:      "trainer",
+		Venv:           "prelabel-core",
+		License:        "仓库权重",
+		NeedsOKSamples: false,
+		ProducesBoxes:  true,
+		ProducesMasks:  true,
+		Weights:        []WeightFileSpec{},
+		DefaultParams: map[string]any{
+			"model_id": 0,
+			"conf":     0.05,
+			"iou":      0.45,
+			"imgsz":    640,
+			"max_det":  100,
+		},
+	},
+	{
+		Key:               ModelDomainGroup,
+		Name:              "自动工况分组（DomainGroup）",
+		Category:          "vision",
+		Description:       "按目录结构、图像尺寸与 DINOv2-S/14 全局视觉特征自动聚类多工况/多相机子域，为下游分域伪 OK 自举建库与同域正常对照匹配提供 domain_group 标签。",
+		Execution:         "trainer",
+		Venv:              "prelabel-core",
+		License:           "Apache-2.0",
+		NeedsOKSamples:    false,
+		SupportsBatchMode: true,
+		Weights: []WeightFileSpec{
+			{
+				Path:        "dinov2_vits14_pretrain.pth",
+				IsDir:       false,
+				Optional:    true,
+				Description: "DINOv2 ViT-S/14 预训练权重（folder 模式下可不安装）",
+				ApproxSize:  "85 MB",
+				DownloadURL: "https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth",
+			},
+		},
+		DefaultParams: map[string]any{
+			"mode":                "folder_and_visual",
+			"clusters_per_folder": 3,
+			"max_clusters":        24,
+			"min_cluster_size":    12,
+			"size_weight":         0.35,
+			"image_size":          224,
+		},
 	},
 }
 
@@ -593,6 +661,254 @@ var RecommendedPresets = []WorkflowPreset{
 					"votes":                1,
 					"workers":              4,
 					"drop_rejected":        true,
+				},
+			},
+		},
+	},
+	{
+		Key:              "yolo_leak_triage",
+		Name:             "YOLO 漏检挖掘与全量智能分层审图（自动工况分组 → YOLO 三桶分流 → 伪 OK 自举 DINOv2 + OpenCV → VLM）",
+		Badge:            "YOLO 漏检 · 无需 OK",
+		Category:         "vlm",
+		Description:      "无需外部 OK 数据集！只需为第 2 步绑定一个模型仓库中的 YOLO 模型，即可自动按目录+视觉特征聚类工况子域，低阈值初筛分三桶（桶 A ≥0.25 经高置信过滤后 VLM 复核不删框；桶 B 0.05–0.25 灰带捞回漏检；桶 C 零框池自动分域伪 OK 自举 DINOv2 + OpenCV 互补深挖），自动生成 P0/P1/P2b/P2a/P3 五级风险分桶审图任务。",
+		NeedsOKSamples:   false,
+		UsesVLM:          true,
+		ProducesHeatmaps: true,
+		Steps: []PresetStep{
+			{
+				Model:   ModelDomainGroup,
+				NodeKey: "domain_1",
+				Title:   "自动工况子域聚类",
+				Params: map[string]any{
+					"mode":                "folder_and_visual",
+					"clusters_per_folder": 3,
+					"max_clusters":        24,
+					"min_cluster_size":    12,
+					"size_weight":         0.35,
+					"image_size":          224,
+				},
+			},
+			{
+				Model:   ModelYOLO,
+				NodeKey: "yolo_1",
+				Title:   "YOLO 低阈值初筛 (conf=0.05)",
+				Params: map[string]any{
+					"model_id": 0,
+					"conf":     0.05,
+					"iou":      0.45,
+					"imgsz":    640,
+					"max_det":  100,
+				},
+			},
+			{
+				Model:   ModelIfElse,
+				NodeKey: "if_high",
+				Title:   "桶 A 分流（conf ≥ 0.25）",
+				Params: map[string]any{
+					"logical_operator": "and",
+					"conditions": []map[string]any{
+						{
+							"id":             "cond_high_conf",
+							"source_node_id": "yolo_1",
+							"source_output":  "max_conf",
+							"operator":       "gte",
+							"value":          "0.25",
+						},
+					},
+					"compiled_conditions": []CompiledCondition{
+						{SourceStepIndex: 1, SourceOutput: "max_conf", Operator: "gte", Value: "0.25"},
+					},
+				},
+			},
+			{
+				Model:           ModelBoxFilter,
+				NodeKey:         "filter_a",
+				Title:           "桶 A · 高置信过滤 (conf ≥ 0.25)",
+				BoxesSourceStep: intPtr(1),
+				RouteGuards:     []RouteGuard{{IfStepIndex: 2, Branch: "true"}},
+				Params: map[string]any{
+					"min_score":     0.25,
+					"max_score":     1.0,
+					"min_area":      0,
+					"min_box_frac":  0.0,
+					"max_box_frac":  1.0,
+					"nms_iou":       0.0,
+					"contain_thr":   0.0,
+					"max_boxes":     100,
+					"drop_rejected": true,
+				},
+			},
+			{
+				Model:       ModelIfElse,
+				NodeKey:     "if_gray",
+				Title:       "桶 B 分流（0.05 ≤ conf < 0.25）",
+				RouteGuards: []RouteGuard{{IfStepIndex: 2, Branch: "false"}},
+				Params: map[string]any{
+					"logical_operator": "and",
+					"conditions": []map[string]any{
+						{
+							"id":             "cond_gray_conf",
+							"source_node_id": "yolo_1",
+							"source_output":  "max_conf",
+							"operator":       "gte",
+							"value":          "0.05",
+						},
+					},
+					"compiled_conditions": []CompiledCondition{
+						{SourceStepIndex: 1, SourceOutput: "max_conf", Operator: "gte", Value: "0.05"},
+					},
+				},
+			},
+			{
+				Model:       ModelDINOv2,
+				NodeKey:     "dino_c",
+				Title:       "桶 C1 · 分域伪 OK 自举 DINOv2",
+				RouteGuards: []RouteGuard{{IfStepIndex: 2, Branch: "false"}, {IfStepIndex: 4, Branch: "false"}},
+				Params: map[string]any{
+					"method":               "memory_bank",
+					"backbone":             "dinov2_vits14",
+					"image_size":           518,
+					"group_by":             "domain_group",
+					"auto_bootstrap_ok":    true,
+					"bootstrap_keep_ratio": 0.70,
+					"bootstrap_min_ok":     20,
+					"bootstrap_max_ok":     60,
+					"bootstrap_fallback":   "musc",
+					"de_reflection":        true,
+					"calibration_mode":     "p99",
+					"threshold_multiplier": 0.72,
+					"box_source":           "heat",
+					"heat_ratio":           0.55,
+					"min_core_ratio":       0.20,
+					"peak_window":          3,
+					"max_boxes":            5,
+					"min_area":             64,
+					"default_label":        "Other",
+				},
+			},
+			{
+				Model:       ModelOpenCV,
+				NodeKey:     "cv_c",
+				Title:       "桶 C2 · OpenCV 边缘崩缺 + 表面黑帽",
+				RouteGuards: []RouteGuard{{IfStepIndex: 2, Branch: "false"}, {IfStepIndex: 4, Branch: "false"}},
+				Params: map[string]any{
+					"template_key":    "side_edge_blackhat",
+					"code":            IndustrialSideEdgeBlackhatPyCode,
+					"timeout_seconds": 30,
+					"default_label":   "Other",
+					"user_params": map[string]any{
+						"blackhat_kernel":             15,
+						"blackhat_thresh":             34,
+						"min_area":                    28,
+						"max_aspect_ratio":            6.0,
+						"bottom_chamfer_exclude_frac": 0.08,
+						"max_boxes":                   5,
+						"label":                       "Other",
+					},
+				},
+			},
+			{
+				Model:             ModelResultMerge,
+				NodeKey:           "merge_c",
+				Title:             "桶 C · 双路互补候选融合",
+				MergeSourceSteps:  []int{5, 6},
+				MergeSourceLabels: []string{"DINOv2 记忆库", "OpenCV 边缘黑帽"},
+				RouteGuards:       []RouteGuard{{IfStepIndex: 2, Branch: "false"}, {IfStepIndex: 4, Branch: "false"}},
+				Params: map[string]any{
+					"strategy":         "nms",
+					"iou_threshold":    0.45,
+					"prefer_consensus": true,
+					"label_conflict":   "highest_score",
+					"default_label":    "Other",
+					"enabled_inputs": map[string]bool{
+						"boxes_1": true,
+						"boxes_2": true,
+					},
+					"branch_labels": map[string]string{
+						"boxes_1": "DINOv2 记忆库",
+						"boxes_2": "OpenCV 边缘黑帽",
+					},
+				},
+			},
+			{
+				Model:           ModelVLM,
+				NodeKey:         "vlm_a",
+				Title:           "桶 A · VLM 复核（只标存疑不删框）",
+				BoxesSourceStep: intPtr(3),
+				RouteGuards:     []RouteGuard{{IfStepIndex: 2, Branch: "true"}},
+				Params: map[string]any{
+					"mode":              "review",
+					"review_protocol":   "context_3img",
+					"crop_expand":       3.0,
+					"min_crop_px":       140,
+					"drop_rejected":     false,
+					"preserve_labels":   true,
+					"use_pseudo_ok_ref": true,
+					"disable_thinking":  true,
+					"cloud_mode":        "off",
+					"votes":             1,
+					"workers":           6,
+				},
+			},
+			{
+				Model:           ModelVLM,
+				NodeKey:         "vlm_b",
+				Title:           "桶 B · 灰带漏检 VLM 审核",
+				BoxesSourceStep: intPtr(1),
+				RouteGuards:     []RouteGuard{{IfStepIndex: 2, Branch: "false"}, {IfStepIndex: 4, Branch: "true"}},
+				Params: map[string]any{
+					"mode":              "review",
+					"review_protocol":   "context_3img",
+					"crop_expand":       3.0,
+					"min_crop_px":       140,
+					"drop_rejected":     true,
+					"fixed_label":       "Other",
+					"use_pseudo_ok_ref": true,
+					"disable_thinking":  true,
+					"cloud_mode":        "off",
+					"votes":             1,
+					"workers":           6,
+				},
+			},
+			{
+				Model:           ModelVLM,
+				NodeKey:         "vlm_c",
+				Title:           "桶 C · 漏检候选 VLM 终审",
+				BoxesSourceStep: intPtr(7),
+				RouteGuards:     []RouteGuard{{IfStepIndex: 2, Branch: "false"}, {IfStepIndex: 4, Branch: "false"}},
+				Params: map[string]any{
+					"mode":              "review",
+					"review_protocol":   "context_3img",
+					"crop_expand":       3.0,
+					"min_crop_px":       140,
+					"drop_rejected":     true,
+					"fixed_label":       "Other",
+					"use_pseudo_ok_ref": true,
+					"disable_thinking":  true,
+					"cloud_mode":        "off",
+					"votes":             1,
+					"workers":           6,
+				},
+			},
+			{
+				Model:             ModelResultMerge,
+				NodeKey:           "merge_final",
+				Title:             "三桶结果汇聚与五级风险分桶",
+				MergeSourceSteps:  []int{8, 9, 10},
+				MergeSourceLabels: []string{"桶 A · YOLO 复核", "桶 B · 灰带漏检", "桶 C · 零框深挖"},
+				Params: map[string]any{
+					"strategy":     "concat",
+					"triage_merge": true,
+					"enabled_inputs": map[string]bool{
+						"boxes_1": true,
+						"boxes_2": true,
+						"boxes_3": true,
+					},
+					"branch_labels": map[string]string{
+						"boxes_1": "桶 A · YOLO 复核",
+						"boxes_2": "桶 B · 灰带漏检",
+						"boxes_3": "桶 C · 零框深挖",
+					},
 				},
 			},
 		},
@@ -1075,9 +1391,9 @@ func ValidModelKey(key string) bool {
 }
 
 // ValidStepKey reports whether key is a valid executable pre-annotation pipeline step
-// (any of the 12 AI/OpenCV models OR deterministic server-side box_filter / result_merge).
+// (any local/server model OR deterministic server-side box_filter / result_merge / if_else).
 func ValidStepKey(key string) bool {
-	return ValidModelKey(key) || key == ModelBoxFilter || key == ModelResultMerge
+	return ValidModelKey(key) || key == ModelBoxFilter || key == ModelResultMerge || key == ModelIfElse
 }
 
 // BoxFilterDefaultParams returns default deterministic box post-processing parameters.
@@ -1132,7 +1448,7 @@ func OpenCVDefaultParams() map[string]any {
 	}
 }
 
-// LocalModelKeys lists the 11 models that run on training nodes (10 AI models + OpenCV Python runner).
+// LocalModelKeys lists models that run on training nodes.
 var LocalModelKeys = []string{
 	ModelDINOv2,
 	ModelAnomalib,
@@ -1145,6 +1461,8 @@ var LocalModelKeys = []string{
 	ModelSAM2,
 	ModelSAM3,
 	ModelOpenCV,
+	ModelYOLO,
+	ModelDomainGroup,
 }
 
 // IsLocalModel reports whether model executes on a GPU/CPU training node.
@@ -1220,11 +1538,18 @@ func StepRequiresInputBoxes(model string, params map[string]any) bool {
 	}
 }
 
-// StepUsesBatchMode reports whether a step relies on cross-image batch mutual scoring / zero-shot PCA
-// and therefore must execute via the trainer batch queue rather than auto-binding to a single-image service.
+// StepUsesBatchMode reports whether a step relies on cross-image batch mutual scoring,
+// global domain clustering, or multi-subdomain pseudo-OK bootstrapping and therefore
+// must execute via the trainer batch queue rather than auto-binding to a single-image service.
 func StepUsesBatchMode(model string, params map[string]any) bool {
-	if model == ModelMuSc {
+	if model == ModelMuSc || model == ModelDomainGroup {
 		return true
+	}
+	if model == ModelDINOv2 || model == ModelAnomalib {
+		groupBy := strings.ToLower(strings.TrimSpace(strParam(params, "group_by", "none")))
+		if (groupBy != "" && groupBy != "none") || boolParam(params, "auto_bootstrap_ok", false) {
+			return true
+		}
 	}
 	if model == ModelDINOv2 {
 		method := strings.ToLower(strings.TrimSpace(strParam(params, "method", "subspacead")))
@@ -1234,10 +1559,14 @@ func StepUsesBatchMode(model string, params map[string]any) bool {
 }
 
 // StepRequiresOKSamples reports whether a step requires OK positive samples.
-// DINOv2 with batch_zero_shot=true (SubspaceAD batch PCA), Anomalib WinCLIP, and MuSc require zero OK samples.
+// DINOv2 with batch_zero_shot=true (SubspaceAD batch PCA), Anomalib WinCLIP,
+// auto_bootstrap_ok=true (pseudo-OK bootstrapping), and MuSc require zero external OK samples.
 func StepRequiresOKSamples(model string, params map[string]any) bool {
 	spec, ok := FindModelSpec(model)
 	if !ok || !spec.NeedsOKSamples {
+		return false
+	}
+	if (model == ModelDINOv2 || model == ModelAnomalib) && boolParam(params, "auto_bootstrap_ok", false) {
 		return false
 	}
 	if model == ModelDINOv2 {

@@ -58,6 +58,20 @@ export type ReviewModelRef = {
   class_names: string[]
 }
 
+/** AI 智能分桶优先级（与后端 `reviewfile.AIBucket*` 一致）。 */
+export type ReviewAIBucket =
+  | "p0_leak"
+  | "p1_suspect"
+  | "p2_yolo_fp"
+  | "p2_yolo_ok"
+  | "p3_ok"
+
+/** AI 智能分桶图片数（仅携带分桶信息的审图任务返回）。 */
+export type ReviewBucketCounts = Record<ReviewAIBucket, number>
+
+/** 图片列表排序方式：任务顺序（默认）或按 AI 风险分降序。 */
+export type ReviewImageSort = "position" | "risk_desc"
+
 /** 审图任务（或其中一个数据集）的图片数，读取时统计。 */
 export type ReviewCounts = {
   total: number
@@ -72,6 +86,8 @@ export type ReviewCounts = {
   edited: number
   /** 合并过到数据集（进了某个审图版本）。 */
   merged: number
+  /** AI 智能分桶统计（无分桶信息时省略）。 */
+  bucket_counts?: ReviewBucketCounts | null
 }
 
 /** 审图任务中的一个数据集：在任务文件夹与审图包中的文件夹名，以及它的图片数。 */
@@ -212,7 +228,12 @@ export type ReviewImageAIBox = {
   label: string
   score: number
   source_model?: string
-  review_status?: "vlm_labeled" | "vlm_dropped" | "needs_review" | string
+  review_status?:
+    | "vlm_labeled"
+    | "vlm_dropped"
+    | "needs_review"
+    | "vlm_conflict"
+    | string
   rejected?: boolean
   vlm?: ReviewImageAIBoxVLM
   review_panel_url?: string
@@ -235,6 +256,9 @@ export type ReviewImageVerdict = {
 /** 智能预标注写入审图图片的 AI 辅助元数据。 */
 export type ReviewImageAIMetadata = {
   prelabel_job_id?: number
+  triage_bucket?: ReviewAIBucket | string
+  risk_score?: number
+  domain_group?: string
   boxes?: ReviewImageAIBox[]
   image_verdict?: ReviewImageVerdict | null
   heatmap_url?: string
@@ -355,6 +379,10 @@ export type ReviewImage = {
   merged_at: string | null
   /** 审图标注文件的版本，`""` 为没有文件（还没有识别、识别失败且没有修改）。 */
   annotation_version: string
+  /** AI 漏检分桶标签（仅预标注分桶任务携带）。 */
+  ai_bucket?: ReviewAIBucket | ""
+  /** AI 漏检风险评分（0–1，越高越需优先复核）。 */
+  ai_risk_score?: number
 }
 
 /** 模型识别出的框（不会被修改）。 */
@@ -445,6 +473,10 @@ export type ReviewImageFilters = {
   edited: "all" | "edited" | "unedited"
   boxes: "all" | "with" | "without"
   inference: "all" | "failed"
+  /** AI 漏检分桶筛选；省略或 `"all"` 为全部。 */
+  aiBucket?: "all" | ReviewAIBucket
+  /** 排序方式；省略或 `"position"` 为默认顺序，`"risk_desc"` 为按风险分降序。 */
+  sort?: ReviewImageSort
 }
 
 export const ALL_REVIEW_IMAGES: ReviewImageFilters = {
@@ -469,6 +501,12 @@ export function reviewImageFilterParams(
   if (filters.edited !== "all") params.edited = filters.edited
   if (filters.boxes !== "all") params.boxes = filters.boxes
   if (filters.inference !== "all") params.inference = filters.inference
+  if (filters.aiBucket && filters.aiBucket !== "all") {
+    params.ai_bucket = filters.aiBucket
+  }
+  if (filters.sort && filters.sort !== "position") {
+    params.sort = filters.sort
+  }
   return params
 }
 
@@ -745,6 +783,32 @@ export function setReviewImageStatus(
   )
 }
 
+export type BatchReviewStatusInput = {
+  status: ReviewImageStatus
+  ai_bucket?: ReviewAIBucket
+  dataset_id?: number
+  current_status?: ReviewStatusFilter
+  max_risk_score?: number
+  image_ids?: number[]
+}
+
+export type BatchReviewStatusResult = {
+  updated: number
+}
+
+/** 批量更新符合条件的图片审核状态（如一键通过 P3 高置信 OK 图片）；平台与本地审图程序通用。 */
+export function batchSetReviewStatus(
+  source: ReviewSource,
+  input: BatchReviewStatusInput
+) {
+  return apiSend<BatchReviewStatusResult>(
+    "POST",
+    `${source.base}/batch-status`,
+    input,
+    withSourceHeaders(source)
+  )
+}
+
 function withSourceHeaders(
   source: ReviewSource,
   init?: RequestInit
@@ -937,6 +1001,8 @@ export type CreateReviewPackageInput = {
   statuses?: ReviewImageStatus[]
   /** 只包含这些数据集的图片；省略为全部。 */
   dataset_ids?: number[]
+  /** 只包含这些 AI 分桶的图片；省略为全部。 */
+  ai_buckets?: ReviewAIBucket[]
 }
 
 /**

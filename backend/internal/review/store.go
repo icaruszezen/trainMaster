@@ -219,9 +219,15 @@ func (c *Counts) add(o Counts) {
 	c.NeedsSample += o.NeedsSample
 	c.Edited += o.Edited
 	c.Merged += o.Merged
+	if o.BucketCounts != nil {
+		if c.BucketCounts == nil {
+			c.BucketCounts = &BucketCounts{}
+		}
+		c.BucketCounts.add(o.BucketCounts)
+	}
 }
 
-// queryCounts counts the images of reviews per dataset.
+// queryCounts counts the images of reviews per dataset (including AI triage buckets when present).
 func queryCounts(ctx context.Context, q querier, reviewIDs []int64) (map[countKey]Counts, error) {
 	rows, err := q.Query(ctx, `SELECT review_id, dataset_id, count(*),
 			count(*) FILTER (WHERE inferred),
@@ -238,9 +244,31 @@ func queryCounts(ctx context.Context, q querier, reviewIDs []int64) (map[countKe
 	out := map[countKey]Counts{}
 	var k countKey
 	var c Counts
-	_, err = pgx.ForEachRow(rows, []any{&k.review, &k.dataset, &c.Total, &c.Inferred, &c.InferenceFailed,
+	if _, err = pgx.ForEachRow(rows, []any{&k.review, &k.dataset, &c.Total, &c.Inferred, &c.InferenceFailed,
 		&c.Pending, &c.Approved, &c.NeedsSample, &c.Edited, &c.Merged}, func() error {
 		out[k] = c
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	bRows, err := q.Query(ctx, `SELECT review_id, dataset_id, ai_bucket, count(*)
+		FROM review_images
+		WHERE review_id = ANY($1) AND ai_bucket <> ''
+		GROUP BY review_id, dataset_id, ai_bucket`, reviewIDs)
+	if err != nil {
+		return nil, err
+	}
+	var bk countKey
+	var bucket string
+	var cnt int
+	_, err = pgx.ForEachRow(bRows, []any{&bk.review, &bk.dataset, &bucket, &cnt}, func() error {
+		entry := out[bk]
+		if entry.BucketCounts == nil {
+			entry.BucketCounts = &BucketCounts{}
+		}
+		entry.BucketCounts.addBucket(bucket, cnt)
+		out[bk] = entry
 		return nil
 	})
 	return out, err
@@ -314,7 +342,7 @@ func collectMerges(rows pgx.Rows, err error) ([]Merge, error) {
 const imageColumns = `ri.id, ri.review_id, ri.dataset_id, ri.image_id, ri.position, ri.rel_path, ri.file_name,
 	ri.package_path, ri.annotation_path, ri.width, ri.height, ri.image_version, ri.inferred, ri.inference_error,
 	ri.object_count, ri.labels, jsonb_array_length(ri.predictions), ri.edited, ri.status, ri.revision,
-	ri.reviewed_at, ri.merged_at, ri.annotation_version`
+	ri.reviewed_at, ri.merged_at, ri.annotation_version, ri.ai_bucket, ri.ai_risk_score`
 
 func scanImage(row pgx.Row) (Image, error) {
 	var img Image
@@ -322,7 +350,7 @@ func scanImage(row pgx.Row) (Image, error) {
 	err := row.Scan(&img.ID, &img.ReviewID, &img.DatasetID, &img.ImageID, &img.Position, &img.Path, &img.FileName,
 		&img.PackagePath, &img.AnnotationPath, &img.Width, &img.Height, &img.ImageVersion, &img.Inferred,
 		&img.InferenceError, &img.ObjectCount, &labels, &img.PredictionCount, &img.Edited, &img.Status, &img.Revision,
-		&img.ReviewedAt, &img.MergedAt, &img.AnnotationVersion)
+		&img.ReviewedAt, &img.MergedAt, &img.AnnotationVersion, &img.AIBucket, &img.AIRiskScore)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return img, errImageNotFound
 	}
@@ -387,6 +415,7 @@ func queryImageRow(ctx context.Context, q querier, reviewID, imageID int64, forU
 		&img.Position, &img.Path, &img.FileName, &img.PackagePath, &img.AnnotationPath, &img.Width, &img.Height,
 		&img.ImageVersion, &img.Inferred, &img.InferenceError, &img.ObjectCount, &labels, &img.PredictionCount,
 		&img.Edited, &img.Status, &img.Revision, &img.ReviewedAt, &img.MergedAt, &img.AnnotationVersion,
+		&img.AIBucket, &img.AIRiskScore,
 		&r.predictions, &r.aiMetadata, &r.uploadPackageID, &r.uploadRevision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, errImageNotFound

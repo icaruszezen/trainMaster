@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/icaruszezen/trainmaster/backend/internal/model"
 )
 
 func decodeOptional(data []byte) (image.Image, error) {
@@ -56,32 +58,55 @@ func (s *Service) claimInvoke(ctx context.Context, nodeID int64) (any, error) {
 			if !s.nodeCanRunModel(ctx, nodeID, c.model) {
 				continue
 			}
+			var req InvokeInput
+			_ = json.Unmarshal(c.request, &req)
+			var invWarehouseModel *StepWarehouseModel
+			invModelURL := ""
+			if c.model == ModelYOLO {
+				mid := int64(intParam(req.Params, "model_id", 0))
+				if mid <= 0 || s.models == nil {
+					continue
+				}
+				m, merr := s.models.GetModel(ctx, mid)
+				if merr != nil {
+					continue
+				}
+				invWarehouseModel = &StepWarehouseModel{
+					ID:          m.ID,
+					FileName:    m.FileName,
+					Task:        m.Task,
+					YOLOVersion: m.YOLOVersion,
+					SizeBytes:   m.SizeBytes,
+					SHA256:      m.SHA256,
+				}
+				invModelURL = fmt.Sprintf("/api/v1/compute/agent/prelabel/invocations/%d/model", c.id)
+			}
 			if _, err := tx.Exec(ctx, `UPDATE prelabel_invocations
 				SET status = 'running', node_id = $2, attempts = attempts + 1,
 					lease_expires_at = now() + $3::interval, started_at = coalesce(started_at, now())
 				WHERE id = $1`, c.id, nodeID, fmt.Sprintf("%d seconds", leaseSec())); err != nil {
 				return err
 			}
-			var req InvokeInput
-			_ = json.Unmarshal(c.request, &req)
 			dev := strings.TrimSpace(c.targetDevice)
 			if dev == "" {
 				dev = strings.TrimSpace(req.Device)
 			}
 			t := &InvokeTask{
-				Kind:         TaskKindInvoke,
-				ID:           c.id,
-				Model:        c.model,
-				Device:       dev,
-				Params:       req.Params,
-				ImageB64:     req.ImageB64,
-				ReferenceB64: req.ReferenceB64,
-				Boxes:        req.Boxes,
-				Points:       req.Points,
-				WeightsURL:   fmt.Sprintf("/api/v1/compute/agent/prelabel/weights/%s", c.model),
-				LeaseSeconds: leaseSec(),
-				CompleteURL:  fmt.Sprintf("/api/v1/compute/agent/prelabel/invocations/%d/complete", c.id),
-				FailURL:      fmt.Sprintf("/api/v1/compute/agent/prelabel/invocations/%d/fail", c.id),
+				Kind:           TaskKindInvoke,
+				ID:             c.id,
+				Model:          c.model,
+				Device:         dev,
+				Params:         req.Params,
+				ImageB64:       req.ImageB64,
+				ReferenceB64:   req.ReferenceB64,
+				Boxes:          req.Boxes,
+				Points:         req.Points,
+				WarehouseModel: invWarehouseModel,
+				ModelURL:       invModelURL,
+				WeightsURL:     fmt.Sprintf("/api/v1/compute/agent/prelabel/weights/%s", c.model),
+				LeaseSeconds:   leaseSec(),
+				CompleteURL:    fmt.Sprintf("/api/v1/compute/agent/prelabel/invocations/%d/complete", c.id),
+				FailURL:        fmt.Sprintf("/api/v1/compute/agent/prelabel/invocations/%d/fail", c.id),
 			}
 			if req.DatasetID > 0 && req.ImageID > 0 {
 				t.ImageURL = fmt.Sprintf("/api/v1/compute/agent/prelabel/dataset-images/%d/%d/file", req.DatasetID, req.ImageID)
@@ -213,6 +238,29 @@ func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 				continue
 			}
 
+			// Resolve optional warehouse YOLO model metadata before claiming.
+			var stepWarehouseModel *StepWarehouseModel
+			stepModelURL := ""
+			if st.Model == ModelYOLO {
+				mid := int64(intParam(st.Params, "model_id", 0))
+				if mid <= 0 || s.models == nil {
+					continue
+				}
+				m, merr := s.models.GetModel(ctx, mid)
+				if merr != nil {
+					continue
+				}
+				stepWarehouseModel = &StepWarehouseModel{
+					ID:          m.ID,
+					FileName:    m.FileName,
+					Task:        m.Task,
+					YOLOVersion: m.YOLOVersion,
+					SizeBytes:   m.SizeBytes,
+					SHA256:      m.SHA256,
+				}
+				stepModelURL = fmt.Sprintf("/api/v1/compute/agent/prelabel/jobs/%d/steps/%d/model", c.id, c.idx)
+			}
+
 			var targetTotal, remaining int
 			if err := tx.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE last_step_index < $2)
 				FROM prelabel_job_images WHERE job_id = $1 AND role = 'target'`, c.id, c.idx).Scan(&targetTotal, &remaining); err != nil {
@@ -223,14 +271,14 @@ func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 			okImgs := []StepTaskImage{}
 			spec, hasSpec := FindModelSpec(st.Model)
 			if (hasSpec && spec.NeedsOKSamples) || st.Model == ModelOpenCV || st.ProcessOKSamples {
-				okRows, err := tx.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, file_name, role, width, height
+				okRows, err := tx.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, file_name, role, width, height, domain_group
 					FROM prelabel_job_images WHERE job_id = $1 AND role <> 'target' ORDER BY position`, c.id)
 				if err != nil {
 					return err
 				}
 				for okRows.Next() {
 					var ti StepTaskImage
-					if okRows.Scan(&ti.ID, &ti.DatasetID, &ti.ImageID, &ti.RelPath, &ti.FileName, &ti.Role, &ti.Width, &ti.Height) == nil {
+					if okRows.Scan(&ti.ID, &ti.DatasetID, &ti.ImageID, &ti.RelPath, &ti.FileName, &ti.Role, &ti.Width, &ti.Height, &ti.DomainGroup) == nil {
 						ti.URL = fmt.Sprintf("/api/v1/compute/agent/prelabel/dataset-images/%d/%d/file", ti.DatasetID, ti.ImageID)
 						if st.OKSamplesSourceStep != nil && *st.OKSamplesSourceStep >= 0 {
 							fname := stepOKImageFileName(*st.OKSamplesSourceStep, ti.ID)
@@ -264,6 +312,8 @@ func (s *Service) claimStep(ctx context.Context, nodeID int64) (any, error) {
 				Device:           dev,
 				Params:           st.Params,
 				Calibration:      c.calibration,
+				WarehouseModel:   stepWarehouseModel,
+				ModelURL:         stepModelURL,
 				LeaseSeconds:     leaseSec(),
 				OKImages:         okImgs,
 				ProcessOKSamples: st.Model == ModelOpenCV && st.ProcessOKSamples,
@@ -411,6 +461,62 @@ func (s *Service) renewStepLease(ctx context.Context, jobID int64, stepIdx int, 
 	return err
 }
 
+// OpenInvokeModel opens the warehouse YOLO .pt file bound to a ModelYOLO single-image invocation.
+func (s *Service) OpenInvokeModel(ctx context.Context, invID, nodeID int64) (*model.File, error) {
+	if s.models == nil {
+		return nil, &Error{Kind: ErrConflict, Message: "模型仓库服务不可用"}
+	}
+	var modelKey string
+	var reqRaw json.RawMessage
+	var assignedNode *int64
+	var status string
+	err := s.db.QueryRow(ctx, `SELECT model, request, node_id, status FROM prelabel_invocations WHERE id = $1`, invID).
+		Scan(&modelKey, &reqRaw, &assignedNode, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, &Error{Kind: ErrNotFound, Message: "单图调用记录不存在"}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if status != StatusRunning || assignedNode == nil || *assignedNode != nodeID {
+		return nil, &Error{Kind: ErrConflict, Message: "当前节点未持有该单图调用任务的执行租约"}
+	}
+	if modelKey != ModelYOLO {
+		return nil, &Error{Kind: ErrBadRequest, Message: "当前单图调用不是 YOLO 仓库模型任务"}
+	}
+	var req InvokeInput
+	_ = json.Unmarshal(reqRaw, &req)
+	mid := int64(intParam(req.Params, "model_id", 0))
+	if mid <= 0 {
+		return nil, &Error{Kind: ErrBadRequest, Message: "YOLO 单图调用未绑定仓库模型 ID"}
+	}
+	_, _ = s.db.Exec(ctx, `UPDATE prelabel_invocations SET lease_expires_at = now() + $2::interval WHERE id = $1`,
+		invID, fmt.Sprintf("%d seconds", leaseSec()))
+	return s.models.OpenModelFile(ctx, mid)
+}
+
+// OpenStepModel opens the warehouse YOLO .pt file bound to a ModelYOLO prelabel step.
+func (s *Service) OpenStepModel(ctx context.Context, jobID int64, stepIdx int, nodeID int64) (*model.File, error) {
+	if err := s.renewStepLease(ctx, jobID, stepIdx, nodeID, "downloading_model"); err != nil {
+		return nil, err
+	}
+	if s.models == nil {
+		return nil, &Error{Kind: ErrConflict, Message: "模型仓库服务不可用"}
+	}
+	var steps []PipelineStep
+	if err := s.db.QueryRow(ctx, `SELECT pipeline FROM prelabel_jobs WHERE id = $1`, jobID).Scan(&steps); err != nil {
+		return nil, err
+	}
+	if stepIdx < 0 || stepIdx >= len(steps) || steps[stepIdx].Model != ModelYOLO {
+		return nil, &Error{Kind: ErrBadRequest, Message: "当前步骤不是 YOLO 仓库模型步骤"}
+	}
+	mid := int64(intParam(steps[stepIdx].Params, "model_id", 0))
+	if mid <= 0 {
+		return nil, &Error{Kind: ErrBadRequest, Message: "YOLO 步骤未绑定仓库模型 ID"}
+	}
+	return s.models.OpenModelFile(ctx, mid)
+}
+
 // ListStepImages returns the next page of target images not yet processed for stepIdx.
 func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, nodeID int64, afterID int64, limit int) (StepTaskImagesPage, error) {
 	if err := s.renewStepLease(ctx, jobID, stepIdx, nodeID, ""); err != nil {
@@ -425,13 +531,18 @@ func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, 
 	if stepIdx >= 0 && stepIdx < len(steps) {
 		curStep = steps[stepIdx]
 	}
+	if afterID <= 0 && len(curStep.RouteGuards) > 0 {
+		if _, _, err := s.skipUnroutedImagesForStep(ctx, jobID, stepIdx, curStep); err != nil {
+			return StepTaskImagesPage{}, err
+		}
+	}
 
 	var remaining int
 	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2`, jobID, stepIdx).Scan(&remaining); err != nil {
 		return StepTaskImagesPage{}, err
 	}
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, file_name, role, width, height, boxes, step_outputs, raw_heatmap_path
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, file_name, role, width, height, boxes, step_outputs, raw_heatmap_path, domain_group
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2 AND id > $3
 		ORDER BY id LIMIT $4`, jobID, stepIdx, afterID, limit)
@@ -444,7 +555,7 @@ func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, 
 		var it StepTaskImage
 		var stepOuts map[string]json.RawMessage
 		var rawHeatmapPath string
-		if err := rows.Scan(&it.ID, &it.DatasetID, &it.ImageID, &it.RelPath, &it.FileName, &it.Role, &it.Width, &it.Height, &it.Boxes, &stepOuts, &rawHeatmapPath); err != nil {
+		if err := rows.Scan(&it.ID, &it.DatasetID, &it.ImageID, &it.RelPath, &it.FileName, &it.Role, &it.Width, &it.Height, &it.Boxes, &stepOuts, &rawHeatmapPath, &it.DomainGroup); err != nil {
 			return StepTaskImagesPage{}, err
 		}
 		// Select boxes from explicit DAG BoxesSourceStep when configured, else fall back to canonical job_images.boxes.
@@ -792,10 +903,24 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 			points = InverseMapPoints(points, outTF)
 		}
 
+		maxConf := 0.0
+		if it.MaxScore != nil {
+			maxConf = *it.MaxScore
+		}
+		for _, b := range boxes {
+			if !b.Rejected && b.Score > maxConf {
+				maxConf = b.Score
+			}
+		}
 		stepSnapMap := map[string]any{
 			"model":     modelKey,
 			"boxes":     boxes,
+			"box_count": len(boxes),
 			"max_score": it.MaxScore,
+			"max_conf":  maxConf,
+		}
+		if dg := strings.TrimSpace(it.DomainGroup); dg != "" {
+			stepSnapMap["domain_group"] = dg
 		}
 		if len(points) > 0 {
 			stepSnapMap["points"] = points
@@ -839,6 +964,11 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 		} else if inputTF != nil || (modelKey == ModelOpenCV && outputImgRel != "") {
 			storeW, storeH = 0, 0
 		}
+		// DomainGroup step preserves any existing boxes without overwriting them.
+		if modelKey == ModelDomainGroup && len(boxes) == 0 && len(existingBoxes) > 0 {
+			finalBoxes = existingBoxes
+		}
+		domainGroup := strings.TrimSpace(it.DomainGroup)
 		tag, err := s.db.Exec(ctx, `UPDATE prelabel_job_images
 			SET status = 'done', last_step_index = $2, error = '', boxes = $3,
 				step_outputs = jsonb_set(coalesce(step_outputs, '{}'::jsonb), ARRAY[$4], $5::jsonb, true),
@@ -849,10 +979,11 @@ func (s *Service) SubmitStepResults(ctx context.Context, jobID int64, stepIdx in
 				nearest_ok_score = coalesce($10, nearest_ok_score),
 				width = coalesce(width, nullif($11, 0)),
 				height = coalesce(height, nullif($12, 0)),
+				domain_group = CASE WHEN $14 <> '' THEN $14 ELSE domain_group END,
 				updated_at = now()
 			WHERE id = $1 AND job_id = $13 AND last_step_index < $2`,
 			it.ID, stepIdx, finalBoxes, strconv.Itoa(stepIdx), stepSnap, heatmapRel, rawHeatmapRel,
-			it.NearestOKDatasetID, it.NearestOKImageID, it.NearestOKScore, storeW, storeH, jobID)
+			it.NearestOKDatasetID, it.NearestOKImageID, it.NearestOKScore, storeW, storeH, jobID, domainGroup)
 		if err != nil {
 			return StepResultsReceipt{}, err
 		}

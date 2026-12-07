@@ -523,6 +523,44 @@ export function autoLayoutGraph(graph: PipelineGraph): PipelineGraph {
       if (deg === 0) queue.push(e.target)
     }
   }
+  // Keep pseudo-OK VLM review nodes aligned strictly after anomaly modeling branches
+  // (e.g. dino_c / cv_c / merge_c -> vlm_a / vlm_b / vlm_c) so auto-layout and
+  // save-as-template preserve DINOv2-purified pseudo-OK reference ranking on compile.
+  let maxAnomalyLayer = -1
+  let maxPseudoOkVlmLayer = -1
+  const pseudoOkVlmIds: string[] = []
+  for (const n of next.nodes) {
+    if (!visited.has(n.id)) continue
+    const l = layer.get(n.id) ?? 0
+    if (n.type === "dinov2" || n.type === "anomalib" || n.type === "musc") {
+      maxAnomalyLayer = Math.max(maxAnomalyLayer, l)
+    } else if (n.type === "vlm" && Boolean(n.params?.use_pseudo_ok_ref)) {
+      pseudoOkVlmIds.push(n.id)
+      maxPseudoOkVlmLayer = Math.max(maxPseudoOkVlmLayer, l)
+    }
+  }
+  if (maxAnomalyLayer >= 0 && pseudoOkVlmIds.length > 0) {
+    const targetVlmLayer = Math.max(maxAnomalyLayer + 1, maxPseudoOkVlmLayer)
+    const propQueue: string[] = []
+    for (const id of pseudoOkVlmIds) {
+      if ((layer.get(id) ?? 0) < targetVlmLayer) {
+        layer.set(id, targetVlmLayer)
+        propQueue.push(id)
+      }
+    }
+    while (propQueue.length > 0) {
+      const cur = propQueue.shift()!
+      const curL = layer.get(cur) ?? 0
+      for (const e of outEdges.get(cur) ?? []) {
+        if (!visited.has(e.target)) continue
+        if ((layer.get(e.target) ?? 0) < curL + 1) {
+          layer.set(e.target, curL + 1)
+          propQueue.push(e.target)
+        }
+      }
+    }
+  }
+
   // Place any unvisited (cyclic) nodes cleanly at the end.
   let maxLayer = 0
   for (const l of layer.values()) maxLayer = Math.max(maxLayer, l)
@@ -1039,6 +1077,8 @@ export function validateGraphClient(
         "nms",
         "wbf",
         "concat",
+        "prefer_consensus",
+        "triage_merge",
       ])
       if (!validStrats.has(strat)) {
         addErr(
@@ -1303,6 +1343,7 @@ export function resolveDisabledDAGSteps<
     heatmap_source_step?: number | null
     points_source_step?: number | null
     merge_source_steps?: number[]
+    route_guards?: { if_step_index: number; branch: "true" | "false" }[]
     disabled?: boolean
   },
 >(steps: T[]): T[] {
@@ -1318,6 +1359,22 @@ export function resolveDisabledDAGSteps<
     if (idx < 0 || idx >= n || needed[idx]) return
     needed[idx] = true
     const st = steps[idx]
+    for (const g of st.route_guards ?? []) {
+      if (g.if_step_index >= 0 && g.if_step_index < idx) {
+        markNeeded(g.if_step_index)
+      }
+    }
+    if (st.model === "if_else" && Array.isArray(st.params?.compiled_conditions)) {
+      for (const c of st.params.compiled_conditions as { source_step_index?: number }[]) {
+        if (
+          typeof c?.source_step_index === "number" &&
+          c.source_step_index >= 0 &&
+          c.source_step_index < idx
+        ) {
+          markNeeded(c.source_step_index)
+        }
+      }
+    }
     if (typeof st.image_source_step === "number" && st.image_source_step >= 0 && st.image_source_step < idx) {
       markNeeded(st.image_source_step)
     }
@@ -1347,12 +1404,15 @@ export function resolveDisabledDAGSteps<
     }
     if (
       idx > 0 &&
+      st.model !== "if_else" &&
+      st.model !== "domain_group" &&
       st.image_source_step == null &&
       st.ok_samples_source_step == null &&
       st.boxes_source_step == null &&
       st.masks_source_step == null &&
       st.heatmap_source_step == null &&
-      st.points_source_step == null
+      st.points_source_step == null &&
+      (st.route_guards?.length ?? 0) === 0
     ) {
       markNeeded(idx - 1)
     }
@@ -1372,11 +1432,25 @@ export function resolveDisabledDAGSteps<
     for (const src of st.merge_source_steps ?? []) {
       if (src >= 0 && src < i) consumed[src] = true
     }
+    for (const g of st.route_guards ?? []) {
+      if (g.if_step_index >= 0 && g.if_step_index < i) consumed[g.if_step_index] = true
+    }
+    if (st.model === "if_else" && Array.isArray(st.params?.compiled_conditions)) {
+      for (const c of st.params.compiled_conditions as { source_step_index?: number }[]) {
+        if (
+          typeof c?.source_step_index === "number" &&
+          c.source_step_index >= 0 &&
+          c.source_step_index < i
+        ) {
+          consumed[c.source_step_index] = true
+        }
+      }
+    }
   })
 
   markNeeded(n - 1)
   for (let i = 0; i < n - 1; i++) {
-    if (!consumed[i]) markNeeded(i)
+    if (!consumed[i] || steps[i].model === "domain_group") markNeeded(i)
   }
   return steps.map((st, i) => ({
     ...st,
@@ -1455,7 +1529,8 @@ function compilePrelabelClient(
     } else if (
       !isPrelabelModelType(n.type) &&
       n.type !== "box_filter" &&
-      n.type !== "result_merge"
+      n.type !== "result_merge" &&
+      n.type !== "if_else"
     ) {
       const label = getNodeSpec(n.type, catalog).short_name
       if (!nonPrelabel.includes(label)) nonPrelabel.push(label)
@@ -1463,7 +1538,7 @@ function compilePrelabelClient(
   }
   if (nonPrelabel.length > 0) {
     comp.reasons.push(
-      `包含非预标注扩展节点（${nonPrelabel.join("、")}），当前智能预标注批量引擎仅支持内置 AI 模型、OpenCV Python、框后处理与多路结果合并节点`
+      `包含非预标注扩展节点（${nonPrelabel.join("、")}），当前智能预标注批量引擎仅支持内置 AI 模型、YOLO 仓库模型、工况分组、OpenCV Python、条件分支、框后处理与多路结果合并节点`
     )
   }
   if (endCount !== 1 || !endNode) {
@@ -1526,11 +1601,48 @@ function compilePrelabelClient(
     (n) =>
       (outEdges.get(n.id)?.length ?? 0) > 1 ||
       (inEdges.get(n.id)?.length ?? 0) > 1 ||
-      n.type === "result_merge"
+      n.type === "result_merge" ||
+      n.type === "if_else"
   )
 
   const chainIdxByID = new Map<string, number>()
   chain.forEach((n, i) => chainIdxByID.set(n.id, i))
+
+  // Precompute reachability from each if_else branch handle ("true" / "false")
+  // so downstream nodes receive exact route_guards matching backend/internal/pipeline/validate.go.
+  const reachableFrom = (starts: string[]): Set<string> => {
+    const seen = new Set<string>()
+    const queue = [...starts]
+    for (const s of starts) seen.add(s)
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      for (const e of outEdges.get(cur) ?? []) {
+        if (!seen.has(e.target)) {
+          seen.add(e.target)
+          queue.push(e.target)
+        }
+      }
+    }
+    return seen
+  }
+  const ifElseReach = new Map<
+    number,
+    { trueSet: Set<string>; falseSet: Set<string> }
+  >()
+  chain.forEach((n, i) => {
+    if (n.type !== "if_else") return
+    const trueStarts: string[] = []
+    const falseStarts: string[] = []
+    for (const e of outEdges.get(n.id) ?? []) {
+      const h = (e.source_handle || "true").trim()
+      if (h === "false") falseStarts.push(e.target)
+      else trueStarts.push(e.target)
+    }
+    ifElseReach.set(i, {
+      trueSet: reachableFrom(trueStarts),
+      falseSet: reachableFrom(falseStarts),
+    })
+  })
 
   const isAncestor = (srcID: string, dstID: string): boolean => {
     const seen = new Set<string>([dstID])
@@ -1567,6 +1679,37 @@ function compilePrelabelClient(
         delete params.preset_id
       }
     }
+    if (n.type === "yolo") {
+      if (
+        typeof n.binding?.warehouse_model_id === "number" &&
+        n.binding.warehouse_model_id > 0
+      ) {
+        params.model_id = n.binding.warehouse_model_id
+      }
+    }
+    if (n.type === "if_else") {
+      const rawConds = Array.isArray(params.conditions)
+        ? (params.conditions as Record<string, unknown>[])
+        : []
+      const compiled: Record<string, unknown>[] = []
+      for (const rc of rawConds) {
+        const srcNodeId = String(rc.source_node_id ?? "").trim()
+        const srcStep = chainIdxByID.get(srcNodeId)
+        if (srcStep === undefined || srcStep >= idx) {
+          comp.reasons.push(
+            `条件分支节点「${n.title}」引用了非上游执行步骤的条件来源`
+          )
+          continue
+        }
+        compiled.push({
+          source_step_index: srcStep,
+          source_output: String(rc.source_output ?? "").trim(),
+          operator: String(rc.operator ?? "gt").trim(),
+          value: String(rc.value ?? ""),
+        })
+      }
+      params.compiled_conditions = compiled
+    }
     if (n.type === "opencv") {
       const promptB = n.inputs?.prompt
       if (
@@ -1590,9 +1733,20 @@ function compilePrelabelClient(
           imageBinding.source_output === "image"
         ) {
           imageSourceStep = srcIdx
+        } else if (
+          srcIdx !== undefined &&
+          srcIdx < idx &&
+          chain[srcIdx].type === "domain_group" &&
+          imageBinding.source_output === "image"
+        ) {
+          // domain_group transparently passes through the upstream image (or original start image).
+          const upstreamImgStep = steps[srcIdx]?.image_source_step
+          if (typeof upstreamImgStep === "number") {
+            imageSourceStep = upstreamImgStep
+          }
         } else {
           comp.reasons.push(
-            `节点「${n.title}」的目标图片输入仅支持绑定「开始」原图或上游 OpenCV 节点的「处理后图片 (image)」输出`
+            `节点「${n.title}」的目标图片输入仅支持绑定「开始」原图或上游 OpenCV / 工况分组节点的「image」输出`
           )
         }
       }
@@ -1749,17 +1903,6 @@ function compilePrelabelClient(
       mergeSourceSteps = srcList
       mergeSourceLabels = lblList
 
-      for (let prev = idx - 1; prev >= 0; prev--) {
-        const pm = chain[prev].type
-        const emitsHM =
-          pm === "opencv"
-            ? Boolean(nodeOutputs.get(chain[prev].id)?.get("heatmap")?.enabled)
-            : modelProducesHeatmaps(pm as PrelabelStepModelKey)
-        if (emitsHM && isAncestor(chain[prev].id, n.id)) {
-          heatmapSourceStep = prev
-          break
-        }
-      }
       const strat = String(params.strategy ?? "mask_union").trim().toLowerCase()
       if (
         strat === "mask_union" ||
@@ -1767,6 +1910,17 @@ function compilePrelabelClient(
         strat === "union" ||
         strat === "intersection"
       ) {
+        for (let prev = idx - 1; prev >= 0; prev--) {
+          const pm = chain[prev].type
+          const emitsHM =
+            pm === "opencv"
+              ? Boolean(nodeOutputs.get(chain[prev].id)?.get("heatmap")?.enabled)
+              : modelProducesHeatmaps(pm as PrelabelStepModelKey)
+          if (emitsHM && isAncestor(chain[prev].id, n.id)) {
+            heatmapSourceStep = prev
+            break
+          }
+        }
         comp.produces_masks = true
       }
     }
@@ -1789,6 +1943,18 @@ function compilePrelabelClient(
       comp.suggested_box_source = "dataset_base"
     }
 
+    const routeGuards: { if_step_index: number; branch: "true" | "false" }[] = []
+    for (const [ifIdx, sets] of ifElseReach.entries()) {
+      if (ifIdx >= idx) continue
+      const inTrue = sets.trueSet.has(n.id)
+      const inFalse = sets.falseSet.has(n.id)
+      if (inTrue && !inFalse) {
+        routeGuards.push({ if_step_index: ifIdx, branch: "true" })
+      } else if (inFalse && !inTrue) {
+        routeGuards.push({ if_step_index: ifIdx, branch: "false" })
+      }
+    }
+
     const step: PrelabelCompilation["steps"][number] = {
       step_index: idx,
       node_key: n.id,
@@ -1803,16 +1969,19 @@ function compilePrelabelClient(
       ...(pointsSourceStep !== undefined ? { points_source_step: pointsSourceStep } : {}),
       ...(mergeSourceSteps?.length ? { merge_source_steps: mergeSourceSteps } : {}),
       ...(mergeSourceLabels?.length ? { merge_source_labels: mergeSourceLabels } : {}),
+      ...(routeGuards.length > 0 ? { route_guards: routeGuards } : {}),
     }
     if (spec.is_local_model) {
       if (
         n.type !== "opencv" &&
+        n.type !== "yolo" &&
+        n.type !== "domain_group" &&
         bindingMode === "service" &&
         typeof n.binding?.service_id === "number" &&
         n.binding.service_id > 0
       ) {
         step.service_id = n.binding.service_id
-      } else if (bindingMode === "node") {
+      } else if (bindingMode === "node" || bindingMode === "warehouse_model") {
         if (typeof n.binding?.node_id === "number" && n.binding.node_id > 0) {
           step.node_id = n.binding.node_id
           if (!comp.default_target_node_id) {
@@ -1860,6 +2029,7 @@ export function buildGraphFromPrelabelSteps(
     points_source_step?: number | null
     merge_source_steps?: number[]
     merge_source_labels?: string[]
+    route_guards?: { if_step_index: number; branch: "true" | "false" }[]
   }[],
   options?: {
     hasInputBoxSource?: boolean
@@ -1883,6 +2053,8 @@ export function buildGraphFromPrelabelSteps(
   const isDAG = steps.some(
     (s) =>
       s.model === "result_merge" ||
+      s.model === "if_else" ||
+      (s.route_guards && s.route_guards.length > 0) ||
       (s.merge_source_steps && s.merge_source_steps.length > 0) ||
       s.boxes_source_step != null ||
       s.masks_source_step != null ||
@@ -1893,14 +2065,14 @@ export function buildGraphFromPrelabelSteps(
   const nodes: PipelineNode[] = []
   const edges: PipelineEdge[] = []
   const edgeSeen = new Set<string>()
-  const addEdge = (source: string, target: string) => {
-    const key = `${source}->${target}`
+  const addEdge = (source: string, target: string, sourceHandle = "out") => {
+    const key = `${source}:${sourceHandle}->${target}`
     if (source === target || edgeSeen.has(key)) return
     edgeSeen.add(key)
     edges.push({
-      id: `e_${edges.length + 1}_${source}_${target}`,
+      id: `e_${edges.length + 1}_${source}_${sourceHandle}_${target}`,
       source,
-      source_handle: "out",
+      source_handle: sourceHandle,
       target,
       target_handle: "in",
     })
@@ -1917,6 +2089,7 @@ export function buildGraphFromPrelabelSteps(
 
   let prevId = start.id
   const stepNodeByIndex: PipelineNode[] = []
+  const stepGuardsByIndex: { if_step_index: number; branch: "true" | "false" }[][] = []
   let lastBoxNodeId = firstNeedsBoxes ? start.id : ""
   let lastBoxKey = firstNeedsBoxes ? "input_boxes" : ""
   let heatmapNodeId = ""
@@ -1939,22 +2112,42 @@ export function buildGraphFromPrelabelSteps(
     >
     node.params = { ...node.params, ...clonedParams }
     const stepParentIds = new Set<string>()
+    const stepParentIndices = new Set<number>()
+    const addStepParent = (srcIdx: number) => {
+      if (srcIdx >= 0 && srcIdx < stepNodeByIndex.length) {
+        stepParentIds.add(stepNodeByIndex[srcIdx].id)
+        stepParentIndices.add(srcIdx)
+      }
+    }
 
     // Bind image + required/relevant inputs cleanly.
-    if (st.model !== "box_filter" && st.model !== "result_merge") {
+    if (st.model !== "box_filter" && st.model !== "result_merge" && st.model !== "if_else") {
       const imgSrcNode =
         st.image_source_step != null &&
         st.image_source_step >= 0 &&
         st.image_source_step < stepNodeByIndex.length
           ? stepNodeByIndex[st.image_source_step]
           : null
-      if (imgSrcNode && imgSrcNode.type === "opencv") {
+      if (imgSrcNode && (imgSrcNode.type === "opencv" || imgSrcNode.type === "domain_group")) {
         node.inputs.image = {
           mode: "ref",
           source_node_id: imgSrcNode.id,
           source_output: "image",
         }
-        stepParentIds.add(imgSrcNode.id)
+        addStepParent(st.image_source_step!)
+      } else if (
+        st.image_source_step == null &&
+        idx > 0 &&
+        stepNodeByIndex[idx - 1]?.type === "domain_group" &&
+        (st.route_guards?.length ?? 0) === 0
+      ) {
+        const dgNode = stepNodeByIndex[idx - 1]
+        node.inputs.image = {
+          mode: "ref",
+          source_node_id: dgNode.id,
+          source_output: "image",
+        }
+        addStepParent(idx - 1)
       } else {
         node.inputs.image = {
           mode: "ref",
@@ -1963,6 +2156,43 @@ export function buildGraphFromPrelabelSteps(
         }
         if (idx === 0) stepParentIds.add(start.id)
       }
+    }
+
+    if (st.model === "if_else") {
+      const rawCompiled = Array.isArray(node.params.compiled_conditions)
+        ? (node.params.compiled_conditions as {
+            source_step_index?: number
+            source_output?: string
+            operator?: string
+            value?: string
+          }[])
+        : []
+      if (rawCompiled.length > 0) {
+        const rebuilt: {
+          id: string
+          source_node_id: string
+          source_output: string
+          operator: string
+          value: string
+        }[] = []
+        rawCompiled.forEach((rc, ci) => {
+          const srcIdx = typeof rc.source_step_index === "number" ? rc.source_step_index : -1
+          if (srcIdx >= 0 && srcIdx < stepNodeByIndex.length) {
+            rebuilt.push({
+              id: `cond_${ci + 1}`,
+              source_node_id: stepNodeByIndex[srcIdx].id,
+              source_output: String(rc.source_output ?? "box_count"),
+              operator: String(rc.operator ?? "gt"),
+              value: String(rc.value ?? "0"),
+            })
+            addStepParent(srcIdx)
+          }
+        })
+        if (rebuilt.length > 0) {
+          node.params.conditions = rebuilt
+        }
+      }
+      delete node.params.compiled_conditions
     }
 
     if (st.model === "opencv" && st.process_ok_samples) {
@@ -1999,7 +2229,7 @@ export function buildGraphFromPrelabelSteps(
         source_node_id: okSrcNode.id,
         source_output: "ok_samples",
       }
-      stepParentIds.add(okSrcNode.id)
+      addStepParent(st.ok_samples_source_step)
     } else if (stepNeedsOKSamples(st.model, clonedParams)) {
       node.inputs.ok_samples = {
         mode: "ref",
@@ -2025,7 +2255,7 @@ export function buildGraphFromPrelabelSteps(
         source_node_id: hmNode.id,
         source_output: "heatmap",
       }
-      stepParentIds.add(hmNode.id)
+      addStepParent(st.heatmap_source_step)
     }
     if (
       st.masks_source_step != null &&
@@ -2041,7 +2271,7 @@ export function buildGraphFromPrelabelSteps(
         source_node_id: mNode.id,
         source_output: "masks",
       }
-      stepParentIds.add(mNode.id)
+      addStepParent(st.masks_source_step)
     }
     if (
       st.points_source_step != null &&
@@ -2057,7 +2287,7 @@ export function buildGraphFromPrelabelSteps(
         source_node_id: pNode.id,
         source_output: "points",
       }
-      stepParentIds.add(pNode.id)
+      addStepParent(st.points_source_step)
     }
 
     if (st.model === "result_merge") {
@@ -2072,7 +2302,7 @@ export function buildGraphFromPrelabelSteps(
           source_node_id: srcNode.id,
           source_output: "boxes",
         }
-        stepParentIds.add(srcNode.id)
+        addStepParent(sIdx)
       })
       const strat = String(clonedParams.strategy ?? "mask_union").toLowerCase()
       if (strat === "mask_union" || strat === "mask_intersection") {
@@ -2089,11 +2319,11 @@ export function buildGraphFromPrelabelSteps(
         source_node_id: boxSrcNode.id,
         source_output: "boxes",
       }
-      stepParentIds.add(boxSrcNode.id)
+      addStepParent(st.boxes_source_step)
     } else if (
       (st.model === "sam2" ||
         st.model === "box_filter" ||
-        (st.model === "opencv" && idx > 0 && st.heatmap_source_step == null) ||
+        (!isDAG && st.model === "opencv" && idx > 0 && st.heatmap_source_step == null) ||
         (st.model === "sam3" &&
           String(clonedParams.prompt_mode ?? "box").toLowerCase() !== "text") ||
         (st.model === "vlm" &&
@@ -2105,7 +2335,12 @@ export function buildGraphFromPrelabelSteps(
         source_node_id: lastBoxNodeId,
         source_output: lastBoxKey,
       }
-      stepParentIds.add(lastBoxNodeId)
+      const lastBoxIdx = stepNodeByIndex.findIndex((n) => n.id === lastBoxNodeId)
+      if (lastBoxIdx >= 0) {
+        addStepParent(lastBoxIdx)
+      } else {
+        stepParentIds.add(lastBoxNodeId)
+      }
     }
 
     if (st.model === "vlm") {
@@ -2123,9 +2358,37 @@ export function buildGraphFromPrelabelSteps(
           vlm_preset_id: pid,
         }
       }
-    } else if (st.model === "box_filter" || st.model === "result_merge") {
+    } else if (
+      st.model === "box_filter" ||
+      st.model === "result_merge" ||
+      st.model === "if_else"
+    ) {
       // Pure server-side step; no service or GPU node binding.
-    } else if (st.model !== "opencv" && st.service_id && st.service_id > 0) {
+    } else if (st.model === "yolo") {
+      const mid = Number(node.params.model_id ?? 0)
+      delete node.params.model_id
+      const resolvedNodeId = st.node_id ?? options?.targetNodeId ?? null
+      const resolvedDevice = (st.device ?? options?.targetDevice ?? "").trim()
+      if (Number.isFinite(mid) && mid > 0) {
+        node.binding = {
+          mode: "warehouse_model",
+          warehouse_model_id: mid,
+          ...(resolvedNodeId ? { node_id: resolvedNodeId } : {}),
+          ...(resolvedDevice ? { device: resolvedDevice } : {}),
+        }
+      } else if (resolvedNodeId || resolvedDevice) {
+        node.binding = {
+          mode: "node",
+          node_id: resolvedNodeId,
+          device: resolvedDevice,
+        }
+      }
+    } else if (
+      st.model !== "opencv" &&
+      st.model !== "domain_group" &&
+      st.service_id &&
+      st.service_id > 0
+    ) {
       node.binding = { mode: "service", service_id: st.service_id }
     } else {
       const resolvedNodeId = st.node_id ?? options?.targetNodeId ?? null
@@ -2145,18 +2408,59 @@ export function buildGraphFromPrelabelSteps(
         o.key === "masks" ? { ...o, enabled: true } : o
       )
     }
-    if (modelProducesMasks(st.model)) {
+    if (st.model !== "result_merge" && modelProducesMasks(st.model)) {
       maskNodeId = node.id
     }
 
-    lastBoxNodeId = node.id
-    lastBoxKey = "boxes"
+    if (st.model !== "domain_group" && st.model !== "if_else") {
+      lastBoxNodeId = node.id
+      lastBoxKey = "boxes"
+    }
+    const validGuards = (st.route_guards ?? []).filter(
+      (g) => g.if_step_index >= 0 && g.if_step_index < stepNodeByIndex.length
+    )
     stepNodeByIndex.push(node)
+    stepGuardsByIndex.push(validGuards)
     nodes.push(node)
 
     if (isDAG) {
-      // Avoid redundant direct edges from start when an intermediate ancestor already connects.
-      if (stepParentIds.size === 0) {
+      // Connect governing if_else branch edges first when this step enters a conditional branch
+      // whose guard is not already inherited from another explicit data parent.
+      const guardKey = (g: { if_step_index: number; branch: string }) =>
+        `${g.if_step_index}:${g.branch}`
+      const satisfiedByOtherGuard = new Set<string>()
+      for (const g of validGuards) {
+        for (const ancestorG of stepGuardsByIndex[g.if_step_index] ?? []) {
+          satisfiedByOtherGuard.add(guardKey(ancestorG))
+        }
+      }
+      const satisfiedByDataParent = new Set<string>()
+      for (const pIdx of stepParentIndices) {
+        for (const pg of stepGuardsByIndex[pIdx] ?? []) {
+          satisfiedByDataParent.add(guardKey(pg))
+        }
+      }
+      const directGuards = validGuards.filter((g) => {
+        const k = guardKey(g)
+        return !satisfiedByOtherGuard.has(k) && !satisfiedByDataParent.has(k)
+      })
+      const maxDirectGuardIdx = directGuards.reduce(
+        (acc, g) => Math.max(acc, g.if_step_index),
+        -1
+      )
+      for (const g of directGuards) {
+        addEdge(stepNodeByIndex[g.if_step_index].id, node.id, g.branch)
+      }
+
+      if (directGuards.length > 0) {
+        // Only keep data-parent edges that live strictly downstream of the governing if_else;
+        // upstream nodes (e.g. yolo_1 feeding vlm_a behind if_high) are already ancestors via if_else.
+        for (const pIdx of stepParentIndices) {
+          if (pIdx > maxDirectGuardIdx) {
+            addEdge(stepNodeByIndex[pIdx].id, node.id)
+          }
+        }
+      } else if (stepParentIds.size === 0) {
         addEdge(prevId, node.id)
       } else {
         for (const pid of stepParentIds) {

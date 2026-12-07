@@ -3,11 +3,13 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/database/dbtest"
+	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 )
 
 func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
@@ -40,6 +42,7 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 		"builtin_vlm_direct_sam2":                 true,
 		"builtin_parallel_ensemble_dag":           true,
 		"builtin_yolo_branch_dag":                 false,
+		"builtin_yolo_leak_triage":                true,
 	}
 	for _, spec := range specs {
 		res := ValidateGraph(spec.Graph)
@@ -95,6 +98,129 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 				for i, m := range wantModels {
 					if res.Prelabel.Steps[i].Model != m {
 						t.Errorf("industrial full step %d model=%q want %q", i, res.Prelabel.Steps[i].Model, m)
+					}
+				}
+			}
+		}
+		if spec.Key == "builtin_yolo_leak_triage" {
+			if res.Prelabel.NeedsOKSamples {
+				t.Errorf("yolo_leak_triage uses auto_bootstrap_ok=true and must NOT require external OK samples")
+			}
+			if !res.Prelabel.UsesVLM || !res.Prelabel.ProducesHeatmaps {
+				t.Errorf("yolo_leak_triage should have UsesVLM=true and ProducesHeatmaps=true, got %+v", res.Prelabel)
+			}
+			steps := res.Prelabel.Steps
+			if len(steps) != 12 {
+				t.Fatalf("yolo_leak_triage expected 12 compiled steps, got %d", len(steps))
+			}
+			byKey := map[string]int{}
+			for i, st := range steps {
+				byKey[st.NodeKey] = i
+				if st.Disabled {
+					t.Errorf("yolo_leak_triage step %q (%s) unexpectedly disabled", st.NodeKey, st.Model)
+				}
+			}
+			// DomainGroup image passthrough must not produce an invalid ImageSourceStep.
+			if steps[byKey["yolo_1"]].ImageSourceStep != nil {
+				t.Errorf("yolo_1 reading domain_1.image should have nil ImageSourceStep (passthrough), got %v", *steps[byKey["yolo_1"]].ImageSourceStep)
+			}
+			// Bucket A must filter YOLO boxes >= 0.25 via filter_a before vlm_a so sub-threshold 0.05-0.24 noise boxes never reach vlm_a.
+			filterIdx, hasFilterA := byKey["filter_a"]
+			if !hasFilterA {
+				t.Fatalf("yolo_leak_triage missing required Bucket A filter_a step")
+			}
+			filterStep := steps[filterIdx]
+			if filterStep.Model != NodeBoxFilter {
+				t.Errorf("filter_a model=%q want %q", filterStep.Model, NodeBoxFilter)
+			}
+			if filterStep.BoxesSourceStep == nil || *filterStep.BoxesSourceStep != byKey["yolo_1"] {
+				t.Errorf("filter_a BoxesSourceStep=%v want yolo_1 (%d)", filterStep.BoxesSourceStep, byKey["yolo_1"])
+			}
+			if minSc, ok := floatParam(filterStep.Params, "min_score"); !ok || minSc != 0.25 {
+				t.Errorf("filter_a min_score=%v (ok=%v) want 0.25", minSc, ok)
+			}
+			if filterStep.Params["drop_rejected"] != true {
+				t.Errorf("filter_a drop_rejected=%v want true", filterStep.Params["drop_rejected"])
+			}
+			if len(filterStep.RouteGuards) != 1 || filterStep.RouteGuards[0].IfStepIndex != byKey["if_high"] || filterStep.RouteGuards[0].Branch != HandleTrue {
+				t.Errorf("filter_a expected 1 true route guard from if_high, got %+v", filterStep.RouteGuards)
+			}
+			vlmAStep := steps[byKey["vlm_a"]]
+			if vlmAStep.BoxesSourceStep == nil || *vlmAStep.BoxesSourceStep != filterIdx {
+				t.Errorf("vlm_a BoxesSourceStep=%v want filter_a (%d)", vlmAStep.BoxesSourceStep, filterIdx)
+			}
+			if vlmAStep.Params["drop_rejected"] != false || vlmAStep.Params["preserve_labels"] != true {
+				t.Errorf("vlm_a must keep drop_rejected=false & preserve_labels=true, got %+v", vlmAStep.Params)
+			}
+			// Bucket C anomaly modeling (dino_c, cv_c, merge_c) must compile BEFORE vlm_a, vlm_b, and vlm_c
+			// so all three VLM branches benefit from DINOv2-purified pseudo-OK reference ranking.
+			for _, preKey := range []string{"dino_c", "cv_c", "merge_c"} {
+				for _, vlmKey := range []string{"vlm_a", "vlm_b", "vlm_c"} {
+					if byKey[preKey] >= byKey[vlmKey] {
+						t.Errorf("expected %s (step %d) to precede %s (step %d) in compiled Prelabel.Steps",
+							preKey, byKey[preKey], vlmKey, byKey[vlmKey])
+					}
+				}
+			}
+			// Verify RouteGuards on Bucket A, B, C and empty RouteGuards on merge_final!
+			if len(vlmAStep.RouteGuards) != 1 || vlmAStep.RouteGuards[0].Branch != HandleTrue {
+				t.Errorf("vlm_a expected 1 true route guard from if_high, got %+v", vlmAStep.RouteGuards)
+			}
+			if len(steps[byKey["vlm_b"]].RouteGuards) != 2 {
+				t.Errorf("vlm_b expected 2 route guards (if_high=false, if_gray=true), got %+v", steps[byKey["vlm_b"]].RouteGuards)
+			}
+			if len(steps[byKey["dino_c"]].RouteGuards) != 2 || len(steps[byKey["cv_c"]].RouteGuards) != 2 {
+				t.Errorf("dino_c & cv_c expected 2 false route guards, got dino=%+v cv=%+v", steps[byKey["dino_c"]].RouteGuards, steps[byKey["cv_c"]].RouteGuards)
+			}
+			if len(steps[byKey["merge_final"]].RouteGuards) != 0 {
+				t.Errorf("merge_final converges all branches and must have 0 route guards, got %+v", steps[byKey["merge_final"]].RouteGuards)
+			}
+			// Box-only merges (merge_c nms, merge_final concat/triage_merge) must NOT attach HeatmapSourceStep
+			// so disabling DINOv2 in merge_c actually disables dino_c and avoids wasted raw_heatmap disk decodes.
+			if steps[byKey["merge_c"]].HeatmapSourceStep != nil || steps[byKey["merge_final"]].HeatmapSourceStep != nil {
+				t.Errorf("box-only merges must have nil HeatmapSourceStep, got merge_c=%v merge_final=%v",
+					steps[byKey["merge_c"]].HeatmapSourceStep, steps[byKey["merge_final"]].HeatmapSourceStep)
+			}
+			// Verify compiled_conditions on if_high and if_gray point to yolo_1 step index.
+			condsHigh := prelabel.ExtractCompiledConditions(steps[byKey["if_high"]].Params)
+			if len(condsHigh) != 1 || condsHigh[0].SourceStepIndex != byKey["yolo_1"] || condsHigh[0].SourceOutput != "max_conf" {
+				t.Errorf("if_high compiled_conditions unexpected: %+v", condsHigh)
+			}
+			// Verify prelabel RecommendedPresets["yolo_leak_triage"] stays in exact lockstep with builtin_yolo_leak_triage.
+			var matchedPreset *prelabel.WorkflowPreset
+			for i := range prelabel.RecommendedPresets {
+				if prelabel.RecommendedPresets[i].Key == "yolo_leak_triage" {
+					matchedPreset = &prelabel.RecommendedPresets[i]
+					break
+				}
+			}
+			if matchedPreset == nil {
+				t.Errorf("expected prelabel.RecommendedPresets to expose yolo_leak_triage")
+			} else if len(matchedPreset.Steps) != len(steps) {
+				t.Errorf("preset yolo_leak_triage steps=%d want %d", len(matchedPreset.Steps), len(steps))
+			} else {
+				intPtrEq := func(a, b *int) bool {
+					if a == nil || b == nil {
+						return a == b
+					}
+					return *a == *b
+				}
+				for i, st := range steps {
+					ps := matchedPreset.Steps[i]
+					if ps.NodeKey != st.NodeKey || ps.Model != st.Model {
+						t.Errorf("preset yolo_leak_triage step %d=(%s,%s) want (%s,%s)", i, ps.NodeKey, ps.Model, st.NodeKey, st.Model)
+					}
+					if !intPtrEq(ps.BoxesSourceStep, st.BoxesSourceStep) {
+						t.Errorf("preset yolo_leak_triage step %d (%s) BoxesSourceStep=%v want %v", i, ps.NodeKey, ps.BoxesSourceStep, st.BoxesSourceStep)
+					}
+					if !intPtrEq(ps.HeatmapSourceStep, st.HeatmapSourceStep) {
+						t.Errorf("preset yolo_leak_triage step %d (%s) HeatmapSourceStep=%v want %v", i, ps.NodeKey, ps.HeatmapSourceStep, st.HeatmapSourceStep)
+					}
+					if !slices.Equal(ps.MergeSourceSteps, st.MergeSourceSteps) {
+						t.Errorf("preset yolo_leak_triage step %d (%s) MergeSourceSteps=%v want %v", i, ps.NodeKey, ps.MergeSourceSteps, st.MergeSourceSteps)
+					}
+					if !slices.Equal(ps.RouteGuards, st.RouteGuards) {
+						t.Errorf("preset yolo_leak_triage step %d (%s) RouteGuards=%+v want %+v", i, ps.NodeKey, ps.RouteGuards, st.RouteGuards)
 					}
 				}
 			}

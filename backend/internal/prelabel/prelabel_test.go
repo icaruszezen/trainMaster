@@ -32,13 +32,13 @@ func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 }
 
 func TestCatalogAndPresets(t *testing.T) {
-	if len(ModelCatalog) != 12 {
-		t.Fatalf("ModelCatalog has %d entries, want 12", len(ModelCatalog))
+	if len(ModelCatalog) != 14 {
+		t.Fatalf("ModelCatalog has %d entries, want 14", len(ModelCatalog))
 	}
 	allModels := []string{
 		ModelDINOv2, ModelAnomalib, ModelMuSc,
 		ModelLLMDet, ModelGroundingDINO, ModelYOLOE26, ModelWeVisOne, ModelLocateAnything,
-		ModelSAM2, ModelSAM3, ModelVLM, ModelOpenCV,
+		ModelSAM2, ModelSAM3, ModelVLM, ModelOpenCV, ModelYOLO, ModelDomainGroup,
 	}
 	for _, key := range allModels {
 		spec, ok := FindModelSpec(key)
@@ -50,7 +50,7 @@ func TestCatalogAndPresets(t *testing.T) {
 		if spec.ProducesHeatmaps != wantHeatmap {
 			t.Errorf("model %q ProducesHeatmaps=%v want %v", key, spec.ProducesHeatmaps, wantHeatmap)
 		}
-		wantMasks := key == ModelSAM2 || key == ModelSAM3 || key == ModelYOLOE26 || key == ModelWeVisOne || key == ModelOpenCV
+		wantMasks := key == ModelSAM2 || key == ModelSAM3 || key == ModelYOLOE26 || key == ModelWeVisOne || key == ModelOpenCV || key == ModelYOLO
 		if ModelProducesMasks(key) != wantMasks {
 			t.Errorf("model %q ModelProducesMasks=%v want %v", key, ModelProducesMasks(key), wantMasks)
 		}

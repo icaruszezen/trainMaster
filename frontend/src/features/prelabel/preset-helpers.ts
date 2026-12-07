@@ -122,8 +122,16 @@ export function stepUsesBatchMode(
   model: PrelabelStepModelKey,
   params?: Record<string, unknown>
 ): boolean {
-  if (model === "musc") return true
+  if (model === "musc" || model === "domain_group") return true
+  const groupBy = String(params?.group_by ?? "none").trim().toLowerCase()
+  const hasGrouping = groupBy !== "" && groupBy !== "none"
+  if (model === "anomalib") {
+    return Boolean(params?.auto_bootstrap_ok) || hasGrouping
+  }
   if (model === "dinov2") {
+    if (Boolean(params?.auto_bootstrap_ok) || hasGrouping) {
+      return true
+    }
     const method = String(params?.method ?? "subspacead").toLowerCase()
     return method !== "memory_bank" && Boolean(params?.batch_zero_shot)
   }
@@ -135,9 +143,11 @@ export function stepNeedsOKSamples(
   params?: Record<string, unknown>
 ): boolean {
   if (model === "anomalib") {
+    if (params?.auto_bootstrap_ok) return false
     return String(params?.algorithm ?? "patchcore").toLowerCase() !== "winclip"
   }
   if (model === "dinov2") {
+    if (params?.auto_bootstrap_ok) return false
     const method = String(params?.method ?? "subspacead").toLowerCase()
     return method === "memory_bank" || !params?.batch_zero_shot
   }
@@ -189,6 +199,7 @@ export type RemappableDraftStep = {
   points_source_step?: number | null
   merge_source_steps?: number[]
   merge_source_labels?: string[]
+  route_guards?: { if_step_index: number; branch: "true" | "false" }[]
   disabled?: boolean
 }
 
@@ -305,6 +316,41 @@ export function remapDraftStepReferences<T extends RemappableDraftStep>(
       } else {
         delete updated.merge_source_steps
         delete updated.merge_source_labels
+      }
+    }
+
+    if (Array.isArray(step.route_guards) && step.route_guards.length > 0) {
+      const nextGuards: { if_step_index: number; branch: "true" | "false" }[] = []
+      for (const g of step.route_guards) {
+        const mapped = remapPointer(g.if_step_index, newIdx)
+        if (mapped !== undefined && nextSteps[mapped].model === "if_else") {
+          nextGuards.push({ if_step_index: mapped, branch: g.branch })
+        }
+      }
+      if (nextGuards.length > 0) {
+        updated.route_guards = nextGuards
+      } else {
+        delete updated.route_guards
+      }
+    }
+
+    if (
+      step.model === "if_else" &&
+      updated.params &&
+      Array.isArray(updated.params.compiled_conditions)
+    ) {
+      const nextConds: Record<string, unknown>[] = []
+      for (const rawCond of updated.params.compiled_conditions as Record<string, unknown>[]) {
+        const oldSrc =
+          typeof rawCond?.source_step_index === "number" ? rawCond.source_step_index : undefined
+        const mapped = remapPointer(oldSrc, newIdx)
+        if (mapped !== undefined) {
+          nextConds.push({ ...rawCond, source_step_index: mapped })
+        }
+      }
+      updated.params = {
+        ...updated.params,
+        compiled_conditions: nextConds,
       }
     }
 

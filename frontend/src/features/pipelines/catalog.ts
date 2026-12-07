@@ -7,6 +7,7 @@ import {
   Filter,
   Flag,
   Flame,
+  FolderTree,
   GitBranch,
   GitMerge,
   Layers,
@@ -149,6 +150,7 @@ export const NODE_ICONS: Record<PipelineNodeType, LucideIcon> = {
   vlm: Bot,
   yolo: Boxes,
   opencv: Code2,
+  domain_group: FolderTree,
   box_filter: Filter,
   result_merge: GitMerge,
   if_else: GitBranch,
@@ -627,9 +629,9 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
     short_name: "YOLO 模型",
     category: "repo_model",
     description:
-      "引用「模型仓库」中已训练或上传的 Ultralytics YOLO 权重（detect / segment / obb / pose / classify）进行高速推理。",
+      "引用「模型仓库」中已训练或上传的 Ultralytics YOLO 权重（detect / segment / obb / pose / classify）进行高速推理，支持直接参与智能预标注与漏检分流。",
     accent_color: "indigo",
-    is_prelabel_model: false,
+    is_prelabel_model: true,
     is_local_model: true,
     output_handles: ["out"],
     inputs: [
@@ -639,6 +641,7 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
       { key: "boxes", label: "YOLO 检测框", type: "boxes", default_enabled: true },
       { key: "masks", label: "分割掩码", type: "masks", default_enabled: false },
       { key: "box_count", label: "目标数量", type: "number", default_enabled: true },
+      { key: "max_conf", label: "最高置信度", type: "number", default_enabled: true },
     ],
     default_params: {
       conf: 0.25,
@@ -679,6 +682,33 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
       { key: "box_count", label: "输出框数量", type: "number", default_enabled: true, description: "输出检测框总数，便于接入条件分支" },
     ],
     default_params: DEFAULT_OPENCV_PARAMS,
+  },
+  {
+    type: "domain_group",
+    name: "自动工况分组（DomainGroup）",
+    short_name: "工况分组",
+    category: "ai_model",
+    description:
+      "按目录、图像尺寸与 DINOv2-S/14 全局视觉特征自动聚类混合工况/多相机子域，为下游分域伪 OK 自举与同域正常对照匹配写入 domain_group 标签。",
+    accent_color: "cyan",
+    is_prelabel_model: true,
+    is_local_model: true,
+    output_handles: ["out"],
+    inputs: [
+      { key: "image", label: "目标图片", type: "image", required: true, description: "待分组的目标图像" },
+    ],
+    outputs: [
+      { key: "image", label: "目标图片（透传）", type: "image", default_enabled: true, description: "原样透传的目标图片，便于串联下游模型" },
+      { key: "domain_group", label: "工况子域标签", type: "text", default_enabled: true, description: "自动聚类生成的子域标识（如 NG/camera_4_train__c0）" },
+    ],
+    default_params: {
+      mode: "folder_and_visual",
+      clusters_per_folder: 3,
+      max_clusters: 24,
+      min_cluster_size: 12,
+      size_weight: 0.35,
+      image_size: 224,
+    },
   },
   {
     type: "box_filter",

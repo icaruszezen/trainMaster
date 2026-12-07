@@ -1,7 +1,23 @@
 import { useCallback, useRef, useState } from "react"
-import { useQuery } from "@tanstack/react-query"
-import { ChevronLeft, ChevronRight, ImageOff } from "lucide-react"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import {
+  ArrowDownWideNarrow,
+  CheckCheck,
+  ChevronLeft,
+  ChevronRight,
+  ImageOff,
+} from "lucide-react"
+import { toast } from "sonner"
 
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import {
   Select,
@@ -18,12 +34,20 @@ import { focusCanvas, preventTypeahead } from "@/features/annotation/shortcuts"
 import { ImageSearch } from "@/features/datasets/dataset-images"
 import { isBrowserNativeImage } from "@/features/datasets/files"
 import {
+  AI_BUCKET_META,
+  AI_BUCKET_ORDER,
+  formatRiskScore,
+  hasAIBucketCounts,
+  isAIBucket,
+} from "@/features/reviews/ai-triage"
+import {
   ALL_REVIEW_IMAGES,
   REVIEW_IMAGE_PAGE_SIZE,
   reviewImageFileUrl,
   reviewImagesPageQuery,
   reviewLabelsQuery,
   reviewThumbnailUrl,
+  type ReviewAIBucket,
   type ReviewImage,
   type ReviewImageFilters,
   type ReviewImageStatus,
@@ -31,6 +55,7 @@ import {
   type ReviewStatusFilter,
   type ReviewSummary,
 } from "@/features/reviews/api"
+import { batchMarkReviewImages } from "@/features/reviews/editor-api"
 import { hasReviewFilters } from "@/features/reviews/params"
 import { ReviewStatusDot } from "@/features/reviews/review-status-badge"
 import {
@@ -105,10 +130,35 @@ export function ReviewImageList({
   const datasetMissing =
     filters.datasetId !== null &&
     !datasets.some((dataset) => dataset.id === filters.datasetId)
-  const statusOptions = statusFilterOptions(
-    scopedCounts(review, filters.datasetId)
-  )
+  const scoped = scopedCounts(review, filters.datasetId)
+  const statusOptions = statusFilterOptions(scoped)
+  const bucketCounts = scoped.bucket_counts ?? null
+  const hasBuckets = hasAIBucketCounts(bucketCounts)
+  const p3Count = bucketCounts?.p3_ok ?? 0
   const filtered = hasReviewFilters(filters)
+
+  const qc = useQueryClient()
+  const [confirmBatchP3, setConfirmBatchP3] = useState(false)
+  const batchP3Mutation = useMutation({
+    mutationFn: () =>
+      batchMarkReviewImages(qc, source, {
+        status: "approved",
+        ai_bucket: "p3_ok",
+        current_status: "pending",
+        ...(filters.datasetId !== null ? { dataset_id: filters.datasetId } : {}),
+      }),
+    onSuccess: (res) => {
+      setConfirmBatchP3(false)
+      if (res.updated > 0) {
+        toast.success(`已批量通过 ${formatNumber(res.updated)} 张 P3 高置信 OK 图片`)
+      } else {
+        toast.info("当前范围下没有待审核的 P3 高置信 OK 图片")
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "批量通过失败")
+    },
+  })
 
   // 下拉框关闭后把焦点还给画布（在弹出的面板中时除外），快捷键随即可用；焦点在
   // 下拉框按钮上时，字母键也不会按首字母改掉筛选条件。
@@ -285,7 +335,78 @@ export function ReviewImageList({
           >
             识别失败
           </FilterToggle>
+          {hasBuckets && (
+            <Toggle
+              variant="outline"
+              size="sm"
+              pressed={filters.sort === "risk_desc"}
+              onPressedChange={(on) =>
+                onFiltersChange({ sort: on ? "risk_desc" : "position" })
+              }
+              title="按 AI 漏检风险分从高到低排序，优先复核最可能漏检的图片"
+              className="h-7 gap-1 rounded-full px-2.5 text-xs font-normal data-[state=on]:border-red-500/50 data-[state=on]:bg-red-500/10 data-[state=on]:text-red-700 dark:data-[state=on]:text-red-300"
+            >
+              <ArrowDownWideNarrow className="size-3" />
+              风险倒序
+            </Toggle>
+          )}
         </div>
+        {hasBuckets && bucketCounts && (
+          <div className="grid gap-1.5 rounded-md border bg-muted/30 p-2">
+            <div className="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
+              <span className="font-medium text-foreground">AI 优先级分桶</span>
+              {p3Count > 0 && scoped.pending > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmBatchP3(true)}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-500/15 dark:text-emerald-400"
+                  title="一键把当前范围下所有待审核的 P3 高置信 OK 图片标记为已审核"
+                >
+                  <CheckCheck className="size-3" />
+                  一键通过 P3
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1" role="group" aria-label="AI 优先级分桶筛选">
+              <button
+                type="button"
+                onClick={() => onFiltersChange({ aiBucket: "all" })}
+                className={cn(
+                  "rounded-full border px-2 py-0.5 text-[11px] transition",
+                  !filters.aiBucket || filters.aiBucket === "all"
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-border bg-background text-muted-foreground hover:text-foreground"
+                )}
+              >
+                全部
+              </button>
+              {AI_BUCKET_ORDER.map((bucket) => {
+                const count = bucketCounts[bucket] ?? 0
+                const meta = AI_BUCKET_META[bucket]
+                const active = filters.aiBucket === bucket
+                return (
+                  <button
+                    key={bucket}
+                    type="button"
+                    title={meta.description}
+                    onClick={() =>
+                      onFiltersChange({
+                        aiBucket: active ? "all" : (bucket as ReviewAIBucket),
+                      })
+                    }
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] tabular-nums transition",
+                      active ? meta.pillActive : `${meta.badge} hover:opacity-85`
+                    )}
+                  >
+                    <span>{meta.shortLabel}</span>
+                    <span className="opacity-80">{formatNumber(count)}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
         <div className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
           <span className="flex items-center gap-1.5">
             {query.isFetching && <Spinner className="size-3" />}
@@ -297,7 +418,13 @@ export function ReviewImageList({
             <button
               type="button"
               className="hover:text-foreground hover:underline"
-              onClick={() => onFiltersChange(ALL_REVIEW_IMAGES)}
+              onClick={() =>
+                onFiltersChange({
+                  ...ALL_REVIEW_IMAGES,
+                  aiBucket: "all",
+                  sort: "position",
+                })
+              }
             >
               清除筛选
             </button>
@@ -363,6 +490,29 @@ export function ReviewImageList({
         </div>
       )}
       <Legend />
+      <AlertDialog open={confirmBatchP3} onOpenChange={setConfirmBatchP3}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>批量通过 P3 高置信 OK 图片？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将把当前范围内所有处于“待审核”状态的 P3 高置信 OK 图片（当前分桶共{" "}
+              {formatNumber(p3Count)} 张）统一标记为“已审核”。已标为“需加样”或“已审核”的图片不会被覆盖。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={batchP3Mutation.isPending}>
+              取消
+            </AlertDialogCancel>
+            <Button
+              onClick={() => batchP3Mutation.mutate()}
+              disabled={batchP3Mutation.isPending}
+            >
+              {batchP3Mutation.isPending && <Spinner aria-hidden />}
+              确认批量通过
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   )
 }
@@ -454,6 +604,20 @@ function ImageRow({
           {image.edited && (
             <span className="rounded-sm bg-primary/10 px-1 text-primary">
               已修改
+            </span>
+          )}
+          {isAIBucket(image.ai_bucket) && (
+            <span
+              className={cn(
+                "rounded-sm border px-1 text-[10px] leading-4 font-medium",
+                AI_BUCKET_META[image.ai_bucket].badge
+              )}
+              title={AI_BUCKET_META[image.ai_bucket].label}
+            >
+              {AI_BUCKET_META[image.ai_bucket].shortLabel}
+              {typeof image.ai_risk_score === "number" && image.ai_risk_score > 0
+                ? ` ${formatRiskScore(image.ai_risk_score)}`
+                : ""}
             </span>
           )}
         </span>

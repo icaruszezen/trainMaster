@@ -75,7 +75,7 @@ func ComputeJobFunnel(
 				continue
 			}
 			hasKept = true
-			if b.ReviewStatus == ReviewStatusNeedsReview {
+			if b.ReviewStatus == ReviewStatusNeedsReview || b.ReviewStatus == ReviewStatusVLMConflict {
 				f.NeedsReviewBoxes++
 			}
 			f.VLMKeptBoxes++
@@ -992,11 +992,35 @@ func (s *Service) StartJobVLMRelabel(ctx context.Context, jobID int64, in VLMRel
 		return Job{}, &Error{Kind: ErrConflict, Message: "当前任务正在执行中，请勿重复提交 VLM 审核"}
 	}
 
+	reviewProtocol := strings.ToLower(strings.TrimSpace(in.ReviewProtocol))
+	if reviewProtocol == "" {
+		reviewProtocol = ReviewProtocolStrict3Img
+	}
+	if reviewProtocol != ReviewProtocolStrict3Img && reviewProtocol != ReviewProtocolContext3Img {
+		return Job{}, &Error{Kind: ErrInvalid, Message: "review_protocol 只能是 strict_3img 或 context_3img"}
+	}
+	cropExpand := defaultCropExpand
+	if in.CropExpand != nil && *in.CropExpand > 0 {
+		cropExpand = *in.CropExpand
+	}
+	minCropPx := defaultMinCropPx
+	if in.MinCropPx != nil && *in.MinCropPx > 0 {
+		minCropPx = *in.MinCropPx
+	}
+	keepRejected := in.DropRejected != nil && !*in.DropRejected
+	preserveLabel := in.PreserveLabels != nil && *in.PreserveLabels
+
 	opts := StrictVLMOptions{
 		Primary:            primaryCfg,
 		Cloud:              cloudCfg,
 		CloudMode:          cloudMode,
 		CloudConfThreshold: cloudConfThr,
+		ReviewProtocol:     reviewProtocol,
+		CropExpand:         cropExpand,
+		MinCropPx:          minCropPx,
+		KeepRejected:       keepRejected,
+		PreserveLabel:      preserveLabel,
+		FixedLabel:         strings.TrimSpace(in.FixedLabel),
 		Types:              closedTypes,
 		ObjectContext:      objCtx,
 		Votes:              votes,
@@ -1021,12 +1045,13 @@ func (j Job) GeneratedReviewIDPtr() *int64 {
 }
 
 type okRefCandidate struct {
-	jobImgID  int64
-	datasetID int64
-	imageID   int64
-	fileName  string
-	img       image.Image
-	desc      []float64
+	jobImgID    int64
+	datasetID   int64
+	imageID     int64
+	fileName    string
+	domainGroup string
+	img         image.Image
+	desc        []float64
 }
 
 func (s *Service) readOKSampleBytes(ctx context.Context, jobID, jobImgID, datasetID, imageID int64, okSrcStep *int) ([]byte, error) {
@@ -1040,7 +1065,7 @@ func (s *Service) readOKSampleBytes(ctx context.Context, jobID, jobImgID, datase
 }
 
 func (s *Service) loadOKRefPool(ctx context.Context, jobID int64, okSrcStep *int) []okRefCandidate {
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, file_name
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, file_name, domain_group
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role <> 'target'
 		ORDER BY CASE WHEN role = 'ok_reference' THEN 0 ELSE 1 END, position
@@ -1052,7 +1077,7 @@ func (s *Service) loadOKRefPool(ctx context.Context, jobID int64, okSrcStep *int
 	var pool []okRefCandidate
 	for rows.Next() {
 		var c okRefCandidate
-		if rows.Scan(&c.jobImgID, &c.datasetID, &c.imageID, &c.fileName) != nil {
+		if rows.Scan(&c.jobImgID, &c.datasetID, &c.imageID, &c.fileName, &c.domainGroup) != nil {
 			continue
 		}
 		raw, rerr := s.readOKSampleBytes(ctx, jobID, c.jobImgID, c.datasetID, c.imageID, okSrcStep)
@@ -1072,6 +1097,104 @@ func (s *Service) loadOKRefPool(ctx context.Context, jobID int64, okSrcStep *int
 	return pool
 }
 
+// selectPseudoOKRefCandidates returns up to 120 clean 0-box target image references
+// (at most 10 per domain_group), excluding failed rows and ranking by lowest non-skipped
+// anomaly max_score (preferring truly 0-box images over rejected-only ones, then falling
+// back to risk_score ASC, position ASC).
+func (s *Service) selectPseudoOKRefCandidates(ctx context.Context, jobID int64) ([]okRefCandidate, error) {
+	rows, err := s.db.Query(ctx, `WITH candidates AS (
+			SELECT ji.id, ji.dataset_id, ji.image_id, ji.file_name, ji.domain_group,
+				ji.risk_score, ji.position,
+				CASE WHEN jsonb_typeof(ji.boxes) = 'array' AND jsonb_array_length(ji.boxes) > 0
+					THEN true
+					ELSE false
+				END AS has_any_box,
+				(
+					SELECT max((e.value->>'max_score')::double precision)
+					FROM jsonb_each(coalesce(ji.step_outputs, '{}'::jsonb)) AS e(key, value)
+					WHERE jsonb_typeof(e.value) = 'object'
+						AND e.value->>'model' IN ('dinov2', 'anomalib', 'musc')
+						AND e.value->'skipped' IS DISTINCT FROM 'true'::jsonb
+						AND jsonb_typeof(e.value->'max_score') = 'number'
+				) AS anomaly_score
+			FROM prelabel_job_images ji
+			WHERE ji.job_id = $1
+				AND ji.role = 'target'
+				AND ji.status <> 'failed'
+				AND NOT EXISTS (
+					SELECT 1
+					FROM jsonb_array_elements(
+						CASE WHEN jsonb_typeof(ji.boxes) = 'array' THEN ji.boxes ELSE '[]'::jsonb END
+					) b
+					WHERE b->'rejected' IS DISTINCT FROM 'true'::jsonb
+				)
+		),
+		ranked AS (
+			SELECT id, dataset_id, image_id, file_name, domain_group,
+				row_number() OVER (
+					PARTITION BY domain_group
+					ORDER BY anomaly_score ASC NULLS LAST, has_any_box ASC, risk_score ASC, position ASC
+				) AS rn
+			FROM candidates
+		)
+		SELECT id, dataset_id, image_id, file_name, domain_group
+		FROM ranked
+		WHERE rn <= 10
+		ORDER BY rn, domain_group
+		LIMIT 120`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []okRefCandidate
+	for rows.Next() {
+		var c okRefCandidate
+		if err := rows.Scan(&c.jobImgID, &c.datasetID, &c.imageID, &c.fileName, &c.domainGroup); err != nil {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// loadPseudoOKRefPool builds a compact same-domain pseudo-OK reference pool from clean 0-box
+// target images (up to 10 per domain_group, max 120 total distributed fairly across domains)
+// when no explicit OK dataset is provided. Failed rows are excluded and candidates are ranked
+// within each domain_group by lowest non-skipped anomaly max_score (falling back to risk_score,
+// position when no anomaly step has run yet).
+func (s *Service) loadPseudoOKRefPool(ctx context.Context, jobID int64, okSrcStep *int) []okRefCandidate {
+	candidates, err := s.selectPseudoOKRefCandidates(ctx, jobID)
+	if err != nil || len(candidates) == 0 {
+		return nil
+	}
+	pool := make([]okRefCandidate, 0, len(candidates))
+	for _, c := range candidates {
+		var raw []byte
+		var rerr error
+		if okSrcStep != nil && *okSrcStep >= 0 && c.jobImgID > 0 {
+			p := filepath.Join(s.jobDir(jobID), "step_images", stepOutputImageFileName(*okSrcStep, c.jobImgID))
+			if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
+				raw = b
+			}
+		}
+		if len(raw) == 0 {
+			raw, rerr = s.readDatasetImageBytes(ctx, c.datasetID, c.imageID)
+		}
+		if rerr != nil || len(raw) == 0 {
+			continue
+		}
+		img, derr := decodeImageBytes(raw)
+		if derr != nil {
+			continue
+		}
+		scaled := resizeProportionalRGBA(img, vlmFullMaxSide)
+		c.img = scaled
+		c.desc = ComputeCompactVisualDescriptor(scaled)
+		pool = append(pool, c)
+	}
+	return pool
+}
+
 func (s *Service) resolveNearestOKForTarget(
 	ctx context.Context,
 	jobID int64,
@@ -1080,10 +1203,45 @@ func (s *Service) resolveNearestOKForTarget(
 	targetImg image.Image,
 	preferredOKDatasetID, preferredOKImageID *int64,
 ) (image.Image, string, *int64, *int64, *float64) {
+	return s.resolveNearestOKForTargetInDomain(ctx, jobID, okSrcStep, pool, targetImg, preferredOKDatasetID, preferredOKImageID, "", 0, 0)
+}
+
+func isSameDatasetImage(dsA, imgA, dsB, imgB int64) bool {
+	if imgA <= 0 || imgB <= 0 || imgA != imgB {
+		return false
+	}
+	if dsA > 0 && dsB > 0 {
+		return dsA == dsB
+	}
+	return true
+}
+
+func (s *Service) resolveNearestOKForTargetInDomain(
+	ctx context.Context,
+	jobID int64,
+	okSrcStep *int,
+	pool []okRefCandidate,
+	targetImg image.Image,
+	preferredOKDatasetID, preferredOKImageID *int64,
+	domainGroup string,
+	targetDatasetID, targetImageID int64,
+) (image.Image, string, *int64, *int64, *float64) {
+	// Never allow a target image to serve as its own OK reference (self-comparison poisons VLM).
+	if preferredOKImageID != nil && *preferredOKImageID > 0 {
+		var prefDS int64
+		if preferredOKDatasetID != nil {
+			prefDS = *preferredOKDatasetID
+		}
+		if isSameDatasetImage(prefDS, *preferredOKImageID, targetDatasetID, targetImageID) {
+			preferredOKImageID = nil
+			preferredOKDatasetID = nil
+		}
+	}
 	if preferredOKImageID != nil && *preferredOKImageID > 0 {
 		for i := range pool {
 			if pool[i].imageID == *preferredOKImageID &&
-				(preferredOKDatasetID == nil || *preferredOKDatasetID <= 0 || pool[i].datasetID == *preferredOKDatasetID) {
+				(preferredOKDatasetID == nil || *preferredOKDatasetID <= 0 || pool[i].datasetID == *preferredOKDatasetID) &&
+				!isSameDatasetImage(pool[i].datasetID, pool[i].imageID, targetDatasetID, targetImageID) {
 				did, iid := pool[i].datasetID, pool[i].imageID
 				return pool[i].img, pool[i].fileName, &did, &iid, nil
 			}
@@ -1103,7 +1261,27 @@ func (s *Service) resolveNearestOKForTarget(
 			}
 		}
 	}
-	return pickNearestOKFromPool(pool, targetImg, preferredOKImageID)
+	filteredPool := pool
+	if targetImageID > 0 && len(pool) > 0 {
+		filteredPool = make([]okRefCandidate, 0, len(pool))
+		for _, c := range pool {
+			if !isSameDatasetImage(c.datasetID, c.imageID, targetDatasetID, targetImageID) {
+				filteredPool = append(filteredPool, c)
+			}
+		}
+	}
+	if dg := strings.TrimSpace(domainGroup); dg != "" && len(filteredPool) > 0 {
+		sameDomain := make([]okRefCandidate, 0, len(filteredPool))
+		for _, c := range filteredPool {
+			if c.domainGroup == dg {
+				sameDomain = append(sameDomain, c)
+			}
+		}
+		if len(sameDomain) > 0 {
+			return pickNearestOKFromPool(sameDomain, targetImg, preferredOKImageID)
+		}
+	}
+	return pickNearestOKFromPool(filteredPool, targetImg, preferredOKImageID)
 }
 
 func pickNearestOKFromPool(pool []okRefCandidate, targetImg image.Image, preferredOKImageID *int64) (image.Image, string, *int64, *int64, *float64) {
@@ -1149,14 +1327,18 @@ func (s *Service) runStandaloneVLMRelabel(
 ) {
 	defer release()
 
-	// Load OK reference pool once for nearest-OK selection.
+	// Load OK reference pool once for nearest-OK selection (falling back to same-domain pseudo-OKs for context_3img).
 	okPool := s.loadOKRefPool(ctx, jobID, nil)
+	if len(okPool) == 0 && opts.ReviewProtocol == ReviewProtocolContext3Img {
+		okPool = s.loadPseudoOKRefPool(ctx, jobID, nil)
+	}
 
 	type targetRow struct {
 		id                 int64
 		datasetID          int64
 		imageID            int64
 		fileName           string
+		domainGroup        string
 		nearestOKImageID   *int64
 		nearestOKDatasetID *int64
 		boxes              []Box
@@ -1165,14 +1347,14 @@ func (s *Service) runStandaloneVLMRelabel(
 	var rows pgx.Rows
 	var err error
 	if sourceAnnID != nil && *sourceAnnID > 0 {
-		rows, err = s.db.Query(ctx, `SELECT ji.id, ji.dataset_id, ji.image_id, ji.file_name,
+		rows, err = s.db.Query(ctx, `SELECT ji.id, ji.dataset_id, ji.image_id, ji.file_name, ji.domain_group,
 				ji.nearest_ok_image_id, ji.nearest_ok_dataset_id, coalesce(ai.boxes, ji.boxes)
 			FROM prelabel_job_images ji
 			LEFT JOIN prelabel_job_annotation_images ai ON ai.annotation_id = $2 AND ai.job_image_id = ji.id
 			WHERE ji.job_id = $1 AND ji.role = 'target'
 			ORDER BY ji.position`, jobID, *sourceAnnID)
 	} else {
-		rows, err = s.db.Query(ctx, `SELECT id, dataset_id, image_id, file_name,
+		rows, err = s.db.Query(ctx, `SELECT id, dataset_id, image_id, file_name, domain_group,
 				nearest_ok_image_id, nearest_ok_dataset_id, boxes
 			FROM prelabel_job_images
 			WHERE job_id = $1 AND role = 'target'
@@ -1184,7 +1366,7 @@ func (s *Service) runStandaloneVLMRelabel(
 	}
 	for rows.Next() {
 		var r targetRow
-		if rows.Scan(&r.id, &r.datasetID, &r.imageID, &r.fileName, &r.nearestOKImageID, &r.nearestOKDatasetID, &r.boxes) == nil {
+		if rows.Scan(&r.id, &r.datasetID, &r.imageID, &r.fileName, &r.domainGroup, &r.nearestOKImageID, &r.nearestOKDatasetID, &r.boxes) == nil {
 			targets = append(targets, r)
 		}
 	}
@@ -1263,7 +1445,7 @@ func (s *Service) runStandaloneVLMRelabel(
 					continue
 				}
 
-				refImg, refFile, matchedDID, matchedIID, matchedScore := s.resolveNearestOKForTarget(ctx, jobID, nil, okPool, targetImg, tr.nearestOKDatasetID, tr.nearestOKImageID)
+				refImg, refFile, matchedDID, matchedIID, matchedScore := s.resolveNearestOKForTargetInDomain(ctx, jobID, nil, okPool, targetImg, tr.nearestOKDatasetID, tr.nearestOKImageID, tr.domainGroup, tr.datasetID, tr.imageID)
 				if tr.nearestOKImageID == nil && matchedIID != nil {
 					_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET nearest_ok_dataset_id = $2, nearest_ok_image_id = $3, nearest_ok_score = $4 WHERE id = $1`,
 						tr.id, matchedDID, matchedIID, matchedScore)
@@ -1287,25 +1469,8 @@ func (s *Service) runStandaloneVLMRelabel(
 					}
 					records = append(records, rec)
 
-					nb := b
-					vcp := verdict
-					nb.VLM = &vcp
-					nb.ReviewStatus = verdict.ReviewStatus
-					if verdict.ReviewStatus == ReviewStatusNeedsReview {
-						nb.Rejected = false
-						if verdict.Type != "" {
-							nb.Label = verdict.Type
-						}
-						outBoxes = append(outBoxes, nb)
-					} else if verdict.IsDefect {
-						nb.Rejected = false
-						nb.Label = verdict.Type
-						nb.Score = verdict.Confidence
-						outBoxes = append(outBoxes, nb)
-					} else {
-						nb.Rejected = true
-						outBoxes = append(outBoxes, nb)
-					}
+					nb, _, _, _ := applyStrictVLMVerdict(b, verdict, opts)
+					outBoxes = append(outBoxes, nb)
 				}
 
 				flags, poseSum, compSum := AggregateImageFlags(records)
@@ -1341,8 +1506,17 @@ sendLoop:
 		return
 	}
 
+	proto := opts.ReviewProtocol
+	if proto == "" {
+		proto = ReviewProtocolStrict3Img
+	}
 	params := map[string]any{
-		"review_protocol":      "strict_3img",
+		"review_protocol":      proto,
+		"crop_expand":          opts.CropExpand,
+		"min_crop_px":          opts.MinCropPx,
+		"drop_rejected":        !opts.KeepRejected,
+		"preserve_labels":      opts.PreserveLabel,
+		"fixed_label":          opts.FixedLabel,
 		"types":                opts.Types,
 		"object_context":       opts.ObjectContext,
 		"votes":                opts.Votes,
@@ -1365,6 +1539,9 @@ sendLoop:
 	if serr != nil {
 		s.failJob(jobID, "保存 VLM 标注新版本失败："+serr.Error(), "")
 		return
+	}
+	if jobNow, gerr := s.GetJob(context.Background(), jobID); gerr == nil {
+		_ = s.computeTriageForJob(context.Background(), jobID, jobNow.Pipeline)
 	}
 
 	_, _ = s.db.Exec(context.Background(), `UPDATE prelabel_jobs
@@ -1402,7 +1579,8 @@ func (s *Service) SyncJobReviewFromAnnotation(ctx context.Context, jobID int64, 
 		rows, err = s.db.Query(ctx, `SELECT ji.id, ji.dataset_id, ji.image_id, ji.rel_path, ji.status, ji.error,
 				coalesce(ai.boxes, ji.boxes), ji.step_outputs, ji.image_verdict, ji.heatmap_path,
 				coalesce(ai.image_flags, ji.image_flags), coalesce(ai.pose_summary, ji.pose_summary),
-				coalesce(ai.complete_summary, ji.complete_summary), coalesce(ai.vlm_records, ji.vlm_records)
+				coalesce(ai.complete_summary, ji.complete_summary), coalesce(ai.vlm_records, ji.vlm_records),
+				ji.domain_group, ji.triage_bucket, ji.risk_score
 			FROM prelabel_job_images ji
 			LEFT JOIN prelabel_job_annotation_images ai ON ai.annotation_id = $2 AND ai.job_image_id = ji.id
 			WHERE ji.job_id = $1 AND ji.role = 'target'
@@ -1410,7 +1588,8 @@ func (s *Service) SyncJobReviewFromAnnotation(ctx context.Context, jobID int64, 
 	} else {
 		rows, err = s.db.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, status, error,
 				boxes, step_outputs, image_verdict, heatmap_path,
-				image_flags, pose_summary, complete_summary, vlm_records
+				image_flags, pose_summary, complete_summary, vlm_records,
+				domain_group, triage_bucket, risk_score
 			FROM prelabel_job_images
 			WHERE job_id = $1 AND role = 'target'
 			ORDER BY position`, jobID)
@@ -1508,8 +1687,11 @@ func (s *Service) collectReviewImages(jobID int64, rows pgx.Rows) ([]review.Prel
 			poseSummary  *VLMPose
 			compSummary  *VLMComplete
 			vlmRecords   []VLMBoxRecord
+			domainGroup  string
+			triageBucket string
+			riskScore    float64
 		)
-		if scanErr := rows.Scan(&id, &did, &iid, &relPath, &st, &imgErr, &boxes, &stepOutputs, &verdict, &heatmapPath, &imageFlags, &poseSummary, &compSummary, &vlmRecords); scanErr != nil {
+		if scanErr := rows.Scan(&id, &did, &iid, &relPath, &st, &imgErr, &boxes, &stepOutputs, &verdict, &heatmapPath, &imageFlags, &poseSummary, &compSummary, &vlmRecords, &domainGroup, &triageBucket, &riskScore); scanErr != nil {
 			return nil, nil, scanErr
 		}
 		rboxes := make([]review.ResultBox, 0, len(boxes))
@@ -1560,10 +1742,17 @@ func (s *Service) collectReviewImages(jobID int64, rows pgx.Rows) ([]review.Prel
 		}
 		maxScore, heatmapModel := extractStepAnomalyMeta(stepOutputs)
 		var aiMetaRaw json.RawMessage
-		if len(aiBoxes) > 0 || verdict != nil || heatmapPath != "" || maxScore != nil || len(imageFlags) > 0 || len(vlmRecords) > 0 {
+		if len(aiBoxes) > 0 || verdict != nil || heatmapPath != "" || maxScore != nil || len(imageFlags) > 0 || len(vlmRecords) > 0 || triageBucket != "" || domainGroup != "" {
 			meta := map[string]any{
 				"prelabel_job_id": jobID,
 				"boxes":           aiBoxes,
+			}
+			if triageBucket != "" {
+				meta["triage_bucket"] = triageBucket
+				meta["risk_score"] = riskScore
+			}
+			if domainGroup != "" {
+				meta["domain_group"] = domainGroup
 			}
 			if verdict != nil {
 				meta["image_verdict"] = verdict
@@ -1598,11 +1787,13 @@ func (s *Service) collectReviewImages(jobID int64, rows pgx.Rows) ([]review.Prel
 			}
 		}
 		reviewImages = append(reviewImages, review.PrelabelImageInput{
-			DatasetID:  did,
-			ImageID:    iid,
-			Boxes:      rboxes,
-			Error:      errMsg,
-			AIMetadata: aiMetaRaw,
+			DatasetID:   did,
+			ImageID:     iid,
+			Boxes:       rboxes,
+			Error:       errMsg,
+			AIMetadata:  aiMetaRaw,
+			AIBucket:    triageBucket,
+			AIRiskScore: riskScore,
 		})
 	}
 	return reviewImages, labelCounts, rows.Err()
@@ -1902,6 +2093,9 @@ pre{background:#020617;color:#cbd5e1;padding:8px;border-radius:6px;white-space:p
 				if rec.Status == ReviewStatusVLMLabeled {
 					cls = "ok"
 					stLabel = "保留"
+				} else if rec.Status == ReviewStatusVLMConflict {
+					cls = "warn"
+					stLabel = "VLM存疑（已保留原框）"
 				} else if rec.Status == ReviewStatusNeedsReview {
 					cls = "warn"
 					stLabel = "待人工"

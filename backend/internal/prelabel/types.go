@@ -28,6 +28,9 @@ const (
 	ModelSAM3           = "sam3"
 	ModelVLM            = "vlm"
 	ModelOpenCV         = "opencv"
+	ModelYOLO           = "yolo"         // warehouse YOLO model inference step
+	ModelDomainGroup    = "domain_group" // visual / folder domain clustering step
+	ModelIfElse         = "if_else"      // deterministic server-side per-image conditional routing step
 	ModelBoxFilter      = "box_filter"   // deterministic server-side box post-processing step
 	ModelResultMerge    = "result_merge" // deterministic server-side multi-branch mask/box merge step
 )
@@ -36,7 +39,17 @@ const (
 const (
 	ReviewStatusVLMLabeled  = "vlm_labeled"
 	ReviewStatusVLMDropped  = "vlm_dropped"
+	ReviewStatusVLMConflict = "vlm_conflict" // VLM disagreed while drop_rejected=false preserved the original box
 	ReviewStatusNeedsReview = "needs_review"
+)
+
+// AI triage priority buckets shared with the unified review workbench.
+const (
+	TriageBucketP0Leak    = "p0_leak"
+	TriageBucketP1Suspect = "p1_suspect"
+	TriageBucketP2YoloFP  = "p2_yolo_fp"
+	TriageBucketP2YoloOK  = "p2_yolo_ok"
+	TriageBucketP3OK      = "p3_ok"
 )
 
 // Non-destructive annotation snapshot kinds on a prelabel job.
@@ -169,6 +182,7 @@ type PresetStep struct {
 	PointsSourceStep    *int           `json:"points_source_step,omitempty"`
 	MergeSourceSteps    []int          `json:"merge_source_steps,omitempty"`
 	MergeSourceLabels   []string       `json:"merge_source_labels,omitempty"`
+	RouteGuards         []RouteGuard   `json:"route_guards,omitempty"`
 	Disabled            bool           `json:"disabled,omitempty"`
 }
 
@@ -373,7 +387,14 @@ type InputBoxSource struct {
 	ReviewID   int64           `json:"review_id,omitempty"`
 }
 
-// PipelineStep is one ordered step in a pre-annotation job (supports linear and fan-out/fan-in DAG execution).
+// RouteGuard restricts execution of a compiled DAG step to images that matched a specific
+// upstream if_else branch ("true" or "false").
+type RouteGuard struct {
+	IfStepIndex int    `json:"if_step_index"`
+	Branch      string `json:"branch"` // "true" | "false"
+}
+
+// PipelineStep is one ordered step in a pre-annotation job (supports linear, parallel, and conditional DAG execution).
 type PipelineStep struct {
 	StepIndex           int            `json:"step_index"`
 	NodeKey             string         `json:"node_key,omitempty"` // optional canvas node ID
@@ -392,6 +413,7 @@ type PipelineStep struct {
 	PointsSourceStep    *int           `json:"points_source_step,omitempty"`     // nil => previous step; >=0 => points from step N
 	MergeSourceSteps    []int          `json:"merge_source_steps,omitempty"`     // ordered upstream step indices for result_merge
 	MergeSourceLabels   []string       `json:"merge_source_labels,omitempty"`    // optional branch labels aligned with merge_source_steps
+	RouteGuards         []RouteGuard   `json:"route_guards,omitempty"`           // upstream if_else branch predicates that must hold for an image to run this step
 	Disabled            bool           `json:"disabled,omitempty"`               // true when exclusive upstream of disabled merge branch (auto-skipped)
 }
 
@@ -601,7 +623,7 @@ type RecomputeBoxesInput struct {
 	DefaultLabel        string   `json:"default_label,omitempty"`
 }
 
-// VLMRelabelInput runs independent strict 3-image VLM audit on a source annotation snapshot,
+// VLMRelabelInput runs independent strict/context 3-image VLM audit on a source annotation snapshot,
 // producing a brand new non-destructive labeled annotation version.
 type VLMRelabelInput struct {
 	SourceAnnID        *int64   `json:"source_ann_id,omitempty"` // defaults to latest non-VLM or active snapshot
@@ -610,6 +632,12 @@ type VLMRelabelInput struct {
 	CloudPresetID      *int64   `json:"cloud_preset_id,omitempty"`
 	CloudMode          string   `json:"cloud_mode,omitempty"` // off | low | all
 	CloudConfThreshold *float64 `json:"cloud_conf_threshold,omitempty"`
+	ReviewProtocol     string   `json:"review_protocol,omitempty"` // strict_3img | context_3img
+	CropExpand         *float64 `json:"crop_expand,omitempty"`
+	MinCropPx          *int     `json:"min_crop_px,omitempty"`
+	DropRejected       *bool    `json:"drop_rejected,omitempty"`
+	PreserveLabels     *bool    `json:"preserve_labels,omitempty"`
+	FixedLabel         string   `json:"fixed_label,omitempty"`
 	Types              []string `json:"types,omitempty"`
 	ObjectContext      string   `json:"object_context,omitempty"`
 	Prompt             string   `json:"prompt,omitempty"` // alias for object_context
@@ -695,6 +723,10 @@ type JobImage struct {
 	PoseSummary        *VLMPose                   `json:"pose_summary,omitempty"`
 	CompleteSummary    *VLMComplete               `json:"complete_summary,omitempty"`
 	VLMRecords         []VLMBoxRecord             `json:"vlm_records,omitempty"`
+	DomainGroup        string                     `json:"domain_group,omitempty"`
+	RouteFlags         map[string]any             `json:"route_flags,omitempty"`
+	TriageBucket       string                     `json:"triage_bucket,omitempty"`
+	RiskScore          float64                    `json:"risk_score,omitempty"`
 	UpdatedAt          time.Time                  `json:"updated_at"`
 }
 
@@ -881,6 +913,7 @@ type StepTaskImage struct {
 	RelPath             string          `json:"rel_path"`
 	FileName            string          `json:"file_name"`
 	Role                string          `json:"role"`
+	DomainGroup         string          `json:"domain_group,omitempty"`
 	Width               *int            `json:"width"`
 	Height              *int            `json:"height"`
 	Boxes               []Box           `json:"boxes,omitempty"`
@@ -891,27 +924,43 @@ type StepTaskImage struct {
 	InputCoordTransform *CoordTransform `json:"input_coord_transform,omitempty"`
 }
 
+// StepWarehouseModel describes a model-warehouse YOLO checkpoint downloaded by the trainer
+// when executing a ModelYOLO step.
+type StepWarehouseModel struct {
+	ID          int64    `json:"id"`
+	ProjectID   int64    `json:"project_id"`
+	Version     int      `json:"version"`
+	YOLOVersion string   `json:"yolo_version"`
+	Task        string   `json:"task"`
+	FileName    string   `json:"file_name"`
+	SizeBytes   int64    `json:"size_bytes"`
+	SHA256      string   `json:"sha256"`
+	ClassNames  []string `json:"class_names"`
+}
+
 // StepTask is handed to a training node when it claims a prelabel_step task.
 type StepTask struct {
-	Kind             string           `json:"kind"` // TaskKindStep
-	ID               int64            `json:"id"`   // job ID
-	StepIndex        int              `json:"step_index"`
-	Model            string           `json:"model"`
-	Device           string           `json:"device,omitempty"`
-	Params           map[string]any   `json:"params"`
-	Calibration      *CalibrationInfo `json:"calibration,omitempty"`
-	LeaseSeconds     int              `json:"lease_seconds"`
-	OKImages         []StepTaskImage  `json:"ok_images"`
-	ProcessOKSamples bool             `json:"process_ok_samples,omitempty"`
-	OKResultsURL     string           `json:"ok_results_url,omitempty"`
-	TargetCount      int              `json:"target_count"`
-	Remaining        int              `json:"remaining"`
-	ImagesURL        string           `json:"images_url"`
-	WeightsURL       string           `json:"weights_url"`
-	ProgressURL      string           `json:"progress_url"`
-	ResultsURL       string           `json:"results_url"`
-	CompleteURL      string           `json:"complete_url"`
-	FailURL          string           `json:"fail_url"`
+	Kind             string              `json:"kind"` // TaskKindStep
+	ID               int64               `json:"id"`   // job ID
+	StepIndex        int                 `json:"step_index"`
+	Model            string              `json:"model"`
+	Device           string              `json:"device,omitempty"`
+	Params           map[string]any      `json:"params"`
+	Calibration      *CalibrationInfo    `json:"calibration,omitempty"`
+	WarehouseModel   *StepWarehouseModel `json:"warehouse_model,omitempty"`
+	ModelURL         string              `json:"model_url,omitempty"`
+	LeaseSeconds     int                 `json:"lease_seconds"`
+	OKImages         []StepTaskImage     `json:"ok_images"`
+	ProcessOKSamples bool                `json:"process_ok_samples,omitempty"`
+	OKResultsURL     string              `json:"ok_results_url,omitempty"`
+	TargetCount      int                 `json:"target_count"`
+	Remaining        int                 `json:"remaining"`
+	ImagesURL        string              `json:"images_url"`
+	WeightsURL       string              `json:"weights_url"`
+	ProgressURL      string              `json:"progress_url"`
+	ResultsURL       string              `json:"results_url"`
+	CompleteURL      string              `json:"complete_url"`
+	FailURL          string              `json:"fail_url"`
 }
 
 // StepOKResultItem is one preprocessed OK sample image uploaded by an OpenCV step.
@@ -950,6 +999,7 @@ type StepResultItem struct {
 	NearestOKDatasetID *int64          `json:"nearest_ok_dataset_id,omitempty"` // matched OK reference dataset ID
 	NearestOKImageID   *int64          `json:"nearest_ok_image_id,omitempty"`   // matched OK reference dataset_images.id
 	NearestOKScore     *float64        `json:"nearest_ok_score,omitempty"`      // cosine similarity with nearest OK
+	DomainGroup        string          `json:"domain_group,omitempty"`          // assigned visual/folder subdomain group
 	Aligned            bool            `json:"aligned,omitempty"`
 	MaxScore           *float64        `json:"max_score,omitempty"`
 	Error              string          `json:"error,omitempty"`
@@ -964,22 +1014,24 @@ type StepResultsReceipt struct {
 
 // InvokeTask is handed to a training node when it claims a prelabel_invoke task.
 type InvokeTask struct {
-	Kind         string          `json:"kind"` // TaskKindInvoke
-	ID           int64           `json:"id"`   // invocation ID
-	Model        string          `json:"model"`
-	Device       string          `json:"device,omitempty"`
-	Params       map[string]any  `json:"params"`
-	ImageURL     string          `json:"image_url,omitempty"`
-	ImageB64     string          `json:"image_b64,omitempty"`
-	ReferenceURL string          `json:"reference_url,omitempty"`
-	ReferenceB64 string          `json:"reference_b64,omitempty"`
-	OKImages     []StepTaskImage `json:"ok_images,omitempty"`
-	Boxes        []Box           `json:"boxes,omitempty"`
-	Points       [][2]float64    `json:"points,omitempty"`
-	WeightsURL   string          `json:"weights_url"`
-	LeaseSeconds int             `json:"lease_seconds"`
-	CompleteURL  string          `json:"complete_url"`
-	FailURL      string          `json:"fail_url"`
+	Kind           string              `json:"kind"` // TaskKindInvoke
+	ID             int64               `json:"id"`   // invocation ID
+	Model          string              `json:"model"`
+	Device         string              `json:"device,omitempty"`
+	Params         map[string]any      `json:"params"`
+	ImageURL       string              `json:"image_url,omitempty"`
+	ImageB64       string              `json:"image_b64,omitempty"`
+	ReferenceURL   string              `json:"reference_url,omitempty"`
+	ReferenceB64   string              `json:"reference_b64,omitempty"`
+	OKImages       []StepTaskImage     `json:"ok_images,omitempty"`
+	Boxes          []Box               `json:"boxes,omitempty"`
+	Points         [][2]float64        `json:"points,omitempty"`
+	WarehouseModel *StepWarehouseModel `json:"warehouse_model,omitempty"`
+	ModelURL       string              `json:"model_url,omitempty"`
+	WeightsURL     string              `json:"weights_url"`
+	LeaseSeconds   int                 `json:"lease_seconds"`
+	CompleteURL    string              `json:"complete_url"`
+	FailURL        string              `json:"fail_url"`
 }
 
 // WeightDownloadTask is handed to a training node to pull weights into shared or local models_dir.

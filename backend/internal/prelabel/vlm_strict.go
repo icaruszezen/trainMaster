@@ -55,12 +55,38 @@ IMAGE 3 = 从 IMAGE 2 绿框范围内裁出的局部图（原框大小，不扩�
 如果你的缺陷结论不是基于 IMAGE 3，视为无效判断。`
 
 const (
-	vlmBannerImage1 = "IMAGE 1 = OK REF (no box)"
-	vlmBannerImage2 = "IMAGE 2 = TEST IMAGE, GREEN BOX = TARGET"
-	vlmBannerImage3 = "IMAGE 3 = CROP OF GREEN BOX (no box)"
-	vlmCropHeight   = 640
-	vlmFullMaxSide  = 1024
+	ReviewProtocolStrict3Img  = "strict_3img"
+	ReviewProtocolContext3Img = "context_3img"
+
+	vlmBannerImage1        = "IMAGE 1 = OK REF (no box)"
+	vlmBannerImage2        = "IMAGE 2 = TEST IMAGE, GREEN BOX = TARGET"
+	vlmBannerImage3        = "IMAGE 3 = CROP OF GREEN BOX (no box)"
+	vlmBannerContextImage1 = "IMAGE 1 = OK REF SAME REGION"
+	vlmBannerContextImage2 = "IMAGE 2 = TEST IMAGE, GREEN BOX = TARGET"
+	vlmBannerContextImage3 = "IMAGE 3 = 3X CONTEXT CROP, RED BOX = TARGET"
+	vlmCropHeight          = 640
+	vlmFullMaxSide         = 1024
+	defaultCropExpand      = 3.0
+	defaultMinCropPx       = 140
 )
+
+// ContextVLMSystemPromptBase is the industrial context-aware 3-image VLM system prompt
+// validated for small edge chips, micro-cracks, and stains where zero-margin crops lose
+// surrounding straight-edge context.
+const ContextVLMSystemPromptBase = `你是工业产品表面质检员。给你三张独立图片，每张左上角都有文字标签，请以标签为准：
+IMAGE 1 = 正常 OK 参考图在同一相对位置的局部上下文裁剪（用于对照正常边缘、倒角与反光）；
+IMAGE 2 = 待检原图全图，绿框标出了候选目标的位置；
+IMAGE 3 = 从 IMAGE 2 候选框中心按约 3 倍扩边裁出的局部上下文放大图，红框标出了待审核的目标位置，红框外保留了周围正常边缘/表面纹理作为参照。
+
+核心任务：结合 IMAGE 3 红框内外上下文，并对照 IMAGE 1 正常同位区域，判断 IMAGE 3 红框处是否为真实表面/边缘缺陷：
+1) 如果红框处确实存在真实缺陷（如边缘崩缺/磕伤、凹坑、黑点脏污、划痕、裂纹、电镀异常或明显异物，哪怕面积很小但与周围正常直边/正常反光有清晰异常差异）→ is_defect=true；
+2) 如果红框处仅是正常表面纹理、正常高光反光、固定倒角阴影、台面背景或夹具，与 IMAGE 1 正常件特征一致 → is_defect=false。
+
+另外两项辅助信息（不参与缺陷类型标签）：
+- 对比整体画面估计物体姿态：offset=none|slight|medium|large，rotation_deg=旋转角度（顺时针为正），shift=上/下/左/右/无；
+- 判断 IMAGE 2 中物体是否完整：是否被画面截断或缺失大块；局部磕伤、划痕、脏污不算不完整。
+
+只依据画面可见证据并用简明中文写清判断理由，不得因缺陷面积小而轻易漏判。`
 
 // ResolveDefectTypes returns a non-empty closed defect type table (falling back to DefaultIndustrialDefectTypes).
 func ResolveDefectTypes(types []string) []string {
@@ -100,6 +126,148 @@ func BuildStrictVLMUserPrompt(types []string) string {
 输出严格 JSON：
 {"is_defect": true 或 false, "type": "类型表中一项（非缺陷填空）", "reason": "一句话依据", "confidence": 0 到 1, "pose": {"offset": "none|slight|medium|large", "rotation_deg": 0, "shift": "上/下/左/右/无"}, "complete": {"complete": true 或 false, "missing_part": "缺失部位，完整则空"}}`,
 		strings.Join(closed, "、"))
+}
+
+// BuildContextVLMSystemPrompt builds the context_3img system prompt with optional object context.
+func BuildContextVLMSystemPrompt(objectContext string) string {
+	ctx := strings.TrimSpace(objectContext)
+	if ctx == "" {
+		return ContextVLMSystemPromptBase
+	}
+	return ContextVLMSystemPromptBase + "\n物体情况：" + ctx
+}
+
+// BuildContextVLMUserPrompt builds the programmatic user message for context_3img review.
+// When verifyOnly is true (preserve YOLO label or fixed Other leak-mining label), it skips
+// forcing multi-class classification and focuses purely on true/false defect verification + Chinese rationale.
+func BuildContextVLMUserPrompt(types []string, verifyOnly bool, upstreamLabel string) string {
+	if verifyOnly {
+		labelNote := ""
+		if lbl := strings.TrimSpace(upstreamLabel); lbl != "" {
+			labelNote = fmt.Sprintf("上游候选标签：%s（只需核验真伪并写明中文理由，无需强行改分类）。\n", lbl)
+		}
+		return labelNote + `请结合 IMAGE 3（3 倍扩边上下文图，红框为目标）与 IMAGE 1（同位正常 OK 局部参考）判断红框处是否为真实缺陷。
+输出严格 JSON：
+{"is_defect": true 或 false, "type": "疑似缺陷（非缺陷填空）", "reason": "一句话中文依据", "confidence": 0 到 1, "pose": {"offset": "none|slight|medium|large", "rotation_deg": 0, "shift": "上/下/左/右/无"}, "complete": {"complete": true 或 false, "missing_part": "缺失部位，完整则空"}}`
+	}
+	closed := ResolveDefectTypes(types)
+	return fmt.Sprintf(`请结合 IMAGE 3（3 倍扩边上下文图，红框为目标）与 IMAGE 1（同位正常 OK 局部参考）判断红框处是否为真实缺陷，并从类型表中选择最贴切的一项。
+类型表：%s。
+输出严格 JSON：
+{"is_defect": true 或 false, "type": "类型表中一项（非缺陷填空）", "reason": "一句话中文依据", "confidence": 0 到 1, "pose": {"offset": "none|slight|medium|large", "rotation_deg": 0, "shift": "上/下/左/右/无"}, "complete": {"complete": true 或 false, "missing_part": "缺失部位，完整则空"}}`,
+		strings.Join(closed, "、"))
+}
+
+// BuildContextThreeImages constructs the context-aware 3-image set validated on small edge
+// defects (e.g. 15–30px chips/cracks):
+//   - IMAGE 1: Same relative region cropped from refImg (normal OK reference), no box clutter
+//   - IMAGE 2: Full target image with GREEN box at exact target bbox
+//   - IMAGE 3: Expanded context crop around target bbox (cropExpand x box size, >= minCropPx)
+//     with a crisp RED box showing the target inside its surrounding straight-edge context.
+func BuildContextThreeImages(targetImg, refImg image.Image, box Box, cropExpand float64, minCropPx int) (StrictThreeImageSet, error) {
+	tb := targetImg.Bounds()
+	w, h := tb.Dx(), tb.Dy()
+	if w <= 0 || h <= 0 {
+		return StrictThreeImageSet{}, fmt.Errorf("图片尺寸无效")
+	}
+	if cropExpand <= 0 || math.IsNaN(cropExpand) || math.IsInf(cropExpand, 0) {
+		cropExpand = defaultCropExpand
+	}
+	cropExpand = clampFloat(cropExpand, 1.0, 8.0)
+	if minCropPx <= 0 {
+		minCropPx = defaultMinCropPx
+	}
+	minCropPx = clampInt(minCropPx, 48, 640)
+
+	x1 := clampInt(int(math.Round(box.X1)), 0, w-1)
+	y1 := clampInt(int(math.Round(box.Y1)), 0, h-1)
+	x2 := clampInt(int(math.Round(box.X2)), x1+1, w)
+	y2 := clampInt(int(math.Round(box.Y2)), y1+1, h)
+
+	bw, bh := x2-x1, y2-y1
+	sideW := min(w, max(minCropPx, int(math.Round(float64(bw)*cropExpand))))
+	sideH := min(h, max(minCropPx, int(math.Round(float64(bh)*cropExpand))))
+	cx := (x1 + x2) / 2
+	cy := (y1 + y2) / 2
+	cropX1 := clampInt(cx-sideW/2, 0, max(0, w-sideW))
+	cropY1 := clampInt(cy-sideH/2, 0, max(0, h-sideH))
+	cropX2 := min(w, cropX1+sideW)
+	cropY2 := min(h, cropY1+sideH)
+	cropRect := image.Rect(tb.Min.X+cropX1, tb.Min.Y+cropY1, tb.Min.X+cropX2, tb.Min.Y+cropY2)
+	cw, ch := max(1, cropRect.Dx()), max(1, cropRect.Dy())
+
+	targetH := vlmCropHeight
+	targetW := max(1, int(math.Round(float64(cw)*float64(targetH)/float64(ch))))
+	if targetW > 1920 {
+		targetW = 1920
+		targetH = max(64, int(math.Round(float64(ch)*float64(targetW)/float64(cw))))
+	}
+
+	// IMAGE 1: Same-relative-region OK reference crop.
+	var im1RGBA *image.RGBA
+	var im1Bytes []byte
+	if refImg != nil {
+		rb := refImg.Bounds()
+		rw, rh := rb.Dx(), rb.Dy()
+		if rw > 0 && rh > 0 {
+			rcx1 := clampInt(int(math.Round(float64(cropX1)/float64(w)*float64(rw))), 0, rw-1)
+			rcy1 := clampInt(int(math.Round(float64(cropY1)/float64(h)*float64(rh))), 0, rh-1)
+			rcx2 := clampInt(int(math.Round(float64(cropX2)/float64(w)*float64(rw))), rcx1+1, rw)
+			rcy2 := clampInt(int(math.Round(float64(cropY2)/float64(h)*float64(rh))), rcy1+1, rh)
+			refRect := image.Rect(rb.Min.X+rcx1, rb.Min.Y+rcy1, rb.Min.X+rcx2, rb.Min.Y+rcy2)
+			im1RGBA = image.NewRGBA(image.Rect(0, 0, targetW, targetH))
+			xdraw.BiLinear.Scale(im1RGBA, im1RGBA.Bounds(), refImg, refRect, xdraw.Over, nil)
+			drawImageBanner(im1RGBA, vlmBannerContextImage1)
+			b, err := encodeJPEGBytes(im1RGBA, 90)
+			if err != nil {
+				return StrictThreeImageSet{}, err
+			}
+			im1Bytes = b
+		}
+	}
+
+	// IMAGE 2: Full test image with GREEN box on exact target bbox.
+	im2RGBA := resizeProportionalRGBA(targetImg, vlmFullMaxSide)
+	sx := float64(im2RGBA.Bounds().Dx()) / float64(w)
+	sy := float64(im2RGBA.Bounds().Dy()) / float64(h)
+	gx1 := clampInt(int(math.Round(float64(x1)*sx)), 0, im2RGBA.Bounds().Dx()-1)
+	gy1 := clampInt(int(math.Round(float64(y1)*sy)), 0, im2RGBA.Bounds().Dy()-1)
+	gx2 := clampInt(int(math.Round(float64(x2)*sx)), gx1+1, im2RGBA.Bounds().Dx())
+	gy2 := clampInt(int(math.Round(float64(y2)*sy)), gy1+1, im2RGBA.Bounds().Dy())
+	drawRectOutline(im2RGBA, image.Rect(gx1, gy1, gx2, gy2), color.RGBA{R: 0, G: 220, B: 110, A: 255}, 3)
+	drawImageBanner(im2RGBA, vlmBannerContextImage2)
+	im2Bytes, err := encodeJPEGBytes(im2RGBA, 90)
+	if err != nil {
+		return StrictThreeImageSet{}, err
+	}
+
+	// IMAGE 3: 3x expanded context crop with crisp RED target box inside.
+	im3RGBA := image.NewRGBA(image.Rect(0, 0, targetW, targetH))
+	xdraw.BiLinear.Scale(im3RGBA, im3RGBA.Bounds(), targetImg, cropRect, xdraw.Over, nil)
+	rx1 := clampInt(int(math.Round(float64(x1-cropX1)/float64(cw)*float64(targetW))), 0, targetW-1)
+	ry1 := clampInt(int(math.Round(float64(y1-cropY1)/float64(ch)*float64(targetH))), 0, targetH-1)
+	rx2 := clampInt(int(math.Round(float64(x2-cropX1)/float64(cw)*float64(targetW))), rx1+1, targetW)
+	ry2 := clampInt(int(math.Round(float64(y2-cropY1)/float64(ch)*float64(targetH))), ry1+1, targetH)
+	drawRectOutline(im3RGBA, image.Rect(rx1, ry1, rx2, ry2), color.RGBA{R: 239, G: 68, B: 68, A: 255}, 3)
+	drawImageBanner(im3RGBA, vlmBannerContextImage3)
+	im3Bytes, err := encodeJPEGBytes(im3RGBA, 92)
+	if err != nil {
+		return StrictThreeImageSet{}, err
+	}
+
+	panelImages := []*image.RGBA{}
+	if im1RGBA != nil {
+		panelImages = append(panelImages, im1RGBA)
+	}
+	panelImages = append(panelImages, im2RGBA, im3RGBA)
+	panelBytes, _ := stitchHorizontalPanel(panelImages, 360)
+
+	return StrictThreeImageSet{
+		Image1OKRef:    im1Bytes,
+		Image2TestBox:  im2Bytes,
+		Image3CropOnly: im3Bytes,
+		ReviewPanelJPG: panelBytes,
+	}, nil
 }
 
 // StrictThreeImageSet holds the 3 separate JPEGs sent to the VLM and the stitched human-review panel JPEG.
@@ -672,12 +840,18 @@ func AggregateImageFlags(records []VLMBoxRecord) ([]ImageFlag, *VLMPose, *VLMCom
 	return flags, worstPose, worstComp
 }
 
-// StrictVLMOptions holds resolved parameters for strict 3-image VLM review.
+// StrictVLMOptions holds resolved parameters for strict_3img and context_3img VLM review.
 type StrictVLMOptions struct {
 	Primary            VLMRuntimeConfig
 	Cloud              *VLMRuntimeConfig
 	CloudMode          string  // off | low | all
 	CloudConfThreshold float64 // default 0.70
+	ReviewProtocol     string  // strict_3img (default) | context_3img
+	CropExpand         float64 // context_3img expansion ratio (default 3.0)
+	MinCropPx          int     // context_3img minimum crop side in px (default 140)
+	KeepRejected       bool    // when true (drop_rejected=false), preserve box & mark vlm_conflict
+	PreserveLabel      bool    // when true, keep upstream box.Label (e.g. YOLO class) instead of re-classifying
+	FixedLabel         string  // when non-empty (e.g. "Other"), assign this label on confirmed leaks without forcing multi-class taxonomy
 	Types              []string
 	ObjectContext      string
 	Votes              int
@@ -685,8 +859,8 @@ type StrictVLMOptions struct {
 	MaxTokens          int
 }
 
-// reviewBoxStrict3Image runs the verified 3-image industrial VLM review with
-// fixed system prompt, closed defect type table, optional voting, optional cloud fallback,
+// reviewBoxStrict3Image runs the verified 3-image industrial VLM review (strict_3img or context_3img) with
+// fixed system prompt, optional closed defect type table / verify-only mode, voting, optional cloud fallback,
 // retry-once, and non-destructive parse-failure retention (ReviewStatusNeedsReview).
 func (s *Service) reviewBoxStrict3Image(
 	ctx context.Context,
@@ -697,8 +871,19 @@ func (s *Service) reviewBoxStrict3Image(
 	boxID int,
 ) (VLMBoxVerdict, VLMBoxRecord, []byte) {
 	closedTypes := ResolveDefectTypes(opts.Types)
-	sysPrompt := BuildStrictVLMSystemPrompt(opts.ObjectContext)
-	usrPrompt := BuildStrictVLMUserPrompt(closedTypes)
+	protocol := strings.ToLower(strings.TrimSpace(opts.ReviewProtocol))
+	if protocol == "" {
+		protocol = ReviewProtocolStrict3Img
+	}
+	verifyOnly := opts.PreserveLabel || strings.TrimSpace(opts.FixedLabel) != ""
+	var sysPrompt, usrPrompt string
+	if protocol == ReviewProtocolContext3Img {
+		sysPrompt = BuildContextVLMSystemPrompt(opts.ObjectContext)
+		usrPrompt = BuildContextVLMUserPrompt(closedTypes, verifyOnly, box.Label)
+	} else {
+		sysPrompt = BuildStrictVLMSystemPrompt(opts.ObjectContext)
+		usrPrompt = BuildStrictVLMUserPrompt(closedTypes)
+	}
 
 	bboxWH := [4]float64{
 		math.Round(box.X1*100) / 100,
@@ -707,14 +892,28 @@ func (s *Service) reviewBoxStrict3Image(
 		math.Round(math.Max(0, box.Y2-box.Y1)*100) / 100,
 	}
 
-	imgSet, err := BuildStrictThreeImages(targetImg, refImg, box)
+	var (
+		imgSet StrictThreeImageSet
+		err    error
+	)
+	if protocol == ReviewProtocolContext3Img {
+		imgSet, err = BuildContextThreeImages(targetImg, refImg, box, opts.CropExpand, opts.MinCropPx)
+	} else {
+		imgSet, err = BuildStrictThreeImages(targetImg, refImg, box)
+	}
 	if err != nil {
+		fallbackType := "未分类"
+		if opts.PreserveLabel && strings.TrimSpace(box.Label) != "" {
+			fallbackType = strings.TrimSpace(box.Label)
+		} else if strings.TrimSpace(opts.FixedLabel) != "" {
+			fallbackType = strings.TrimSpace(opts.FixedLabel)
+		}
 		rec := VLMBoxRecord{
 			BoxID:        boxID,
 			BBox:         bboxWH,
 			IsDefect:     true,
 			Status:       ReviewStatusNeedsReview,
-			Type:         "未分类",
+			Type:         fallbackType,
 			Reason:       "构造三图送审素材失败，已保留待人工复核：" + err.Error(),
 			OKRefFile:    okRefFile,
 			SystemPrompt: sysPrompt,
@@ -723,7 +922,7 @@ func (s *Service) reviewBoxStrict3Image(
 		}
 		verdict := VLMBoxVerdict{
 			IsDefect:     true,
-			Type:         "未分类",
+			Type:         fallbackType,
 			Reason:       rec.Reason,
 			Confidence:   0,
 			Consistency:  0,
@@ -923,7 +1122,7 @@ func (s *Service) reviewBoxStrict3Image(
 		shouldEscalate := len(answers) == 0
 		if !shouldEscalate {
 			isDef, _, avgConf, consistency, vType := aggregateAnswers(answers)
-			if avgConf < cloudConfThr || consistency < 1.0 || (isDef && vType == "未分类") {
+			if avgConf < cloudConfThr || consistency < 1.0 || (!verifyOnly && isDef && vType == "未分类") {
 				shouldEscalate = true
 			}
 		}
@@ -943,12 +1142,18 @@ func (s *Service) reviewBoxStrict3Image(
 		if runErr != nil {
 			errText = runErr.Error()
 		}
+		fallbackType := "未分类"
+		if opts.PreserveLabel && strings.TrimSpace(box.Label) != "" {
+			fallbackType = strings.TrimSpace(box.Label)
+		} else if strings.TrimSpace(opts.FixedLabel) != "" {
+			fallbackType = strings.TrimSpace(opts.FixedLabel)
+		}
 		rec := VLMBoxRecord{
 			BoxID:        boxID,
 			BBox:         bboxWH,
 			IsDefect:     true,
 			Status:       ReviewStatusNeedsReview,
-			Type:         "未分类",
+			Type:         fallbackType,
 			Confidence:   0,
 			Reason:       "VLM 解析/调用失败，已保留待人工复核：" + truncateString(errText, 180),
 			OKRefFile:    okRefFile,
@@ -961,7 +1166,7 @@ func (s *Service) reviewBoxStrict3Image(
 		}
 		verdict := VLMBoxVerdict{
 			IsDefect:     true,
-			Type:         "未分类",
+			Type:         fallbackType,
 			Reason:       rec.Reason,
 			Confidence:   0,
 			Consistency:  0,
@@ -978,10 +1183,22 @@ func (s *Service) reviewBoxStrict3Image(
 
 	status := ReviewStatusVLMDropped
 	if isDef {
-		if vType == "未分类" {
+		if opts.PreserveLabel && strings.TrimSpace(box.Label) != "" {
+			vType = strings.TrimSpace(box.Label)
+			status = ReviewStatusVLMLabeled
+		} else if fixedLbl := strings.TrimSpace(opts.FixedLabel); fixedLbl != "" {
+			vType = fixedLbl
+			status = ReviewStatusVLMLabeled
+		} else if vType == "未分类" {
 			status = ReviewStatusNeedsReview
 		} else {
 			status = ReviewStatusVLMLabeled
+		}
+	} else if opts.KeepRejected {
+		// drop_rejected=false conflict marking: retain original box & class, flag as vlm_conflict.
+		status = ReviewStatusVLMConflict
+		if strings.TrimSpace(box.Label) != "" {
+			vType = strings.TrimSpace(box.Label)
 		}
 	}
 
@@ -1016,6 +1233,47 @@ func (s *Service) reviewBoxStrict3Image(
 		UsedCloud:    usedCloud,
 	}
 	return verdict, rec, imgSet.ReviewPanelJPG
+}
+
+// applyStrictVLMVerdict applies a VLMBoxVerdict onto a candidate box respecting
+// drop_rejected=false (KeepRejected -> keep box & original label with ReviewStatusVLMConflict),
+// PreserveLabel (keep upstream YOLO label & score), and FixedLabel (e.g. "Other").
+func applyStrictVLMVerdict(b Box, verdict VLMBoxVerdict, opts StrictVLMOptions) (nb Box, accepted, rejected, needsReview bool) {
+	nb = b
+	vcp := verdict
+	nb.VLM = &vcp
+	nb.ReviewStatus = verdict.ReviewStatus
+
+	switch {
+	case verdict.ReviewStatus == ReviewStatusNeedsReview:
+		nb.Rejected = false
+		if !opts.PreserveLabel && verdict.Type != "" {
+			nb.Label = verdict.Type
+		}
+		return nb, true, false, true
+	case verdict.IsDefect:
+		nb.Rejected = false
+		if opts.PreserveLabel && strings.TrimSpace(b.Label) != "" {
+			nb.Label = strings.TrimSpace(b.Label)
+			// Preserve upstream YOLO confidence score when verifying existing YOLO boxes.
+		} else {
+			if verdict.Type != "" {
+				nb.Label = verdict.Type
+			}
+			nb.Score = verdict.Confidence
+		}
+		return nb, true, false, false
+	case opts.KeepRejected || verdict.ReviewStatus == ReviewStatusVLMConflict:
+		// Never delete or drop the original box when drop_rejected=false; mark conflict for review.
+		nb.Rejected = false
+		nb.ReviewStatus = ReviewStatusVLMConflict
+		vcp.ReviewStatus = ReviewStatusVLMConflict
+		nb.VLM = &vcp
+		return nb, true, false, true
+	default:
+		nb.Rejected = true
+		return nb, false, true, false
+	}
 }
 
 // callVLMAPIWithSystem sends system + user multimodal messages to OpenAI-compatible or Anthropic

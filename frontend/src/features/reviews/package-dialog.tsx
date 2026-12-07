@@ -9,6 +9,7 @@ import { toast } from "sonner"
 
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -20,9 +21,16 @@ import {
 import { Field, FieldLabel } from "@/components/ui/field"
 import { Spinner } from "@/components/ui/spinner"
 import {
+  AI_BUCKET_META,
+  AI_BUCKET_ORDER,
+  hasAIBucketCounts,
+  selectedBucketImageCount,
+} from "@/features/reviews/ai-triage"
+import {
   createReviewPackage,
   reviewKeys,
   type Review,
+  type ReviewAIBucket,
   type ReviewImageStatus,
 } from "@/features/reviews/api"
 import {
@@ -42,6 +50,7 @@ import { ApiError } from "@/lib/api"
 import { startDownload } from "@/lib/download"
 import { formatNumber } from "@/lib/format"
 import { queryClient } from "@/lib/query-client"
+import { cn } from "@/lib/utils"
 
 const STATUS_HINTS: Partial<Record<ReviewImageStatus, string>> = {
   pending: "还没有审核的图片",
@@ -77,18 +86,40 @@ function PackageForm({
   onDone: () => void
 }) {
   const datasetFieldId = useId()
+  const bucketGroupId = useId()
   const [statuses, setStatuses] = useState<Set<ReviewImageStatus>>(
     () => new Set(REVIEW_IMAGE_STATUSES)
   )
   const [datasetId, setDatasetId] = useState<number | null>(null)
+  const [aiBuckets, setAIBuckets] = useState<Set<ReviewAIBucket>>(
+    () => new Set(AI_BUCKET_ORDER)
+  )
 
   const counts = scopedCounts(review, datasetId)
+  const bucketCounts = counts.bucket_counts ?? null
+  const hasBuckets = hasAIBucketCounts(bucketCounts)
   const imageCount = inferredImageCount(counts, statuses)
+  const bucketSelectedCount = hasBuckets
+    ? selectedBucketImageCount(bucketCounts, aiBuckets)
+    : imageCount
+  const bucketFiltered =
+    hasBuckets && aiBuckets.size < AI_BUCKET_ORDER.length
   const notInferred = counts.total - counts.inferred
+  const canSubmit =
+    statuses.size > 0 &&
+    imageCount > 0 &&
+    (!hasBuckets || (aiBuckets.size > 0 && bucketSelectedCount > 0))
 
   const mutation = useMutation({
     mutationFn: () =>
-      createReviewPackage(review.id, packageInput(statuses, datasetId)),
+      createReviewPackage(
+        review.id,
+        packageInput(
+          statuses,
+          datasetId,
+          hasBuckets ? aiBuckets : undefined
+        )
+      ),
     onSuccess: (pkg) => {
       startDownload(pkg.url, pkg.file_name)
       toast.success("已开始下载审图包", {
@@ -109,9 +140,25 @@ function PackageForm({
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    if (statuses.size > 0 && imageCount > 0) {
+    if (canSubmit) {
       mutation.mutate()
     }
+  }
+
+  const toggleBucket = (bucket: ReviewAIBucket, checked: boolean) => {
+    const next = new Set(aiBuckets)
+    if (checked) {
+      next.add(bucket)
+    } else {
+      next.delete(bucket)
+    }
+    setAIBuckets(next)
+    mutation.reset()
+  }
+
+  const applyBucketPreset = (preset: readonly ReviewAIBucket[]) => {
+    setAIBuckets(new Set(preset))
+    mutation.reset()
   }
 
   const pending = mutation.isPending
@@ -148,6 +195,100 @@ function PackageForm({
         />
       </Field>
 
+      {hasBuckets && bucketCounts && (
+        <Field>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <FieldLabel asChild>
+              <span>AI 优先级分桶</span>
+            </FieldLabel>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={pending}
+                onClick={() => applyBucketPreset(["p0_leak", "p1_suspect"])}
+              >
+                仅 P0+P1 漏检
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={pending}
+                onClick={() =>
+                  applyBucketPreset(["p0_leak", "p1_suspect", "p2_yolo_fp"])
+                }
+              >
+                P0+P1+P2b 待复核
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={pending}
+                onClick={() => applyBucketPreset(AI_BUCKET_ORDER)}
+              >
+                全选
+              </Button>
+            </div>
+          </div>
+          <div
+            role="group"
+            aria-label="下载哪些 AI 优先级分桶的图片"
+            className="grid gap-2 sm:grid-cols-2"
+          >
+            {AI_BUCKET_ORDER.map((bucket) => {
+              const id = `${bucketGroupId}-${bucket}`
+              const checked = aiBuckets.has(bucket)
+              const meta = AI_BUCKET_META[bucket]
+              const count = bucketCounts[bucket] ?? 0
+              return (
+                <label
+                  key={bucket}
+                  htmlFor={id}
+                  className={cn(
+                    "flex min-w-0 cursor-pointer items-start gap-2.5 rounded-lg border p-2.5 transition-colors hover:bg-muted/40",
+                    checked && "border-primary/60 bg-muted/40",
+                    pending && "pointer-events-none opacity-60"
+                  )}
+                >
+                  <Checkbox
+                    id={id}
+                    checked={checked}
+                    onCheckedChange={(next) =>
+                      toggleBucket(bucket, next === true)
+                    }
+                    disabled={pending}
+                    className="mt-0.5"
+                  />
+                  <span className="grid min-w-0 flex-1 gap-0.5">
+                    <span className="flex items-center justify-between gap-2 text-xs font-medium">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className={cn("size-2 rounded-full", meta.dot)}
+                          aria-hidden
+                        />
+                        {meta.label}
+                      </span>
+                      <span className="text-muted-foreground tabular-nums">
+                        {formatNumber(count)} 张
+                      </span>
+                    </span>
+                    <span className="text-[11px] leading-snug text-muted-foreground">
+                      {meta.description}
+                    </span>
+                  </span>
+                </label>
+              )
+            })}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            审图包会自动打包所选图片的异常热力图与 VLM 三图审核对照图（_ai_assets/），在本地审图程序中离线可直接查看。
+          </p>
+        </Field>
+      )}
+
       {review.datasets.length > 1 && (
         <Field>
           <FieldLabel htmlFor={datasetFieldId}>数据集</FieldLabel>
@@ -178,9 +319,13 @@ function PackageForm({
       <p className="text-sm text-muted-foreground tabular-nums">
         {statuses.size === 0
           ? "请至少选择一种审核状态。"
-          : imageCount === 0
-            ? "没有符合条件的图片。"
-            : `共 ${formatNumber(imageCount)} 张图片。`}
+          : hasBuckets && aiBuckets.size === 0
+            ? "请至少选择一个 AI 优先级分桶。"
+            : imageCount === 0 || bucketSelectedCount === 0
+              ? "没有符合条件的图片。"
+              : bucketFiltered
+                ? `所选 AI 分桶含 ${formatNumber(bucketSelectedCount)} 张（按审核状态取交集，下载时统计实际数量）。`
+                : `共 ${formatNumber(imageCount)} 张图片。`}
       </p>
 
       {mutation.error && (
@@ -197,10 +342,7 @@ function PackageForm({
         >
           取消
         </Button>
-        <Button
-          type="submit"
-          disabled={pending || statuses.size === 0 || imageCount === 0}
-        >
+        <Button type="submit" disabled={pending || !canSubmit}>
           {pending ? <Spinner aria-hidden /> : <Download />}
           下载审图包
         </Button>

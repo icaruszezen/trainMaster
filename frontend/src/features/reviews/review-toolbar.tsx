@@ -63,6 +63,12 @@ import {
 import {
   HeatmapLegendBar,
 } from "@/features/prelabel/components/heatmap-controls"
+import {
+  AI_BUCKET_META,
+  formatRiskScore,
+  isAIBucket,
+} from "@/features/reviews/ai-triage"
+import type { ReviewAIBucket } from "@/features/reviews/api"
 import { cn } from "@/lib/utils"
 
 export type ReviewHeatmapMode = "off" | "overlay" | "heatmap"
@@ -72,6 +78,9 @@ type ReviewToolbarProps = {
   backLabel: string
   fileName: string
   path: string
+  /** 当前图片的 AI 漏检分桶标签与风险分（仅预标注分桶任务携带）。 */
+  aiBucket?: ReviewAIBucket | ""
+  aiRiskScore?: number
   /** 当前图片在筛选结果中的位置（从 0 开始），不满足筛选条件时为 null。 */
   position: number | null
   total: number | null
@@ -156,9 +165,25 @@ export function ReviewToolbar(props: ReviewToolbarProps) {
           <PanelLeft />
         </ToolButton>
         <div className="flex min-w-0 flex-1 flex-col px-1 md:w-52 md:flex-none xl:w-64">
-          <span className="truncate text-sm leading-5 font-medium" title={path}>
-            {fileName}
-          </span>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-sm leading-5 font-medium" title={path}>
+              {fileName}
+            </span>
+            {isAIBucket(props.aiBucket) && (
+              <span
+                className={cn(
+                  "shrink-0 rounded border px-1 py-0 text-[10px] leading-4 font-medium tabular-nums",
+                  AI_BUCKET_META[props.aiBucket].badge
+                )}
+                title={AI_BUCKET_META[props.aiBucket].description}
+              >
+                {AI_BUCKET_META[props.aiBucket].shortLabel}
+                {typeof props.aiRiskScore === "number" && props.aiRiskScore > 0
+                  ? ` ${formatRiskScore(props.aiRiskScore)}`
+                  : ""}
+              </span>
+            )}
+          </div>
           <PositionField
             position={props.position}
             total={props.total}

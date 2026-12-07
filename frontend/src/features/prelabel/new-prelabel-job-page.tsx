@@ -62,6 +62,7 @@ import {
   type ImageFilters,
 } from "@/features/datasets/api"
 import { flattenImagePages, loadMoreImages } from "@/features/datasets/images"
+import { modelsQuery } from "@/features/models/api"
 import {
   createPipelineTemplate,
   pipelineKeys,
@@ -133,6 +134,7 @@ type DraftStep = {
   points_source_step?: number | null
   merge_source_steps?: number[]
   merge_source_labels?: string[]
+  route_guards?: { if_step_index: number; branch: "true" | "false" }[]
   disabled?: boolean
 }
 
@@ -187,6 +189,9 @@ function draftStepsFromPreset(presetSteps: PresetStep[]): DraftStep[] {
         : {}),
       ...(st.merge_source_labels?.length
         ? { merge_source_labels: [...st.merge_source_labels] }
+        : {}),
+      ...(st.route_guards?.length
+        ? { route_guards: st.route_guards.map((g) => ({ ...g })) }
         : {}),
       ...(st.disabled ? { disabled: true } : {}),
     }))
@@ -297,6 +302,7 @@ export function NewPrelabelJobPage() {
   const reviewsQ = useQuery(reviewsQuery())
   const servicesQ = useQuery(prelabelServicesQuery())
   const serveNodesQ = useQuery(prelabelServeNodesQuery())
+  const warehouseModelsQ = useQuery(modelsQuery())
   const pipelineTemplatesQ = useQuery(
     pipelineTemplatesQuery({ compatible_only: true, valid_only: true })
   )
@@ -311,6 +317,10 @@ export function NewPrelabelJobPage() {
   const models = modelsQ.data?.items ?? []
   const presets = useMemo(() => presetsQ.data?.items ?? [], [presetsQ.data])
   const vlmPresets = useMemo(() => vlmPresetsQ.data?.items ?? [], [vlmPresetsQ.data])
+  const warehouseModels = useMemo(
+    () => warehouseModelsQ.data?.items ?? [],
+    [warehouseModelsQ.data]
+  )
   const reviews = reviewsQ.data?.items ?? []
   const compatiblePipelineTemplates = useMemo(
     () =>
@@ -439,6 +449,9 @@ export function NewPrelabelJobPage() {
     pipelineHasAnomalyModel ||
     pipelineUsesVLM ||
     pipeline.some((s) => !s.disabled && s.model === "opencv")
+  const missingYoloModel = pipeline.some(
+    (s) => !s.disabled && s.model === "yolo" && !(Number(s.params.model_id ?? 0) > 0)
+  )
 
   const toggleDataset = (id: number) => {
     setSelectedDatasetIds((prev) => {
@@ -537,6 +550,9 @@ export function NewPrelabelJobPage() {
               : {}),
             ...(st.merge_source_labels?.length
               ? { merge_source_labels: [...st.merge_source_labels] }
+              : {}),
+            ...(st.route_guards?.length
+              ? { route_guards: st.route_guards.map((g) => ({ ...g })) }
               : {}),
             ...(st.disabled ? { disabled: true } : {}),
           }
@@ -648,6 +664,9 @@ export function NewPrelabelJobPage() {
           ...(s.merge_source_labels?.length
             ? { merge_source_labels: s.merge_source_labels }
             : {}),
+          ...(s.route_guards?.length
+            ? { route_guards: s.route_guards }
+            : {}),
         })),
         {
           hasInputBoxSource: boxSourceKind !== "none",
@@ -660,7 +679,9 @@ export function NewPrelabelJobPage() {
         description:
           saveTplDesc.trim() ||
           `由智能预标注编排保存（${pipeline.map((s) => s.title || stepDisplayName(s.model)).join(" → ")}）`,
-        category: pipeline.some((s) => s.model === "result_merge")
+        category: pipeline.some(
+          (s) => s.model === "result_merge" || s.model === "if_else"
+        )
           ? "dag"
           : pipeline.some((s) => s.model === "vlm")
             ? "vlm"
@@ -830,6 +851,10 @@ export function NewPrelabelJobPage() {
       toast.error("请至少配置一个模型步骤")
       return
     }
+    if (missingYoloModel) {
+      toast.error("请先在第 1 步为 YOLO 推理步骤选择一个模型仓库权重")
+      return
+    }
     setSubmitting(true)
     try {
       const okPrefixes = showOKSection
@@ -904,6 +929,9 @@ export function NewPrelabelJobPage() {
             : {}),
           ...(s.merge_source_labels?.length
             ? { merge_source_labels: s.merge_source_labels }
+            : {}),
+          ...(s.route_guards?.length
+            ? { route_guards: s.route_guards.map((g) => ({ ...g })) }
             : {}),
           ...(s.disabled ? { disabled: true } : {}),
         })),
@@ -1384,7 +1412,12 @@ export function NewPrelabelJobPage() {
             <CardContent className="grid gap-3">
               {/* 多路并行汇总 DAG 拓扑总览与支路快捷开关 */}
               {(() => {
-                const mergeIdx = pipeline.findIndex((s) => s.model === "result_merge")
+                const mergeIdx = pipeline.findIndex(
+                  (s) =>
+                    s.model === "result_merge" &&
+                    !s.params?.triage_merge &&
+                    String(s.params?.strategy ?? "") !== "triage_merge"
+                )
                 if (mergeIdx < 0) return null
                 const mergeStep = pipeline[mergeIdx]
                 const sources = mergeStep.merge_source_steps ?? []
@@ -1526,11 +1559,18 @@ export function NewPrelabelJobPage() {
                 const spec = models.find((m) => m.key === st.model)
                 const isBoxFilter = st.model === "box_filter"
                 const isResultMerge = st.model === "result_merge"
+                const isIfElse = st.model === "if_else"
                 const isOpenCV = st.model === "opencv"
-                const matchingServices =
-                  isBoxFilter || isResultMerge || isOpenCV
-                    ? []
-                    : runningServices.filter((s) => s.model === st.model)
+                const isNoServiceModel =
+                  isBoxFilter ||
+                  isResultMerge ||
+                  isIfElse ||
+                  isOpenCV ||
+                  st.model === "yolo" ||
+                  st.model === "domain_group"
+                const matchingServices = isNoServiceModel
+                  ? []
+                  : runningServices.filter((s) => s.model === st.model)
                 const boundSvc = st.service_id
                   ? matchingServices.find((s) => s.id === st.service_id) ?? null
                   : null
@@ -1573,7 +1613,11 @@ export function NewPrelabelJobPage() {
                             variant="outline"
                             className="border-sky-500/40 bg-sky-500/10 text-[10px] text-sky-700 dark:text-sky-300"
                           >
-                            多路掩码汇总 · 免 GPU
+                            {["mask_union", "mask_intersection", "union", "intersection"].includes(
+                              String(st.params?.strategy ?? "mask_union").toLowerCase()
+                            )
+                              ? "多路掩码汇总 · 免 GPU"
+                              : "多路结果汇总 · 免 GPU"}
                           </Badge>
                         )}
                         {isBoxFilter && (
@@ -1582,6 +1626,14 @@ export function NewPrelabelJobPage() {
                             className="border-sky-500/40 bg-sky-500/10 text-[10px] text-sky-700 dark:text-sky-300"
                           >
                             确定性后处理 · 免 GPU
+                          </Badge>
+                        )}
+                        {isIfElse && (
+                          <Badge
+                            variant="outline"
+                            className="border-rose-500/40 bg-rose-500/10 text-[10px] text-rose-700 dark:text-rose-300"
+                          >
+                            条件分流 · 免 GPU
                           </Badge>
                         )}
                         {isOpenCV && (
@@ -1649,6 +1701,20 @@ export function NewPrelabelJobPage() {
                             {st.merge_source_steps.map((s) => s + 1).join(" / ")}
                           </Badge>
                         )}
+                        {st.route_guards && st.route_guards.length > 0 && (
+                          <Badge
+                            variant="outline"
+                            className="border-rose-500/40 bg-rose-500/10 text-[10px] text-rose-700 dark:text-rose-300"
+                          >
+                            条件路由：
+                            {st.route_guards
+                              .map(
+                                (g) =>
+                                  `步骤 ${g.if_step_index + 1}=${g.branch === "true" ? "IF" : "ELSE"}`
+                              )
+                              .join(" & ")}
+                          </Badge>
+                        )}
                         {(spec?.produces_heatmaps || modelProducesHeatmaps(st.model)) && (
                           <Badge
                             variant="outline"
@@ -1666,6 +1732,33 @@ export function NewPrelabelJobPage() {
                             {spec.execution === "server" ? "待配 VLM 预设" : "权重未就绪"}
                           </Badge>
                         )}
+                        {st.model === "yolo" && !st.disabled && (() => {
+                          const mid = Number(st.params.model_id ?? 0)
+                          const wm =
+                            mid > 0
+                              ? warehouseModels.find((m) => m.id === mid) ?? null
+                              : null
+                          if (mid <= 0) {
+                            return (
+                              <Badge
+                                variant="outline"
+                                className="border-amber-500/50 bg-amber-500/10 text-[11px] text-amber-700 dark:text-amber-300"
+                              >
+                                待选仓库模型
+                              </Badge>
+                            )
+                          }
+                          return (
+                            <Badge
+                              variant="outline"
+                              className="border-indigo-500/40 bg-indigo-500/10 text-[11px] text-indigo-700 dark:text-indigo-300"
+                            >
+                              {wm
+                                ? `${wm.project.name} v${wm.version} (${wm.yolo_version})`
+                                : `模型 #${mid}`}
+                            </Badge>
+                          )
+                        })()}
                         {boundSvc && (
                           <Badge
                             variant="outline"
@@ -1734,7 +1827,7 @@ export function NewPrelabelJobPage() {
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {!isBoxFilter && !isResultMerge && !isOpenCV && spec?.execution !== "server" && matchingServices.length > 0 && (
+                        {!isNoServiceModel && spec?.execution !== "server" && matchingServices.length > 0 && (
                           <Select
                             value={st.service_id ? String(st.service_id) : "auto"}
                             onValueChange={(v) =>
@@ -1825,6 +1918,7 @@ export function NewPrelabelJobPage() {
                         })
                       }
                       vlmPresets={vlmPresets}
+                      warehouseModels={warehouseModels}
                       projectClasses={projectClasses}
                     />
                   </div>
@@ -2197,19 +2291,33 @@ export function NewPrelabelJobPage() {
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <CardTitle className="text-base">
-                      {pipelineHasAnomalyModel && pipelineUsesVLM
-                        ? "挑选 OK 正样本（正常参考图）与 VLM 对照图"
-                        : pipelineHasAnomalyModel
-                          ? "挑选 OK 正样本（用于异常检测构建正常特征记忆库）"
-                          : "挑选 VLM 正常对照参考图（可选）"}
+                    <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+                      <span>
+                        {pipelineHasAnomalyModel && !pipelineNeedsOK
+                          ? "挑选 OK 正样本与 VLM 对照图（可选 · 已启用伪 OK 自举 / 零 OK 模式）"
+                          : pipelineHasAnomalyModel && pipelineUsesVLM
+                            ? "挑选 OK 正样本（正常参考图）与 VLM 对照图"
+                            : pipelineHasAnomalyModel
+                              ? "挑选 OK 正样本（用于异常检测构建正常特征记忆库）"
+                              : "挑选 VLM 正常对照参考图（可选）"}
+                      </span>
+                      {!pipelineNeedsOK && (
+                        <Badge
+                          variant="outline"
+                          className="border-emerald-500/40 bg-emerald-500/10 text-[10px] font-normal text-emerald-700 dark:text-emerald-300"
+                        >
+                          无需外部 OK 数据集
+                        </Badge>
+                      )}
                     </CardTitle>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      {pipelineHasAnomalyModel && pipelineUsesVLM
-                        ? "单击缩略图勾选为 OK 正样本（推荐 50–100 张、最少 ≥20 张，执行时自动按 SHA-256 去重），双击缩略图全屏查看；不指定固定参考图时，后端将为每张 NG 自动匹配视觉最相似的 OK 图。"
-                        : pipelineHasAnomalyModel
-                          ? "单击缩略图勾选为 OK 正常品正样本（推荐 50–100 张、最少 ≥20 张，或上方一键设为整库 OK，执行时自动按 SHA-256 去重）；未选中的图片将生成原始异常热力图与候选框。"
-                          : "单击或点击左上角星标可选指定 1 张正常品图作为 VLM 三图对比参考图，双击缩略图可全屏查看大图；不选也可直接进行 VLM 审核。"}
+                      {pipelineHasAnomalyModel && !pipelineNeedsOK
+                        ? "当前流程无需外部 OK 正样本，执行时将自动按工况分域自举伪 OK 池与同域对照图；如需补充固定 OK 参考图，可在此可选勾选。"
+                        : pipelineHasAnomalyModel && pipelineUsesVLM
+                          ? "单击缩略图勾选为 OK 正样本（推荐 50–100 张、最少 ≥20 张，执行时自动按 SHA-256 去重），双击缩略图全屏查看；不指定固定参考图时，后端将为每张 NG 自动匹配视觉最相似的 OK 图。"
+                          : pipelineHasAnomalyModel
+                            ? "单击缩略图勾选为 OK 正常品正样本（推荐 50–100 张、最少 ≥20 张，或上方一键设为整库 OK，执行时自动按 SHA-256 去重）；未选中的图片将生成原始异常热力图与候选框。"
+                            : "单击或点击左上角星标可选指定 1 张正常品图作为 VLM 三图对比参考图，双击缩略图可全屏查看大图；不选也可直接进行 VLM 审核。"}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -2533,7 +2641,12 @@ export function NewPrelabelJobPage() {
                   </span>
                   {showOKSection && (
                     <span>
-                      OK 正样本：<strong>约 {formatNumber(okImagesApprox)} 张</strong>
+                      OK 正样本：
+                      <strong>
+                        {!pipelineNeedsOK && okImagesApprox === 0 && !okPrefixText.trim()
+                          ? "自动伪 OK 自举（无需外部 OK 图）"
+                          : `约 ${formatNumber(okImagesApprox)} 张`}
+                      </strong>
                     </span>
                   )}
                   <span>
@@ -2619,6 +2732,16 @@ export function NewPrelabelJobPage() {
                 <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
                   <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                   <span>尚未选择数据集，请返回第 2 步勾选至少 1 个数据集。</span>
+                </div>
+              )}
+
+              {missingYoloModel && (
+                <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                  <span>
+                    流程包含 YOLO 模型仓库推理步骤，但尚未选择具体权重模型。请返回第 1 步在 YOLO
+                    步骤中选择一个已训练或上传的仓库模型。
+                  </span>
                 </div>
               )}
 

@@ -22,14 +22,16 @@ const (
 	ManifestFile = "review.json"          // the manifest (review folder: the task description)
 	ProgressFile = "review-progress.json" // the local reviewer's progress in an opened package
 	ReadmeFile   = "README.txt"           // explains a downloaded package
+	AIAssetsDir  = "_ai_assets"           // packaged AI heatmaps & VLM review panels
 )
 
-// reservedTop are the names of ManifestFile, ProgressFile and ReadmeFile
-// as FoldKey gives them.
+// reservedTop are the names of ManifestFile, ProgressFile, ReadmeFile and
+// AIAssetsDir as FoldKey gives them.
 var reservedTop = map[string]bool{
 	FoldKey(ManifestFile): true,
 	FoldKey(ProgressFile): true,
 	FoldKey(ReadmeFile):   true,
+	FoldKey(AIAssetsDir):  true,
 }
 
 // maxSegmentUnits is the longest file name NTFS allows, in UTF-16 code

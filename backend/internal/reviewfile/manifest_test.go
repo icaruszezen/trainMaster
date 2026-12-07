@@ -444,3 +444,83 @@ func TestSameObjectsAndPackageFolder(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestAIAssetsAndTriageValidation(t *testing.T) {
+	m := testManifest()
+	m.Images[0].AIBucket = AIBucketP0Leak
+	m.Images[0].AIRiskScore = 0.94
+	m.Images[0].AIMetadata = json.RawMessage(`{"triage_bucket":"p0_leak","risk_score":0.94,"heatmap_url":"/api/review/ai-assets/heatmaps/11.png"}`)
+	m.Images[0].HeatmapAsset = "_ai_assets/heatmaps/11.png"
+	m.Images[0].PanelAssets = map[string]string{
+		"box_0": "_ai_assets/review_panels/11_0.jpg",
+	}
+
+	var buf bytes.Buffer
+	if err := WriteManifest(&buf, m); err != nil {
+		t.Fatalf("WriteManifest: %v", err)
+	}
+	got, err := ReadManifest(bytes.NewReader(buf.Bytes()), 1<<20)
+	if err != nil {
+		t.Fatalf("ReadManifest: %v", err)
+	}
+	if got.Images[0].AIBucket != AIBucketP0Leak || got.Images[0].AIRiskScore != 0.94 {
+		t.Fatalf("triage fields mismatch: %+v", got.Images[0])
+	}
+	if got.Images[0].HeatmapAsset != "_ai_assets/heatmaps/11.png" {
+		t.Fatalf("heatmap_asset mismatch: %q", got.Images[0].HeatmapAsset)
+	}
+	if got.Images[0].PanelAssets["box_0"] != "_ai_assets/review_panels/11_0.jpg" {
+		t.Fatalf("panel_assets mismatch: %+v", got.Images[0].PanelAssets)
+	}
+	if string(got.Images[0].AIMetadata) != string(m.Images[0].AIMetadata) {
+		t.Fatalf("ai_metadata mismatch: got %s want %s", got.Images[0].AIMetadata, m.Images[0].AIMetadata)
+	}
+
+	// Reject invalid triage bucket, reserved _ai_assets folder, and path traversal outside _ai_assets.
+	cases := []struct {
+		name   string
+		mutate func(*Manifest)
+		want   string
+	}{
+		{
+			name:   "invalid ai_bucket",
+			mutate: func(x *Manifest) { x.Images[0].AIBucket = "p9_unknown" },
+			want:   "ai_bucket 无效",
+		},
+		{
+			name:   "reserved _ai_assets dataset folder",
+			mutate: func(x *Manifest) { x.Datasets[0].Folder = AIAssetsDir },
+			want:   "文件夹名称无效",
+		},
+		{
+			name:   "heatmap_asset outside _ai_assets",
+			mutate: func(x *Manifest) { x.Images[0].HeatmapAsset = "line-a/NG/a.jpg" },
+			want:   "heatmap_asset",
+		},
+		{
+			name:   "heatmap_asset traversal",
+			mutate: func(x *Manifest) { x.Images[0].HeatmapAsset = "_ai_assets/../etc/passwd" },
+			want:   "heatmap_asset",
+		},
+		{
+			name: "panel_assets outside _ai_assets",
+			mutate: func(x *Manifest) {
+				x.Images[0].PanelAssets = map[string]string{"b0": "other/panel.jpg"}
+			},
+			want: "panel_assets",
+		},
+	}
+	for _, tc := range cases {
+		m2 := testManifest()
+		tc.mutate(m2)
+		var b bytes.Buffer
+		if err := WriteManifest(&b, m2); err != nil {
+			t.Fatalf("%s WriteManifest: %v", tc.name, err)
+		}
+		_, err := ReadManifest(bytes.NewReader(b.Bytes()), 1<<20)
+		var me *ManifestError
+		if !errors.As(err, &me) || !strings.Contains(me.Message, tc.want) {
+			t.Errorf("%s: got err=%v, want %q", tc.name, err, tc.want)
+		}
+	}
+}

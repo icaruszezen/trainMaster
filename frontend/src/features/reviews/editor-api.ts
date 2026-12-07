@@ -12,9 +12,11 @@ import {
 } from "@/features/annotation/autosave"
 import type { AnnotationObject } from "@/features/datasets/api"
 import {
+  batchSetReviewStatus,
   reviewSourceKeys,
   saveReviewAnnotation,
   setReviewImageStatus,
+  type BatchReviewStatusInput,
   type ReviewImage,
   type ReviewImageDetail,
   type ReviewImageStatus,
@@ -178,4 +180,32 @@ export async function markReviewImage(
   const detail = await setReviewImageStatus(source, imageId, status)
   applyReviewImage(queryClient, source, detail)
   return detail
+}
+
+/**
+ * 批量修改符合条件的图片审核状态（如一键通过全部待审核 P3 高置信 OK 图片）
+ * 并刷新审图任务统计、列表与图片详情缓存。平台与本地审图程序通用。
+ */
+export async function batchMarkReviewImages(
+  queryClient: QueryClient,
+  source: ReviewSource,
+  input: BatchReviewStatusInput
+) {
+  const result = await batchSetReviewStatus(source, input)
+  if (result.updated > 0) {
+    void queryClient.invalidateQueries({
+      queryKey: reviewSourceKeys.summary(source),
+      exact: true,
+    })
+    void queryClient.invalidateQueries({
+      queryKey: reviewSourceKeys.images(source),
+    })
+    void queryClient.invalidateQueries({
+      queryKey: reviewSourceKeys.neighbors(source),
+    })
+    void queryClient.invalidateQueries({
+      queryKey: reviewSourceKeys.imageDetails(source),
+    })
+  }
+  return result
 }

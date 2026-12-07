@@ -90,6 +90,12 @@ import {
   modelProducesMasks,
 } from "@/features/prelabel/preset-helpers"
 import { projectClassesQuery } from "@/features/projects/api"
+import {
+  AI_BUCKET_META,
+  AI_BUCKET_ORDER,
+  formatRiskScore,
+  isAIBucket,
+} from "@/features/reviews/ai-triage"
 import { usePageTitle } from "@/hooks/use-page-title"
 import { formatDateTime, formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -113,7 +119,7 @@ export function PrelabelJobDetailPage() {
 
   const [roleTab, setRoleTab] = useState<"target" | "ok_sample">("target")
   const [filter, setFilter] = useState<string>("all")
-  const [sort, setSort] = useState<"position" | "score_desc">("position")
+  const [sort, setSort] = useState<"position" | "score_desc" | "risk_desc">("position")
   const [galleryLayoutPref, setGalleryLayoutPref] =
     useState<GalleryLayoutPref>("auto")
   const [galleryView, setGalleryView] = useState<GalleryViewMode>("original")
@@ -204,6 +210,10 @@ export function PrelabelJobDetailPage() {
 
   const isBusy = job.status === "running" || job.status === "queued"
   const usesVLM = job.pipeline.some((s) => s.model === "vlm")
+  const hasTriage =
+    job.pipeline.some(
+      (s) => s.model === "yolo" || s.model === "if_else" || s.model === "domain_group"
+    ) || images.some((it) => Boolean(it.triage_bucket))
   const producesMasks = job.pipeline.some((s) => modelProducesMasks(s.model))
   const heatmapCount = job.counts.heatmap_count ?? 0
   const rawHeatmapCount = job.counts.raw_heatmap_count ?? 0
@@ -302,6 +312,15 @@ export function PrelabelJobDetailPage() {
       : []),
     ...(usesVLM || job.counts.rejected_boxes > 0
       ? [{ key: "rejected", label: "含 VLM 拒绝框" }]
+      : []),
+    ...(hasTriage
+      ? [
+          ...AI_BUCKET_ORDER.map((bk) => ({
+            key: bk,
+            label: AI_BUCKET_META[bk].shortLabel,
+          })),
+          { key: "vlm_conflict", label: "VLM 存疑" },
+        ]
       : []),
     ...(producesMasks || job.counts.mask_count > 0
       ? [{ key: "with_masks", label: "含像素 Mask" }]
@@ -939,6 +958,25 @@ export function PrelabelJobDetailPage() {
                   )}
 
                   {/* 排序切换 */}
+                  {hasTriage && (
+                    <Button
+                      size="xs"
+                      variant={sort === "risk_desc" ? "default" : "outline"}
+                      className={
+                        sort === "risk_desc"
+                          ? "bg-red-600 text-white hover:bg-red-700"
+                          : ""
+                      }
+                      onClick={() =>
+                        setSort((prev) =>
+                          prev === "risk_desc" ? "position" : "risk_desc"
+                        )
+                      }
+                    >
+                      <ArrowDownWideNarrow className="size-3.5" />
+                      {sort === "risk_desc" ? "按风险分降序中" : "按风险分排序"}
+                    </Button>
+                  )}
                   {hasHeatmaps && (
                     <Button
                       size="xs"
@@ -1056,6 +1094,20 @@ export function PrelabelJobDetailPage() {
                         {item.role !== "target" && (
                           <Badge className="bg-emerald-600 text-[10px]">
                             {item.role === "ok_reference" ? "OK 参考图" : "OK 正样本"}
+                          </Badge>
+                        )}
+                        {isAIBucket(item.triage_bucket) && (
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              "bg-zinc-950/80 text-[10px] backdrop-blur-[1px]",
+                              AI_BUCKET_META[item.triage_bucket].badge
+                            )}
+                          >
+                            {AI_BUCKET_META[item.triage_bucket].shortLabel}
+                            {typeof item.risk_score === "number" && item.risk_score > 0
+                              ? ` ${formatRiskScore(item.risk_score)}`
+                              : ""}
                           </Badge>
                         )}
                         {accepted.length > 0 && (
@@ -1294,6 +1346,7 @@ export function PrelabelJobDetailPage() {
                       <div
                         key={idx}
                         className={`grid gap-1 rounded-md border p-2.5 ${
+                          b.review_status === "vlm_conflict" ||
                           b.review_status === "needs_review"
                             ? "border-amber-500/40 bg-amber-500/5"
                             : b.rejected
@@ -1306,16 +1359,19 @@ export function PrelabelJobDetailPage() {
                             <Badge
                               variant={b.rejected ? "destructive" : "default"}
                               className={
+                                b.review_status === "vlm_conflict" ||
                                 b.review_status === "needs_review"
                                   ? "bg-amber-600 text-white hover:bg-amber-600"
                                   : ""
                               }
                             >
-                              {b.review_status === "needs_review"
-                                ? `待人工复核 · ${b.label}`
-                                : b.rejected
-                                  ? "VLM 拒绝"
-                                  : b.label}
+                              {b.review_status === "vlm_conflict"
+                                ? `VLM 存疑，已保留原框 · ${b.label}`
+                                : b.review_status === "needs_review"
+                                  ? `待人工复核 · ${b.label}`
+                                  : b.rejected
+                                    ? "VLM 拒绝"
+                                    : b.label}
                             </Badge>
                             <span className="font-mono text-[11px] text-muted-foreground">
                               [{Math.round(b.x1)}, {Math.round(b.y1)}, {Math.round(b.x2)}, {Math.round(b.y2)}]

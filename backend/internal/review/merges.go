@@ -109,7 +109,7 @@ func (s *Service) StartMerge(ctx context.Context, reviewID int64, in MergeInput)
 		var inferred, total int
 		var args sqlArgs
 		if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE ri.inferred),
-				count(*) FILTER (WHERE `+selectionFilter(reviewID, datasetIDs, statuses, &args)+`)
+				count(*) FILTER (WHERE `+selectionFilter(reviewID, datasetIDs, statuses, nil, &args)+`)
 			FROM review_images ri WHERE ri.review_id = $1`, args...).Scan(&inferred, &total); err != nil {
 			return err
 		}
@@ -362,7 +362,7 @@ func transientError(err error) bool {
 func (s *Service) mergeImages(ctx context.Context, j *mergeJob) error {
 	var args sqlArgs
 	rows, err := s.db.Query(ctx, "SELECT ri.id, ri.package_path FROM review_images ri WHERE "+
-		selectionFilter(j.ReviewID, j.DatasetIDs, j.Statuses, &args)+" ORDER BY ri.position", args...)
+		selectionFilter(j.ReviewID, j.DatasetIDs, j.Statuses, nil, &args)+" ORDER BY ri.position", args...)
 	if err != nil {
 		return err
 	}

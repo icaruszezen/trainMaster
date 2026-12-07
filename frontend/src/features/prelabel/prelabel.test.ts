@@ -23,6 +23,7 @@ import {
   heatmapModelDisplayName,
   parseHeatmapOpacity,
 } from "@/features/prelabel/components/heatmap-controls"
+import { findOpenCVTemplate } from "@/features/prelabel/components/opencv-templates"
 import {
   inverseMapBoxesWithTransform,
   inverseMapPointsWithTransform,
@@ -582,6 +583,51 @@ describe("industrial autolabel pipeline helpers", () => {
     expect(afterDeleteCV[1].image_source_step).toBeUndefined()
     expect(afterDeleteCV[1].ok_samples_source_step).toBeUndefined()
     expect(afterDeleteCV[2].image_source_step).toBeUndefined()
+  })
+
+  it("supports yolo, domain_group, auto_bootstrap_ok, route_guards remap, and side_edge_blackhat template", () => {
+    expect(isPrelabelModelKey("yolo")).toBe(true)
+    expect(isPrelabelModelKey("domain_group")).toBe(true)
+    expect(stepDisplayName("yolo")).toContain("YOLO")
+    expect(stepDisplayName("domain_group")).toContain("工况分组")
+    expect(stepDisplayName("if_else")).toContain("条件分支")
+
+    expect(stepUsesBatchMode("domain_group")).toBe(true)
+    expect(stepUsesBatchMode("dinov2", { auto_bootstrap_ok: true })).toBe(true)
+    expect(stepUsesBatchMode("dinov2", { group_by: "none", method: "memory_bank" })).toBe(false)
+    expect(stepUsesBatchMode("anomalib", { group_by: "none" })).toBe(false)
+    expect(stepUsesBatchMode("anomalib", { group_by: "domain_group" })).toBe(true)
+    expect(stepNeedsOKSamples("dinov2", { auto_bootstrap_ok: true })).toBe(false)
+    expect(stepNeedsOKSamples("anomalib", { auto_bootstrap_ok: true })).toBe(false)
+
+    const withGuards = [
+      { uid: "g0", model: "domain_group" as const },
+      { uid: "g1", model: "yolo" as const },
+      {
+        uid: "g2",
+        model: "if_else" as const,
+        params: {
+          compiled_conditions: [
+            { source_step_index: 1, source_output: "max_conf", operator: "gte", value: "0.25" },
+          ],
+        },
+      },
+      {
+        uid: "g3",
+        model: "dinov2" as const,
+        route_guards: [{ if_step_index: 2, branch: "false" as const }],
+      },
+    ]
+    const shifted = remapDraftStepReferences(withGuards, withGuards.slice(1))
+    expect(shifted[1].params?.compiled_conditions).toEqual([
+      { source_step_index: 0, source_output: "max_conf", operator: "gte", value: "0.25" },
+    ])
+    expect(shifted[2].route_guards).toEqual([{ if_step_index: 1, branch: "false" }])
+
+    const tpl = findOpenCVTemplate("side_edge_blackhat")
+    expect(tpl).toBeDefined()
+    expect(tpl?.code).toContain("MORPH_BLACKHAT")
+    expect(tpl?.defaultUserParams.label).toBe("Other")
   })
 })
 

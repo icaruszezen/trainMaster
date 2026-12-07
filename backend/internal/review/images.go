@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +17,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/reviewfile"
 )
 
-// Image filters (ImageQuery).
+// Image filters and sort orders (ImageQuery).
 const (
 	FilterAll      = "all"
 	FilterReviewed = "reviewed" // approved or needs_sample
@@ -25,6 +26,9 @@ const (
 	FilterWith     = "with"    // boxes
 	FilterWithout  = "without" // boxes
 	FilterFailed   = "failed"  // inference
+
+	SortPosition = "position"
+	SortRiskDesc = "risk_desc"
 )
 
 // Page sizes of the image list.
@@ -44,6 +48,8 @@ type ImageQuery struct {
 	Edited    string // edited or unedited
 	Boxes     string // with or without (boxes of the review annotation)
 	Inference string // failed
+	AIBucket  string // all, p0_leak, p1_suspect, p2_yolo_fp, p2_yolo_ok, p3_ok
+	Sort      string // position (default) or risk_desc
 }
 
 func (q ImageQuery) validate() error {
@@ -67,6 +73,14 @@ func (q ImageQuery) validate() error {
 	case "", FilterAll, FilterFailed:
 	default:
 		return bad("inference 参数只能是 all 或 failed")
+	}
+	if q.AIBucket != "" && q.AIBucket != FilterAll && !reviewfile.ValidAIBucket(q.AIBucket) {
+		return bad("ai_bucket 参数无效，可选值：all、p0_leak、p1_suspect、p2_yolo_fp、p2_yolo_ok、p3_ok")
+	}
+	switch q.Sort {
+	case "", SortPosition, SortRiskDesc:
+	default:
+		return bad("sort 参数只能是 position 或 risk_desc")
 	}
 	if q.Offset < 0 || q.Limit < 0 || q.Limit > MaxImageLimit {
 		return bad(fmt.Sprintf("offset 不能为负数，limit 必须在 1–%d 之间", MaxImageLimit))
@@ -108,6 +122,9 @@ func imageFilter(reviewID int64, q ImageQuery, args *sqlArgs) string {
 	if q.Inference == FilterFailed {
 		where += " AND ri.inference_error <> ''"
 	}
+	if q.AIBucket != "" && q.AIBucket != FilterAll {
+		where += " AND ri.ai_bucket = " + args.add(q.AIBucket)
+	}
 	return where
 }
 
@@ -141,8 +158,12 @@ func (s *Service) ListImages(ctx context.Context, reviewID int64, q ImageQuery) 
 	if err := s.db.QueryRow(ctx, "SELECT count(*) FROM review_images ri WHERE "+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
+	orderBy := "ri.position"
+	if q.Sort == SortRiskDesc {
+		orderBy = "ri.ai_risk_score DESC, ri.position ASC"
+	}
 	images, err := collectImages(s.db.Query(ctx, "SELECT "+imageColumns+" FROM review_images ri WHERE "+where+
-		" ORDER BY ri.position LIMIT "+args.add(q.Limit)+" OFFSET "+args.add(q.Offset), args...))
+		" ORDER BY "+orderBy+" LIMIT "+args.add(q.Limit)+" OFFSET "+args.add(q.Offset), args...))
 	if images == nil {
 		images = []Image{}
 	}
@@ -151,7 +172,7 @@ func (s *Service) ListImages(ctx context.Context, reviewID int64, q ImageQuery) 
 
 // ImageNeighbors locates an image among the images matching q (offset and
 // limit do not count) and returns the matching images before and after
-// it.
+// it in the active sort order (review position or risk_desc).
 func (s *Service) ImageNeighbors(ctx context.Context, reviewID, imageID int64, q ImageQuery) (Neighbors, error) {
 	q.Offset, q.Limit = 0, 1
 	var n Neighbors
@@ -162,8 +183,9 @@ func (s *Service) ImageNeighbors(ctx context.Context, reviewID, imageID int64, q
 		return n, err
 	}
 	var position int
-	err := s.db.QueryRow(ctx, "SELECT position FROM review_images WHERE id = $1 AND review_id = $2", imageID, reviewID).
-		Scan(&position)
+	var riskScore float64
+	err := s.db.QueryRow(ctx, "SELECT position, ai_risk_score FROM review_images WHERE id = $1 AND review_id = $2", imageID, reviewID).
+		Scan(&position, &riskScore)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return n, errImageNotFound
 	}
@@ -173,9 +195,20 @@ func (s *Service) ImageNeighbors(ctx context.Context, reviewID, imageID int64, q
 	var args sqlArgs
 	where := imageFilter(reviewID, q, &args)
 	pos := args.add(position)
+	beforeCond := "ri.position < " + pos + "::integer"
+	afterCond := "ri.position > " + pos + "::integer"
+	prevOrder := "ri.position DESC"
+	nextOrder := "ri.position ASC"
+	if q.Sort == SortRiskDesc {
+		scoreArg := args.add(riskScore)
+		beforeCond = "(ri.ai_risk_score > " + scoreArg + "::double precision OR (ri.ai_risk_score = " + scoreArg + "::double precision AND ri.position < " + pos + "::integer))"
+		afterCond = "(ri.ai_risk_score < " + scoreArg + "::double precision OR (ri.ai_risk_score = " + scoreArg + "::double precision AND ri.position > " + pos + "::integer))"
+		prevOrder = "ri.ai_risk_score ASC, ri.position DESC"
+		nextOrder = "ri.ai_risk_score DESC, ri.position ASC"
+	}
 	countArgs := append(sqlArgs{}, args...)
 	id := countArgs.add(imageID)
-	err = s.db.QueryRow(ctx, `SELECT count(*) FILTER (WHERE ri.position < `+pos+`::integer),
+	err = s.db.QueryRow(ctx, `SELECT count(*) FILTER (WHERE `+beforeCond+`),
 			coalesce(bool_or(ri.id = `+id+`::bigint), false), count(*)
 		FROM review_images ri WHERE `+where, countArgs...).Scan(&n.Position, &n.Matches, &n.Total)
 	if err != nil {
@@ -192,13 +225,90 @@ func (s *Service) ImageNeighbors(ctx context.Context, reviewID, imageID int64, q
 		}
 		return &img, nil
 	}
-	if n.Prev, err = neighbor("ri.position < "+pos+"::integer", "ri.position DESC"); err != nil {
+	if n.Prev, err = neighbor(beforeCond, prevOrder); err != nil {
 		return n, err
 	}
-	if n.Next, err = neighbor("ri.position > "+pos+"::integer", "ri.position"); err != nil {
+	if n.Next, err = neighbor(afterCond, nextOrder); err != nil {
 		return n, err
 	}
 	return n, nil
+}
+
+// BatchSetStatus updates the status of all review images matching in (e.g., batch-approving
+// all pending P3 high-confidence OK images in one atomic transaction).
+func (s *Service) BatchSetStatus(ctx context.Context, reviewID int64, in BatchStatusInput) (BatchStatusResult, error) {
+	if !reviewfile.ValidStatus(in.Status) {
+		return BatchStatusResult{}, &Error{Kind: ErrInvalid, Message: "status 必须是 pending、approved 或 needs_sample"}
+	}
+	if in.AIBucket != "" && !reviewfile.ValidAIBucket(in.AIBucket) {
+		return BatchStatusResult{}, &Error{Kind: ErrInvalid, Message: "ai_bucket 参数无效"}
+	}
+	curStatus := strings.TrimSpace(in.CurrentStatus)
+	if curStatus == "" {
+		curStatus = reviewfile.StatusPending
+	}
+	switch curStatus {
+	case FilterAll, reviewfile.StatusPending, reviewfile.StatusApproved, reviewfile.StatusNeedsSample, FilterReviewed:
+	default:
+		return BatchStatusResult{}, &Error{Kind: ErrInvalid, Message: "current_status 参数无效"}
+	}
+	if in.AIBucket == "" && in.DatasetID <= 0 && in.MaxRiskScore == nil && len(in.ImageIDs) == 0 {
+		return BatchStatusResult{}, &Error{Kind: ErrInvalid, Message: "批量更新状态至少需要指定 ai_bucket、dataset_id、max_risk_score 或 image_ids 筛选条件之一"}
+	}
+	if in.MaxRiskScore != nil {
+		v := *in.MaxRiskScore
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+			return BatchStatusResult{}, &Error{Kind: ErrInvalid, Message: "max_risk_score 必须在 0 到 1 之间"}
+		}
+	}
+
+	var updated int
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := lockReview(ctx, tx, reviewID, "KEY SHARE"); err != nil {
+			return err
+		}
+		var args sqlArgs
+		now := s.clock().UTC()
+		reviewedSQL := "NULL"
+		if in.Status != reviewfile.StatusPending {
+			reviewedSQL = args.add(now)
+		}
+		setSQL := "status = " + args.add(in.Status) + ", reviewed_at = " + reviewedSQL + ", revision = revision + 1, updated_at = now()"
+		where := "review_id = " + args.add(reviewID) + " AND inferred AND status <> " + args.add(in.Status)
+		switch curStatus {
+		case reviewfile.StatusPending, reviewfile.StatusApproved, reviewfile.StatusNeedsSample:
+			where += " AND status = " + args.add(curStatus)
+		case FilterReviewed:
+			where += " AND status IN ('approved', 'needs_sample')"
+		}
+		if in.AIBucket != "" {
+			where += " AND ai_bucket = " + args.add(in.AIBucket)
+		}
+		if in.DatasetID > 0 {
+			where += " AND dataset_id = " + args.add(in.DatasetID)
+		}
+		if in.MaxRiskScore != nil {
+			where += " AND ai_risk_score <= " + args.add(*in.MaxRiskScore)
+		}
+		if len(in.ImageIDs) > 0 {
+			where += " AND id = ANY(" + args.add(in.ImageIDs) + ")"
+		}
+		tag, err := tx.Exec(ctx, "UPDATE review_images SET "+setSQL+" WHERE "+where, args...)
+		if err != nil {
+			return err
+		}
+		updated = int(tag.RowsAffected())
+		if updated > 0 {
+			if _, err := tx.Exec(ctx, "UPDATE reviews SET updated_at = now() WHERE id = $1", reviewID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return BatchStatusResult{}, err
+	}
+	return BatchStatusResult{Updated: updated}, nil
 }
 
 // GetImage returns a review image with its boxes: the review annotation

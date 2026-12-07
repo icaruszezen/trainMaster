@@ -13,11 +13,13 @@ import (
 	"time"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/compute"
+	"github.com/icaruszezen/trainmaster/backend/internal/database"
 	"github.com/icaruszezen/trainmaster/backend/internal/database/dbtest"
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
 	"github.com/icaruszezen/trainmaster/backend/internal/review"
+	"github.com/icaruszezen/trainmaster/backend/internal/reviewfile"
 	"github.com/icaruszezen/trainmaster/backend/internal/storage"
 )
 
@@ -44,6 +46,7 @@ var (
 // a private database.
 type reviewEnv struct {
 	*apiEnv
+	db      *database.DB
 	models  *model.Service
 	reviews *review.Service
 }
@@ -70,7 +73,7 @@ func newReviewEnvWith(t *testing.T, token string, adjust func(o *Options)) *revi
 	}
 	t.Cleanup(func() { cancel(); datasets.Stop() })
 	projects := project.NewService(project.Options{DB: db.Pool, Logger: log})
-	e := &reviewEnv{}
+	e := &reviewEnv{db: db}
 	e.models = model.NewService(model.Options{DB: db.Pool, Storage: st, Logger: log, Inspect: fakeInspect})
 	e.reviews = review.NewService(review.Options{DB: db.Pool, Storage: st, Logger: log, Datasets: datasets,
 		Models: e.models, Projects: projects})
@@ -385,4 +388,96 @@ func TestReviewAPIFailAndRetry(t *testing.T) {
 		t.Errorf("retried = %+v", retried)
 	}
 	wantError(t, e.do("POST", "/api/v1/reviews/999/retry", nil), 404, codeNotFound, "审图任务不存在")
+}
+
+func TestReviewAPITriageAndBatchStatus(t *testing.T) {
+	e := newReviewEnv(t, "")
+	ctx := context.Background()
+	ds := e.dataset(t, "triage-api-ds", "ok_low.png", "p0_leak.png", "p2_fp.png", "ok_mid.png")
+
+	dsImgs := want[List[dataset.Image]](t, e.do("GET", fmt.Sprintf("/api/v1/datasets/%d/images", ds.ID), nil), 200)
+	byPath := map[string]int64{}
+	for _, img := range dsImgs.Items {
+		byPath[img.Path] = img.ID
+	}
+
+	var jobID int64
+	if err := e.db.QueryRow(ctx, `INSERT INTO prelabel_jobs (name, status, pipeline)
+		VALUES ('http_triage_job', 'succeeded', '[]'::jsonb) RETURNING id`).Scan(&jobID); err != nil {
+		t.Fatal(err)
+	}
+	rv, err := e.reviews.CreateFromPrelabel(ctx, review.CreatePrelabelReviewInput{
+		PrelabelJobID: jobID,
+		Name:          "HTTP分桶审图",
+		PrelabelRef:   review.PrelabelRef{JobID: jobID, JobName: "http_triage_job", PresetKey: "yolo_leak_triage", Models: []string{"yolo", "vlm"}, StepCount: 2},
+		ClassNames:    []string{"KeShang", "Other"},
+		DatasetIDs:    []int64{ds.ID},
+		Images: []review.PrelabelImageInput{
+			{DatasetID: ds.ID, ImageID: byPath["ok_low.png"], AIBucket: reviewfile.AIBucketP3OK, AIRiskScore: 0.04},
+			{DatasetID: ds.ID, ImageID: byPath["p0_leak.png"], Boxes: []review.ResultBox{{Name: "Other", Confidence: 0.92, Xmin: 2, Ymin: 2, Xmax: 20, Ymax: 20}}, AIBucket: reviewfile.AIBucketP0Leak, AIRiskScore: 0.94},
+			{DatasetID: ds.ID, ImageID: byPath["p2_fp.png"], Boxes: []review.ResultBox{{Name: "KeShang", Confidence: 0.55, Xmin: 4, Ymin: 4, Xmax: 24, Ymax: 24}}, AIBucket: reviewfile.AIBucketP2YoloFP, AIRiskScore: 0.46},
+			{DatasetID: ds.ID, ImageID: byPath["ok_mid.png"], AIBucket: reviewfile.AIBucketP3OK, AIRiskScore: 0.12},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateFromPrelabel: %v", err)
+	}
+
+	gotReview := want[review.Review](t, e.do("GET", fmt.Sprintf("/api/v1/reviews/%d", rv.ID), nil), 200)
+	if gotReview.Counts.BucketCounts == nil ||
+		gotReview.Counts.BucketCounts.P0Leak != 1 ||
+		gotReview.Counts.BucketCounts.P2YoloFP != 1 ||
+		gotReview.Counts.BucketCounts.P3OK != 2 {
+		t.Fatalf("GET review bucket_counts = %+v", gotReview.Counts.BucketCounts)
+	}
+
+	// Query validation on ai_bucket and sort.
+	wantError(t, e.do("GET", fmt.Sprintf("/api/v1/reviews/%d/images?ai_bucket=bogus", rv.ID), nil), 400, codeBadRequest, "ai_bucket")
+	wantError(t, e.do("GET", fmt.Sprintf("/api/v1/reviews/%d/images?sort=bogus", rv.ID), nil), 400, codeBadRequest, "sort")
+
+	// List sorted by risk_desc and filtered by ai_bucket.
+	listed := want[List[review.Image]](t, e.do("GET", fmt.Sprintf("/api/v1/reviews/%d/images?sort=risk_desc", rv.ID), nil), 200)
+	gotPaths := make([]string, len(listed.Items))
+	for i, img := range listed.Items {
+		gotPaths[i] = img.Path
+	}
+	if !slices.Equal(gotPaths, []string{"p0_leak.png", "p2_fp.png", "ok_mid.png", "ok_low.png"}) {
+		t.Fatalf("GET images?sort=risk_desc = %v", gotPaths)
+	}
+	p0Only := want[List[review.Image]](t, e.do("GET", fmt.Sprintf("/api/v1/reviews/%d/images?ai_bucket=p0_leak", rv.ID), nil), 200)
+	if p0Only.Total != 1 || len(p0Only.Items) != 1 || p0Only.Items[0].Path != "p0_leak.png" {
+		t.Fatalf("GET images?ai_bucket=p0_leak = %+v", p0Only)
+	}
+
+	// Neighbors follow sort=risk_desc.
+	p2ID := listed.Items[1].ID
+	nb := want[review.Neighbors](t, e.do("GET", fmt.Sprintf("/api/v1/reviews/%d/images/%d/neighbors?sort=risk_desc", rv.ID, p2ID), nil), 200)
+	if nb.Position != 1 || !nb.Matches || nb.Prev == nil || nb.Prev.Path != "p0_leak.png" || nb.Next == nil || nb.Next.Path != "ok_mid.png" {
+		t.Fatalf("GET neighbors?sort=risk_desc = %+v", nb)
+	}
+
+	// POST /batch-status validation and execution.
+	wantError(t, e.do("POST", fmt.Sprintf("/api/v1/reviews/%d/batch-status", rv.ID), map[string]any{"status": "approved"}), 422, codeValidationFailed, "至少需要指定")
+	wantError(t, e.do("POST", fmt.Sprintf("/api/v1/reviews/%d/batch-status", rv.ID), map[string]any{"status": "approved", "max_risk_score": 1.5}), 422, codeValidationFailed, "max_risk_score")
+	okMidID := listed.Items[2].ID
+	want[review.ImageDetail](t, e.do("PUT", fmt.Sprintf("/api/v1/reviews/%d/images/%d/status", rv.ID, okMidID), map[string]any{"status": "needs_sample"}), 200)
+	batchRes := want[review.BatchStatusResult](t, e.do("POST", fmt.Sprintf("/api/v1/reviews/%d/batch-status", rv.ID), map[string]any{
+		"status":    "approved",
+		"ai_bucket": "p3_ok",
+	}), 200)
+	if batchRes.Updated != 1 {
+		t.Fatalf("POST batch-status updated = %d, want 1", batchRes.Updated)
+	}
+
+	// POST /packages with ai_buckets filter + GET download zip.
+	pkgResp := want[packageResponse](t, e.do("POST", fmt.Sprintf("/api/v1/reviews/%d/packages", rv.ID), map[string]any{
+		"ai_buckets": []string{"p0_leak", "p2_yolo_fp"},
+	}), 201)
+	if pkgResp.ImageCount != 2 {
+		t.Fatalf("POST packages ai_buckets ImageCount = %d, want 2", pkgResp.ImageCount)
+	}
+	dlRec := e.do("GET", pkgResp.URL, nil)
+	if dlRec.Code != http.StatusOK || dlRec.Header().Get("Content-Type") != "application/zip" || dlRec.Body.Len() == 0 {
+		t.Fatalf("GET package download = %d ct=%q len=%d", dlRec.Code, dlRec.Header().Get("Content-Type"), dlRec.Body.Len())
+	}
 }

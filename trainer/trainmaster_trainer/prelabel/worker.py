@@ -32,7 +32,7 @@ import re
 import sys
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
@@ -431,6 +431,127 @@ def _lnamd_aggregate_grid(grid_feats: Any, r: int) -> Any:
     return flat / np.maximum(norms, 1e-6)
 
 
+def _musc_score_batch_cuda(
+    patch_grids: Sequence[Any],
+    cls_feats: Any | None,
+    *,
+    degrees: list[int],
+    msm_percent: float,
+    rscin_k: int,
+    device: str,
+) -> list[Any]:
+    """GPU-accelerated MuSc LNAMD + MSM + RsCIN using fp16 Tensor Core matmul."""
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+
+    b = len(patch_grids)
+    g_h, g_w, d = patch_grids[0].shape
+    n_patches = g_h * g_w
+    grids_t = torch.from_numpy(np.stack(patch_grids, axis=0).astype(np.float32)).to(device)
+
+    def _lnamd_cuda(x: Any, r: int) -> Any:
+        # x: (B, G_h, G_w, D) -> (B, N, D) L2-normalized
+        if r <= 1:
+            flat = x.reshape(b, n_patches, d)
+        else:
+            x_nchw = x.permute(0, 3, 1, 2)
+            pad_l = r // 2
+            pad_r = max(0, r - 1 - pad_l)
+            padded = F.pad(x_nchw, (pad_l, pad_r, pad_l, pad_r), mode="replicate")
+            agg = F.avg_pool2d(padded, kernel_size=r, stride=1)
+            flat = agg.permute(0, 2, 3, 1).reshape(b, n_patches, d)
+        return F.normalize(flat, dim=-1, eps=1e-6)
+
+    with torch.no_grad():
+        if b == 1:
+            accum = torch.zeros((n_patches,), dtype=torch.float32, device=device)
+            yy = torch.arange(g_h, device=device)
+            xx = torch.arange(g_w, device=device)
+            gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+            coords = torch.stack([gy.reshape(-1), gx.reshape(-1)], dim=-1).float()
+            dist2 = torch.cdist(coords, coords, p=2.0).pow(2)
+            for r in degrees:
+                feats = _lnamd_cuda(grids_t, r)[0]
+                sim = torch.mm(feats, feats.T)
+                excl = max(r, 2)
+                sim = sim.masked_fill(dist2 <= float(excl * excl), -1.0)
+                k = min(5, max(1, n_patches - 1))
+                topk = torch.topk(sim, k=k, dim=-1).values
+                accum += (1.0 - topk.mean(dim=-1)).clamp(0.0, 1.0)
+            return [
+                (accum / float(len(degrees))).reshape(g_h, g_w).cpu().numpy().astype(np.float32)
+            ]
+
+        accum_maps = torch.zeros((b, n_patches), dtype=torch.float32, device=device)
+        keep_peers = max(1, int(math.ceil(max(0.05, min(1.0, float(msm_percent))) * (b - 1))))
+        use_fp16 = device.startswith("cuda")
+        peer_chunk = 16
+
+        for r in degrees:
+            scale_feats = _lnamd_cuda(grids_t, r)
+            if use_fp16:
+                scale_feats = scale_feats.half()
+            for i in range(b):
+                fi = scale_feats[i]  # (N, D)
+                peer_indices = [j for j in range(b) if j != i]
+                peer_dists = torch.empty(
+                    (n_patches, len(peer_indices)), dtype=torch.float32, device=device
+                )
+                col = 0
+                for start in range(0, len(peer_indices), peer_chunk):
+                    chunk_ids = peer_indices[start : start + peer_chunk]
+                    c_len = len(chunk_ids)
+                    peers = scale_feats[chunk_ids].reshape(c_len * n_patches, d)
+                    sim = torch.mm(fi, peers.T).view(n_patches, c_len, n_patches)
+                    max_sim = sim.max(dim=-1).values.float()
+                    peer_dists[:, col : col + c_len] = (1.0 - max_sim).clamp(0.0, 1.0)
+                    col += c_len
+                if keep_peers < b - 1:
+                    lowest = torch.topk(peer_dists, k=keep_peers, dim=-1, largest=False).values
+                else:
+                    lowest = peer_dists
+                accum_maps[i] += lowest.mean(dim=-1)
+
+        maps_np = (
+            (accum_maps / float(len(degrees))).reshape(b, g_h, g_w).cpu().numpy().astype(np.float32)
+        )
+
+    maps = [maps_np[i] for i in range(b)]
+    return _musc_apply_rscin(maps, cls_feats, rscin_k=rscin_k)
+
+
+def _musc_apply_rscin(maps: list[Any], cls_feats: Any | None, *, rscin_k: int = 3) -> list[Any]:
+    """RsCIN: refine image-level scaling via constrained image-level neighborhood."""
+    import numpy as np
+
+    b = len(maps)
+    if cls_feats is None or b < 3:
+        return maps
+    cls = np.asarray(cls_feats, dtype=np.float32)
+    if cls.shape[0] != b:
+        return maps
+    norms = np.linalg.norm(cls, axis=-1, keepdims=True)
+    cls = cls / np.maximum(norms, 1e-6)
+    sim_mat = cls @ cls.T
+    np.fill_diagonal(sim_mat, -1.0)
+    img_scores = np.array([float(np.max(m)) for m in maps], dtype=np.float32)
+    k_nb = min(max(1, int(rscin_k)), b - 1)
+    refined: list[Any] = []
+    for i in range(b):
+        top_idx = np.argsort(sim_mat[i])[::-1][:k_nb]
+        weights = np.maximum(sim_mat[i, top_idx], 0.0)
+        w_sum = float(np.sum(weights))
+        if w_sum > 1e-6 and img_scores[i] > 1e-6:
+            nb_score = float(np.sum(weights * img_scores[top_idx]) / w_sum)
+            target = 0.85 * float(img_scores[i]) + 0.15 * nb_score
+            factor = min(1.25, max(0.75, target / float(img_scores[i])))
+            refined.append(np.clip(maps[i] * factor, 0.0, 1.0).astype(np.float32))
+        else:
+            refined.append(maps[i])
+    return refined
+
+
 def musc_score_batch(
     patch_grids: Sequence[Any],
     cls_feats: Any | None = None,
@@ -438,11 +559,14 @@ def musc_score_batch(
     r_list: Sequence[int] = (1, 3, 5),
     msm_percent: float = 0.3,
     rscin_k: int = 3,
+    device: str | None = None,
 ) -> list[Any]:
     """Compute MuSc (ICLR 2024 / TPAMI 2026) zero-shot anomaly score maps for a batch.
 
     Implements LNAMD + Mutual Scoring Mechanism (MSM) + Re-scoring with Constrained
     Image-level Neighborhood (RsCIN) over a list of spatial patch grids (G, G, D).
+    Automatically accelerates LNAMD + MSM via PyTorch CUDA fp16 matmul when `device`
+    points to a CUDA GPU, with exact CPU NumPy fallback.
     """
     import numpy as np
 
@@ -450,6 +574,23 @@ def musc_score_batch(
     if b == 0:
         return []
     degrees = [max(1, int(r)) for r in r_list if int(r) >= 1] or [1, 3, 5]
+
+    if device and str(device).strip().lower().startswith("cuda"):
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                return _musc_score_batch_cuda(
+                    patch_grids,
+                    cls_feats,
+                    degrees=degrees,
+                    msm_percent=msm_percent,
+                    rscin_k=rscin_k,
+                    device=str(device),
+                )
+        except Exception as exc:
+            log.warning("MuSc CUDA acceleration failed, falling back to CPU NumPy: %s", exc)
+
     g_h, g_w, _ = patch_grids[0].shape
 
     if b == 1:
@@ -494,32 +635,176 @@ def musc_score_batch(
             accum_maps[i] += np.mean(lowest, axis=-1)
 
     maps = [(m / float(len(degrees))).reshape(g_h, g_w).astype(np.float32) for m in accum_maps]
+    return _musc_apply_rscin(maps, cls_feats, rscin_k=rscin_k)
 
-    # RsCIN: refine image-level scaling via constrained image-level neighborhood.
-    if cls_feats is not None and b >= 3:
-        cls = np.asarray(cls_feats, dtype=np.float32)
-        if cls.shape[0] == b:
-            norms = np.linalg.norm(cls, axis=-1, keepdims=True)
-            cls = cls / np.maximum(norms, 1e-6)
-            sim_mat = cls @ cls.T
-            np.fill_diagonal(sim_mat, -1.0)
-            img_scores = np.array([float(np.max(m)) for m in maps], dtype=np.float32)
-            k_nb = min(max(1, int(rscin_k)), b - 1)
-            refined: list[Any] = []
-            for i in range(b):
-                top_idx = np.argsort(sim_mat[i])[::-1][:k_nb]
-                weights = np.maximum(sim_mat[i, top_idx], 0.0)
-                w_sum = float(np.sum(weights))
-                if w_sum > 1e-6 and img_scores[i] > 1e-6:
-                    nb_score = float(np.sum(weights * img_scores[top_idx]) / w_sum)
-                    target = 0.85 * float(img_scores[i]) + 0.15 * nb_score
-                    factor = min(1.25, max(0.75, target / float(img_scores[i])))
-                    refined.append(np.clip(maps[i] * factor, 0.0, 1.0).astype(np.float32))
-                else:
-                    refined.append(maps[i])
-            maps = refined
 
-    return maps
+def _infer_pos_embed_grid(
+    num_tokens: int,
+    *,
+    grid_size: Any = None,
+    num_prefix_tokens: int | None = None,
+) -> tuple[int, int, int] | None:
+    """Infer (grid_h, grid_w, prefix_tokens) for a 1D sequence of ViT pos_embed tokens."""
+    if num_tokens <= 0:
+        return None
+    if isinstance(grid_size, (tuple, list)) and len(grid_size) == 2:
+        try:
+            gh, gw = int(grid_size[0]), int(grid_size[1])
+        except (TypeError, ValueError):
+            gh, gw = 0, 0
+        if gh > 0 and gw > 0 and gh * gw <= num_tokens:
+            return gh, gw, num_tokens - gh * gw
+    if isinstance(num_prefix_tokens, int) and 0 <= num_prefix_tokens < num_tokens:
+        rem = num_tokens - num_prefix_tokens
+        g = math.isqrt(rem)
+        if g > 0 and g * g == rem:
+            return g, g, num_prefix_tokens
+    g = math.isqrt(num_tokens)
+    prefix = num_tokens - g * g
+    if g > 0 and 0 <= prefix <= 32:
+        return g, g, prefix
+    return None
+
+
+def _load_state_dict_with_pos_embed(model: Any, state: Mapping[str, Any]) -> Any:
+    """Load ViT checkpoint state_dict, resampling 2D spatial pos_embed on resolution mismatch.
+
+    DINOv2 pretrain checkpoints ship with 518px pos_embed (37x37 + prefix tokens, e.g. [1, 1370, D]).
+    PyTorch raises RuntimeError on shape mismatch even when strict=False, so whenever the target
+    model is built at a different img_size (e.g. 224px -> [1, 257, D] or 336px -> [1, 577, D]),
+    we resample the 2D patch grid while preserving CLS / register prefix tokens.
+    """
+    raw_state: Mapping[str, Any] = state
+    if isinstance(raw_state, Mapping) and isinstance(raw_state.get("state_dict"), Mapping):
+        raw_state = raw_state["state_dict"]
+    adjusted: dict[str, Any] = dict(raw_state)
+
+    model_state = model.state_dict() if callable(getattr(model, "state_dict", None)) else {}
+    if "pos_embed" in adjusted and "pos_embed" in model_state:
+        src_pos = adjusted["pos_embed"]
+        dst_pos = model_state["pos_embed"]
+        src_shape = tuple(getattr(src_pos, "shape", ()))
+        dst_shape = tuple(getattr(dst_pos, "shape", ()))
+        if (
+            src_shape != dst_shape
+            and len(src_shape) == 3
+            and len(dst_shape) == 3
+            and src_shape[0] == dst_shape[0]
+            and src_shape[2] == dst_shape[2]
+        ):
+            batch, src_tokens, dim = src_shape
+            dst_tokens = dst_shape[1]
+            patch_embed = getattr(model, "patch_embed", None)
+            dst_grid = _infer_pos_embed_grid(
+                dst_tokens,
+                grid_size=getattr(patch_embed, "grid_size", None),
+                num_prefix_tokens=getattr(model, "num_prefix_tokens", None),
+            )
+            src_grid: tuple[int, int, int] | None = None
+            if dst_grid is not None:
+                new_h, new_w, dst_prefix = dst_grid
+                src_grid = _infer_pos_embed_grid(src_tokens, num_prefix_tokens=dst_prefix)
+                if src_grid is None:
+                    src_grid = _infer_pos_embed_grid(src_tokens)
+
+            if dst_grid is not None and src_grid is not None:
+                import torch
+                import torch.nn.functional as F
+
+                new_h, new_w, dst_prefix = dst_grid
+                old_h, old_w, src_prefix = src_grid
+                orig_dtype = getattr(src_pos, "dtype", None)
+
+                def _cast_dtype(tensor: Any) -> Any:
+                    if orig_dtype is not None and getattr(tensor, "dtype", None) != orig_dtype:
+                        return tensor.to(dtype=orig_dtype)
+                    return tensor
+
+                def _attach_prefix(patch_out: Any) -> Any:
+                    patch_cast = _cast_dtype(patch_out)
+                    if dst_prefix == 0:
+                        return patch_cast
+                    parts: list[Any] = []
+                    keep_src = min(src_prefix, dst_prefix)
+                    if keep_src > 0:
+                        parts.append(_cast_dtype(src_pos[:, :keep_src, :]))
+                    if dst_prefix > keep_src:
+                        pad = dst_pos[:, keep_src:dst_prefix, :]
+                        src_dev = getattr(src_pos, "device", None)
+                        dst_dev = getattr(dst_pos, "device", None)
+                        if src_dev is not None and dst_dev is not None and src_dev != dst_dev:
+                            pad = pad.to(device=src_dev, dtype=orig_dtype)
+                        else:
+                            pad = _cast_dtype(pad)
+                        parts.append(pad)
+                    parts.append(patch_cast)
+                    return torch.cat(parts, dim=1)
+
+                try:
+                    from timm.layers.pos_embed import resample_abs_pos_embed
+                except Exception:
+                    resample_abs_pos_embed = None
+
+                no_grad_ctx = getattr(torch, "no_grad", None)
+                grad_guard = no_grad_ctx() if callable(no_grad_ctx) else contextlib.nullcontext()
+                resampled: Any = None
+                with grad_guard:
+                    if resample_abs_pos_embed is not None:
+                        try:
+                            if src_prefix == dst_prefix:
+                                resampled = resample_abs_pos_embed(
+                                    src_pos,
+                                    new_size=[new_h, new_w],
+                                    old_size=[old_h, old_w],
+                                    num_prefix_tokens=src_prefix,
+                                )
+                            else:
+                                patch_only = resample_abs_pos_embed(
+                                    src_pos[:, src_prefix:, :],
+                                    new_size=[new_h, new_w],
+                                    old_size=[old_h, old_w],
+                                    num_prefix_tokens=0,
+                                )
+                                resampled = _attach_prefix(patch_only)
+                        except Exception as exc:
+                            log.debug(
+                                "resample_abs_pos_embed failed (%s), falling back to bicubic F.interpolate",
+                                exc,
+                            )
+                            resampled = None
+
+                    if resampled is None:
+                        patch = (
+                            src_pos[:, src_prefix:, :]
+                            .float()
+                            .reshape(batch, old_h, old_w, dim)
+                            .permute(0, 3, 1, 2)
+                        )
+                        patch = F.interpolate(
+                            patch,
+                            size=(new_h, new_w),
+                            mode="bicubic",
+                            align_corners=False,
+                        )
+                        patch = patch.permute(0, 2, 3, 1).reshape(batch, new_h * new_w, dim)
+                        resampled = _attach_prefix(patch)
+
+                    resampled = _cast_dtype(resampled)
+                if tuple(getattr(resampled, "shape", ())) == dst_shape:
+                    adjusted["pos_embed"] = resampled
+                    log.debug(
+                        "Resampled pos_embed %s (%dx%d, prefix=%d) -> %s (%dx%d, prefix=%d)",
+                        src_shape,
+                        old_h,
+                        old_w,
+                        src_prefix,
+                        dst_shape,
+                        new_h,
+                        new_w,
+                        dst_prefix,
+                    )
+
+    return model.load_state_dict(adjusted, strict=False)
 
 
 def _load_dinov2_vitb14_backbone(models_dir: Path, img_size: int, device: str) -> Any:
@@ -555,7 +840,7 @@ def _load_dinov2_vitb14_backbone(models_dir: Path, img_size: int, device: str) -
         state = torch.load(str(weight_file), map_location="cpu", weights_only=True)
     if isinstance(state, dict) and "state_dict" in state:
         state = state["state_dict"]
-    model.load_state_dict(state, strict=False)
+    _load_state_dict_with_pos_embed(model, state)
     model.eval().to(device)
     return model
 
@@ -575,6 +860,38 @@ def _preprocess_imagenet_tensor(bgr: Any, img_size: int, device: str) -> Any:
 
 # ---------------------------------------------------------------------------
 # 1. DINOv2 / DINOv3 + SubspaceAD（PCA 子空间残差 + 传统特征记忆库 + 零 OK 批量）
+
+
+def _build_de_reflection_mask(bgr: Any, grid: int) -> Any:
+    """Detect dark bottom glass-table reflection rows and return a (grid, grid) suppression multiplier.
+
+    Side-view cameras over dark glass tables often capture mirror reflections below the workpiece.
+    Rows in the bottom 35% of the frame whose 75th-percentile luminance falls below the dark table
+    threshold are attenuated (0.15x) so reflections do not trigger false defect boxes while bright
+    bottom-edge cameras remain untouched.
+    """
+    import cv2
+    import numpy as np
+
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if getattr(bgr, "ndim", 2) == 3 else bgr
+    h = int(gray.shape[0])
+    mask = np.ones((grid, grid), dtype=np.float32)
+    if h <= 0 or grid <= 2:
+        return mask
+    max_dark_rows = max(1, int(round(grid * 0.35)))
+    row_h = max(1.0, float(h) / float(grid))
+    suppress_from = grid
+    for gr in range(grid - 1, grid - 1 - max_dark_rows, -1):
+        y0 = int(round(gr * row_h))
+        y1 = min(h, max(y0 + 1, int(round((gr + 1) * row_h))))
+        p75 = float(np.percentile(gray[y0:y1, :], 75))
+        if p75 < 55.0:
+            suppress_from = gr
+        else:
+            break
+    if suppress_from < grid:
+        mask[suppress_from:, :] = 0.15
+    return mask
 
 
 class DINOv2Runner:
@@ -656,7 +973,7 @@ class DINOv2Runner:
         state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
         if isinstance(state, dict) and "state_dict" in state:
             state = state["state_dict"]
-        self.model.load_state_dict(state, strict=False)
+        _load_state_dict_with_pos_embed(self.model, state)
         self.model.eval().to(self.device)
         self.memory_bank: Any = None
         self.subspace: dict[str, Any] | None = None
@@ -682,7 +999,12 @@ class DINOv2Runner:
         return patches, grid
 
     def _match_nearest_ok(
-        self, patches: Any, ok_globals: Any, ok_orig_indices: Sequence[int]
+        self,
+        patches: Any,
+        ok_globals: Any,
+        ok_orig_indices: Sequence[int],
+        *,
+        exclude_orig_idx: int | None = None,
     ) -> tuple[int | None, float | None, int | None]:
         """返回 (在原 ok_paths 中的索引, 余弦相似度, 在去重后 ok_kept_paths 中的位置)。"""
         import numpy as np
@@ -693,7 +1015,13 @@ class DINOv2Runner:
         n = float(np.linalg.norm(g))
         if n > 1e-6:
             g = g / n
-        sims = ok_globals @ g
+        sims = np.asarray(ok_globals @ g, dtype=np.float32).copy()
+        if exclude_orig_idx is not None:
+            for pos, oi in enumerate(ok_orig_indices):
+                if int(oi) == int(exclude_orig_idx):
+                    sims[pos] = -2.0
+            if float(np.max(sims)) <= -1.5:
+                return None, None, None
         best_pos = int(np.argmax(sims))
         best_score = round(float(sims[best_pos]), 4)
         return int(ok_orig_indices[best_pos]), best_score, best_pos
@@ -704,10 +1032,12 @@ class DINOv2Runner:
 
         aug_filter = str(self.params.get("aug_filter", "none"))
         aug_kernel = int(self.params.get("aug_filter_kernel", 3) or 3)
+        use_de_refl = bool(self.params.get("de_reflection", False))
         unique_paths, orig_indices, dedup_removed = industrial_ops.dedupe_ok_paths(ok_paths)
 
         banks: list[Any] = []
         per_ok_patches: list[Any] = []
+        per_ok_refl_masks: list[Any] = []
         global_vecs: list[Any] = []
         kept_orig_indices: list[int] = []
         kept_paths: list[str] = []
@@ -721,6 +1051,8 @@ class DINOv2Runner:
                 banks.append(p_cpu)
                 p_np = p_cpu.numpy()
                 per_ok_patches.append(p_np)
+                if use_de_refl:
+                    per_ok_refl_masks.append(_build_de_reflection_mask(bgr_f, grid_last))
                 gv = p_np.mean(axis=0).astype(np.float32)
                 gn = float(np.linalg.norm(gv))
                 global_vecs.append(gv / gn if gn > 1e-6 else gv)
@@ -748,21 +1080,32 @@ class DINOv2Runner:
         ok_peaks: list[float] = []
         loo_unavailable = method != "subspacead" and len(per_ok_patches) <= 1
         if not loo_unavailable:
-            for idx_i, p_np in enumerate(per_ok_patches):
-                if method == "subspacead":
-                    s_map = score_subspacead_pca(p_np, subspace).reshape(grid_last, grid_last)
-                else:
-                    # Leave-one-out against other OK patches (subsampled for speed)
-                    others = [per_ok_patches[j] for j in range(len(per_ok_patches)) if j != idx_i]
-                    other_mat = np.concatenate(others, axis=0)
-                    if other_mat.shape[0] > 4096:
-                        sel = np.linspace(0, other_mat.shape[0] - 1, 4096).astype(np.int64)
-                        other_mat = other_mat[sel]
-                    sim = p_np @ other_mat.T
-                    s_map = np.clip(1.0 - np.max(sim, axis=-1), 0.0, 2.0).reshape(
-                        grid_last, grid_last
-                    )
-                ok_peaks.append(float(np.max(s_map)))
+            with torch.no_grad():
+                for idx_i, p_np in enumerate(per_ok_patches):
+                    if method == "subspacead":
+                        s_map = score_subspacead_pca(p_np, subspace).reshape(grid_last, grid_last)
+                    else:
+                        # Leave-one-out against other OK patches aligned with inference bank size & device.
+                        others = [
+                            per_ok_patches[j] for j in range(len(per_ok_patches)) if j != idx_i
+                        ]
+                        other_mat = np.concatenate(others, axis=0)
+                        if other_mat.shape[0] > max_bank:
+                            sel = np.linspace(0, other_mat.shape[0] - 1, max_bank).astype(np.int64)
+                            other_mat = other_mat[sel]
+                        q_t = torch.from_numpy(p_np).to(self.device)
+                        b_t = torch.from_numpy(other_mat).to(self.device)
+                        sim = torch.matmul(q_t, b_t.T)
+                        s_map = (
+                            (1.0 - sim.max(dim=-1).values)
+                            .clamp(0.0, 2.0)
+                            .reshape(grid_last, grid_last)
+                            .cpu()
+                            .numpy()
+                        )
+                    if use_de_refl and idx_i < len(per_ok_refl_masks):
+                        s_map = s_map * per_ok_refl_masks[idx_i]
+                    ok_peaks.append(float(np.max(s_map)))
 
         eff_cal_mode = "manual" if (cal_mode == "manual" or loo_unavailable) else cal_mode
         user_thr_f = fallback_thr if eff_cal_mode == "manual" else None
@@ -879,8 +1222,11 @@ class DINOv2Runner:
         aug_kernel = _param_int(eff, "aug_filter_kernel", 3)
         bgr_proc = industrial_ops.apply_aug_filter(bgr_orig, aug_filter, aug_kernel)
         patches_init, grid = self._extract_tokens(bgr_proc)
+        exclude_ok_idx = eff.get("_exclude_ok_index")
+        if not isinstance(exclude_ok_idx, int):
+            exclude_ok_idx = None
         nearest_ok_idx, nearest_ok_score, nearest_pos = self._match_nearest_ok(
-            patches_init, ok_globals, ok_orig_indices
+            patches_init, ok_globals, ok_orig_indices, exclude_orig_idx=exclude_ok_idx
         )
 
         # Optional alignment to nearest OK reference (with inverse coordinate mapping)
@@ -907,6 +1253,8 @@ class DINOv2Runner:
                 did_align = False
 
         dist = self._score_from_patches(patches, grid, eff, bank, subspace)
+        if bool(eff.get("de_reflection", False)):
+            dist = dist * _build_de_reflection_mask(bgr_proc, grid)
 
         cal_mode = _resolve_calibration_mode(eff)
         thr_mult = _param_float(eff, "threshold_multiplier", 1.0)
@@ -961,6 +1309,168 @@ class DINOv2Runner:
             res["nearest_ok_index"] = nearest_ok_idx
             res["nearest_ok_score"] = nearest_ok_score
         return res
+
+    def bootstrap_ok(
+        self,
+        candidate_paths: list[str],
+        *,
+        keep_ratio: float = 0.70,
+        max_ok: int = 60,
+        pca_ev: float | None = None,
+    ) -> dict[str, Any]:
+        """Pseudo-OK bootstrapper: purify a 0-box candidate pool via SubspaceAD Bottom-K% and fit_ok."""
+        import numpy as np
+
+        if not candidate_paths:
+            raise RuntimeError("没有可用于自举伪 OK 池的候选图像")
+        aug_filter = str(self.params.get("aug_filter", "none"))
+        aug_kernel = int(self.params.get("aug_filter_kernel", 3) or 3)
+        use_de_refl = bool(self.params.get("de_reflection", False))
+        unique_paths, orig_indices, _ = industrial_ops.dedupe_ok_paths(candidate_paths)
+
+        extracted: list[tuple[int, str, Any, int, Any | None]] = []
+        all_patches: list[Any] = []
+        for p, orig_idx in zip(unique_paths, orig_indices, strict=True):
+            try:
+                bgr = _read_bgr(p)
+                bgr_f = industrial_ops.apply_aug_filter(bgr, aug_filter, aug_kernel)
+                patches, grid = self._extract_tokens(bgr_f)
+                p_np = patches.cpu().numpy()
+                refl_mask = _build_de_reflection_mask(bgr_f, grid) if use_de_refl else None
+                extracted.append((orig_idx, p, p_np, grid, refl_mask))
+                all_patches.append(p_np)
+            except Exception as exc:
+                log.warning("DINOv2 bootstrap_ok skipping %s: %s", p, exc)
+        if not extracted:
+            raise RuntimeError("伪 OK 自举池中没有可读图像")
+
+        stacked = np.concatenate(all_patches, axis=0)
+        if stacked.shape[0] > 16000:
+            sel = np.linspace(0, stacked.shape[0] - 1, 16000).astype(np.int64)
+            stacked = stacked[sel]
+        ev = float(pca_ev if pca_ev is not None else self.params.get("pca_ev", 0.99))
+        sub = fit_subspacead_pca(stacked, pca_ev=ev)
+        scored: list[tuple[float, int, str]] = []
+        for orig_idx, p, p_np, grid, refl_mask in extracted:
+            s_map = score_subspacead_pca(p_np, sub).reshape(grid, grid)
+            if refl_mask is not None:
+                s_map = s_map * refl_mask
+            peak = float(np.max(s_map))
+            scored.append((peak, orig_idx, p))
+        scored.sort(key=lambda item: item[0])
+
+        ratio = max(0.10, min(1.0, float(keep_ratio)))
+        cap = max(1, int(max_ok))
+        n_keep = max(1, min(cap, int(math.floor(len(scored) * ratio))))
+        if len(scored) >= 2 and n_keep < 2:
+            n_keep = 2
+        chosen = scored[:n_keep]
+        selected_indices = [item[1] for item in chosen]
+        selected_paths = [item[2] for item in chosen]
+        fitted_count = self.fit_ok(selected_paths)
+        return {
+            "selected_indices": selected_indices,
+            "selected_paths": selected_paths,
+            "memory_bank_size": fitted_count,
+            "candidate_count": len(extracted),
+            "calibration": self.calibration,
+        }
+
+    def infer_musc_fallback(
+        self,
+        items: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Zero-OK MuSc mutual-scoring fallback reusing the already-loaded DINOv2 backbone."""
+        import numpy as np
+
+        eff = _merge_params(self.params, params)
+        if not items:
+            return []
+        aug_filter = str(eff.get("aug_filter", "none"))
+        aug_kernel = _param_int(eff, "aug_filter_kernel", 3)
+        r_list = eff.get("r_list") or [1, 3, 5]
+
+        valid_entries: list[tuple[int, dict[str, Any], int, int, Any, Any, Any]] = []
+        errors: dict[int, str] = {}
+        for idx, it in enumerate(items):
+            try:
+                bgr = _read_bgr(str(it["path"]))
+                h, w = int(bgr.shape[0]), int(bgr.shape[1])
+                bgr_f = industrial_ops.apply_aug_filter(bgr, aug_filter, aug_kernel)
+                patches, grid = self._extract_tokens(bgr_f)
+                p_np = patches.cpu().numpy()
+                gv = p_np.mean(axis=0).astype(np.float32)
+                gn = float(np.linalg.norm(gv))
+                cls_f = gv / gn if gn > 1e-6 else gv
+                valid_entries.append((idx, it, w, h, p_np.reshape(grid, grid, -1), cls_f, bgr_f))
+            except Exception as exc:
+                errors[idx] = str(exc)
+
+        score_maps: dict[int, Any] = {}
+        adaptive_thr = _param_float(eff, "score_threshold", 0.45)
+        if valid_entries:
+            grids = [e[4] for e in valid_entries]
+            clss = np.stack([e[5] for e in valid_entries], axis=0)
+            maps = musc_score_batch(grids, clss, r_list=r_list, device=self.device)
+            peaks: list[float] = []
+            for pos, entry in enumerate(valid_entries):
+                m = maps[pos]
+                if bool(eff.get("de_reflection", False)):
+                    m = m * _build_de_reflection_mask(entry[6], m.shape[0])
+                score_maps[entry[0]] = m
+                peaks.append(float(np.max(m)))
+            if len(peaks) >= 4:
+                adaptive_thr = max(
+                    float(np.percentile(peaks, 80)),
+                    _param_float(eff, "score_threshold", 0.35),
+                )
+
+        results: list[dict[str, Any]] = []
+        valid_by_idx = {e[0]: e for e in valid_entries}
+        for idx, it in enumerate(items):
+            if idx in errors:
+                results.append({"id": it.get("id"), "ok": False, "error": errors[idx]})
+                continue
+            _, _, w, h, _, _, _ = valid_by_idx[idx]
+            item_eff = _merge_params(eff, it.get("params"))
+            boxes, masks_b64, heatmap_b64, max_score = (
+                industrial_ops.extract_boxes_from_raw_heatmap(
+                    score_maps[idx],
+                    w,
+                    h,
+                    threshold=adaptive_thr,
+                    peak_window=_param_int(item_eff, "peak_window", 3),
+                    box_source=str(item_eff.get("box_source", "heat")),
+                    heat_ratio=_param_float(item_eff, "heat_ratio", 0.55),
+                    min_core_ratio=_param_float(item_eff, "min_core_ratio", 0.0),
+                    min_area=_param_int(item_eff, "min_area", 120),
+                    min_box_frac=_param_float(item_eff, "min_box_frac", 0.0002),
+                    max_box_frac=_param_float(item_eff, "max_box_frac", 0.70),
+                    nms_iou=_param_float(item_eff, "nms_iou", 0.40),
+                    contain_thr=_param_float(item_eff, "contain_thr", 0.85),
+                    max_boxes=_param_int(item_eff, "max_boxes", 10),
+                    default_label=str(item_eff.get("default_label", "defect")),
+                    source_model="musc",
+                )
+            )
+            raw_hm_b64, raw_hm_shape = industrial_ops.encode_raw_heatmap_b64(score_maps[idx])
+            results.append(
+                {
+                    "id": it.get("id"),
+                    "ok": True,
+                    "width": w,
+                    "height": h,
+                    "boxes": boxes,
+                    "masks_b64": masks_b64,
+                    "heatmap_b64": heatmap_b64,
+                    "raw_heatmap_b64": raw_hm_b64,
+                    "raw_heatmap_shape": raw_hm_shape,
+                    "max_score": max_score,
+                    "fallback": "musc",
+                }
+            )
+        return results
 
     def infer_batch(
         self,
@@ -1066,7 +1576,8 @@ class MuScRunner:
     ) -> None:
         self.device = _pick_device(device)
         self.params = params
-        self.img_size = max(224, (int(params.get("img_size", 518)) // 14) * 14)
+        req_size = int(params.get("image_size") or params.get("img_size") or 518)
+        self.img_size = max(224, (req_size // 14) * 14)
         self.model = _load_dinov2_vitb14_backbone(models_dir, self.img_size, self.device)
         self.ref_grids: list[Any] = []
         self.ref_cls: list[Any] = []
@@ -1180,7 +1691,7 @@ class MuScRunner:
         all_grids = [grid_f, *peer_grids]
         all_cls = np.stack([cls_f, *peer_cls], axis=0) if peer_cls else None
         r_list = eff.get("r_list") or [1, 3, 5]
-        maps = musc_score_batch(all_grids, all_cls, r_list=r_list)
+        maps = musc_score_batch(all_grids, all_cls, r_list=r_list, device=self.device)
         boxes, heatmap_b64, max_score = _heatmap_to_boxes_and_png(
             maps[0],
             w,
@@ -1230,7 +1741,7 @@ class MuScRunner:
         if valid_entries:
             grids = [e[4] for e in valid_entries] + list(self.ref_grids)
             clss = np.stack([e[5] for e in valid_entries] + list(self.ref_cls), axis=0)
-            maps = musc_score_batch(grids, clss, r_list=r_list)
+            maps = musc_score_batch(grids, clss, r_list=r_list, device=self.device)
             for pos, entry in enumerate(valid_entries):
                 score_maps[entry[0]] = maps[pos]
 
@@ -1355,6 +1866,8 @@ class AnomalibRunner:
         self.ok_orig_indices: list[int] = []
         self.ok_kept_paths: list[str] = []
         self.calibration: dict[str, Any] | None = None
+        self._fitted_algorithm: str | None = None
+        self._fitted_ok_paths: list[str] = []
         if ok_paths:
             self.fit_ok(ok_paths)
 
@@ -1412,7 +1925,12 @@ class AnomalibRunner:
         return patches, patches, grid
 
     def _match_nearest_ok(
-        self, patches: Any, ok_globals: Any, ok_orig_indices: Sequence[int]
+        self,
+        patches: Any,
+        ok_globals: Any,
+        ok_orig_indices: Sequence[int],
+        *,
+        exclude_orig_idx: int | None = None,
     ) -> tuple[int | None, float | None, int | None]:
         import numpy as np
 
@@ -1422,23 +1940,42 @@ class AnomalibRunner:
         n = float(np.linalg.norm(g))
         if n > 1e-6:
             g = g / n
-        sims = ok_globals @ g
+        sims = np.asarray(ok_globals @ g, dtype=np.float32).copy()
+        if exclude_orig_idx is not None:
+            for pos, oi in enumerate(ok_orig_indices):
+                if int(oi) == int(exclude_orig_idx):
+                    sims[pos] = -2.0
+            if float(np.max(sims)) <= -1.5:
+                return None, None, None
         best_pos = int(np.argmax(sims))
         best_score = round(float(sims[best_pos]), 4)
         return int(ok_orig_indices[best_pos]), best_score, best_pos
 
-    def _fit_all_structures(self, ok_paths: list[str]) -> dict[str, Any]:
+    def _fit_all_structures(
+        self,
+        ok_paths: list[str],
+        *,
+        algorithm: str | None = None,
+    ) -> dict[str, Any]:
         import cv2
         import numpy as np
         import torch
 
+        target_alg = self._normalize_algorithm(algorithm or self.algorithm)
+        need_multi = target_alg in ("dinomaly", "anomalyvfm")
+        need_anomalydino = target_alg == "anomalydino"
+        need_pc_bank = target_alg in ("patchcore", "cfa", "winclip")
+        need_cfa = target_alg == "cfa"
+
         aug_filter = str(self.params.get("aug_filter", "none"))
         aug_kernel = int(self.params.get("aug_filter_kernel", 3) or 3)
+        use_de_refl = bool(self.params.get("de_reflection", False))
         unique_paths, orig_indices, dedup_removed = industrial_ops.dedupe_ok_paths(ok_paths)
 
         single_banks: list[Any] = []
         multi_banks: list[Any] = []
-        dino_fg_banks: list[Any] = []
+        dino_fg_per_ok: list[Any] = []
+        per_ok_refl_masks: list[Any] = []
         global_vecs: list[Any] = []
         kept_orig_indices: list[int] = []
         kept_paths: list[str] = []
@@ -1448,10 +1985,16 @@ class AnomalibRunner:
             try:
                 bgr = _read_bgr(p)
                 bgr_f = industrial_ops.apply_aug_filter(bgr, aug_filter, aug_kernel)
-                p_single, p_multi, grid_last = self._extract_single_and_multi(bgr_f)
-                p_single_np = p_single.cpu().numpy()
+                if need_multi:
+                    p_single, p_multi, grid_last = self._extract_single_and_multi(bgr_f)
+                    p_single_np = p_single.cpu().numpy()
+                    multi_banks.append(p_multi.cpu().numpy())
+                else:
+                    p_single, grid_last = self._extract_tokens(bgr_f, multi_layer=False)
+                    p_single_np = p_single.cpu().numpy()
                 single_banks.append(p_single_np)
-                multi_banks.append(p_multi.cpu().numpy())
+                if use_de_refl:
+                    per_ok_refl_masks.append(_build_de_reflection_mask(bgr_f, grid_last))
 
                 gv = p_single_np.mean(axis=0).astype(np.float32)
                 gn = float(np.linalg.norm(gv))
@@ -1459,14 +2002,16 @@ class AnomalibRunner:
                 kept_orig_indices.append(orig_idx)
                 kept_paths.append(p)
 
-                # AnomalyDINO: foreground-masked + horizontal-flip multi-view augmentation.
-                fg = _pca_foreground_mask(p_single_np, grid_last)
-                dino_fg_banks.append(p_single_np[fg])
-                flipped = cv2.flip(bgr_f, 1)
-                p_flip, _ = self._extract_tokens(flipped, multi_layer=False)
-                p_flip_np = p_flip.cpu().numpy()
-                fg_flip = _pca_foreground_mask(p_flip_np, grid_last)
-                dino_fg_banks.append(p_flip_np[fg_flip])
+                # AnomalyDINO only: foreground-masked + horizontal-flip multi-view augmentation.
+                if need_anomalydino:
+                    fg = _pca_foreground_mask(p_single_np, grid_last)
+                    flipped = cv2.flip(bgr_f, 1)
+                    p_flip, _ = self._extract_tokens(flipped, multi_layer=False)
+                    p_flip_np = p_flip.cpu().numpy()
+                    fg_flip = _pca_foreground_mask(p_flip_np, grid_last)
+                    dino_fg_per_ok.append(
+                        np.concatenate([p_single_np[fg], p_flip_np[fg_flip]], axis=0)
+                    )
             except Exception as exc:
                 log.warning("Anomalib skipping unreadable OK sample %s: %s", p, exc)
 
@@ -1474,85 +2019,129 @@ class AnomalibRunner:
             raise RuntimeError("没有可用的 OK 正样本图片用于构建 Anomalib 模板")
 
         max_bank = int(self.params.get("coreset_size", 15000))
+        pc_bank: Any = None
+        ad_bank: Any = None
+        dinomaly_sub: dict[str, Any] | None = None
+        cfa_center: Any = None
+        center_norm: Any = None
+        radius = 0.2
 
-        # 1. PatchCore greedy coreset memory bank.
-        full_single = np.concatenate(single_banks, axis=0)
-        core_idx = _greedy_coreset_indices(full_single, min(max_bank, full_single.shape[0]))
-        pc_bank = torch.from_numpy(full_single[core_idx]).to(self.device)
+        if need_pc_bank or need_cfa:
+            full_single = np.concatenate(single_banks, axis=0)
+            if need_pc_bank:
+                core_idx = _greedy_coreset_indices(full_single, min(max_bank, full_single.shape[0]))
+                pc_bank = torch.from_numpy(full_single[core_idx]).to(self.device)
+            if need_cfa:
+                center_np = full_single.mean(axis=0, keepdims=True)
+                center_norm = center_np / np.maximum(
+                    np.linalg.norm(center_np, axis=-1, keepdims=True), 1e-6
+                )
+                dists_to_c = np.linalg.norm(full_single - center_norm, axis=-1)
+                radius = float(np.percentile(dists_to_c, 90))
+                cfa_center = torch.from_numpy(center_norm.astype(np.float32)).to(self.device)
 
-        # 2. AnomalyDINO foreground-masked multi-view bank.
-        full_fg = np.concatenate(dino_fg_banks, axis=0)
-        if full_fg.shape[0] > max_bank:
-            fg_idx = np.linspace(0, full_fg.shape[0] - 1, max_bank).astype(np.int64)
-            full_fg = full_fg[fg_idx]
-        ad_bank = torch.from_numpy(full_fg).to(self.device)
+        if need_anomalydino and dino_fg_per_ok:
+            full_fg = np.concatenate(dino_fg_per_ok, axis=0)
+            if full_fg.shape[0] > max_bank:
+                fg_idx = np.linspace(0, full_fg.shape[0] - 1, max_bank).astype(np.int64)
+                full_fg = full_fg[fg_idx]
+            ad_bank = torch.from_numpy(full_fg).to(self.device)
 
-        # 3. Dinomaly / AnomalyVFM multi-layer reconstruction subspace.
-        full_multi = np.concatenate(multi_banks, axis=0)
-        if full_multi.shape[0] > max_bank:
-            m_idx = np.linspace(0, full_multi.shape[0] - 1, max_bank).astype(np.int64)
-            full_multi = full_multi[m_idx]
-        dinomaly_sub = fit_subspacead_pca(
-            full_multi, pca_ev=float(self.params.get("pca_ev", 0.985))
-        )
+        if need_multi and multi_banks:
+            full_multi = np.concatenate(multi_banks, axis=0)
+            if full_multi.shape[0] > max_bank:
+                m_idx = np.linspace(0, full_multi.shape[0] - 1, max_bank).astype(np.int64)
+                full_multi = full_multi[m_idx]
+            dinomaly_sub = fit_subspacead_pca(
+                full_multi, pca_ev=float(self.params.get("pca_ev", 0.985))
+            )
 
-        # 4. CFA coupled hypersphere center + radius.
-        center_np = full_single.mean(axis=0, keepdims=True)
-        center_norm = center_np / np.maximum(
-            np.linalg.norm(center_np, axis=-1, keepdims=True), 1e-6
-        )
-        dists_to_c = np.linalg.norm(full_single - center_norm, axis=-1)
-        radius = float(np.percentile(dists_to_c, 90))
-        cfa_center = torch.from_numpy(center_norm.astype(np.float32)).to(self.device)
         ok_globals = np.stack(global_vecs, axis=0).astype(np.float32)
 
-        # 5. Leave-one-out OK auto-calibration (Spec Stage 2.2)
+        # Leave-one-out OK auto-calibration aligned with inference bank size & device.
         cal_mode = _resolve_calibration_mode(self.params)
         thr_mult = _param_float(self.params, "threshold_multiplier", 1.0)
         fallback_thr = _param_float(self.params, "score_threshold", 0.50)
 
         ok_peaks: list[float] = []
         n_ok = len(single_banks)
-        loo_unavailable = self.algorithm not in ("dinomaly", "anomalyvfm") and n_ok <= 1
+        loo_unavailable = target_alg not in ("dinomaly", "anomalyvfm") and n_ok <= 1
         if not loo_unavailable:
-            for idx_i in range(n_ok):
-                if self.algorithm in ("dinomaly", "anomalyvfm"):
-                    s_map = score_subspacead_pca(multi_banks[idx_i], dinomaly_sub).reshape(
-                        grid_last, grid_last
-                    )
-                else:
-                    others = [single_banks[j] for j in range(n_ok) if j != idx_i]
-                    other_mat = np.concatenate(others, axis=0)
-                    if other_mat.shape[0] > 4096:
-                        sel = np.linspace(0, other_mat.shape[0] - 1, 4096).astype(np.int64)
-                        other_mat = other_mat[sel]
-                    sim = single_banks[idx_i] @ other_mat.T
-                    if self.algorithm == "anomalydino":
-                        k = min(3, other_mat.shape[0])
-                        topk = np.partition(sim, -k, axis=-1)[:, -k:]
-                        d = np.clip(1.0 - np.mean(topk, axis=-1), 0.0, 2.0)
+            with torch.no_grad():
+                for idx_i in range(n_ok):
+                    if target_alg in ("dinomaly", "anomalyvfm"):
+                        assert dinomaly_sub is not None
+                        s_map = score_subspacead_pca(multi_banks[idx_i], dinomaly_sub).reshape(
+                            grid_last, grid_last
+                        )
+                    elif target_alg == "anomalydino":
+                        others_fg = [dino_fg_per_ok[j] for j in range(n_ok) if j != idx_i]
+                        other_mat = np.concatenate(others_fg, axis=0)
+                        if other_mat.shape[0] > max_bank:
+                            sel = np.linspace(0, other_mat.shape[0] - 1, max_bank).astype(np.int64)
+                            other_mat = other_mat[sel]
+                        q_t = torch.from_numpy(single_banks[idx_i]).to(self.device)
+                        b_t = torch.from_numpy(other_mat).to(self.device)
+                        sim = torch.matmul(q_t, b_t.T)
+                        k = min(3, int(b_t.shape[0]))
+                        topk = torch.topk(sim, k=k, dim=-1).values
+                        d = (1.0 - topk.mean(dim=-1)).clamp(0.0, 2.0).cpu().numpy()
                         fg_i = _pca_foreground_mask(single_banks[idx_i], grid_last)
                         s_map = np.where(fg_i, d, d * 0.35).reshape(grid_last, grid_last)
-                    elif self.algorithm == "cfa":
-                        c_dist = np.linalg.norm(single_banks[idx_i] - center_norm, axis=-1)
-                        excess = np.clip((c_dist - max(radius, 0.1)) / max(radius, 0.15), 0.0, 2.0)
-                        nn_dist = np.clip(1.0 - np.max(sim, axis=-1), 0.0, 2.0)
-                        s_map = (0.5 * excess + 0.5 * nn_dist).reshape(grid_last, grid_last)
                     else:
-                        # PatchCore soft-reweighted k=5 neighborhood dispersion (matches _score_by_algorithm).
-                        k = min(5, other_mat.shape[0])
-                        topk_sim = np.sort(np.partition(sim, -k, axis=-1)[:, -k:], axis=-1)[:, ::-1]
-                        dists = np.clip(1.0 - topk_sim, 0.0, 2.0)
-                        nearest = dists[:, 0]
-                        shifted = (dists - np.max(dists, axis=-1, keepdims=True)) * 4.0
-                        exp_w = np.exp(shifted)
-                        weights = exp_w[:, 0] / np.maximum(np.sum(exp_w, axis=-1), 1e-8)
-                        s_map = np.clip(
-                            nearest * (1.0 - 0.35 * weights) + 0.35 * np.mean(dists, axis=-1),
-                            0.0,
-                            2.0,
-                        ).reshape(grid_last, grid_last)
-                ok_peaks.append(float(np.max(s_map)))
+                        others = [single_banks[j] for j in range(n_ok) if j != idx_i]
+                        other_mat = np.concatenate(others, axis=0)
+                        if other_mat.shape[0] > max_bank:
+                            # Stratified subsample matching max_bank avoids O(n_ok * 256) greedy CPU passes in LOO.
+                            sel = np.linspace(0, other_mat.shape[0] - 1, max_bank).astype(np.int64)
+                            other_mat = other_mat[sel]
+                        q_t = torch.from_numpy(single_banks[idx_i]).to(self.device)
+                        b_t = torch.from_numpy(other_mat).to(self.device)
+                        sim = torch.matmul(q_t, b_t.T)
+                        if target_alg == "cfa":
+                            c_dist = torch.norm(q_t - cfa_center, dim=-1)
+                            eff_r = max(radius, 0.1)
+                            excess = torch.clamp((c_dist - eff_r) / max(eff_r, 0.15), 0.0, 2.0)
+                            nn_dist = (1.0 - sim.max(dim=-1).values).clamp(0.0, 2.0)
+                            s_map = (
+                                (0.5 * excess + 0.5 * nn_dist)
+                                .reshape(grid_last, grid_last)
+                                .cpu()
+                                .numpy()
+                            )
+                        elif target_alg == "winclip":
+                            k = min(3, int(b_t.shape[0]))
+                            topk_sim = torch.topk(sim, k=k, dim=-1).values
+                            ref_map = (
+                                (1.0 - topk_sim.mean(dim=-1))
+                                .clamp(0.0, 2.0)
+                                .reshape(grid_last, grid_last)
+                                .cpu()
+                                .numpy()
+                            )
+                            local_map = musc_score_batch(
+                                [single_banks[idx_i].reshape(grid_last, grid_last, -1)],
+                                r_list=(1, 3, 5),
+                                device=self.device,
+                            )[0]
+                            s_map = (0.55 * ref_map + 0.45 * local_map).astype(np.float32)
+                        else:
+                            # PatchCore soft-reweighted k=5 neighborhood dispersion (matches _score_by_algorithm).
+                            k = min(5, int(b_t.shape[0]))
+                            topk_sim = torch.topk(sim, k=k, dim=-1).values
+                            dists = (1.0 - topk_sim).clamp(0.0, 2.0)
+                            nearest = dists[:, 0]
+                            weights = torch.softmax(dists * 4.0, dim=-1)[:, 0]
+                            s_map = (
+                                (nearest * (1.0 - 0.35 * weights) + 0.35 * dists.mean(dim=-1))
+                                .clamp(0.0, 2.0)
+                                .reshape(grid_last, grid_last)
+                                .cpu()
+                                .numpy()
+                            )
+                    if use_de_refl and idx_i < len(per_ok_refl_masks):
+                        s_map = s_map * per_ok_refl_masks[idx_i]
+                    ok_peaks.append(float(np.max(s_map)))
 
         eff_cal_mode = "manual" if (cal_mode == "manual" or loo_unavailable) else cal_mode
         user_thr_f = fallback_thr if eff_cal_mode == "manual" else None
@@ -1562,8 +2151,8 @@ class AnomalibRunner:
             multiplier=thr_mult,
             user_threshold=user_thr_f,
             ok_dedup_removed=dedup_removed,
-            model=f"anomalib:{self.algorithm}",
-            algorithm=self.algorithm,
+            model=f"anomalib:{target_alg}",
+            algorithm=target_alg,
             backbone="dinov2_vitb14",
             image_size=self.img_size,
             aug_filter=aug_filter,
@@ -1574,6 +2163,7 @@ class AnomalibRunner:
             calib["ok_count"] = n_ok
 
         return {
+            "algorithm": target_alg,
             "memory_bank": pc_bank,
             "anomalydino_bank": ad_bank,
             "dinomaly_subspace": dinomaly_sub,
@@ -1586,8 +2176,8 @@ class AnomalibRunner:
             "calibration": calib,
         }
 
-    def fit_ok(self, ok_paths: list[str]) -> int:
-        fitted = self._fit_all_structures(ok_paths)
+    def fit_ok(self, ok_paths: list[str], *, algorithm: str | None = None) -> int:
+        fitted = self._fit_all_structures(ok_paths, algorithm=algorithm)
         self.memory_bank = fitted["memory_bank"]
         self.anomalydino_bank = fitted["anomalydino_bank"]
         self.dinomaly_subspace = fitted["dinomaly_subspace"]
@@ -1598,6 +2188,8 @@ class AnomalibRunner:
         self.ok_orig_indices = list(fitted["ok_orig_indices"])
         self.ok_kept_paths = list(fitted["ok_kept_paths"])
         self.calibration = fitted["calibration"]
+        self._fitted_algorithm = str(fitted["algorithm"])
+        self._fitted_ok_paths = list(ok_paths)
         return self.ok_sample_count
 
     def clear_ok(self) -> None:
@@ -1611,6 +2203,168 @@ class AnomalibRunner:
         self.ok_orig_indices = []
         self.ok_kept_paths = []
         self.calibration = None
+        self._fitted_algorithm = None
+        self._fitted_ok_paths = []
+
+    def bootstrap_ok(
+        self,
+        candidate_paths: list[str],
+        *,
+        keep_ratio: float = 0.70,
+        max_ok: int = 60,
+        pca_ev: float | None = None,
+    ) -> dict[str, Any]:
+        """Pseudo-OK bootstrapper for Anomalib: SubspaceAD Bottom-K% purification + fit_ok."""
+        import numpy as np
+
+        if not candidate_paths:
+            raise RuntimeError("没有可用于自举伪 OK 池的候选图像")
+        aug_filter = str(self.params.get("aug_filter", "none"))
+        aug_kernel = int(self.params.get("aug_filter_kernel", 3) or 3)
+        use_de_refl = bool(self.params.get("de_reflection", False))
+        unique_paths, orig_indices, _ = industrial_ops.dedupe_ok_paths(candidate_paths)
+
+        extracted: list[tuple[int, str, Any, int, Any | None]] = []
+        all_patches: list[Any] = []
+        for p, orig_idx in zip(unique_paths, orig_indices, strict=True):
+            try:
+                bgr = _read_bgr(p)
+                bgr_f = industrial_ops.apply_aug_filter(bgr, aug_filter, aug_kernel)
+                patches, grid = self._extract_tokens(bgr_f, multi_layer=False)
+                p_np = patches.cpu().numpy()
+                refl_mask = _build_de_reflection_mask(bgr_f, grid) if use_de_refl else None
+                extracted.append((orig_idx, p, p_np, grid, refl_mask))
+                all_patches.append(p_np)
+            except Exception as exc:
+                log.warning("Anomalib bootstrap_ok skipping %s: %s", p, exc)
+        if not extracted:
+            raise RuntimeError("伪 OK 自举池中没有可读图像")
+
+        stacked = np.concatenate(all_patches, axis=0)
+        if stacked.shape[0] > 16000:
+            sel = np.linspace(0, stacked.shape[0] - 1, 16000).astype(np.int64)
+            stacked = stacked[sel]
+        ev = float(pca_ev if pca_ev is not None else self.params.get("pca_ev", 0.985))
+        sub = fit_subspacead_pca(stacked, pca_ev=ev)
+        scored: list[tuple[float, int, str]] = []
+        for orig_idx, p, p_np, grid, refl_mask in extracted:
+            s_map = score_subspacead_pca(p_np, sub).reshape(grid, grid)
+            if refl_mask is not None:
+                s_map = s_map * refl_mask
+            scored.append((float(np.max(s_map)), orig_idx, p))
+        scored.sort(key=lambda item: item[0])
+        ratio = max(0.10, min(1.0, float(keep_ratio)))
+        cap = max(1, int(max_ok))
+        n_keep = max(1, min(cap, int(math.floor(len(scored) * ratio))))
+        if len(scored) >= 2 and n_keep < 2:
+            n_keep = 2
+        chosen = scored[:n_keep]
+        selected_indices = [item[1] for item in chosen]
+        selected_paths = [item[2] for item in chosen]
+        fitted_count = self.fit_ok(selected_paths)
+        return {
+            "selected_indices": selected_indices,
+            "selected_paths": selected_paths,
+            "memory_bank_size": fitted_count,
+            "candidate_count": len(extracted),
+            "calibration": self.calibration,
+        }
+
+    def infer_musc_fallback(
+        self,
+        items: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Zero-OK MuSc mutual-scoring fallback reusing Anomalib's DINOv2 ViT-B/14 backbone."""
+        import numpy as np
+
+        eff = _merge_params(self.params, params)
+        if not items:
+            return []
+        aug_filter = str(eff.get("aug_filter", "none"))
+        aug_kernel = _param_int(eff, "aug_filter_kernel", 3)
+        r_list = eff.get("r_list") or [1, 3, 5]
+
+        valid_entries: list[tuple[int, dict[str, Any], int, int, Any, Any, Any]] = []
+        errors: dict[int, str] = {}
+        for idx, it in enumerate(items):
+            try:
+                bgr = _read_bgr(str(it["path"]))
+                h, w = int(bgr.shape[0]), int(bgr.shape[1])
+                bgr_f = industrial_ops.apply_aug_filter(bgr, aug_filter, aug_kernel)
+                patches, grid = self._extract_tokens(bgr_f, multi_layer=True)
+                p_np = patches.cpu().numpy()
+                gv = p_np.mean(axis=0).astype(np.float32)
+                gn = float(np.linalg.norm(gv))
+                cls_f = gv / gn if gn > 1e-6 else gv
+                valid_entries.append((idx, it, w, h, p_np.reshape(grid, grid, -1), cls_f, bgr_f))
+            except Exception as exc:
+                errors[idx] = str(exc)
+
+        score_maps: dict[int, Any] = {}
+        adaptive_thr = _param_float(eff, "score_threshold", 0.45)
+        if valid_entries:
+            grids = [e[4] for e in valid_entries]
+            clss = np.stack([e[5] for e in valid_entries], axis=0)
+            maps = musc_score_batch(grids, clss, r_list=r_list, device=self.device)
+            peaks: list[float] = []
+            for pos, entry in enumerate(valid_entries):
+                m = maps[pos]
+                if bool(eff.get("de_reflection", False)):
+                    m = m * _build_de_reflection_mask(entry[6], m.shape[0])
+                score_maps[entry[0]] = m
+                peaks.append(float(np.max(m)))
+            if len(peaks) >= 4:
+                adaptive_thr = max(
+                    float(np.percentile(peaks, 80)),
+                    _param_float(eff, "score_threshold", 0.35),
+                )
+
+        results: list[dict[str, Any]] = []
+        valid_by_idx = {e[0]: e for e in valid_entries}
+        for idx, it in enumerate(items):
+            if idx in errors:
+                results.append({"id": it.get("id"), "ok": False, "error": errors[idx]})
+                continue
+            _, _, w, h, _, _, _ = valid_by_idx[idx]
+            item_eff = _merge_params(eff, it.get("params"))
+            boxes, masks_b64, heatmap_b64, max_score = (
+                industrial_ops.extract_boxes_from_raw_heatmap(
+                    score_maps[idx],
+                    w,
+                    h,
+                    threshold=adaptive_thr,
+                    peak_window=_param_int(item_eff, "peak_window", 3),
+                    box_source=str(item_eff.get("box_source", "mask")),
+                    heat_ratio=_param_float(item_eff, "heat_ratio", 0.55),
+                    min_core_ratio=_param_float(item_eff, "min_core_ratio", 0.0),
+                    min_area=_param_int(item_eff, "min_area", 120),
+                    min_box_frac=_param_float(item_eff, "min_box_frac", 0.0002),
+                    max_box_frac=_param_float(item_eff, "max_box_frac", 0.70),
+                    nms_iou=_param_float(item_eff, "nms_iou", 0.40),
+                    contain_thr=_param_float(item_eff, "contain_thr", 0.85),
+                    max_boxes=_param_int(item_eff, "max_boxes", 10),
+                    default_label=str(item_eff.get("default_label", "defect")),
+                    source_model="musc",
+                )
+            )
+            raw_hm_b64, raw_hm_shape = industrial_ops.encode_raw_heatmap_b64(score_maps[idx])
+            results.append(
+                {
+                    "id": it.get("id"),
+                    "ok": True,
+                    "width": w,
+                    "height": h,
+                    "boxes": boxes,
+                    "masks_b64": masks_b64,
+                    "heatmap_b64": heatmap_b64,
+                    "raw_heatmap_b64": raw_hm_b64,
+                    "raw_heatmap_shape": raw_hm_shape,
+                    "max_score": max_score,
+                    "fallback": "musc",
+                }
+            )
+        return results
 
     def _score_by_algorithm(
         self,
@@ -1627,7 +2381,7 @@ class AnomalibRunner:
             # WinCLIP: multi-scale windowed local contrast (works zero-shot or fused with OK bank).
             patches, grid = self._extract_tokens(bgr, multi_layer=True)
             grid_np = patches.cpu().numpy().reshape(grid, grid, -1)
-            local_map = musc_score_batch([grid_np], r_list=(1, 3, 5))[0]
+            local_map = musc_score_batch([grid_np], r_list=(1, 3, 5), device=self.device)[0]
             bank = state.get("memory_bank")
             if bank is not None:
                 with torch.no_grad():
@@ -1644,18 +2398,21 @@ class AnomalibRunner:
                 return (0.55 * ref_map + 0.45 * local_map).astype(np.float32)
             return local_map
 
-        if state.get("memory_bank") is None:
-            raise RuntimeError(
-                f"Anomalib ({alg}) 模板尚未初始化，请先通过 /memory-bank 上传 OK 正样本或在请求中附带 ok_images_b64"
-            )
-
         if alg in ("dinomaly", "anomalyvfm"):
+            if state.get("dinomaly_subspace") is None:
+                raise RuntimeError(
+                    f"Anomalib ({alg}) 模板尚未初始化，请先通过 /memory-bank 上传 OK 正样本或在请求中附带 ok_images_b64"
+                )
             patches, grid = self._extract_tokens(bgr, multi_layer=True)
             sub = state["dinomaly_subspace"]
             scores = score_subspacead_pca(patches.cpu().numpy(), sub)
             return scores.reshape(grid, grid)
 
         if alg == "anomalydino":
+            if state.get("anomalydino_bank") is None:
+                raise RuntimeError(
+                    f"Anomalib ({alg}) 模板尚未初始化，请先通过 /memory-bank 上传 OK 正样本或在请求中附带 ok_images_b64"
+                )
             patches, grid = self._extract_tokens(bgr, multi_layer=False)
             p_np = patches.cpu().numpy()
             fg_mask = _pca_foreground_mask(p_np, grid)
@@ -1668,6 +2425,11 @@ class AnomalibRunner:
             # Dampen background noise outside foreground object mask.
             dist = np.where(fg_mask, dist, dist * 0.35)
             return dist.reshape(grid, grid).astype(np.float32)
+
+        if state.get("memory_bank") is None:
+            raise RuntimeError(
+                f"Anomalib ({alg}) 模板尚未初始化，请先通过 /memory-bank 上传 OK 正样本或在请求中附带 ok_images_b64"
+            )
 
         if alg == "cfa":
             patches, grid = self._extract_tokens(bgr, multi_layer=False)
@@ -1722,7 +2484,21 @@ class AnomalibRunner:
             "calibration": self.calibration,
         }
         if ok_paths:
-            state = self._fit_all_structures(ok_paths)
+            state = self._fit_all_structures(ok_paths, algorithm=alg)
+        elif self._fitted_ok_paths and self._fitted_algorithm != alg:
+            # Lazily fit on demand if caller switches algorithm after initial fit_ok().
+            self.fit_ok(self._fitted_ok_paths, algorithm=alg)
+            state = {
+                "memory_bank": self.memory_bank,
+                "anomalydino_bank": self.anomalydino_bank,
+                "dinomaly_subspace": self.dinomaly_subspace,
+                "cfa_center": self.cfa_center,
+                "cfa_radius": self.cfa_radius,
+                "ok_globals": self.ok_global_feats,
+                "ok_orig_indices": self.ok_orig_indices,
+                "ok_kept_paths": self.ok_kept_paths,
+                "calibration": self.calibration,
+            }
 
         aug_filter = str(eff.get("aug_filter", "none"))
         aug_kernel = int(eff.get("aug_filter_kernel", 3) or 3)
@@ -1733,9 +2509,15 @@ class AnomalibRunner:
         nearest_ok_score = None
         nearest_pos = None
         if state.get("ok_globals") is not None and len(state.get("ok_orig_indices") or []) > 0:
+            exclude_ok_idx = eff.get("_exclude_ok_index")
+            if not isinstance(exclude_ok_idx, int):
+                exclude_ok_idx = None
             p_init, _ = self._extract_tokens(bgr_proc, multi_layer=False)
             nearest_ok_idx, nearest_ok_score, nearest_pos = self._match_nearest_ok(
-                p_init, state["ok_globals"], state["ok_orig_indices"]
+                p_init,
+                state["ok_globals"],
+                state["ok_orig_indices"],
+                exclude_orig_idx=exclude_ok_idx,
             )
 
         # Optional contour / SIFT alignment to nearest OK reference.
@@ -1761,6 +2543,8 @@ class AnomalibRunner:
                 did_align = False
 
         dist = self._score_by_algorithm(alg, score_bgr, state)
+        if bool(eff.get("de_reflection", False)):
+            dist = dist * _build_de_reflection_mask(score_bgr, dist.shape[0])
 
         calib = state.get("calibration")
         cal_mode = _resolve_calibration_mode(eff)
@@ -4027,6 +4811,567 @@ class SAM3Runner:
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 11. DomainGroup 自动工况分组（纯 Python/NumPy 聚类 + DINOv2-S/14 全局视觉向量）
+
+
+def extract_folder_key(file_name: str) -> str:
+    """从数据集图像相对路径中提取规范化目录键（如 NG/camera_4_train/a.jpg -> NG/camera_4_train）。"""
+    norm = str(file_name or "").replace("\\", "/").strip("/")
+    if not norm or "/" not in norm:
+        return "root"
+    parent = norm.rsplit("/", 1)[0].strip("/")
+    return parent or "root"
+
+
+def _l2_normalize_vec(vec: Sequence[float]) -> list[float]:
+    norm = math.sqrt(sum(float(v) * float(v) for v in vec))
+    if norm <= 1e-8:
+        return [float(v) for v in vec]
+    inv = 1.0 / norm
+    return [float(v) * inv for v in vec]
+
+
+def kmeans_cluster(
+    vectors: Sequence[Sequence[float]],
+    k: int,
+    *,
+    max_iter: int = 30,
+) -> list[int]:
+    """Deterministic furthest-first K-means over L2-normalized vectors (works with or without NumPy)."""
+    n = len(vectors)
+    if n == 0:
+        return []
+    k = max(1, min(int(k), n))
+    if k == 1:
+        return [0] * n
+
+    normed = [_l2_normalize_vec(v) for v in vectors]
+    dim = len(normed[0]) if normed else 0
+    if dim == 0:
+        return [0] * n
+
+    try:
+        import numpy as np
+
+        mat = np.asarray(normed, dtype=np.float32)
+        centroids = np.empty((k, dim), dtype=np.float32)
+        centroids[0] = mat[0]
+        min_dist = np.full(n, np.inf, dtype=np.float32)
+        for ci in range(1, k):
+            d = 1.0 - (mat @ centroids[ci - 1])
+            min_dist = np.minimum(min_dist, d)
+            centroids[ci] = mat[int(np.argmax(min_dist))]
+
+        labels = np.zeros(n, dtype=np.int64)
+        for _ in range(max_iter):
+            sims = mat @ centroids.T
+            new_labels = np.argmax(sims, axis=1)
+            if np.array_equal(new_labels, labels):
+                break
+            labels = new_labels
+            for ci in range(k):
+                members = mat[labels == ci]
+                if members.shape[0] > 0:
+                    c = members.mean(axis=0)
+                    cn = float(np.linalg.norm(c))
+                    centroids[ci] = c / cn if cn > 1e-8 else c
+        raw_labels = [int(x) for x in labels.tolist()]
+    except ImportError:
+        # Pure-Python deterministic fallback (used in lightweight test environments without numpy).
+        def dot(a: list[float], b: list[float]) -> float:
+            return sum(x * y for x, y in zip(a, b, strict=False))
+
+        centroids_py: list[list[float]] = [list(normed[0])]
+        min_d = [float("inf")] * n
+        for _ in range(1, k):
+            last_c = centroids_py[-1]
+            best_i = 0
+            best_val = -1.0
+            for idx, v in enumerate(normed):
+                d = 1.0 - dot(v, last_c)
+                if d < min_d[idx]:
+                    min_d[idx] = d
+                if min_d[idx] > best_val:
+                    best_val = min_d[idx]
+                    best_i = idx
+            centroids_py.append(list(normed[best_i]))
+
+        raw_labels = [0] * n
+        for _ in range(max_iter):
+            changed = False
+            for idx, v in enumerate(normed):
+                best_c = 0
+                best_s = -2.0
+                for ci, c in enumerate(centroids_py):
+                    s = dot(v, c)
+                    if s > best_s:
+                        best_s = s
+                        best_c = ci
+                if raw_labels[idx] != best_c:
+                    raw_labels[idx] = best_c
+                    changed = True
+            if not changed:
+                break
+            for ci in range(k):
+                sums = [0.0] * dim
+                cnt = 0
+                for idx, lbl in enumerate(raw_labels):
+                    if lbl == ci:
+                        cnt += 1
+                        v = normed[idx]
+                        for d_i in range(dim):
+                            sums[d_i] += v[d_i]
+                if cnt > 0:
+                    centroids_py[ci] = _l2_normalize_vec([s / cnt for s in sums])
+
+    # Canonicalize cluster IDs in deterministic first-appearance order.
+    remap: dict[int, int] = {}
+    out: list[int] = []
+    for lbl in raw_labels:
+        if lbl not in remap:
+            remap[lbl] = len(remap)
+        out.append(remap[lbl])
+    return out
+
+
+def _normalize_domain_group_mode(mode: Any) -> str:
+    norm = str(mode or "folder_and_visual").strip().lower()
+    if norm in ("hybrid", "folder_and_visual"):
+        return "folder_and_visual"
+    if norm in ("visual_kmeans", "auto_visual"):
+        return "auto_visual"
+    if norm == "folder":
+        return "folder"
+    return "folder_and_visual"
+
+
+def _item_rel_path(it: Mapping[str, Any]) -> str:
+    return str(it.get("rel_path") or it.get("file_name") or it.get("path") or "")
+
+
+def assign_domain_groups(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    mode: str = "folder_and_visual",
+    clusters_per_folder: int = 3,
+    max_clusters: int = 24,
+    min_cluster_size: int = 12,
+    size_weight: float = 0.35,
+    split_dispersion_threshold: float = 0.035,
+) -> dict[Any, str]:
+    """根据目录结构、图像尺寸和视觉嵌入为全量数据集分配稳定的 domain_group 标签。"""
+    norm_mode = _normalize_domain_group_mode(mode)
+
+    if not items:
+        return {}
+
+    if norm_mode == "folder":
+        return {it["id"]: extract_folder_key(_item_rel_path(it)) for it in items}
+
+    def build_features(sub_items: Sequence[Mapping[str, Any]]) -> list[list[float]]:
+        ws = [math.log(max(1.0, float(it.get("width") or 1))) for it in sub_items]
+        hs = [math.log(max(1.0, float(it.get("height") or 1))) for it in sub_items]
+        ars = [
+            math.log(max(1.0, float(it.get("width") or 1)) / max(1.0, float(it.get("height") or 1)))
+            for it in sub_items
+        ]
+
+        def zscores(vals: list[float]) -> list[float]:
+            m = sum(vals) / max(1, len(vals))
+            var = sum((x - m) ** 2 for x in vals) / max(1, len(vals))
+            std = math.sqrt(var)
+            if std < 1e-4:
+                return [0.0] * len(vals)
+            return [max(-3.0, min(3.0, (x - m) / std)) for x in vals]
+
+        zw, zh, zar = zscores(ws), zscores(hs), zscores(ars)
+        sw = max(0.0, float(size_weight))
+        feats: list[list[float]] = []
+        for idx, it in enumerate(sub_items):
+            emb = it.get("embedding")
+            vis = (
+                _l2_normalize_vec([float(x) for x in emb])
+                if isinstance(emb, (list, tuple)) and emb
+                else []
+            )
+            size_part = [zw[idx] * sw, zh[idx] * sw, zar[idx] * sw]
+            if vis:
+                feats.append(_l2_normalize_vec([*vis, *size_part]))
+            else:
+                feats.append(_l2_normalize_vec(size_part or [1.0]))
+        return feats
+
+    def avg_cosine_dispersion(feats: list[list[float]]) -> float:
+        if len(feats) <= 1:
+            return 0.0
+        dim = len(feats[0])
+        mean = [sum(v[d] for v in feats) / len(feats) for d in range(dim)]
+        mean_n = _l2_normalize_vec(mean)
+        return sum(1.0 - sum(v[d] * mean_n[d] for d in range(dim)) for v in feats) / len(feats)
+
+    min_sz = max(2, int(min_cluster_size))
+    cap_total = max(1, int(max_clusters))
+    cpf = max(1, int(clusters_per_folder))
+
+    if norm_mode == "auto_visual":
+        feats = build_features(items)
+        k = min(cap_total, max(1, len(items) // min_sz))
+        if k > 1 and avg_cosine_dispersion(feats) < float(split_dispersion_threshold):
+            k = 1
+        labels = kmeans_cluster(feats, k)
+        return {it["id"]: f"visual_c{lbl:02d}" for it, lbl in zip(items, labels, strict=True)}
+
+    # folder_and_visual: partition by folder first, then cluster distinct specs within each folder.
+    by_folder: dict[str, list[Mapping[str, Any]]] = {}
+    for it in items:
+        fk = extract_folder_key(_item_rel_path(it))
+        by_folder.setdefault(fk, []).append(it)
+
+    n_folders = max(1, len(by_folder))
+    per_folder_cap = max(1, min(cpf, max(1, cap_total // n_folders)))
+    assignments: dict[Any, str] = {}
+    for fk, sub_items in sorted(by_folder.items()):
+        if per_folder_cap <= 1 or len(sub_items) < min_sz * 2:
+            for it in sub_items:
+                assignments[it["id"]] = fk
+            continue
+        feats = build_features(sub_items)
+        if avg_cosine_dispersion(feats) < float(split_dispersion_threshold):
+            for it in sub_items:
+                assignments[it["id"]] = fk
+            continue
+        k = min(per_folder_cap, max(1, len(sub_items) // min_sz))
+        labels = kmeans_cluster(feats, k)
+        for it, lbl in zip(sub_items, labels, strict=True):
+            assignments[it["id"]] = f"{fk}__c{lbl}"
+    return assignments
+
+
+class DomainGroupRunner:
+    """自动工况分组 Runner：使用 DINOv2-S/14 全局特征（或轻量色彩直方图回退）+ 图像尺寸聚类子域。"""
+
+    def __init__(
+        self,
+        models_dir: Path,
+        params: dict[str, Any],
+        *,
+        device: str | None = None,
+    ) -> None:
+        self.device = _pick_device(device)
+        self.params = params
+        self.mode = _normalize_domain_group_mode(params.get("mode", "folder_and_visual"))
+        req_size = int(params.get("image_size") or 224)
+        self.img_size = max(112, (req_size // 14) * 14)
+        self.model: Any = None
+        if self.mode != "folder":
+            ckpt = models_dir / "dinov2_vits14_pretrain.pth"
+            if ckpt.is_file():
+                try:
+                    import timm
+                    import torch
+
+                    model = timm.create_model(
+                        "vit_small_patch14_dinov2.lvd142m",
+                        pretrained=False,
+                        num_classes=0,
+                        img_size=self.img_size,
+                    )
+                    state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
+                    if isinstance(state, dict) and "state_dict" in state:
+                        state = state["state_dict"]
+                    _load_state_dict_with_pos_embed(model, state)
+                    self.model = model.eval().to(self.device)
+                except Exception as exc:
+                    log.warning(
+                        "DomainGroupRunner DINOv2 load failed, using visual histogram fallback: %s",
+                        exc,
+                    )
+                    self.model = None
+
+    def _extract_embedding(self, bgr: Any) -> list[float]:
+        import cv2
+        import numpy as np
+
+        if self.model is not None:
+            import torch
+            import torch.nn.functional as F
+
+            tensor = _preprocess_imagenet_tensor(bgr, self.img_size, self.device)
+            with torch.no_grad():
+                feats = self.model.forward_features(tensor)
+                vec = (
+                    feats[:, 0, :].squeeze(0).float()
+                    if feats.ndim == 3
+                    else feats.squeeze(0).float()
+                )
+                vec = F.normalize(vec, dim=-1)
+            return [round(float(x), 5) for x in vec.cpu().numpy().tolist()]
+
+        # Lightweight deterministic visual histogram fallback when DINOv2 weights are absent.
+        small = cv2.resize(bgr, (64, 64), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        hists = [cv2.calcHist([hsv], [ch], None, [16], [0, 256]).ravel() for ch in range(3)]
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        row_prof = gray.mean(axis=1)[::4]
+        vec_np = np.concatenate([*hists, row_prof]).astype(np.float32)
+        n = float(np.linalg.norm(vec_np))
+        if n > 1e-6:
+            vec_np = vec_np / n
+        return [round(float(x), 5) for x in vec_np.tolist()]
+
+    def extract_embeddings(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for it in items:
+            item_id = it.get("id")
+            try:
+                bgr = _read_bgr(str(it["path"]))
+                h, w = int(bgr.shape[0]), int(bgr.shape[1])
+                emb = [] if self.mode == "folder" else self._extract_embedding(bgr)
+                out.append({"id": item_id, "ok": True, "width": w, "height": h, "embedding": emb})
+            except Exception as exc:
+                out.append({"id": item_id, "ok": False, "error": str(exc)})
+        return out
+
+    def infer(
+        self,
+        path: str,
+        _input_boxes: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        ok_paths: list[str] | None = None,
+        points: list[list[float]] | None = None,
+    ) -> dict[str, Any]:
+        del params, ok_paths, points
+        bgr = _read_bgr(path)
+        h, w = int(bgr.shape[0]), int(bgr.shape[1])
+        dg = extract_folder_key(path)
+        return {"ok": True, "width": w, "height": h, "boxes": [], "domain_group": dg}
+
+    def infer_batch(
+        self,
+        items: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        eff = _merge_params(self.params, params)
+        extracted = self.extract_embeddings(items)
+        valid = []
+        by_id: dict[Any, dict[str, Any]] = {}
+        for it, ex in zip(items, extracted, strict=True):
+            by_id[it.get("id")] = ex
+            if ex.get("ok"):
+                valid.append(
+                    {
+                        "id": it.get("id"),
+                        "rel_path": _item_rel_path(it),
+                        "file_name": it.get("file_name") or it.get("path") or "",
+                        "width": ex["width"],
+                        "height": ex["height"],
+                        "embedding": ex.get("embedding") or [],
+                    }
+                )
+        groups = assign_domain_groups(
+            valid,
+            mode=str(eff.get("mode", self.mode)),
+            clusters_per_folder=_param_int(eff, "clusters_per_folder", 3),
+            max_clusters=_param_int(eff, "max_clusters", 24),
+            min_cluster_size=_param_int(eff, "min_cluster_size", 12),
+            size_weight=_param_float(eff, "size_weight", 0.35),
+        )
+        results: list[dict[str, Any]] = []
+        for it in items:
+            item_id = it.get("id")
+            ex = by_id[item_id]
+            if not ex.get("ok"):
+                results.append(
+                    {"id": item_id, "ok": False, "error": ex.get("error", "特征提取失败")}
+                )
+                continue
+            results.append(
+                {
+                    "id": item_id,
+                    "ok": True,
+                    "width": ex["width"],
+                    "height": ex["height"],
+                    "boxes": [],
+                    "domain_group": groups.get(item_id, "root"),
+                }
+            )
+        return results
+
+
+# ---------------------------------------------------------------------------
+# 12. YOLORunner（模型仓库权重批量推理节点，复用 review_inference 的安全加载器）
+
+
+class YOLORunner:
+    """加载 TrainMaster 模型仓库中的 .pt 权重执行检测/分割推理，输出标准框与 max_conf 标量。"""
+
+    def __init__(
+        self,
+        params: dict[str, Any],
+        *,
+        model_path: str | None = None,
+        device: str | None = None,
+    ) -> None:
+        from ..model_export import (
+            NMS_TASKS,
+            ExportSpec,
+            require_safe_load,
+            should_use_end2end_inference,
+            translate_load_error,
+        )
+        from ..review_inference import remember_pillow_open
+
+        self.params = params
+        self.device = _pick_device(device)
+        weights = str(model_path or params.get("_model_path") or "").strip()
+        if not weights or not Path(weights).is_file():
+            raise RuntimeError(f"找不到 YOLO 仓库权重文件：{weights or '<未指定>'}")
+
+        remember_pillow_open()
+        import ultralytics
+
+        node_version = str(getattr(ultralytics, "__version__", "")) or "unknown"
+        require_safe_load(node_version)
+        task_hint = str(params.get("_model_task") or "").strip() or None
+        try:
+            model = ultralytics.YOLO(weights, task=task_hint)
+        except Exception as exc:
+            load_spec = ExportSpec(
+                weights=weights,
+                yolo_version=str(params.get("_yolo_version") or "").strip() or None,
+            )
+            raise RuntimeError(translate_load_error(exc, load_spec, node_version)) from exc
+
+        model_task = str(getattr(model, "task", "") or task_hint or "detect")
+        if model_task not in NMS_TASKS:
+            raise RuntimeError(f"模型任务类型 {model_task} 不产生检测框，不能用于预标注节点")
+
+        raw_names = getattr(model, "names", None) or {}
+        if isinstance(raw_names, (list, tuple)):
+            raw_names = dict(enumerate(raw_names))
+        self.names: dict[int, str] = {}
+        for k, v in dict(raw_names).items():
+            with contextlib.suppress(TypeError, ValueError):
+                self.names[int(k)] = str(v)
+
+        self.model = model
+        self.task = model_task
+        self.use_end2end = should_use_end2end_inference(model)
+
+        # Warm up once on a tiny dummy frame to surface CUDA / weight errors at startup.
+        import numpy as np
+
+        warm_kwargs: dict[str, Any] = {
+            "conf": _param_float(params, "conf", 0.05),
+            "iou": _param_float(params, "iou", 0.45),
+            "max_det": max(1, _param_int(params, "max_det", 300)),
+            "device": self.device,
+            "verbose": False,
+        }
+        if self.use_end2end:
+            warm_kwargs["nms"] = False
+        imgsz = params.get("imgsz")
+        if imgsz:
+            warm_kwargs["imgsz"] = imgsz
+        self.model.predict(source=np.zeros((320, 320, 3), dtype=np.uint8), **warm_kwargs)
+
+    def infer(
+        self,
+        path: str,
+        _input_boxes: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        ok_paths: list[str] | None = None,
+        points: list[list[float]] | None = None,
+    ) -> dict[str, Any]:
+        del _input_boxes, ok_paths, points
+        import cv2
+        import numpy as np
+
+        from ..review_inference import read_image
+
+        eff = _merge_params(self.params, params)
+        bgr = read_image(path)
+        h, w = int(bgr.shape[0]), int(bgr.shape[1])
+
+        conf = _param_float(eff, "conf", _param_float(eff, "confidence", 0.05))
+        iou = _param_float(eff, "iou", 0.45)
+        max_det = max(1, _param_int(eff, "max_det", 300))
+        predict_kwargs: dict[str, Any] = {
+            "conf": conf,
+            "iou": iou,
+            "max_det": max_det,
+            "device": self.device,
+            "verbose": False,
+        }
+        if self.use_end2end:
+            predict_kwargs["nms"] = False
+        imgsz = eff.get("imgsz")
+        if imgsz:
+            predict_kwargs["imgsz"] = imgsz
+        classes_filter = eff.get("classes")
+        if isinstance(classes_filter, list) and classes_filter:
+            predict_kwargs["classes"] = [int(c) for c in classes_filter]
+
+        results = self.model.predict(source=bgr, **predict_kwargs)
+        result = results[0] if results else None
+        boxes: list[dict[str, Any]] = []
+        masks_b64: list[str] = []
+        if result is not None:
+            data = getattr(result, "obb", None)
+            if data is None:
+                data = getattr(result, "boxes", None)
+            raw_masks = getattr(result, "masks", None)
+            mask_tensors = getattr(raw_masks, "data", None) if raw_masks is not None else None
+            if data is not None and len(data) > 0:
+                xyxy_list = data.xyxy.tolist()
+                conf_list = data.conf.tolist()
+                cls_list = data.cls.tolist()
+                for idx, ((x1, y1, x2, y2), score, cls_id) in enumerate(
+                    zip(xyxy_list, conf_list, cls_list, strict=False)
+                ):
+                    ci = int(cls_id)
+                    label = self.names.get(ci, str(ci))
+                    boxes.append(
+                        {
+                            "x1": round(max(0.0, min(float(w), float(x1))), 2),
+                            "y1": round(max(0.0, min(float(h), float(y1))), 2),
+                            "x2": round(max(0.0, min(float(w), float(x2))), 2),
+                            "y2": round(max(0.0, min(float(h), float(y2))), 2),
+                            "label": label,
+                            "score": round(float(score), 4),
+                            "source_model": "yolo",
+                        }
+                    )
+                    if mask_tensors is not None and idx < len(mask_tensors):
+                        m_np = (mask_tensors[idx].detach().cpu().numpy() > 0.5).astype(
+                            np.uint8
+                        ) * 255
+                        if m_np.shape != (h, w):
+                            m_np = cv2.resize(m_np, (w, h), interpolation=cv2.INTER_NEAREST)
+                        ok_enc, png = cv2.imencode(".png", m_np)
+                        masks_b64.append(
+                            base64.b64encode(png.tobytes()).decode("ascii") if ok_enc else ""
+                        )
+
+        max_conf = max((float(b["score"]) for b in boxes), default=0.0)
+        res: dict[str, Any] = {
+            "ok": True,
+            "width": w,
+            "height": h,
+            "boxes": boxes,
+            "max_score": round(max_conf, 4),
+            "scalars": {
+                "box_count": len(boxes),
+                "max_conf": round(max_conf, 4),
+            },
+        }
+        if any(masks_b64):
+            res["masks_b64"] = masks_b64
+        return res
+
+
+# ---------------------------------------------------------------------------
 # Runner Builder & JSON-Lines Worker Protocol
 
 
@@ -4056,6 +5401,10 @@ def build_runner(spec: dict[str, Any]) -> Any:
         return SAM2Runner(models_dir, params, device=device)
     if model_key == "sam3":
         return SAM3Runner(models_dir, params, device=device)
+    if model_key == "yolo":
+        return YOLORunner(params, model_path=spec.get("model_path"), device=device)
+    if model_key == "domain_group":
+        return DomainGroupRunner(models_dir, params, device=device)
     if model_key == "opencv":
         from .opencv_runner import OpenCVRunner
 
@@ -4165,6 +5514,41 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
             except Exception as exc:
                 emit({"id": item_id, "ok": False, "error": f"清空 OK 记忆库失败：{exc}"})
             continue
+        if cmd == "bootstrap_ok":
+            try:
+                if not hasattr(runner, "bootstrap_ok"):
+                    raise RuntimeError("当前模型不支持伪 OK 自举建库")
+                boot = runner.bootstrap_ok(
+                    list(req.get("candidate_paths") or []),
+                    keep_ratio=float(req.get("keep_ratio", 0.70) or 0.70),
+                    max_ok=int(req.get("max_ok", 60) or 60),
+                    pca_ev=req.get("pca_ev"),
+                )
+                emit({"id": item_id, "ok": True, **boot})
+            except Exception as exc:
+                emit({"id": item_id, "ok": False, "error": f"自举伪 OK 池失败：{exc}"})
+            continue
+        if cmd == "infer_musc_fallback":
+            try:
+                if not hasattr(runner, "infer_musc_fallback"):
+                    raise RuntimeError("当前模型不支持零 OK MuSc 降级推理")
+                items = list(req.get("items") or [])
+                req_params = req.get("params") if isinstance(req.get("params"), dict) else None
+                results = runner.infer_musc_fallback(items, params=req_params)
+                emit({"id": item_id, "ok": True, "results": results})
+            except Exception as exc:
+                emit({"id": item_id, "ok": False, "error": f"零 OK MuSc 降级推理失败：{exc}"})
+            continue
+        if cmd == "extract_embeddings":
+            try:
+                if not hasattr(runner, "extract_embeddings"):
+                    raise RuntimeError("当前模型不支持全局特征提取")
+                items = list(req.get("items") or [])
+                results = runner.extract_embeddings(items)
+                emit({"id": item_id, "ok": True, "results": results})
+            except Exception as exc:
+                emit({"id": item_id, "ok": False, "error": f"提取全局视觉特征失败：{exc}"})
+            continue
         if cmd == "infer_batch":
             try:
                 items = list(req.get("items") or [])
@@ -4259,6 +5643,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    for _env_key in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        os.environ.setdefault(_env_key, "4")
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
     sys.stdout.flush()
     json_out = os.fdopen(os.dup(1), "w", encoding="utf-8")

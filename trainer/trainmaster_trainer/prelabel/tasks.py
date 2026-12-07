@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ from .registry import (
     resolve_models_dir,
     resolve_python_for_model,
 )
+from .worker import assign_domain_groups, extract_folder_key
 
 log = logging.getLogger(__name__)
 
@@ -235,6 +237,14 @@ class PrelabelWorkerProcess:
             if self._cancelled:
                 raise RuntimeError("任务已取消")
             env = inference_env(self.state_dir)
+            for _thread_key in (
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS",
+                "VECLIB_MAXIMUM_THREADS",
+            ):
+                env.setdefault(_thread_key, "4")
             # Apply explicit GPU / CPU isolation via CUDA_VISIBLE_DEVICES.
             cuda_vis, child_dev = resolve_cuda_visible_devices(
                 self.device, env.get("CUDA_VISIBLE_DEVICES")
@@ -378,6 +388,51 @@ class PrelabelWorkerProcess:
             timeout=30.0,
         )
 
+    def bootstrap_ok(
+        self,
+        candidate_paths: list[str],
+        *,
+        keep_ratio: float = 0.70,
+        max_ok: int = 60,
+        pca_ev: float | None = None,
+        item_id: Any = "bootstrap_ok",
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "cmd": "bootstrap_ok",
+            "id": item_id,
+            "candidate_paths": list(candidate_paths),
+            "keep_ratio": float(keep_ratio),
+            "max_ok": int(max_ok),
+        }
+        if pca_ev is not None:
+            req["pca_ev"] = float(pca_ev)
+        return self._roundtrip(req, timeout=max(self.startup_timeout, 300.0))
+
+    def infer_musc_fallback(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        params: dict[str, Any] | None = None,
+        item_id: Any = "infer_musc_fallback",
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"cmd": "infer_musc_fallback", "id": item_id, "items": items}
+        if params:
+            req["params"] = params
+        timeout = max(self.image_timeout, self.image_timeout * min(4.0, max(1.0, len(items) / 4.0)))
+        return self._roundtrip(req, timeout=timeout)
+
+    def extract_embeddings(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        item_id: Any = "extract_embeddings",
+    ) -> dict[str, Any]:
+        timeout = max(self.image_timeout, self.image_timeout * min(4.0, max(1.0, len(items) / 8.0)))
+        return self._roundtrip(
+            {"cmd": "extract_embeddings", "id": item_id, "items": items},
+            timeout=timeout,
+        )
+
     def close(self) -> None:
         proc = self._proc
         try:
@@ -456,6 +511,29 @@ class PrelabelStepTask:
         with contextlib.suppress(Exception):
             self.client.post(url, {"stage": stage}, headers=self._headers(), timeout=15.0)
 
+    @contextlib.contextmanager
+    def _heartbeat_keepalive(self, stage: str) -> Iterator[None]:
+        """Keep renewing step lease in a background daemon thread during long blocking RPCs."""
+        interval = float(self.progress_interval or 0.0)
+        if interval <= 0.0 or not str(self.task.get("progress_url", "")):
+            yield
+            return
+        stop = threading.Event()
+
+        def _loop() -> None:
+            while not stop.wait(interval):
+                if self._cancel.is_set():
+                    break
+                self._heartbeat(stage)
+
+        thread = threading.Thread(target=_loop, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=1.0)
+
     def run(self) -> str:
         job_id = self.task.get("id")
         step_index = int(self.task.get("step_index", 0))
@@ -474,6 +552,49 @@ class PrelabelStepTask:
                 models_dir = _sync_weights_if_needed(
                     self.client, self.node_key, model_key, weights_url, models_dir, self.state_dir
                 )
+
+            warehouse_model_path: str | None = None
+            if model_key == "yolo":
+                model_url = str(self.task.get("model_url") or "").strip()
+                wm = (
+                    self.task.get("warehouse_model")
+                    if isinstance(self.task.get("warehouse_model"), dict)
+                    else {}
+                )
+                if not model_url:
+                    raise TaskFailed(
+                        "YOLO 预标注步骤缺少仓库模型下载地址（model_url）", retryable=False
+                    )
+                fname = Path(str(wm.get("file_name") or "model.pt")).name or "model.pt"
+                model_dst = work_dir / "model" / fname
+                _download_file(self.client, self.node_key, model_url, model_dst, timeout=600.0)
+                exp_size = wm.get("size_bytes")
+                exp_sha = str(wm.get("sha256") or "").strip().lower()
+                if exp_size:
+                    actual_size = model_dst.stat().st_size
+                    if actual_size != int(exp_size):
+                        raise TaskFailed(
+                            f"下载的模型文件大小不一致（收到 {actual_size} 字节，应为 {int(exp_size)} 字节）",
+                            retryable=True,
+                        )
+                if exp_sha:
+                    h = hashlib.sha256()
+                    with open(model_dst, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            h.update(chunk)
+                    actual_sha = h.hexdigest().lower()
+                    if actual_sha != exp_sha:
+                        raise TaskFailed(
+                            "下载的模型文件校验失败（sha256 不一致），可能是传输出错",
+                            detail=f"expected {exp_sha}, got {actual_sha}",
+                            retryable=True,
+                        )
+                warehouse_model_path = str(model_dst)
+                params["_model_path"] = warehouse_model_path
+                if wm.get("task"):
+                    params["_model_task"] = str(wm["task"])
+                if wm.get("yolo_version"):
+                    params["_yolo_version"] = str(wm["yolo_version"])
 
             ok_dir = work_dir / "ok"
             ok_paths: list[str] = []
@@ -494,21 +615,47 @@ class PrelabelStepTask:
                         "id": ok_item.get("id"),
                         "dataset_id": ok_item.get("dataset_id"),
                         "image_id": ok_item.get("image_id"),
+                        "rel_path": str(ok_item.get("rel_path") or ""),
+                        "file_name": ok_item.get("file_name") or "",
+                        "domain_group": str(ok_item.get("domain_group") or "").strip(),
                         "path": str(dst),
                     }
                 )
             if ok_reference_path is None and ok_paths:
                 ok_reference_path = ok_paths[0]
 
-            def enrich_nearest_ok(res_item: dict[str, Any]) -> dict[str, Any]:
+            active_ok_meta: list[dict[str, Any]] = ok_meta
+
+            def enrich_nearest_ok(
+                res_item: dict[str, Any],
+                target_dataset_id: Any = None,
+                target_image_id: Any = None,
+            ) -> dict[str, Any]:
                 nidx = res_item.get("nearest_ok_index")
-                if isinstance(nidx, int) and 0 <= nidx < len(ok_meta):
-                    meta = ok_meta[nidx]
+                if isinstance(nidx, int) and 0 <= nidx < len(active_ok_meta):
+                    meta = active_ok_meta[nidx]
+                    # Never link a target image to itself as its own OK reference.
+                    if (
+                        target_image_id is not None
+                        and meta.get("image_id") == target_image_id
+                        and (
+                            target_dataset_id is None or meta.get("dataset_id") == target_dataset_id
+                        )
+                    ):
+                        res_item.pop("nearest_ok_index", None)
+                        res_item.pop("nearest_ok_score", None)
+                        return res_item
                     if meta.get("dataset_id") is not None:
                         res_item["nearest_ok_dataset_id"] = meta["dataset_id"]
                     if meta.get("image_id") is not None:
                         res_item["nearest_ok_image_id"] = meta["image_id"]
                 return res_item
+
+            group_by = str(params.get("group_by", "none") or "none").strip().lower()
+            auto_bootstrap_ok = bool(params.get("auto_bootstrap_ok", False))
+            use_grouped_anomaly_mode = model_key in ("dinov2", "anomalib") and (
+                group_by not in ("", "none") or auto_bootstrap_ok
+            )
 
             self._heartbeat("loading_model")
             requested_device = str(self.task.get("device") or "").strip() or None
@@ -531,12 +678,17 @@ class PrelabelStepTask:
             if model_key == "opencv" and isinstance(self.task.get("calibration"), dict):
                 worker_params["_calibration"] = self.task["calibration"]
 
+            # In grouped / auto_bootstrap_ok mode, fit_ok is called per subdomain rather than
+            # upfront on a mixed pool.
+            initial_ok_paths = [] if use_grouped_anomaly_mode else ok_paths
             worker_spec: dict[str, Any] = {
                 "model": model_key,
                 "models_dir": str(models_dir),
                 "params": worker_params,
-                "ok_paths": ok_paths,
+                "ok_paths": initial_ok_paths,
             }
+            if warehouse_model_path:
+                worker_spec["model_path"] = warehouse_model_path
             if ok_reference_path:
                 worker_spec["ok_reference_path"] = ok_reference_path
 
@@ -669,7 +821,544 @@ class PrelabelStepTask:
                 after = 0
                 img_dir = work_dir / "targets"
                 img_dir.mkdir(parents=True, exist_ok=True)
-                while not self._cancel.is_set():
+                grouped_summary_extra: dict[str, Any] = {}
+                handled_special = False
+
+                if model_key == "domain_group":
+                    handled_special = True
+                    # Two-pass global clustering: stream embeddings in small chunks, then cluster
+                    # across the full dataset so subdomain IDs are globally consistent.
+                    dg_mode = (
+                        str(params.get("mode", "folder_and_visual") or "folder_and_visual")
+                        .strip()
+                        .lower()
+                    )
+                    collected: list[dict[str, Any]] = []
+                    failed_dg: list[dict[str, Any]] = []
+                    while not self._cancel.is_set():
+                        sep = "&" if "?" in images_url else "?"
+                        page = self.client.get(
+                            f"{images_url}{sep}after={after}&limit=100",
+                            headers=self._headers(),
+                            timeout=30.0,
+                        )
+                        items = page.get("items") or []
+                        if not items:
+                            break
+                        if dg_mode == "folder":
+                            for item in items:
+                                item_id = int(item["id"])
+                                after = max(after, item_id)
+                                collected.append(
+                                    {
+                                        "id": item_id,
+                                        "rel_path": str(
+                                            item.get("rel_path") or item.get("file_name") or ""
+                                        ),
+                                        "file_name": str(item.get("file_name") or ""),
+                                        "width": int(item.get("width") or 0),
+                                        "height": int(item.get("height") or 0),
+                                        "embedding": [],
+                                    }
+                                )
+                            continue
+                        for offset in range(0, len(items), 32):
+                            chunk = items[offset : offset + 32]
+                            req_items = []
+                            local_files: list[Path] = []
+                            item_meta_map: dict[int, dict[str, Any]] = {}
+                            for item in chunk:
+                                if self._cancel.is_set():
+                                    raise TaskFailed(
+                                        "训练节点正在停止，预标注已中断", retryable=True
+                                    )
+                                item_id = int(item["id"])
+                                after = max(after, item_id)
+                                fname = Path(str(item.get("file_name") or f"{item_id}.jpg")).name
+                                local_img = img_dir / f"{item_id}_{fname}"
+                                try:
+                                    _download_file(
+                                        self.client, self.node_key, str(item["url"]), local_img
+                                    )
+                                    local_files.append(local_img)
+                                    req_items.append({"id": item_id, "path": str(local_img)})
+                                    item_meta_map[item_id] = item
+                                except Exception as exc:
+                                    failed_dg.append(
+                                        {"id": item_id, "ok": False, "error": str(exc)}
+                                    )
+                            try:
+                                if req_items:
+                                    resp = worker.extract_embeddings(
+                                        req_items, item_id=f"emb-{after}"
+                                    )
+                                    if resp.get("ok"):
+                                        for ex in resp.get("results") or []:
+                                            eid = ex.get("id")
+                                            if ex.get("ok"):
+                                                meta_it = item_meta_map.get(int(eid), {})
+                                                collected.append(
+                                                    {
+                                                        "id": eid,
+                                                        "rel_path": str(
+                                                            meta_it.get("rel_path")
+                                                            or meta_it.get("file_name")
+                                                            or ""
+                                                        ),
+                                                        "file_name": str(
+                                                            meta_it.get("file_name") or ""
+                                                        ),
+                                                        "width": int(ex.get("width") or 0),
+                                                        "height": int(ex.get("height") or 0),
+                                                        "embedding": ex.get("embedding") or [],
+                                                    }
+                                                )
+                                            else:
+                                                failed_dg.append(
+                                                    {
+                                                        "id": eid,
+                                                        "ok": False,
+                                                        "error": str(
+                                                            ex.get("error") or "特征提取失败"
+                                                        ),
+                                                    }
+                                                )
+                                    else:
+                                        err_msg = str(resp.get("error") or "特征提取失败")
+                                        for ri in req_items:
+                                            failed_dg.append(
+                                                {"id": ri["id"], "ok": False, "error": err_msg}
+                                            )
+                            finally:
+                                for lf in local_files:
+                                    with contextlib.suppress(OSError):
+                                        lf.unlink()
+                            now = time.monotonic()
+                            if now - last_hb >= self.progress_interval:
+                                self._heartbeat("inferring")
+                                last_hb = now
+
+                    assignments = assign_domain_groups(
+                        collected,
+                        mode=dg_mode,
+                        clusters_per_folder=int(params.get("clusters_per_folder") or 3),
+                        max_clusters=int(params.get("max_clusters") or 24),
+                        min_cluster_size=int(params.get("min_cluster_size") or 12),
+                        size_weight=float(params.get("size_weight") or 0.35),
+                    )
+                    group_counts: dict[str, int] = {}
+                    for entry in collected:
+                        dg = assignments.get(entry["id"], "root")
+                        group_counts[dg] = group_counts.get(dg, 0) + 1
+                        batch.append(
+                            {
+                                "id": entry["id"],
+                                "ok": True,
+                                "width": entry["width"],
+                                "height": entry["height"],
+                                "boxes": [],
+                                "domain_group": dg,
+                            }
+                        )
+                        if len(batch) >= 64:
+                            flush_batch()
+                    for ferr in failed_dg:
+                        batch.append(ferr)
+                        if len(batch) >= 64:
+                            flush_batch()
+                    flush_batch()
+                    grouped_summary_extra["domain_groups"] = group_counts
+                elif use_grouped_anomaly_mode:
+                    handled_special = True
+                    # Multi-subdomain calibration & optional Pseudo-OK bootstrapping (with zero-OK MuSc fallback).
+                    all_items: list[dict[str, Any]] = []
+                    while not self._cancel.is_set():
+                        sep = "&" if "?" in images_url else "?"
+                        page = self.client.get(
+                            f"{images_url}{sep}after={after}&limit=100",
+                            headers=self._headers(),
+                            timeout=30.0,
+                        )
+                        items = page.get("items") or []
+                        if not items:
+                            break
+                        for item in items:
+                            after = max(after, int(item["id"]))
+                            all_items.append(item)
+
+                    def _group_key_of(it: Mapping[str, Any]) -> str:
+                        if group_by in ("", "none"):
+                            return "all"
+                        rel_or_name = str(it.get("rel_path") or it.get("file_name") or "")
+                        if group_by == "folder":
+                            return extract_folder_key(rel_or_name)
+                        dg_val = str(it.get("domain_group") or "").strip()
+                        if dg_val:
+                            return dg_val
+                        return extract_folder_key(rel_or_name)
+
+                    groups: dict[str, list[dict[str, Any]]] = {}
+                    for it in all_items:
+                        groups.setdefault(_group_key_of(it), []).append(it)
+
+                    ext_ok_by_group: dict[str, list[dict[str, Any]]] = {}
+                    for om in ok_meta:
+                        ogk = om.get("domain_group") or extract_folder_key(
+                            str(om.get("rel_path") or om.get("file_name") or "")
+                        )
+                        ext_ok_by_group.setdefault(ogk, []).append(om)
+
+                    min_ok = max(2, int(params.get("bootstrap_min_ok") or 20))
+                    max_ok = max(min_ok, int(params.get("bootstrap_max_ok") or 60))
+                    keep_ratio = float(params.get("bootstrap_keep_ratio") or 0.70)
+                    fallback_mode = (
+                        str(params.get("bootstrap_fallback", "musc") or "musc").strip().lower()
+                    )
+                    group_reports: dict[str, dict[str, Any]] = {}
+
+                    for g_idx, (g_key, g_items) in enumerate(sorted(groups.items())):
+                        if self._cancel.is_set():
+                            raise TaskFailed("训练节点正在停止，预标注已中断", retryable=True)
+                        self._heartbeat("calibrating")
+                        last_hb = time.monotonic()
+                        boot_dir = work_dir / f"boot_{g_idx}"
+                        matched_ext_ok = ext_ok_by_group.get(g_key) or []
+                        use_musc = False
+                        use_skip = False
+                        group_mode = "external_ok"
+                        boot_cal: Any = None
+                        boot_used = 0
+                        active_fit_paths: list[str] = []
+
+                        try:
+                            if not auto_bootstrap_ok:
+                                chosen_ext = matched_ext_ok or ok_meta
+                                if chosen_ext:
+                                    active_ok_meta = chosen_ext
+                                    active_fit_paths = [str(m["path"]) for m in chosen_ext]
+                                    with self._heartbeat_keepalive("calibrating"):
+                                        fit_resp = worker.fit_ok(
+                                            active_fit_paths,
+                                            item_id=f"fit-{g_idx}",
+                                        )
+                                    last_hb = time.monotonic()
+                                    if not fit_resp.get("ok"):
+                                        raise TaskFailed(
+                                            f"子域 {g_key} 拟合 OK 记忆库失败：{fit_resp.get('error')}",
+                                            retryable=False,
+                                        )
+                                    group_mode = "external_ok"
+                                    boot_used = int(
+                                        fit_resp.get("memory_bank_size") or len(chosen_ext)
+                                    )
+                                    boot_cal = fit_resp.get("calibration")
+                                elif fallback_mode == "skip":
+                                    use_skip = True
+                                    group_mode = "skip"
+                                else:
+                                    use_musc = True
+                                    group_mode = "musc_fallback"
+                            elif len(g_items) >= min_ok:
+                                cand_limit = min(len(g_items), max(max_ok * 2, 120))
+                                if len(g_items) > cand_limit:
+                                    step = len(g_items) / float(cand_limit)
+                                    cands = [g_items[int(i * step)] for i in range(cand_limit)]
+                                else:
+                                    cands = list(g_items)
+                                boot_dir.mkdir(parents=True, exist_ok=True)
+                                cand_paths: list[str] = []
+                                cand_meta: list[dict[str, Any]] = []
+                                for ci, cit in enumerate(cands):
+                                    if self._cancel.is_set():
+                                        raise TaskFailed(
+                                            "训练节点正在停止，预标注已中断", retryable=True
+                                        )
+                                    cid = int(cit["id"])
+                                    cfname = Path(str(cit.get("file_name") or f"{cid}.jpg")).name
+                                    cdst = boot_dir / f"{ci:04d}_{cid}_{cfname}"
+                                    try:
+                                        _download_file(
+                                            self.client, self.node_key, str(cit["url"]), cdst
+                                        )
+                                        cand_paths.append(str(cdst))
+                                        cand_meta.append(
+                                            {
+                                                "id": cid,
+                                                "dataset_id": cit.get("dataset_id"),
+                                                "image_id": cit.get("image_id"),
+                                                "path": str(cdst),
+                                            }
+                                        )
+                                    except Exception:
+                                        continue
+                                    finally:
+                                        now_cal = time.monotonic()
+                                        if now_cal - last_hb >= self.progress_interval:
+                                            self._heartbeat("calibrating")
+                                            last_hb = now_cal
+                                if len(cand_paths) >= 2:
+                                    self._heartbeat("calibrating")
+                                    last_hb = time.monotonic()
+                                    with self._heartbeat_keepalive("calibrating"):
+                                        boot_resp = worker.bootstrap_ok(
+                                            cand_paths,
+                                            keep_ratio=keep_ratio,
+                                            max_ok=max_ok,
+                                            item_id=f"boot-{g_idx}",
+                                        )
+                                    last_hb = time.monotonic()
+                                    if not boot_resp.get("ok"):
+                                        raise TaskFailed(
+                                            f"子域 {g_key} 伪 OK 自举失败：{boot_resp.get('error')}",
+                                            retryable=False,
+                                        )
+                                    sel_indices = boot_resp.get("selected_indices") or []
+                                    active_ok_meta = [
+                                        cand_meta[si]
+                                        for si in sel_indices
+                                        if isinstance(si, int) and 0 <= si < len(cand_meta)
+                                    ]
+                                    active_fit_paths = [str(m["path"]) for m in active_ok_meta]
+                                    group_mode = "bootstrap_ok"
+                                    boot_used = int(
+                                        boot_resp.get("memory_bank_size") or len(active_ok_meta)
+                                    )
+                                    boot_cal = boot_resp.get("calibration")
+                                elif fallback_mode == "skip":
+                                    use_skip = True
+                                    group_mode = "skip"
+                                else:
+                                    use_musc = True
+                                    group_mode = "musc_fallback"
+                            elif fallback_mode == "skip":
+                                use_skip = True
+                                group_mode = "skip"
+                            else:
+                                chosen_ext = matched_ext_ok or (
+                                    ok_meta if fallback_mode == "external_ok" else []
+                                )
+                                if chosen_ext:
+                                    active_ok_meta = chosen_ext
+                                    active_fit_paths = [str(m["path"]) for m in chosen_ext]
+                                    with self._heartbeat_keepalive("calibrating"):
+                                        fit_resp = worker.fit_ok(
+                                            active_fit_paths,
+                                            item_id=f"fit-ext-{g_idx}",
+                                        )
+                                    last_hb = time.monotonic()
+                                    if fit_resp.get("ok"):
+                                        group_mode = "external_ok"
+                                        boot_used = int(
+                                            fit_resp.get("memory_bank_size") or len(chosen_ext)
+                                        )
+                                        boot_cal = fit_resp.get("calibration")
+                                    else:
+                                        use_musc = True
+                                        group_mode = "musc_fallback"
+                                else:
+                                    use_musc = True
+                                    group_mode = "musc_fallback"
+
+                            group_reports[g_key] = {
+                                "count": len(g_items),
+                                "mode": group_mode,
+                                "ok_used": boot_used,
+                                "threshold": (
+                                    boot_cal.get("threshold")
+                                    if isinstance(boot_cal, dict)
+                                    else None
+                                ),
+                            }
+
+                            if use_skip:
+                                active_ok_meta = []
+                                for item in g_items:
+                                    batch.append(
+                                        {
+                                            "id": int(item["id"]),
+                                            "ok": True,
+                                            "boxes": [],
+                                            "fallback": "skip",
+                                        }
+                                    )
+                                    if len(batch) >= FLUSH_COUNT:
+                                        flush_batch()
+                                flush_batch()
+                            elif use_musc:
+                                active_ok_meta = []
+                                m_chunks = [
+                                    g_items[offset : offset + chunk_size]
+                                    for offset in range(0, len(g_items), chunk_size)
+                                ]
+                                if (
+                                    len(m_chunks) >= 2
+                                    and len(m_chunks[-1]) == 1
+                                    and chunk_size >= 3
+                                ):
+                                    m_chunks[-1].insert(0, m_chunks[-2].pop())
+                                for c_i, chunk in enumerate(m_chunks):
+                                    req_items = []
+                                    local_files: list[Path] = []
+                                    failed_early: list[dict[str, Any]] = []
+                                    for item in chunk:
+                                        if self._cancel.is_set():
+                                            raise TaskFailed(
+                                                "训练节点正在停止，预标注已中断", retryable=True
+                                            )
+                                        item_id = int(item["id"])
+                                        fname = Path(
+                                            str(item.get("file_name") or f"{item_id}.jpg")
+                                        ).name
+                                        local_img = img_dir / f"{item_id}_{fname}"
+                                        in_boxes = item.get("boxes") or []
+                                        input_boxes_total += len(in_boxes)
+                                        try:
+                                            _download_file(
+                                                self.client,
+                                                self.node_key,
+                                                str(item["url"]),
+                                                local_img,
+                                            )
+                                            local_files.append(local_img)
+                                            req_items.append(
+                                                {
+                                                    "id": item_id,
+                                                    "path": str(local_img),
+                                                    "boxes": in_boxes,
+                                                }
+                                            )
+                                        except Exception as exc:
+                                            failed_early.append(
+                                                {"id": item_id, "ok": False, "error": str(exc)}
+                                            )
+                                    try:
+                                        if req_items:
+                                            mresp = worker.infer_musc_fallback(
+                                                req_items, item_id=f"musc-{g_idx}-{c_i}"
+                                            )
+                                            if mresp.get("ok"):
+                                                chunk_results = list(mresp.get("results") or [])
+                                            else:
+                                                err_msg = str(
+                                                    mresp.get("error") or "零 OK MuSc 降级推理失败"
+                                                )
+                                                chunk_results = [
+                                                    {
+                                                        "id": ri["id"],
+                                                        "ok": False,
+                                                        "error": err_msg,
+                                                    }
+                                                    for ri in req_items
+                                                ]
+                                        else:
+                                            chunk_results = []
+                                    finally:
+                                        for lf in local_files:
+                                            with contextlib.suppress(OSError):
+                                                lf.unlink()
+                                    for res in failed_early + chunk_results:
+                                        if res.get("ok"):
+                                            output_boxes_total += len(res.get("boxes") or [])
+                                            masks_total += sum(
+                                                1 for m in (res.get("masks_b64") or []) if m
+                                            )
+                                        item_bytes = _estimate_item_bytes(res)
+                                        if batch and batch_bytes + item_bytes > MAX_FLUSH_BYTES:
+                                            flush_batch()
+                                        batch.append(res)
+                                        batch_bytes += item_bytes
+                                    flush_batch()
+                                    now = time.monotonic()
+                                    if now - last_hb >= self.progress_interval:
+                                        self._heartbeat("inferring")
+                                        last_hb = now
+                            else:
+                                # Map (dataset_id, image_id) -> index in active_ok_meta so an image
+                                # bootstrapped into the pseudo-OK bank never selects itself as OK ref.
+                                ok_self_index: dict[tuple[Any, Any], int] = {}
+                                for ok_pos, om in enumerate(active_ok_meta):
+                                    if om.get("image_id") is not None:
+                                        ok_self_index[
+                                            (om.get("dataset_id"), om.get("image_id"))
+                                        ] = ok_pos
+                                for item in g_items:
+                                    if self._cancel.is_set():
+                                        raise TaskFailed(
+                                            "训练节点正在停止，预标注已中断", retryable=True
+                                        )
+                                    item_id = int(item["id"])
+                                    fname = Path(
+                                        str(item.get("file_name") or f"{item_id}.jpg")
+                                    ).name
+                                    local_img = img_dir / f"{item_id}_{fname}"
+                                    in_boxes = item.get("boxes") or []
+                                    in_points = item.get("points") or []
+                                    input_boxes_total += len(in_boxes)
+                                    self_idx = ok_self_index.get(
+                                        (item.get("dataset_id"), item.get("image_id"))
+                                    )
+                                    infer_params = (
+                                        {"_exclude_ok_index": self_idx}
+                                        if self_idx is not None
+                                        else None
+                                    )
+                                    try:
+                                        _download_file(
+                                            self.client, self.node_key, str(item["url"]), local_img
+                                        )
+                                        res = worker.infer(
+                                            item_id,
+                                            str(local_img),
+                                            in_boxes,
+                                            params=infer_params,
+                                            points=in_points or None,
+                                        )
+                                    except Exception as exc:
+                                        res = {"id": item_id, "ok": False, "error": str(exc)}
+                                        if (
+                                            not worker.alive or worker.cancelled
+                                        ) and not self._cancel.is_set():
+                                            worker.close()
+                                            worker, _ = start_worker()
+                                            if active_fit_paths:
+                                                worker.fit_ok(
+                                                    active_fit_paths,
+                                                    item_id=f"refit-{g_idx}",
+                                                )
+                                    finally:
+                                        with contextlib.suppress(OSError):
+                                            local_img.unlink()
+                                    if res.get("ok"):
+                                        enrich_nearest_ok(
+                                            res,
+                                            item.get("dataset_id"),
+                                            item.get("image_id"),
+                                        )
+                                        output_boxes_total += len(res.get("boxes") or [])
+                                        masks_total += sum(
+                                            1 for m in (res.get("masks_b64") or []) if m
+                                        )
+                                    item_bytes = _estimate_item_bytes(res)
+                                    if batch and batch_bytes + item_bytes > MAX_FLUSH_BYTES:
+                                        flush_batch()
+                                    batch.append(res)
+                                    batch_bytes += item_bytes
+                                    now = time.monotonic()
+                                    if (
+                                        len(batch) >= FLUSH_COUNT
+                                        or batch_bytes >= MAX_FLUSH_BYTES
+                                        or now - last_flush >= FLUSH_INTERVAL
+                                    ):
+                                        flush_batch()
+                                    if now - last_hb >= self.progress_interval:
+                                        self._heartbeat("inferring")
+                                        last_hb = now
+                                flush_batch()
+                        finally:
+                            shutil.rmtree(boot_dir, ignore_errors=True)
+                    grouped_summary_extra["groups"] = group_reports
+
+                while not handled_special and not self._cancel.is_set():
                     sep = "&" if "?" in images_url else "?"
                     page = self.client.get(
                         f"{images_url}{sep}after={after}&limit=100",
@@ -878,6 +1567,8 @@ class PrelabelStepTask:
             }
             if ready.get("calibration") is not None:
                 summary["calibration"] = ready["calibration"]
+            if grouped_summary_extra:
+                summary.update(grouped_summary_extra)
             self.client.post(
                 str(self.task["complete_url"]),
                 summary,
@@ -967,6 +1658,28 @@ class PrelabelInvokeTask:
                     self.client, self.node_key, model_key, weights_url, models_dir, self.state_dir
                 )
 
+            invoke_model_path: str | None = None
+            if model_key == "yolo":
+                model_url = str(self.task.get("model_url") or "").strip()
+                wm = (
+                    self.task.get("warehouse_model")
+                    if isinstance(self.task.get("warehouse_model"), dict)
+                    else {}
+                )
+                if not model_url:
+                    raise TaskFailed(
+                        "YOLO 单图调用缺少仓库模型下载地址（model_url）", retryable=False
+                    )
+                fname = Path(str(wm.get("file_name") or "model.pt")).name or "model.pt"
+                model_dst = work_dir / "model" / fname
+                _download_file(self.client, self.node_key, model_url, model_dst, timeout=600.0)
+                invoke_model_path = str(model_dst)
+                params["_model_path"] = invoke_model_path
+                if wm.get("task"):
+                    params["_model_task"] = str(wm["task"])
+                if wm.get("yolo_version"):
+                    params["_yolo_version"] = str(wm["yolo_version"])
+
             target_path = work_dir / "target.img"
             image_b64 = str(self.task.get("image_b64") or "")
             if image_b64:
@@ -1030,6 +1743,8 @@ class PrelabelInvokeTask:
                     "params": params,
                     "ok_paths": ok_paths,
                 }
+                if invoke_model_path:
+                    spec["model_path"] = invoke_model_path
                 if ok_reference_path:
                     spec["ok_reference_path"] = ok_reference_path
                 ready = worker.start(spec)

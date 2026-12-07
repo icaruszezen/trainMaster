@@ -5,14 +5,17 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +26,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
 	"github.com/icaruszezen/trainmaster/backend/internal/reviewfile"
+	"github.com/icaruszezen/trainmaster/backend/internal/storage"
 	"github.com/icaruszezen/trainmaster/backend/internal/storagenode"
 )
 
@@ -62,6 +66,7 @@ var maxPackageManifest int64 = maxManifestBytes - 16<<20
 // paths and error, and about 100 for each prediction.
 const manifestImageBytes = `400 + octet_length(ri.package_path) + octet_length(ri.rel_path) +
 	octet_length(ri.annotation_path) + octet_length(ri.inference_error) +
+	coalesce(octet_length(ri.ai_metadata::text), 0) +
 	100 * CASE jsonb_typeof(ri.predictions) WHEN 'array' THEN jsonb_array_length(ri.predictions) ELSE 0 END`
 
 // PackageInput selects the images of a package. Only inferred images are
@@ -69,6 +74,7 @@ const manifestImageBytes = `400 + octet_length(ri.package_path) + octet_length(r
 type PackageInput struct {
 	Statuses   []string // image statuses; none: all
 	DatasetIDs []int64  // datasets of the review; none: all
+	AIBuckets  []string // AI triage buckets (p0_leak..p3_ok); none: all
 }
 
 // PackageTicket is a prepared package download.
@@ -83,6 +89,7 @@ type packageRequest struct {
 	reviewID   int64
 	statuses   []string // nil: all
 	datasetIDs []int64  // explicit
+	aiBuckets  []string // nil: all
 	fileName   string
 	expires    time.Time
 }
@@ -180,12 +187,39 @@ func selectDatasets(ids, all []int64) ([]int64, error) {
 	return out, nil
 }
 
+func normalizeAIBuckets(buckets []string) ([]string, error) {
+	seen := map[string]bool{}
+	for _, b := range buckets {
+		b = strings.TrimSpace(b)
+		if b == "" {
+			continue
+		}
+		if !reviewfile.ValidAIBucket(b) {
+			return nil, newError(ErrInvalid, "ai_buckets 中的分桶 %q 无效（可选 p0_leak、p1_suspect、p2_yolo_fp、p2_yolo_ok、p3_ok）", b)
+		}
+		seen[b] = true
+	}
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, b := range reviewfile.AllAIBuckets {
+		if seen[b] {
+			out = append(out, b)
+		}
+	}
+	return out, nil
+}
+
 // selectionFilter is the WHERE condition of the inferred images of a
-// review in the given datasets with one of the statuses (nil: any).
-func selectionFilter(reviewID int64, datasetIDs []int64, statuses []string, args *sqlArgs) string {
+// review in the given datasets with one of the statuses and AI buckets (nil: any).
+func selectionFilter(reviewID int64, datasetIDs []int64, statuses, aiBuckets []string, args *sqlArgs) string {
 	where := "ri.review_id = " + args.add(reviewID) + " AND ri.inferred AND ri.dataset_id = ANY(" + args.add(datasetIDs) + ")"
 	if len(statuses) > 0 {
 		where += " AND ri.status = ANY(" + args.add(statuses) + ")"
+	}
+	if len(aiBuckets) > 0 {
+		where += " AND ri.ai_bucket = ANY(" + args.add(aiBuckets) + ")"
 	}
 	return where
 }
@@ -195,6 +229,10 @@ func selectionFilter(reviewID int64, datasetIDs []int64, statuses []string, args
 // large to be read again (maxPackageManifest) is refused.
 func (s *Service) CreatePackage(ctx context.Context, reviewID int64, in PackageInput) (PackageTicket, error) {
 	statuses, err := normalizeStatuses(in.Statuses, "statuses")
+	if err != nil {
+		return PackageTicket{}, err
+	}
+	aiBuckets, err := normalizeAIBuckets(in.AIBuckets)
 	if err != nil {
 		return PackageTicket{}, err
 	}
@@ -222,7 +260,7 @@ func (s *Service) CreatePackage(ctx context.Context, reviewID int64, in PackageI
 	var count int
 	var size int64 // of review.json, estimated
 	if err := s.db.QueryRow(ctx, "SELECT count(*), coalesce(sum("+manifestImageBytes+"), 0) FROM review_images ri WHERE "+
-		selectionFilter(reviewID, datasetIDs, statuses, &args), args...).Scan(&count, &size); err != nil {
+		selectionFilter(reviewID, datasetIDs, statuses, aiBuckets, &args), args...).Scan(&count, &size); err != nil {
 		return PackageTicket{}, err
 	}
 	if count == 0 {
@@ -230,11 +268,11 @@ func (s *Service) CreatePackage(ctx context.Context, reviewID int64, in PackageI
 	}
 	if size > maxPackageManifest {
 		return PackageTicket{}, newError(ErrConflict,
-			"选中的图片太多：审图包中的 review.json 会超过 %d MiB，本地审图程序无法打开，请按数据集或审核状态分批下载",
+			"选中的图片太多：审图包中的 review.json 会超过 %d MiB，本地审图程序无法打开，请按数据集、AI 分桶或审核状态分批下载",
 			maxManifestBytes>>20)
 	}
 	now := s.clock()
-	r := packageRequest{reviewID: reviewID, statuses: statuses, datasetIDs: datasetIDs,
+	r := packageRequest{reviewID: reviewID, statuses: statuses, datasetIDs: datasetIDs, aiBuckets: aiBuckets,
 		fileName: reviewfile.PackageFolder(reviewID, name) + ".zip", expires: now.Add(packageTTL)}
 	token := rand.Text()
 	s.packages.put(token, r, r.expires, now)
@@ -246,13 +284,14 @@ func (s *Service) CreatePackage(ctx context.Context, reviewID int64, in PackageI
 type Package struct {
 	FileName string
 
-	s        *Service
-	req      packageRequest
-	top      string // the folder everything is in
-	manifest reviewfile.Manifest
-	datasets map[int64]*packageDataset
-	reviewFS *os.Root // nil: the review has no folder (no VOC files)
-	log      *slog.Logger
+	s             *Service
+	req           packageRequest
+	top           string // the folder everything is in
+	manifest      reviewfile.Manifest
+	datasets      map[int64]*packageDataset
+	reviewFS      *os.Root // nil: the review has no folder (no VOC files)
+	writtenAssets map[string]bool
+	log           *slog.Logger
 
 	// Counts for the log.
 	written, missing, annotations int
@@ -264,13 +303,18 @@ type packageDataset struct {
 }
 
 // packedImage is what Write records about an image it packed, for the
-// manifest: its state when it was packed.
+// manifest: its state when it was packed, plus packaged AI assets & rewritten metadata.
 type packedImage struct {
-	revision   int
-	status     string
-	reviewedAt *time.Time
-	edited     bool
-	version    string // of the packed VOC file, "" without one
+	revision     int
+	status       string
+	reviewedAt   *time.Time
+	edited       bool
+	version      string // of the packed VOC file, "" without one
+	aiBucket     string
+	aiRiskScore  float64
+	aiMetadata   json.RawMessage
+	heatmapAsset string
+	panelAssets  map[string]string
 }
 
 // OpenPackage opens a package prepared by CreatePackage for the review.
@@ -297,7 +341,7 @@ func (s *Service) OpenPackage(ctx context.Context, reviewID int64, token string)
 	m.Classes = classes.Items
 
 	p := &Package{FileName: req.fileName, s: s, req: req, top: strings.TrimSuffix(req.fileName, ".zip"),
-		datasets: map[int64]*packageDataset{}, log: s.log.With("review_id", reviewID)}
+		datasets: map[int64]*packageDataset{}, writtenAssets: map[string]bool{}, log: s.log.With("review_id", reviewID)}
 	rows, err := s.db.Query(ctx, `SELECT rd.dataset_id, coalesce(d.name, rd.dataset_name), rd.folder, d.dir_name
 		FROM review_datasets rd LEFT JOIN datasets d ON d.id = rd.dataset_id
 		WHERE rd.review_id = $1 AND rd.dataset_id = ANY($2) ORDER BY rd.position`, reviewID, req.datasetIDs)
@@ -374,7 +418,7 @@ func (p *Package) Write(ctx context.Context, w io.Writer) error {
 	exportedAt := p.s.clock().UTC()
 	zw := zip.NewWriter(w)
 	dataset.RegisterZipCompressor(zw)
-	if err := p.addFile(zw, reviewfile.ReadmeFile, packageReadme(&p.manifest, p.req.statuses, exportedAt), exportedAt); err != nil {
+	if err := p.addFile(zw, reviewfile.ReadmeFile, packageReadme(&p.manifest, p.req.statuses, p.req.aiBuckets, exportedAt), exportedAt); err != nil {
 		return err
 	}
 	packed, err := p.writeImages(ctx, zw)
@@ -403,9 +447,10 @@ func (p *Package) writeImages(ctx context.Context, zw *zip.Writer) (map[int64]*p
 	last := -1
 	for {
 		var args sqlArgs
-		where := selectionFilter(p.req.reviewID, p.req.datasetIDs, p.req.statuses, &args)
+		where := selectionFilter(p.req.reviewID, p.req.datasetIDs, p.req.statuses, p.req.aiBuckets, &args)
 		rows, err := p.s.db.Query(ctx, `SELECT ri.id, ri.dataset_id, ri.position, ri.rel_path, ri.package_path,
-				ri.annotation_path, ri.revision, ri.status, ri.reviewed_at, ri.edited
+				ri.annotation_path, ri.revision, ri.status, ri.reviewed_at, ri.edited,
+				ri.ai_bucket, ri.ai_risk_score, ri.ai_metadata
 			FROM review_images ri WHERE `+where+" AND ri.position > "+args.add(last)+
 			" ORDER BY ri.position LIMIT "+args.add(packageBatch), args...)
 		if err != nil {
@@ -415,12 +460,14 @@ func (p *Package) writeImages(ctx context.Context, zw *zip.Writer) (map[int64]*p
 			id, datasetID                     int64
 			position                          int
 			relPath, packagePath, annotations string
+			aiMetaRaw                         []byte
 			state                             packedImage
 		}
 		batch, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 			var b row
 			err := r.Scan(&b.id, &b.datasetID, &b.position, &b.relPath, &b.packagePath, &b.annotations,
-				&b.state.revision, &b.state.status, &b.state.reviewedAt, &b.state.edited)
+				&b.state.revision, &b.state.status, &b.state.reviewedAt, &b.state.edited,
+				&b.state.aiBucket, &b.state.aiRiskScore, &b.aiMetaRaw)
 			b.state.reviewedAt = utcPtr(b.state.reviewedAt)
 			return b, err
 		})
@@ -447,6 +494,15 @@ func (p *Package) writeImages(ctx context.Context, zw *zip.Writer) (map[int64]*p
 			if state.version, err = p.copyAnnotation(zw, b.annotations); err != nil {
 				return nil, err
 			}
+			if len(b.aiMetaRaw) > 0 && string(b.aiMetaRaw) != "null" {
+				rewritten, hmAsset, panelAssets, perr := p.packAIAssets(zw, b.aiMetaRaw)
+				if perr != nil {
+					return nil, perr
+				}
+				state.aiMetadata = rewritten
+				state.heatmapAsset = hmAsset
+				state.panelAssets = panelAssets
+			}
 			packed[b.id] = &state
 		}
 		if len(batch) < packageBatch {
@@ -454,6 +510,109 @@ func (p *Package) writeImages(ctx context.Context, zw *zip.Writer) (map[int64]*p
 		}
 		last = batch[len(batch)-1].position
 	}
+}
+
+// parsePrelabelArtifactURL extracts (jobID, kind, file) from a platform artifact URL like
+// "/api/v1/prelabel/jobs/42/artifacts/heatmaps/img_1_step_0.png".
+func parsePrelabelArtifactURL(rawURL string) (jobID int64, kind, file string, ok bool) {
+	const prefix = "/api/v1/prelabel/jobs/"
+	if !strings.HasPrefix(rawURL, prefix) {
+		return 0, "", "", false
+	}
+	rest := strings.TrimPrefix(rawURL, prefix)
+	parts := strings.Split(rest, "/")
+	if len(parts) != 4 || parts[1] != "artifacts" {
+		return 0, "", "", false
+	}
+	jid, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || jid <= 0 {
+		return 0, "", "", false
+	}
+	k := parts[2]
+	if k != "heatmaps" && k != "review_panels" {
+		return 0, "", "", false
+	}
+	rawFile := strings.TrimSpace(parts[3])
+	clean := path.Base(rawFile)
+	if clean == "" || clean == "." || clean == ".." || clean != rawFile || strings.ContainsAny(rawFile, `/\`) {
+		return 0, "", "", false
+	}
+	return jid, k, clean, true
+}
+
+// packAIAssets copies prelabel heatmaps and VLM review panels referenced by ai_metadata
+// into _ai_assets/<kind>/<file> inside the zip archive and rewrites URLs to the offline
+// reviewer's /api/review/ai-assets/<kind>/<file> route.
+func (p *Package) packAIAssets(zw *zip.Writer, rawMeta []byte) (rewritten json.RawMessage, heatmapAsset string, panelAssets map[string]string, err error) {
+	var meta map[string]any
+	if uerr := json.Unmarshal(rawMeta, &meta); uerr != nil || meta == nil {
+		return json.RawMessage(rawMeta), "", nil, nil
+	}
+	copyArtifact := func(rawURL string) (relAsset string, offlineURL string, copied bool, cerr error) {
+		jid, kind, file, ok := parsePrelabelArtifactURL(rawURL)
+		if !ok || p.s.storage == nil {
+			return "", "", false, nil
+		}
+		srcPath := filepath.Join(p.s.storage.Dir(storage.Prelabel), "jobs", fmt.Sprintf("job-%d", jid), kind, file)
+		fi, serr := os.Stat(srcPath)
+		if serr != nil || !fi.Mode().IsRegular() {
+			return "", "", false, nil
+		}
+		safeName := reviewfile.SafeSegment(fmt.Sprintf("j%d_%s", jid, file))
+		rel := reviewfile.AIAssetsDir + "/" + kind + "/" + safeName
+		if !p.writtenAssets[rel] {
+			data, rerr := os.ReadFile(srcPath)
+			if rerr != nil {
+				return "", "", false, nil
+			}
+			out, werr := zw.CreateHeader(p.header(rel, dataset.ZipMethod(rel), fi.ModTime()))
+			if werr != nil {
+				return "", "", false, werr
+			}
+			if _, werr := out.Write(data); werr != nil {
+				return "", "", false, werr
+			}
+			p.writtenAssets[rel] = true
+		}
+		return rel, "/api/review/ai-assets/" + kind + "/" + safeName, true, nil
+	}
+
+	if hmURL, ok := meta["heatmap_url"].(string); ok && hmURL != "" {
+		rel, offURL, copied, cerr := copyArtifact(hmURL)
+		if cerr != nil {
+			return nil, "", nil, cerr
+		}
+		if copied {
+			heatmapAsset = rel
+			meta["heatmap_url"] = offURL
+		}
+	}
+	if rawBoxes, ok := meta["boxes"].([]any); ok {
+		for idx, item := range rawBoxes {
+			bm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if pURL, ok := bm["review_panel_url"].(string); ok && pURL != "" {
+				rel, offURL, copied, cerr := copyArtifact(pURL)
+				if cerr != nil {
+					return nil, "", nil, cerr
+				}
+				if copied {
+					if panelAssets == nil {
+						panelAssets = map[string]string{}
+					}
+					panelAssets[strconv.Itoa(idx)] = rel
+					bm["review_panel_url"] = offURL
+				}
+			}
+		}
+	}
+	encoded, merr := json.Marshal(meta)
+	if merr != nil {
+		return json.RawMessage(rawMeta), heatmapAsset, panelAssets, nil
+	}
+	return encoded, heatmapAsset, panelAssets, nil
 }
 
 // copyImage adds the dataset image rel as name; ok is false (and nothing
@@ -580,6 +739,11 @@ func (p *Package) writeManifest(ctx context.Context, zw *zip.Writer, packed map[
 			img.HasAnnotation = st.version != ""
 			img.BaseStatus, img.BaseRevision, img.BaseAnnotationVersion = st.status, st.revision, st.version
 			img.Status, img.ReviewedAt, img.Edited = st.status, st.reviewedAt, st.edited
+			img.AIBucket = st.aiBucket
+			img.AIRiskScore = st.aiRiskScore
+			img.AIMetadata = st.aiMetadata
+			img.HeatmapAsset = st.heatmapAsset
+			img.PanelAssets = st.panelAssets
 			if err := mw.Add(img); err != nil {
 				return err
 			}
@@ -605,9 +769,17 @@ var statusNames = map[string]string{
 	reviewfile.StatusNeedsSample: "需加样",
 }
 
+var aiBucketNames = map[string]string{
+	reviewfile.AIBucketP0Leak:    "P0 高危漏检",
+	reviewfile.AIBucketP1Suspect: "P1 边界存疑",
+	reviewfile.AIBucketP2YoloFP:  "P2b 疑似误报",
+	reviewfile.AIBucketP2YoloOK:  "P2a YOLO一致",
+	reviewfile.AIBucketP3OK:      "P3 高置信OK",
+}
+
 // packageReadme renders README.txt: UTF-8 with a byte order mark and CRLF
 // line breaks, so that Notepad on any Windows shows it right.
-func packageReadme(m *reviewfile.Manifest, statuses []string, exportedAt time.Time) []byte {
+func packageReadme(m *reviewfile.Manifest, statuses, aiBuckets []string, exportedAt time.Time) []byte {
 	var b strings.Builder
 	line := func(format string, args ...any) {
 		fmt.Fprintf(&b, format, args...)
@@ -637,6 +809,17 @@ func packageReadme(m *reviewfile.Manifest, statuses []string, exportedAt time.Ti
 	line("模型：%s v%d（%s，%s）", m.Model.ProjectName, m.Model.Version, yolo, model.TaskLabel(m.Model.Task))
 	line("数据集：%s", strings.Join(names, "、"))
 	line("包含的图片：%s状态的已识别图片", selected)
+	if len(aiBuckets) > 0 {
+		bParts := make([]string, len(aiBuckets))
+		for i, bk := range aiBuckets {
+			if lbl, ok := aiBucketNames[bk]; ok {
+				bParts[i] = lbl
+			} else {
+				bParts[i] = bk
+			}
+		}
+		line("AI 优先级分桶：%s", strings.Join(bParts, "、"))
+	}
 	line("下载时间：%s（UTC）", exportedAt.Format("2006-01-02 15:04:05"))
 	line("")
 	line("这个压缩包是从 trainMaster 平台下载的审图包，包含需要审核的图片、模型识别生成的 VOC 标注文件")

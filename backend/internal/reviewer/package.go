@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -429,9 +430,11 @@ type ImageQuery struct {
 	Edited    string // edited or unedited
 	Boxes     string // with or without
 	Inference string // failed
+	AIBucket  string // all, p0_leak, p1_suspect, p2_yolo_fp, p2_yolo_ok, p3_ok
+	Sort      string // position or risk_desc
 }
 
-// Image filters.
+// Image filters and sort orders.
 const (
 	filterAll      = "all"
 	filterReviewed = "reviewed"
@@ -440,6 +443,9 @@ const (
 	filterWith     = "with"
 	filterWithout  = "without"
 	filterFailed   = "failed"
+
+	sortPosition = "position"
+	sortRiskDesc = "risk_desc"
 )
 
 // Page sizes of the image list (as on the platform).
@@ -470,7 +476,8 @@ func (q ImageQuery) matcher() func(img *image) bool {
 			q.Edited == filterUnedited && img.edited,
 			q.Boxes == filterWith && img.objectCount == 0,
 			q.Boxes == filterWithout && img.objectCount > 0,
-			q.Inference == filterFailed && img.m.InferenceError == "":
+			q.Inference == filterFailed && img.m.InferenceError == "",
+			q.AIBucket != "" && q.AIBucket != filterAll && img.m.AIBucket != q.AIBucket:
 			return false
 		}
 		return true
@@ -488,6 +495,7 @@ func (p *Package) toImage(img *image) Image {
 		InferenceError: m.InferenceError, ObjectCount: img.objectCount, Labels: nonNil(img.labels),
 		PredictionCount: predictions, Edited: img.edited, Status: img.status, Revision: img.revision(),
 		ReviewedAt: img.reviewedAt, AnnotationVersion: img.annotationVersion,
+		AIBucket: m.AIBucket, AIRiskScore: m.AIRiskScore,
 	}
 }
 
@@ -516,6 +524,12 @@ func (c *Counts) count(img *image) {
 	if img.edited {
 		c.Edited++
 	}
+	if img.m.AIBucket != "" {
+		if c.BucketCounts == nil {
+			c.BucketCounts = &BucketCounts{}
+		}
+		c.BucketCounts.addBucket(img.m.AIBucket, 1)
+	}
 }
 
 // Summary returns the review with the counts of its images.
@@ -540,7 +554,22 @@ func (p *Package) Summary() Summary {
 	return s
 }
 
-// ListImages returns a page of the images matching q, in review order,
+func orderedImages(images []*image, sortOrder string) []*image {
+	if sortOrder != sortRiskDesc {
+		return images
+	}
+	cp := make([]*image, len(images))
+	copy(cp, images)
+	slices.SortFunc(cp, func(a, b *image) int {
+		if c := cmp.Compare(b.m.AIRiskScore, a.m.AIRiskScore); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.position, b.position)
+	})
+	return cp
+}
+
+// ListImages returns a page of the images matching q, in review or risk_desc order,
 // and the number of matching images.
 func (p *Package) ListImages(q ImageQuery) ([]Image, int) {
 	if q.Limit == 0 {
@@ -549,9 +578,10 @@ func (p *Package) ListImages(q ImageQuery) ([]Image, int) {
 	match := q.matcher()
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	ordered := orderedImages(p.images, q.Sort)
 	items := []Image{}
 	total := 0
-	for _, img := range p.images {
+	for _, img := range ordered {
 		if !match(img) {
 			continue
 		}
@@ -565,7 +595,7 @@ func (p *Package) ListImages(q ImageQuery) ([]Image, int) {
 
 // ImageNeighbors locates an image among the images matching q (offset and
 // limit do not count) and returns the matching images before and after
-// it.
+// it in the active sort order.
 func (p *Package) ImageNeighbors(id int64, q ImageQuery) (Neighbors, error) {
 	match := q.matcher()
 	p.mu.RLock()
@@ -574,15 +604,25 @@ func (p *Package) ImageNeighbors(id int64, q ImageQuery) (Neighbors, error) {
 	if cur == nil {
 		return Neighbors{}, errImageMissing
 	}
+	ordered := orderedImages(p.images, q.Sort)
+	beforeCur := func(img *image) bool {
+		if q.Sort == sortRiskDesc {
+			if img.m.AIRiskScore != cur.m.AIRiskScore {
+				return img.m.AIRiskScore > cur.m.AIRiskScore
+			}
+			return img.position < cur.position
+		}
+		return img.position < cur.position
+	}
 	var n Neighbors
 	var prev, next *image
-	for _, img := range p.images {
+	for _, img := range ordered {
 		if !match(img) {
 			continue
 		}
 		n.Total++
 		switch {
-		case img.position < cur.position:
+		case beforeCur(img):
 			n.Position++
 			prev = img
 		case img == cur:
@@ -675,6 +715,7 @@ func (p *Package) detail(img *image, objects []dataset.AnnotationObject) ImageDe
 	return ImageDetail{
 		Image: p.toImage(img), Objects: nonNil(objects), Predictions: nonNil(img.m.Predictions),
 		DatasetName: img.datasetName, AnnotationError: img.annotationError,
+		AIMetadata: img.m.AIMetadata,
 	}
 }
 
@@ -764,6 +805,129 @@ func (p *Package) SetStatus(id int64, status string) (ImageDetail, error) {
 	a := readAnnotationIn(root, img.m.Annotation)
 	img.setAnnotation(a)
 	return p.detail(img, a.file.Objects), nil
+}
+
+// BatchSetStatus updates the status of all packaged images matching in and
+// writes review-progress.json atomically.
+func (p *Package) BatchSetStatus(in BatchStatusInput) (BatchStatusResult, error) {
+	if !reviewfile.ValidStatus(in.Status) {
+		return BatchStatusResult{}, &Error{Kind: ErrInvalid, Message: "status 必须是 pending、approved 或 needs_sample"}
+	}
+	if in.AIBucket != "" && !reviewfile.ValidAIBucket(in.AIBucket) {
+		return BatchStatusResult{}, &Error{Kind: ErrInvalid, Message: "ai_bucket 参数无效"}
+	}
+	curStatus := strings.TrimSpace(in.CurrentStatus)
+	if curStatus == "" {
+		curStatus = reviewfile.StatusPending
+	}
+	switch curStatus {
+	case filterAll, reviewfile.StatusPending, reviewfile.StatusApproved, reviewfile.StatusNeedsSample, filterReviewed:
+	default:
+		return BatchStatusResult{}, &Error{Kind: ErrInvalid, Message: "current_status 参数无效"}
+	}
+	if in.AIBucket == "" && in.DatasetID <= 0 && in.MaxRiskScore == nil && len(in.ImageIDs) == 0 {
+		return BatchStatusResult{}, &Error{Kind: ErrInvalid, Message: "批量更新状态至少需要指定 ai_bucket、dataset_id、max_risk_score 或 image_ids 筛选条件之一"}
+	}
+	if in.MaxRiskScore != nil {
+		v := *in.MaxRiskScore
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+			return BatchStatusResult{}, &Error{Kind: ErrInvalid, Message: "max_risk_score 必须在 0 到 1 之间"}
+		}
+	}
+	idSet := map[int64]bool{}
+	for _, id := range in.ImageIDs {
+		idSet[id] = true
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	root, err := p.openRoot()
+	if err != nil {
+		return BatchStatusResult{}, err
+	}
+	type rollbackEntry struct {
+		img       *image
+		oldStatus string
+		oldTime   *time.Time
+	}
+	var changed []rollbackEntry
+	now := p.now().UTC().Truncate(time.Microsecond)
+	for _, img := range p.images {
+		if img.status == in.Status {
+			continue
+		}
+		switch curStatus {
+		case reviewfile.StatusPending, reviewfile.StatusApproved, reviewfile.StatusNeedsSample:
+			if img.status != curStatus {
+				continue
+			}
+		case filterReviewed:
+			if img.status == reviewfile.StatusPending {
+				continue
+			}
+		}
+		if in.AIBucket != "" && img.m.AIBucket != in.AIBucket {
+			continue
+		}
+		if in.DatasetID > 0 && img.m.DatasetID != in.DatasetID {
+			continue
+		}
+		if in.MaxRiskScore != nil && img.m.AIRiskScore > *in.MaxRiskScore {
+			continue
+		}
+		if len(idSet) > 0 && !idSet[img.m.ID] {
+			continue
+		}
+		changed = append(changed, rollbackEntry{img: img, oldStatus: img.status, oldTime: img.reviewedAt})
+		img.status = in.Status
+		if in.Status == reviewfile.StatusPending {
+			img.reviewedAt = nil
+		} else {
+			t := now
+			img.reviewedAt = &t
+		}
+	}
+	if len(changed) > 0 {
+		if err := p.writeProgress(root); err != nil {
+			for _, rb := range changed {
+				rb.img.status, rb.img.reviewedAt = rb.oldStatus, rb.oldTime
+			}
+			return BatchStatusResult{}, err
+		}
+	}
+	return BatchStatusResult{Updated: len(changed)}, nil
+}
+
+// OpenAIAsset opens a packaged heatmap or VLM review panel stored under _ai_assets/<kind>/<file>.
+func (p *Package) OpenAIAsset(kind, file string) (*os.File, os.FileInfo, error) {
+	if kind != "heatmaps" && kind != "review_panels" {
+		return nil, nil, &Error{Kind: ErrBadRequest, Message: "不支持的 AI 附件类型"}
+	}
+	raw := strings.TrimSpace(file)
+	clean := path.Base(raw)
+	if clean == "" || clean == "." || clean == ".." || clean != raw || strings.ContainsAny(raw, `/\`) {
+		return nil, nil, &Error{Kind: ErrBadRequest, Message: "文件名无效"}
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	root, err := p.openRoot()
+	if err != nil {
+		return nil, nil, err
+	}
+	rel := filepath.Join(reviewfile.AIAssetsDir, kind, clean)
+	f, err := root.Open(rel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, &Error{Kind: ErrNotFound, Message: "AI 附件文件不存在"}
+		}
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, &Error{Kind: ErrNotFound, Message: "AI 附件文件不存在"}
+	}
+	return f, fi, nil
 }
 
 // ---- progress ----

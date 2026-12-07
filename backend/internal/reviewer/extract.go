@@ -204,12 +204,32 @@ func planExtraction(zr *zip.Reader) (*extraction, error) {
 			return nil, err
 		}
 	}
+	seenAssets := map[string]bool{}
+	addAsset := func(rel string) error {
+		if rel == "" {
+			return nil
+		}
+		key := reviewfile.FoldKey(rel)
+		if seenAssets[key] {
+			return nil
+		}
+		seenAssets[key] = true
+		return add(rel, maxImageBytes, "AI 附件")
+	}
 	for _, img := range m.Images {
 		if err := add(img.Path, maxImageBytes, "图片"); err != nil {
 			return nil, err
 		}
 		if err := add(img.Annotation, dataset.MaxAnnotationBytes, "标注文件"); err != nil {
 			return nil, err
+		}
+		if err := addAsset(img.HeatmapAsset); err != nil {
+			return nil, err
+		}
+		for _, panelRel := range img.PanelAssets {
+			if err := addAsset(panelRel); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return plan, nil

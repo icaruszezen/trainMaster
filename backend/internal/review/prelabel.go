@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"slices"
@@ -19,11 +20,13 @@ import (
 // PrelabelImageInput describes one pre-annotated target image that becomes
 // part of a prelabel-generated review task.
 type PrelabelImageInput struct {
-	DatasetID  int64
-	ImageID    int64
-	Boxes      []ResultBox
-	Error      string          // non-empty when pre-annotation failed on this image
-	AIMetadata json.RawMessage // optional structured VLM rationale / mask refs
+	DatasetID   int64
+	ImageID     int64
+	Boxes       []ResultBox
+	Error       string          // non-empty when pre-annotation failed on this image
+	AIMetadata  json.RawMessage // optional structured VLM rationale / mask refs
+	AIBucket    string          // optional AI triage priority bucket (p0_leak..p3_ok)
+	AIRiskScore float64         // optional risk score [0, 1] for descending risk sorting
 }
 
 // CreatePrelabelReviewInput describes a ready review task generated
@@ -288,11 +291,21 @@ func (s *Service) CreateFromPrelabel(ctx context.Context, in CreatePrelabelRevie
 			if len(e.input.AIMetadata) > 0 && string(e.input.AIMetadata) != "null" {
 				aiMeta = []byte(e.input.AIMetadata)
 			}
+			aiBucket := strings.TrimSpace(e.input.AIBucket)
+			if aiBucket != "" && !reviewfile.ValidAIBucket(aiBucket) {
+				aiBucket = ""
+			}
+			aiRisk := e.input.AIRiskScore
+			if math.IsNaN(aiRisk) || math.IsInf(aiRisk, -1) || aiRisk < 0 {
+				aiRisk = 0
+			} else if math.IsInf(aiRisk, 1) || aiRisk > 1 {
+				aiRisk = 1
+			}
 			imgRows = append(imgRows, []any{
 				reviewID, e.ds.id, e.live.id, pos, e.live.relPath, path.Base(e.live.relPath),
 				p.Image, p.Annotation, dataset.ImageVersion(e.live.size, e.live.modTime),
 				e.live.width, e.live.height, true, infErr, predictions, objCount, labels,
-				false, annVersion, reviewfile.StatusPending, aiMeta,
+				false, annVersion, reviewfile.StatusPending, aiMeta, aiBucket, aiRisk,
 			})
 		}
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"review_images"},
@@ -300,7 +313,7 @@ func (s *Service) CreateFromPrelabel(ctx context.Context, in CreatePrelabelRevie
 				"review_id", "dataset_id", "image_id", "position", "rel_path", "file_name",
 				"package_path", "annotation_path", "image_version", "width", "height",
 				"inferred", "inference_error", "predictions", "object_count", "labels",
-				"edited", "annotation_version", "status", "ai_metadata",
+				"edited", "annotation_version", "status", "ai_metadata", "ai_bucket", "ai_risk_score",
 			}, pgx.CopyFromRows(imgRows)); err != nil {
 			return fmt.Errorf("insert prelabel review images: %w", err)
 		}

@@ -48,10 +48,11 @@ const (
 	NodeSAM3           = prelabel.ModelSAM3
 	NodeVLM            = prelabel.ModelVLM
 	NodeOpenCV         = prelabel.ModelOpenCV
-	NodeYOLO           = "yolo"
+	NodeYOLO           = prelabel.ModelYOLO
+	NodeDomainGroup    = prelabel.ModelDomainGroup
 	NodeBoxFilter      = "box_filter"
 	NodeResultMerge    = "result_merge"
-	NodeIfElse         = "if_else"
+	NodeIfElse         = prelabel.ModelIfElse
 )
 
 // Node categories for palette grouping.

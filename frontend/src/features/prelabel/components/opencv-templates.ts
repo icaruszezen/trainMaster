@@ -767,6 +767,169 @@ def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
     }
 `,
   },
+  {
+    key: "side_edge_blackhat",
+    name: "侧面边缘崩缺 + 表面黑帽缺陷检出",
+    category: "detect",
+    badge: "漏检挖掘 · 侧面 CV",
+    description:
+      "针对侧面工业工件（如镀锌件/磁材）并行检测轮廓凸包边缘凹缺（崩缺/磕伤）与工件表面形态学黑帽暗斑（裂纹/麻点/脏污），自动过滤水平倒角沟与底部暗边伪影。",
+    recommendedOutputs: ["boxes", "max_score", "box_count"],
+    defaultUserParams: {
+      blackhat_kernel: 15,
+      blackhat_thresh: 34,
+      min_area: 28,
+      max_aspect_ratio: 6.0,
+      bottom_chamfer_exclude_frac: 0.08,
+      max_boxes: 5,
+      label: "Other",
+    },
+    code: `import cv2
+import numpy as np
+import tm_cv
+
+
+def _nms_boxes(boxes: list[dict], iou_thr: float = 0.45) -> list[dict]:
+    if len(boxes) <= 1:
+        return boxes
+    ordered = sorted(boxes, key=lambda b: float(b.get("score", 0.0)), reverse=True)
+    kept: list[dict] = []
+    for b in ordered:
+        bx1, by1, bx2, by2 = b["x1"], b["y1"], b["x2"], b["y2"]
+        ba = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+        dup = False
+        for k in kept:
+            ix1, iy1 = max(bx1, k["x1"]), max(by1, k["y1"])
+            ix2, iy2 = min(bx2, k["x2"]), min(by2, k["y2"])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            ka = max(0.0, k["x2"] - k["x1"]) * max(0.0, k["y2"] - k["y1"])
+            if inter / max(ba + ka - inter, 1e-6) >= iou_thr:
+                dup = True
+                break
+        if not dup:
+            kept.append(b)
+    return kept
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    """侧面工件边缘崩缺 + 表面黑帽缺陷检出（自动过滤超宽水平倒角沟与底部暗边伪影）。"""
+    img = inputs["image"]
+    h, w = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+
+    bh_kernel = max(5, int(params.get("blackhat_kernel", 15) or 15) | 1)
+    bh_thresh = int(params.get("blackhat_thresh", 34) or 34)
+    min_area = max(8, int(params.get("min_area", 28) or 28))
+    max_aspect = float(params.get("max_aspect_ratio", 6.0) or 6.0)
+    bottom_exclude = float(params.get("bottom_chamfer_exclude_frac", 0.08) or 0.08)
+    max_boxes = max(1, int(params.get("max_boxes", 5) or 5))
+    label = str(params.get("label", "Other") or "Other")
+
+    # 1. Foreground workpiece mask (suppresses dark glass table reflection below part).
+    _, fg = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    border_mean = float(np.mean(np.concatenate([fg[0, :], fg[-1, :], fg[:, 0], fg[:, -1]])))
+    if border_mean > 127.0:
+        fg = 255 - fg
+    close_k = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, close_k)
+    contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    part_mask = np.zeros((h, w), dtype=np.uint8)
+    main_cnt = None
+    if contours:
+        main_cnt = max(contours, key=cv2.contourArea)
+        if float(cv2.contourArea(main_cnt)) >= 0.05 * float(h * w):
+            cv2.drawContours(part_mask, [main_cnt], -1, 255, thickness=-1)
+    if int(np.count_nonzero(part_mask)) == 0:
+        part_mask[:, :] = 255
+
+    candidates: list[dict] = []
+
+    # 2. Edge concavity / chipping detection (difference between convex hull and workpiece mask).
+    if main_cnt is not None and int(np.count_nonzero(part_mask)) < int(h * w * 0.98):
+        hull = cv2.convexHull(main_cnt)
+        hull_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(hull_mask, [hull], -1, 255, thickness=-1)
+        concavity = cv2.subtract(hull_mask, part_mask)
+        concavity = cv2.morphologyEx(
+            concavity, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        )
+        num_c, _, stats_c, _ = cv2.connectedComponentsWithStats(concavity, connectivity=8)
+        for cid in range(1, num_c):
+            x, y, bw, bh, area = [int(v) for v in stats_c[cid]]
+            if area < min_area or bw < 4 or bh < 4:
+                continue
+            aspect = float(bw) / float(max(1, bh))
+            if aspect > max_aspect:
+                continue
+            yc = (y + 0.5 * bh) / float(max(1, h))
+            if yc > (1.0 - bottom_exclude) and aspect > 3.0:
+                continue
+            score = min(0.95, 0.45 + min(0.50, float(area) / 400.0))
+            pad = 4
+            candidates.append(
+                {
+                    "x1": max(0.0, float(x - pad)),
+                    "y1": max(0.0, float(y - pad)),
+                    "x2": min(float(w), float(x + bw + pad)),
+                    "y2": min(float(h), float(y + bh + pad)),
+                    "label": label,
+                    "score": round(score, 4),
+                    "source_model": "opencv",
+                }
+            )
+
+    # 3. Surface black-hat detection (dark cracks, pits, stains, chips inside part ROI).
+    eroded = cv2.erode(part_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+    roi_mask = eroded if int(np.count_nonzero(eroded)) > 100 else part_mask
+    bh_se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bh_kernel, bh_kernel))
+    blackhat = cv2.morphologyEx(blur, cv2.MORPH_BLACKHAT, bh_se)
+    blackhat = cv2.bitwise_and(blackhat, blackhat, mask=roi_mask)
+    _, bh_bin = cv2.threshold(blackhat, bh_thresh, 255, cv2.THRESH_BINARY)
+    bh_bin = cv2.morphologyEx(
+        bh_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    )
+    bh_bin = cv2.dilate(bh_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    num_b, _, stats_b, _ = cv2.connectedComponentsWithStats(bh_bin, connectivity=8)
+    for cid in range(1, num_b):
+        x, y, bw, bh, area = [int(v) for v in stats_b[cid]]
+        if area < min_area or bw < 4 or bh < 4:
+            continue
+        if bw * bh > int(0.35 * h * w):
+            continue
+        aspect = float(bw) / float(max(1, bh))
+        if aspect > max_aspect:
+            continue
+        yc = (y + 0.5 * bh) / float(max(1, h))
+        if yc > (1.0 - bottom_exclude) and aspect > 3.0:
+            continue
+        peak_val = float(np.max(blackhat[y : y + bh, x : x + bw]))
+        score = min(0.95, 0.40 + min(0.55, peak_val / 140.0))
+        pad = 4
+        candidates.append(
+            {
+                "x1": max(0.0, float(x - pad)),
+                "y1": max(0.0, float(y - pad)),
+                "x2": min(float(w), float(x + bw + pad)),
+                "y2": min(float(h), float(y + bh + pad)),
+                "label": label,
+                "score": round(score, 4),
+                "source_model": "opencv",
+            }
+        )
+
+    final_boxes = _nms_boxes(candidates, iou_thr=0.45)[:max_boxes]
+    max_sc = max((float(b["score"]) for b in final_boxes), default=0.0)
+    return {
+        "boxes": final_boxes,
+        "max_score": round(max_sc, 4),
+        "scalars": {
+            "box_count": len(final_boxes),
+            "edge_blackhat_candidates": len(candidates),
+        },
+    }
+`,
+  },
 ]
 
 export function findOpenCVTemplate(key: string): OpenCVCodeTemplate | undefined {

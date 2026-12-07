@@ -4,10 +4,12 @@
  * 合并时自动刷新。
  */
 import { useMemo, useState, type ReactNode } from "react"
-import { useQuery } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
+  ArrowDownWideNarrow,
   ArrowLeft,
   Boxes,
+  CheckCheck,
   CircleCheck,
   CircleDashed,
   Download,
@@ -31,6 +33,15 @@ import { toast } from "sonner"
 import { PageHeader } from "@/components/page-header"
 import { StatCard } from "@/components/stat-card"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -63,16 +74,25 @@ import { TaskProgress } from "@/features/datasets/task-progress"
 import { RECYCLE_BIN_PATH } from "@/features/recycle-bin/recycle-format"
 import { CopyButton } from "@/features/training/command-block"
 import {
+  AI_BUCKET_META,
+  AI_BUCKET_ORDER,
+  hasAIBucketCounts,
+  totalAIBucketCounts,
+} from "@/features/reviews/ai-triage"
+import {
   REVIEW_TOOL_DOWNLOAD_URL,
+  refreshReviewContent,
   reviewQuery,
+  reviewSource,
   reviewToolQuery,
   type Review,
   type ReviewDataset,
   type ReviewMerge,
 } from "@/features/reviews/api"
+import { batchMarkReviewImages } from "@/features/reviews/editor-api"
 import { MergeDialog, useFinishedMerges } from "@/features/reviews/merge-dialog"
 import { DownloadPackageDialog } from "@/features/reviews/package-dialog"
-import { parseId } from "@/features/reviews/params"
+import { parseId, reviewWorkspacePath } from "@/features/reviews/params"
 import {
   ReviewActionsMenu,
   useReviewActions,
@@ -116,6 +136,7 @@ import {
   percentOf,
 } from "@/lib/format"
 import { imgSizeText } from "@/features/models/yolo-versions"
+import { cn } from "@/lib/utils"
 
 export function ReviewDetailPage() {
   const { reviewId } = useParams()
@@ -289,6 +310,7 @@ function ReviewDetail({ id }: { id: number }) {
       )}
 
       <ReviewCountsGrid review={review} />
+      <AITriageBreakdownCard review={review} />
       <DatasetsCard review={review} onMerge={openMerge} />
 
       <div className="grid gap-6 lg:grid-cols-2">
@@ -1121,6 +1143,147 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="min-w-0 break-words">{children}</dd>
     </div>
+  )
+}
+
+function AITriageBreakdownCard({ review }: { review: Review }) {
+  const bucketCounts = review.counts.bucket_counts ?? null
+  const [confirmP3, setConfirmP3] = useState(false)
+  const qc = useQueryClient()
+  const batchP3 = useMutation({
+    mutationFn: () =>
+      batchMarkReviewImages(qc, reviewSource(review.id), {
+        status: "approved",
+        ai_bucket: "p3_ok",
+        current_status: "pending",
+      }),
+    onSuccess: (res) => {
+      setConfirmP3(false)
+      refreshReviewContent(review.id)
+      if (res.updated > 0) {
+        toast.success(`已一键通过 ${formatNumber(res.updated)} 张 P3 高置信 OK 图片`)
+      } else {
+        toast.info("没有待审核的 P3 高置信 OK 图片")
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "批量通过失败")
+    },
+  })
+
+  if (!hasAIBucketCounts(bucketCounts) || !bucketCounts) {
+    return null
+  }
+  const totalTagged = totalAIBucketCounts(bucketCounts)
+  const p0Count = bucketCounts.p0_leak ?? 0
+  const p3Count = bucketCounts.p3_ok ?? 0
+
+  return (
+    <Card className="min-w-0 gap-4">
+      <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <CardTitle className="flex items-center gap-2">
+            <Sparkles className="size-4 text-primary" />
+            AI 漏检分级与优先复核队列
+          </CardTitle>
+          <CardDescription>
+            已按漏检风险与 VLM 复核结果划分为 5 档分桶，点击任意分桶即可按风险倒序进入审图工作台。
+          </CardDescription>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {p3Count > 0 && review.counts.pending > 0 && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setConfirmP3(true)}
+            >
+              <CheckCheck />
+              一键通过 P3 高置信 OK
+            </Button>
+          )}
+          <Button size="sm" asChild>
+            <Link
+              to={reviewWorkspacePath(
+                review.id,
+                p0Count > 0
+                  ? { aiBucket: "p0_leak", sort: "risk_desc" }
+                  : { sort: "risk_desc" }
+              )}
+            >
+              <ArrowDownWideNarrow />
+              {p0Count > 0 ? "优先复核 P0 漏检" : "按风险倒序审图"}
+            </Link>
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        {AI_BUCKET_ORDER.map((bucket) => {
+          const meta = AI_BUCKET_META[bucket]
+          const count = bucketCounts[bucket] ?? 0
+          const share =
+            totalTagged > 0 ? Math.round((count / totalTagged) * 100) : 0
+          return (
+            <Link
+              key={bucket}
+              to={reviewWorkspacePath(review.id, {
+                aiBucket: bucket,
+                sort: "risk_desc",
+              })}
+              className="group grid gap-1.5 rounded-lg border bg-card p-3 transition hover:border-primary/50 hover:bg-muted/40"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium",
+                    meta.badge
+                  )}
+                >
+                  <span
+                    className={cn("size-1.5 rounded-full", meta.dot)}
+                    aria-hidden
+                  />
+                  {meta.label}
+                </span>
+                <span className="text-[11px] text-muted-foreground tabular-nums">
+                  {share}%
+                </span>
+              </div>
+              <div className="text-xl font-semibold tracking-tight tabular-nums">
+                {formatNumber(count)}
+                <span className="ml-1 text-xs font-normal text-muted-foreground">
+                  张
+                </span>
+              </div>
+              <p className="line-clamp-2 text-[11px] leading-snug text-muted-foreground">
+                {meta.description}
+              </p>
+            </Link>
+          )
+        })}
+      </CardContent>
+
+      <AlertDialog open={confirmP3} onOpenChange={setConfirmP3}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>一键通过 P3 高置信 OK 图片？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将把本审图任务中所有处于“待审核”状态的 P3 高置信 OK 图片（当前分桶共{" "}
+              {formatNumber(p3Count)} 张）标记为“已审核”。已经标为“需加样”或“已审核”的图片不会被修改。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={batchP3.isPending}>取消</AlertDialogCancel>
+            <Button
+              onClick={() => batchP3.mutate()}
+              disabled={batchP3.isPending}
+            >
+              {batchP3.isPending && <Spinner aria-hidden />}
+              确认批量通过
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </Card>
   )
 }
 

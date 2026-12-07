@@ -7,7 +7,9 @@ import { parseId } from "@/features/annotation/workspace-params"
 import {
   ALL_REVIEW_IMAGES,
   reviewImageFilterParams,
+  type ReviewAIBucket,
   type ReviewImageFilters,
+  type ReviewImageSort,
   type ReviewStatusFilter,
 } from "@/features/reviews/api"
 
@@ -34,6 +36,15 @@ const INFERENCE_VALUES: readonly ReviewImageFilters["inference"][] = [
   "all",
   "failed",
 ]
+const AI_BUCKET_VALUES: readonly ("all" | ReviewAIBucket)[] = [
+  "all",
+  "p0_leak",
+  "p1_suspect",
+  "p2_yolo_fp",
+  "p2_yolo_ok",
+  "p3_ok",
+]
+const SORT_VALUES: readonly ReviewImageSort[] = ["position", "risk_desc"]
 
 function oneOf<T extends string>(
   value: string | null,
@@ -48,7 +59,7 @@ function oneOf<T extends string>(
 export function parseReviewFilters(
   params: URLSearchParams
 ): ReviewImageFilters {
-  return {
+  const filters: ReviewImageFilters = {
     status: oneOf(params.get("status"), STATUS_VALUES),
     datasetId: parseId(params.get("dataset_id")),
     label: params.get("label") ?? "",
@@ -57,6 +68,15 @@ export function parseReviewFilters(
     boxes: oneOf(params.get("boxes"), BOXES_VALUES),
     inference: oneOf(params.get("inference"), INFERENCE_VALUES),
   }
+  const aiBucket = oneOf(params.get("ai_bucket"), AI_BUCKET_VALUES)
+  if (aiBucket !== "all") {
+    filters.aiBucket = aiBucket
+  }
+  const sort = oneOf(params.get("sort"), SORT_VALUES)
+  if (sort !== "position") {
+    filters.sort = sort
+  }
+  return filters
 }
 
 /** 地址栏中筛选条件的参数名。 */
@@ -68,6 +88,8 @@ const FILTER_PARAMS = [
   "edited",
   "boxes",
   "inference",
+  "ai_bucket",
+  "sort",
 ] as const
 
 /**

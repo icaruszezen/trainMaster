@@ -533,7 +533,7 @@ func ValidateGraph(raw Graph) ValidationResult {
 			}
 			strat := strings.ToLower(strings.TrimSpace(stringParam(n.Params, "strategy", "mask_union")))
 			switch strat {
-			case "mask_union", "mask_intersection", "union", "intersection", "nms", "wbf", "concat":
+			case "mask_union", "mask_intersection", "union", "intersection", "nms", "wbf", "concat", "prefer_consensus", "triage_merge":
 			default:
 				addErr("merge_invalid_strategy", n.ID, "", "", fmt.Sprintf("多路结果合并节点「%s」的融合策略无效：%s", n.Title, strat))
 			}
@@ -806,7 +806,7 @@ func compilePrelabel(
 			endNode = n
 		default:
 			spec, ok := FindNodeSpec(n.Type)
-			if !ok || (!spec.IsPrelabelModel && n.Type != NodeBoxFilter && n.Type != NodeResultMerge) {
+			if !ok || (!spec.IsPrelabelModel && n.Type != NodeBoxFilter && n.Type != NodeResultMerge && n.Type != NodeIfElse) {
 				if !slices.Contains(nonPrelabelTypes, spec.ShortName) && spec.ShortName != "" {
 					nonPrelabelTypes = append(nonPrelabelTypes, spec.ShortName)
 				}
@@ -815,7 +815,7 @@ func compilePrelabel(
 	}
 
 	if len(nonPrelabelTypes) > 0 {
-		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含非预标注扩展节点（%s），当前智能预标注批量引擎仅支持内置 AI 模型、OpenCV Python、框后处理与多路结果合并节点", strings.Join(nonPrelabelTypes, "、")))
+		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含非预标注扩展节点（%s），当前智能预标注批量引擎仅支持内置 AI 模型、YOLO 仓库模型、工况分组、OpenCV Python、条件分流、框后处理与多路结果合并节点", strings.Join(nonPrelabelTypes, "、")))
 	}
 	if endCount != 1 || endNode == nil {
 		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含 %d 个结束节点（智能预标注批量任务仅支持单终点汇总交付）", endCount))
@@ -882,10 +882,10 @@ func compilePrelabel(
 		}
 	}
 
-	// Compute whether graph contains any parallel fan-out / fan-in.
+	// Compute whether graph contains any parallel fan-out / fan-in or conditional routing.
 	isDAG := false
 	for _, n := range chain {
-		if len(outEdges[n.ID]) > 1 || len(inEdges[n.ID]) > 1 || n.Type == NodeResultMerge {
+		if len(outEdges[n.ID]) > 1 || len(inEdges[n.ID]) > 1 || n.Type == NodeResultMerge || n.Type == NodeIfElse {
 			isDAG = true
 			break
 		}
@@ -895,6 +895,72 @@ func compilePrelabel(
 	chainIdxByID := make(map[string]int, len(chain))
 	for i, n := range chain {
 		chainIdxByID[n.ID] = i
+	}
+
+	// Precompute branch reachability for every if_else node so downstream steps on an
+	// exclusive true/false branch receive exact RouteGuards while convergence nodes do not.
+	type ifBranchReach struct {
+		stepIdx    int
+		trueReach  map[string]bool
+		falseReach map[string]bool
+	}
+	reachFromHandle := func(ifNodeID, handle string) map[string]bool {
+		seen := map[string]bool{}
+		q := []string{}
+		for _, e := range outEdges[ifNodeID] {
+			if e.SourceHandle == handle && !seen[e.Target] {
+				seen[e.Target] = true
+				q = append(q, e.Target)
+			}
+		}
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			for _, e := range outEdges[cur] {
+				if !seen[e.Target] {
+					seen[e.Target] = true
+					q = append(q, e.Target)
+				}
+			}
+		}
+		return seen
+	}
+	var ifReaches []ifBranchReach
+	for idx, n := range chain {
+		if n.Type == NodeIfElse {
+			ifReaches = append(ifReaches, ifBranchReach{
+				stepIdx:    idx,
+				trueReach:  reachFromHandle(n.ID, HandleTrue),
+				falseReach: reachFromHandle(n.ID, HandleFalse),
+			})
+		}
+	}
+
+	// Resolve image passthrough through DomainGroup nodes back to Start or upstream OpenCV.
+	var resolveImageSource func(nodeID string, maxIdx int, depth int) (*int, bool)
+	resolveImageSource = func(nodeID string, maxIdx int, depth int) (*int, bool) {
+		if depth > len(chain)+2 {
+			return nil, false
+		}
+		if nodeID == startNode.ID {
+			return nil, true
+		}
+		srcIdx, inChain := chainIdxByID[nodeID]
+		if !inChain || srcIdx >= maxIdx {
+			return nil, false
+		}
+		srcNode := chain[srcIdx]
+		if srcNode.Type == NodeOpenCV {
+			idxCopy := srcIdx
+			return &idxCopy, true
+		}
+		if srcNode.Type == NodeDomainGroup {
+			if upImg, ok := srcNode.Inputs["image"]; ok && upImg.Mode == BindRef && upImg.SourceNodeID != "" {
+				return resolveImageSource(upImg.SourceNodeID, srcIdx, depth+1)
+			}
+			return nil, true
+		}
+		return nil, false
 	}
 
 	// Helper: check if srcID is a strict topological ancestor of dstID.
@@ -931,22 +997,46 @@ func compilePrelabel(
 				delete(params, "preset_id")
 			}
 		}
+		if n.Type == NodeYOLO {
+			if n.Binding.WarehouseModelID != nil && *n.Binding.WarehouseModelID > 0 {
+				params["model_id"] = *n.Binding.WarehouseModelID
+			}
+		}
+		if n.Type == NodeIfElse {
+			rawConds := extractConditions(n.Params)
+			compiled := make([]prelabel.CompiledCondition, 0, len(rawConds))
+			for _, rc := range rawConds {
+				srcIdx, ok := chainIdxByID[rc.SourceNodeID]
+				if !ok || srcIdx >= i {
+					comp.Reasons = append(comp.Reasons, fmt.Sprintf("条件分支节点「%s」引用的判断来源节点 %s 不在当前执行链上游", n.Title, rc.SourceNodeID))
+					continue
+				}
+				compiled = append(compiled, prelabel.CompiledCondition{
+					SourceStepIndex: srcIdx,
+					SourceOutput:    rc.SourceOutput,
+					Operator:        rc.Operator,
+					Value:           string(rc.Value),
+				})
+			}
+			params["compiled_conditions"] = compiled
+		}
 		if n.Type == NodeOpenCV {
 			if pB, ok := n.Inputs["prompt"]; ok && pB.Mode == BindStatic && pB.StaticValue != nil {
 				params["prompt"] = fmt.Sprint(pB.StaticValue)
 			}
 		}
 
-		// Verify image input references Start's original image OR an upstream OpenCV node's output image.
+		// Verify image input references Start's original image, an upstream OpenCV node's output image,
+		// or a passthrough DomainGroup node.
 		var imageSourceStep *int
 		if imgB, ok := n.Inputs["image"]; ok && imgB.Mode == BindRef && imgB.SourceNodeID != "" {
 			if imgB.SourceNodeID != startNode.ID {
-				srcIdx, inChain := chainIdxByID[imgB.SourceNodeID]
-				if inChain && srcIdx < i && chain[srcIdx].Type == NodeOpenCV && imgB.SourceOutput == "image" {
-					idxCopy := srcIdx
-					imageSourceStep = &idxCopy
+				if imgB.SourceOutput != "image" {
+					comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的目标图片输入仅支持绑定「开始」原图、工况分组透传图或上游 OpenCV 节点的「处理后图片 (image)」输出", n.Title))
+				} else if resolved, okImg := resolveImageSource(imgB.SourceNodeID, i, 0); okImg {
+					imageSourceStep = resolved
 				} else {
-					comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的目标图片输入仅支持绑定「开始」原图或上游 OpenCV 节点的「处理后图片 (image)」输出", n.Title))
+					comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的目标图片输入仅支持绑定「开始」原图、工况分组透传图或上游 OpenCV 节点的「处理后图片 (image)」输出", n.Title))
 				}
 			}
 		}
@@ -1095,19 +1185,21 @@ func compilePrelabel(
 			params["enabled_inputs"] = normEnabled
 			params["branch_labels"] = normLabels
 
-			// Attach nearest upstream heatmap-producing ancestor so mask merge preserves heat_stats.
-			for prev := i - 1; prev >= 0; prev-- {
-				pm := chain[prev].Type
-				emitsHM := (pm != NodeOpenCV && prelabel.ModelProducesHeatmaps(pm)) ||
-					(pm == NodeOpenCV && nodeOutputs[chain[prev].ID]["heatmap"].Enabled)
-				if emitsHM && isAncestor(chain[prev].ID, n.ID) {
-					idxCopy := prev
-					heatmapSourceStep = &idxCopy
-					break
-				}
-			}
 			strat := strings.ToLower(strings.TrimSpace(stringParam(params, "strategy", "mask_union")))
 			if strat == "mask_union" || strat == "mask_intersection" || strat == "union" || strat == "intersection" {
+				// Attach nearest upstream heatmap-producing ancestor so pixel-mask merge preserves heat_stats.
+				// Box-only merges (nms/wbf/concat/prefer_consensus/triage_merge) never consume raw heatmaps
+				// and must NOT pin an anomaly branch when the user disables it via enabled_inputs.
+				for prev := i - 1; prev >= 0; prev-- {
+					pm := chain[prev].Type
+					emitsHM := (pm != NodeOpenCV && prelabel.ModelProducesHeatmaps(pm)) ||
+						(pm == NodeOpenCV && nodeOutputs[chain[prev].ID]["heatmap"].Enabled)
+					if emitsHM && isAncestor(chain[prev].ID, n.ID) {
+						idxCopy := prev
+						heatmapSourceStep = &idxCopy
+						break
+					}
+				}
 				comp.ProducesMasks = true
 			}
 		}
@@ -1138,6 +1230,20 @@ func compilePrelabel(
 			comp.SuggestedBoxSrc = prelabel.BoxSourceDatasetBase
 		}
 
+		var routeGuards []prelabel.RouteGuard
+		for _, ir := range ifReaches {
+			if ir.stepIdx >= i {
+				continue
+			}
+			inT := ir.trueReach[n.ID]
+			inF := ir.falseReach[n.ID]
+			if inT && !inF {
+				routeGuards = append(routeGuards, prelabel.RouteGuard{IfStepIndex: ir.stepIdx, Branch: HandleTrue})
+			} else if inF && !inT {
+				routeGuards = append(routeGuards, prelabel.RouteGuard{IfStepIndex: ir.stepIdx, Branch: HandleFalse})
+			}
+		}
+
 		step := prelabel.PipelineStep{
 			StepIndex:           i,
 			NodeKey:             n.ID,
@@ -1152,15 +1258,16 @@ func compilePrelabel(
 			PointsSourceStep:    pointsSourceStep,
 			MergeSourceSteps:    mergeSourceSteps,
 			MergeSourceLabels:   mergeSourceLabels,
+			RouteGuards:         routeGuards,
 		}
 		if spec.IsLocalModel {
 			switch n.Binding.Mode {
 			case "service":
-				if n.Type != NodeOpenCV && n.Binding.ServiceID != nil && *n.Binding.ServiceID > 0 {
+				if n.Type != NodeOpenCV && n.Type != NodeYOLO && n.Type != NodeDomainGroup && n.Binding.ServiceID != nil && *n.Binding.ServiceID > 0 {
 					sid := *n.Binding.ServiceID
 					step.ServiceID = &sid
 				}
-			case "node":
+			case "node", "warehouse_model":
 				if n.Binding.NodeID != nil && *n.Binding.NodeID > 0 {
 					nid := *n.Binding.NodeID
 					step.NodeID = &nid

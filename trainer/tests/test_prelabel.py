@@ -213,11 +213,17 @@ def test_probe_capabilities(tmp_path: Path) -> None:
         "sam2",
         "sam3",
         "opencv",
+        "yolo",
+        "domain_group",
     }
     assert caps["dinov2"]["runtime_ready"] is True
     assert caps["dinov2"]["weights_ready"] is True
     assert caps["opencv"]["runtime_ready"] is True
     assert caps["opencv"]["weights_ready"] is True
+    assert caps["yolo"]["runtime_ready"] is True
+    assert caps["yolo"]["weights_ready"] is True
+    assert caps["domain_group"]["runtime_ready"] is True
+    assert caps["domain_group"]["weights_ready"] is True
     assert caps["sam3"]["runtime_ready"] is True
     assert caps["sam3"]["weights_ready"] is True
     assert caps["yoloe26"]["weights_ready"] is True
@@ -871,3 +877,367 @@ def test_subspacead_and_musc_math_kernels() -> None:
     # Single-image fallback works cleanly without crashing.
     single_maps = worker.musc_score_batch([grids[0]], r_list=(1, 3))
     assert len(single_maps) == 1 and float(single_maps[0][2, 2]) > float(np.median(single_maps[0]))
+
+
+def test_groundingdino_capability_probe_classic_vs_hf(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "groundingdino_swint_ogc.pth").write_bytes(b"weights")
+    bert_dir = models_dir / "bert-base-uncased"
+    bert_dir.mkdir()
+    (bert_dir / "config.json").write_bytes(b"{}")
+
+    # Classic weights present, groundingdino package missing -> runtime_ready MUST be False.
+    def probe_missing_gdino(_py: str, mods: tuple[str, ...]) -> list[str]:
+        return [m for m in mods if m == "groundingdino"]
+
+    caps_classic = registry.probe_capabilities(
+        models_dir, venvs_dir=tmp_path / "no-venvs", module_probe=probe_missing_gdino
+    )
+    assert caps_classic["groundingdino"]["weights_ready"] is True
+    assert caps_classic["groundingdino"]["runtime_ready"] is False
+    assert "groundingdino" in caps_classic["groundingdino"]["missing"]
+    assert "groundingdino-hf" in caps_classic["groundingdino"]["reason"]
+
+    # Adding HuggingFace groundingdino-hf/ directory removes classic package requirement.
+    hf_dir = models_dir / "groundingdino-hf"
+    hf_dir.mkdir()
+    (hf_dir / "config.json").write_bytes(b"{}")
+    caps_hf = registry.probe_capabilities(
+        models_dir, venvs_dir=tmp_path / "no-venvs", module_probe=probe_missing_gdino
+    )
+    assert caps_hf["groundingdino"]["weights_ready"] is True
+    assert caps_hf["groundingdino"]["runtime_ready"] is True
+    assert caps_hf["groundingdino"]["missing"] == []
+
+
+def test_domain_group_clustering_modes() -> None:
+    assert worker.extract_folder_key("NG/camera_4_train/001.jpg") == "NG/camera_4_train"
+    assert worker.extract_folder_key("single.jpg") == "root"
+
+    # Build 2 camera folders using realistic Go ListStepImages shape: rel_path carries folders,
+    # while file_name is only the basename (path.Base(rel_path)).
+    items: list[dict[str, Any]] = []
+    for i in range(12):
+        items.append(
+            {
+                "id": 100 + i,
+                "rel_path": f"NG/cam4/small_{i}.jpg",
+                "file_name": f"small_{i}.jpg",
+                "width": 400,
+                "height": 340,
+                "embedding": [1.0, 0.0, 0.0, 0.0],
+            }
+        )
+    for i in range(12):
+        items.append(
+            {
+                "id": 200 + i,
+                "rel_path": f"NG/cam4/large_{i}.jpg",
+                "file_name": f"large_{i}.jpg",
+                "width": 520,
+                "height": 500,
+                "embedding": [0.0, 1.0, 0.0, 0.0],
+            }
+        )
+    for i in range(16):
+        items.append(
+            {
+                "id": 300 + i,
+                "rel_path": f"NG/cam5/uni_{i}.jpg",
+                "file_name": f"uni_{i}.jpg",
+                "width": 450,
+                "height": 420,
+                "embedding": [0.0, 0.0, 1.0, 0.0],
+            }
+        )
+
+    # 1. folder mode must use rel_path (NOT basename file_name which would collapse to "root").
+    by_folder = worker.assign_domain_groups(items, mode="folder")
+    assert by_folder[100] == "NG/cam4"
+    assert by_folder[200] == "NG/cam4"
+    assert by_folder[300] == "NG/cam5"
+
+    # 2. folder_and_visual (and legacy alias "hybrid") splits cam4 into 2 pure clusters and keeps cam5 unsplit.
+    for m in ("folder_and_visual", "hybrid"):
+        mixed = worker.assign_domain_groups(
+            items, mode=m, clusters_per_folder=3, min_cluster_size=8
+        )
+        cam4_small_groups = {mixed[100 + i] for i in range(12)}
+        cam4_large_groups = {mixed[200 + i] for i in range(12)}
+        cam5_groups = {mixed[300 + i] for i in range(16)}
+        assert len(cam4_small_groups) == 1
+        assert len(cam4_large_groups) == 1
+        assert cam4_small_groups != cam4_large_groups
+        assert cam5_groups == {"NG/cam5"}
+
+    # 3. auto_visual (and legacy alias "visual_kmeans") separates all 3 specs cleanly.
+    for m in ("auto_visual", "visual_kmeans"):
+        vis = worker.assign_domain_groups(items, mode=m, max_clusters=3, min_cluster_size=8)
+        assert len({vis[100], vis[200], vis[300]}) == 3
+
+
+def test_prelabel_step_yolo_domain_group_and_bootstrap_ok(tmp_path: Path) -> None:
+    # Build a fake worker that supports yolo, domain_group (extract_embeddings),
+    # bootstrap_ok, infer_musc_fallback, and reports thread-cap env vars.
+    fake_script = tmp_path / "fake_triage_worker.py"
+    fake_script.write_text(
+        """
+import json, os, sys
+from pathlib import Path
+
+spec = json.loads(sys.argv[sys.argv.index("--spec") + 1])
+model = spec["model"]
+sys.stdout.write(json.dumps({
+    "ready": True,
+    "model": model,
+    "device": "cpu",
+    "omp": os.environ.get("OMP_NUM_THREADS", ""),
+    "openblas": os.environ.get("OPENBLAS_NUM_THREADS", ""),
+    "model_path_exists": bool(spec.get("model_path") and Path(spec["model_path"]).is_file()),
+}) + "\\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    if not raw.strip():
+        break
+    req = json.loads(raw)
+    cmd = req.get("cmd")
+    if cmd == "extract_embeddings":
+        out = []
+        for it in req.get("items") or []:
+            emb = [1.0, 0.0, 0.0] if "small" in it["path"] else [0.0, 1.0, 0.0]
+            out.append({"id": it["id"], "ok": True, "width": 400, "height": 350, "embedding": emb})
+        sys.stdout.write(json.dumps({"id": req["id"], "ok": True, "results": out}) + "\\n")
+        sys.stdout.flush()
+        continue
+    if cmd == "bootstrap_ok":
+        cands = req.get("candidate_paths") or []
+        keep = max(1, int(len(cands) * float(req.get("keep_ratio", 0.7))))
+        sys.stdout.write(json.dumps({
+            "id": req["id"],
+            "ok": True,
+            "selected_indices": list(range(keep)),
+            "memory_bank_size": keep,
+            "calibration": {"method": "p99", "threshold": 0.42},
+        }) + "\\n")
+        sys.stdout.flush()
+        continue
+    if cmd == "infer_musc_fallback":
+        out = []
+        for it in req.get("items") or []:
+            out.append({
+                "id": it["id"],
+                "ok": True,
+                "width": 400,
+                "height": 350,
+                "boxes": [
+                    {
+                        "x1": 5,
+                        "y1": 5,
+                        "x2": 25,
+                        "y2": 25,
+                        "label": "defect",
+                        "score": 0.61,
+                        "source_model": "musc",
+                    }
+                ],
+                "max_score": 0.61,
+                "fallback": "musc",
+            })
+        sys.stdout.write(json.dumps({"id": req["id"], "ok": True, "results": out}) + "\\n")
+        sys.stdout.flush()
+        continue
+    excl = (req.get("params") or {}).get("_exclude_ok_index")
+    nearest_idx = 1 if excl == 0 else 0
+    sys.stdout.write(json.dumps({
+        "id": req["id"],
+        "ok": True,
+        "width": 400,
+        "height": 350,
+        "boxes": [{"x1": 10, "y1": 10, "x2": 50, "y2": 50, "label": "KeShang", "score": 0.77, "source_model": model}],
+        "max_score": 0.77,
+        "nearest_ok_index": nearest_idx,
+        "nearest_ok_score": 0.96,
+        "scalars": {"box_count": 1, "max_conf": 0.77},
+    }) + "\\n")
+    sys.stdout.flush()
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    cmd = [sys.executable, str(fake_script)]
+
+    # Verify thread env defaults on PrelabelWorkerProcess.start()
+    wp = prelabel_tasks.PrelabelWorkerProcess(
+        model_key="yolo", state_dir=tmp_path / "state-env", command=cmd
+    )
+    ready = wp.start({"model": "yolo", "params": {}})
+    wp.close()
+    assert ready["omp"] == "4"
+    assert ready["openblas"] == "4"
+
+    # 1. YOLO warehouse model step downloads model_url and forwards boxes
+    yolo_bytes = b"fake-yolo-pt-bytes"
+    client_yolo = _DummyClient(
+        pages=[
+            {
+                "items": [{"id": 1, "file_name": "a.jpg", "url": "/img/1", "boxes": []}],
+                "remaining": 1,
+            },
+            {"items": [], "remaining": 0},
+        ],
+        files={"/model/9/file": yolo_bytes},
+    )
+    yolo_task = {
+        "kind": prelabel.KIND_STEP,
+        "id": 11,
+        "step_index": 0,
+        "model": "yolo",
+        "params": {"conf": 0.05},
+        "model_url": "/model/9/file",
+        "warehouse_model": {"id": 9, "file_name": "best.pt", "size_bytes": len(yolo_bytes)},
+        "images_url": "/step/images",
+        "results_url": "/step/results",
+        "complete_url": "/step/complete",
+        "fail_url": "/step/fail",
+    }
+    res_yolo = prelabel_tasks.PrelabelStepTask(
+        yolo_task, client=client_yolo, node_key="k", state_dir=tmp_path / "st-yolo", command=cmd
+    ).run()
+    assert res_yolo == "succeeded"
+    yolo_posts = [p for path, p in client_yolo.posts if path == "/step/results"]
+    assert yolo_posts[0]["results"][0]["boxes"][0]["source_model"] == "yolo"
+
+    # 2. DomainGroup two-pass global clustering step with realistic rel_path + basename file_name.
+    dg_items = [
+        {
+            "id": i,
+            "rel_path": f"NG/cam4/{'small' if i <= 6 else 'large'}_{i}.jpg",
+            "file_name": f"{'small' if i <= 6 else 'large'}_{i}.jpg",
+            "url": f"/img/{i}",
+        }
+        for i in range(1, 13)
+    ] + [
+        {
+            "id": 100 + i,
+            "rel_path": f"NG/cam5/uni_{i}.jpg",
+            "file_name": f"uni_{i}.jpg",
+            "url": f"/img/{100 + i}",
+        }
+        for i in range(1, 7)
+    ]
+    client_dg = _DummyClient(
+        pages=[{"items": dg_items, "remaining": 18}, {"items": [], "remaining": 0}]
+    )
+    dg_task = {
+        "kind": prelabel.KIND_STEP,
+        "id": 12,
+        "step_index": 0,
+        "model": "domain_group",
+        "params": {"mode": "folder_and_visual", "clusters_per_folder": 2, "min_cluster_size": 4},
+        "images_url": "/step/images",
+        "results_url": "/step/results",
+        "complete_url": "/step/complete",
+        "fail_url": "/step/fail",
+    }
+    res_dg = prelabel_tasks.PrelabelStepTask(
+        dg_task, client=client_dg, node_key="k", state_dir=tmp_path / "st-dg", command=cmd
+    ).run()
+    assert res_dg == "succeeded"
+    dg_results = [r for path, p in client_dg.posts if path == "/step/results" for r in p["results"]]
+    assert len(dg_results) == 18
+    cam4_small = {r["domain_group"] for r in dg_results if r["id"] <= 6}
+    cam4_large = {r["domain_group"] for r in dg_results if 6 < r["id"] <= 12}
+    cam5_all = {r["domain_group"] for r in dg_results if r["id"] > 100}
+    assert cam4_small != cam4_large
+    assert all(g.startswith("NG/cam4") for g in cam4_small | cam4_large)
+    assert cam5_all == {"NG/cam5"}
+
+    # 3. DINOv2 grouped + auto_bootstrap_ok: group A (>=4) bootstraps pseudo-OK & enriches nearest_ok
+    # WITHOUT self-matching (item id=1 / image_id=1001 must NOT pick image_id=1001 as its own OK ref!);
+    # group B (<4) automatically falls back to zero-OK MuSc.
+    boot_items = [
+        {
+            "id": i,
+            "dataset_id": 6,
+            "image_id": 1000 + i,
+            "rel_path": f"NG/cam4/a_{i}.jpg",
+            "file_name": f"a_{i}.jpg",
+            "domain_group": "cam4__c0",
+            "url": f"/img/{i}",
+        }
+        for i in range(1, 6)
+    ] + [
+        {
+            "id": 20 + i,
+            "dataset_id": 6,
+            "image_id": 2000 + i,
+            "rel_path": f"NG/cam5/b_{i}.jpg",
+            "file_name": f"b_{i}.jpg",
+            "domain_group": "cam5__rare",
+            "url": f"/img/{20 + i}",
+        }
+        for i in range(1, 3)
+    ]
+    client_boot = _DummyClient(
+        pages=[{"items": boot_items, "remaining": 7}, {"items": [], "remaining": 0}]
+    )
+    boot_task = {
+        "kind": prelabel.KIND_STEP,
+        "id": 13,
+        "step_index": 2,
+        "model": "dinov2",
+        "params": {
+            "method": "memory_bank",
+            "group_by": "domain_group",
+            "auto_bootstrap_ok": True,
+            "bootstrap_min_ok": 4,
+            "bootstrap_max_ok": 10,
+            "bootstrap_keep_ratio": 0.70,
+            "bootstrap_fallback": "musc",
+        },
+        "images_url": "/step/images",
+        "results_url": "/step/results",
+        "complete_url": "/step/complete",
+        "fail_url": "/step/fail",
+    }
+    res_boot = prelabel_tasks.PrelabelStepTask(
+        boot_task, client=client_boot, node_key="k", state_dir=tmp_path / "st-boot", command=cmd
+    ).run()
+    assert res_boot == "succeeded"
+    boot_results = {
+        r["id"]: r for path, p in client_boot.posts if path == "/step/results" for r in p["results"]
+    }
+    assert len(boot_results) == 7
+    # Item 1 (image_id=1001) was in active_ok_meta[0], so _exclude_ok_index=0 prevents self-match!
+    assert boot_results[1]["nearest_ok_dataset_id"] == 6
+    assert boot_results[1]["nearest_ok_image_id"] == 1002
+    assert boot_results[2]["nearest_ok_image_id"] == 1001
+    # Group B (< bootstrap_min_ok=4) fell back to zero-OK MuSc!
+    assert boot_results[21]["fallback"] == "musc"
+    assert boot_results[21]["boxes"][0]["source_model"] == "musc"
+    complete_payload = [p for path, p in client_boot.posts if path == "/step/complete"][0]
+    assert complete_payload["groups"]["cam4__c0"]["mode"] == "bootstrap_ok"
+    assert complete_payload["groups"]["cam5__rare"]["mode"] == "musc_fallback"
+
+    # 4. bootstrap_fallback="skip" skips under-populated subdomains cleanly.
+    client_skip = _DummyClient(
+        pages=[{"items": boot_items[5:], "remaining": 2}, {"items": [], "remaining": 0}]
+    )
+    skip_task = {
+        **boot_task,
+        "id": 14,
+        "params": {**boot_task["params"], "bootstrap_fallback": "skip"},
+    }
+    res_skip = prelabel_tasks.PrelabelStepTask(
+        skip_task, client=client_skip, node_key="k", state_dir=tmp_path / "st-skip", command=cmd
+    ).run()
+    assert res_skip == "succeeded"
+    skip_results = [
+        r for path, p in client_skip.posts if path == "/step/results" for r in p["results"]
+    ]
+    assert len(skip_results) == 2
+    assert all(r["ok"] and r["boxes"] == [] and r["fallback"] == "skip" for r in skip_results)
+    skip_complete = [p for path, p in client_skip.posts if path == "/step/complete"][0]
+    assert skip_complete["groups"]["cam5__rare"]["mode"] == "skip"

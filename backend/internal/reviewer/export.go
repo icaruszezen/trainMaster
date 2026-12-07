@@ -77,6 +77,10 @@ func (p *Package) Export() (ExportResult, error) {
 		img.setAnnotation(a)
 		mi := *img.m
 		mi.Status, mi.ReviewedAt, mi.Edited = img.status, img.reviewedAt, img.edited
+		// Results zips carry only review progress & edited VOC files, not bulky AI metadata or _ai_assets references.
+		mi.AIMetadata = nil
+		mi.HeatmapAsset = ""
+		mi.PanelAssets = nil
 		changedStatus := img.status != img.m.BaseStatus
 		changedVOC := a.version != img.m.BaseAnnotationVersion && a.data != nil
 		switch {

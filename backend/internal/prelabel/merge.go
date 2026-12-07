@@ -20,6 +20,156 @@ import (
 // Shared built-in OpenCV Python scripts aligned with AUTOLABEL_PIPELINE_NEW.md.
 // Exported so both prelabel workflow presets and visual pipeline builtins stay in exact sync.
 const (
+	// IndustrialSideEdgeBlackhatPyCode detects side-view edge chipping/indentation and dark
+	// surface defects (cracks, pits, stains) via contour concavity + morphological black-hat,
+	// while filtering out wide horizontal chamfer grooves and bottom dark-margin artifacts.
+	IndustrialSideEdgeBlackhatPyCode = `import cv2
+import numpy as np
+import tm_cv
+
+
+def _nms_boxes(boxes: list[dict], iou_thr: float = 0.45) -> list[dict]:
+    if len(boxes) <= 1:
+        return boxes
+    ordered = sorted(boxes, key=lambda b: float(b.get("score", 0.0)), reverse=True)
+    kept: list[dict] = []
+    for b in ordered:
+        bx1, by1, bx2, by2 = b["x1"], b["y1"], b["x2"], b["y2"]
+        ba = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+        dup = False
+        for k in kept:
+            ix1, iy1 = max(bx1, k["x1"]), max(by1, k["y1"])
+            ix2, iy2 = min(bx2, k["x2"]), min(by2, k["y2"])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            ka = max(0.0, k["x2"] - k["x1"]) * max(0.0, k["y2"] - k["y1"])
+            if inter / max(ba + ka - inter, 1e-6) >= iou_thr:
+                dup = True
+                break
+        if not dup:
+            kept.append(b)
+    return kept
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    """侧面工件边缘崩缺 + 表面黑帽缺陷检出（自动过滤超宽水平倒角沟与底部暗边伪影）。"""
+    img = inputs["image"]
+    h, w = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+
+    bh_kernel = max(5, int(params.get("blackhat_kernel", 15) or 15) | 1)
+    bh_thresh = int(params.get("blackhat_thresh", 34) or 34)
+    min_area = max(8, int(params.get("min_area", 28) or 28))
+    max_aspect = float(params.get("max_aspect_ratio", 6.0) or 6.0)
+    bottom_exclude = float(params.get("bottom_chamfer_exclude_frac", 0.08) or 0.08)
+    max_boxes = max(1, int(params.get("max_boxes", 5) or 5))
+    label = str(params.get("label", "Other") or "Other")
+
+    # 1. Foreground workpiece mask (suppresses dark glass table reflection below part).
+    _, fg = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    border_mean = float(np.mean(np.concatenate([fg[0, :], fg[-1, :], fg[:, 0], fg[:, -1]])))
+    if border_mean > 127.0:
+        fg = 255 - fg
+    close_k = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, close_k)
+    contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    part_mask = np.zeros((h, w), dtype=np.uint8)
+    main_cnt = None
+    if contours:
+        main_cnt = max(contours, key=cv2.contourArea)
+        if float(cv2.contourArea(main_cnt)) >= 0.05 * float(h * w):
+            cv2.drawContours(part_mask, [main_cnt], -1, 255, thickness=-1)
+    if int(np.count_nonzero(part_mask)) == 0:
+        part_mask[:, :] = 255
+
+    candidates: list[dict] = []
+
+    # 2. Edge concavity / chipping detection (difference between convex hull and workpiece mask).
+    if main_cnt is not None and int(np.count_nonzero(part_mask)) < int(h * w * 0.98):
+        hull = cv2.convexHull(main_cnt)
+        hull_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(hull_mask, [hull], -1, 255, thickness=-1)
+        concavity = cv2.subtract(hull_mask, part_mask)
+        concavity = cv2.morphologyEx(
+            concavity, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        )
+        num_c, _, stats_c, _ = cv2.connectedComponentsWithStats(concavity, connectivity=8)
+        for cid in range(1, num_c):
+            x, y, bw, bh, area = [int(v) for v in stats_c[cid]]
+            if area < min_area or bw < 4 or bh < 4:
+                continue
+            aspect = float(bw) / float(max(1, bh))
+            if aspect > max_aspect:
+                continue
+            yc = (y + 0.5 * bh) / float(max(1, h))
+            if yc > (1.0 - bottom_exclude) and aspect > 3.0:
+                continue
+            score = min(0.95, 0.45 + min(0.50, float(area) / 400.0))
+            pad = 4
+            candidates.append(
+                {
+                    "x1": max(0.0, float(x - pad)),
+                    "y1": max(0.0, float(y - pad)),
+                    "x2": min(float(w), float(x + bw + pad)),
+                    "y2": min(float(h), float(y + bh + pad)),
+                    "label": label,
+                    "score": round(score, 4),
+                    "source_model": "opencv",
+                }
+            )
+
+    # 3. Surface black-hat detection (dark cracks, pits, stains, chips inside part ROI).
+    eroded = cv2.erode(part_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+    roi_mask = eroded if int(np.count_nonzero(eroded)) > 100 else part_mask
+    bh_se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bh_kernel, bh_kernel))
+    blackhat = cv2.morphologyEx(blur, cv2.MORPH_BLACKHAT, bh_se)
+    blackhat = cv2.bitwise_and(blackhat, blackhat, mask=roi_mask)
+    _, bh_bin = cv2.threshold(blackhat, bh_thresh, 255, cv2.THRESH_BINARY)
+    bh_bin = cv2.morphologyEx(
+        bh_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    )
+    bh_bin = cv2.dilate(bh_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    num_b, _, stats_b, _ = cv2.connectedComponentsWithStats(bh_bin, connectivity=8)
+    for cid in range(1, num_b):
+        x, y, bw, bh, area = [int(v) for v in stats_b[cid]]
+        if area < min_area or bw < 4 or bh < 4:
+            continue
+        if bw * bh > int(0.35 * h * w):
+            continue
+        aspect = float(bw) / float(max(1, bh))
+        # Filter wide horizontal chamfer grooves (w/h > max_aspect) & lower dark chamfer strips.
+        if aspect > max_aspect:
+            continue
+        yc = (y + 0.5 * bh) / float(max(1, h))
+        if yc > (1.0 - bottom_exclude) and aspect > 3.0:
+            continue
+        peak_val = float(np.max(blackhat[y : y + bh, x : x + bw]))
+        score = min(0.95, 0.40 + min(0.55, peak_val / 140.0))
+        pad = 4
+        candidates.append(
+            {
+                "x1": max(0.0, float(x - pad)),
+                "y1": max(0.0, float(y - pad)),
+                "x2": min(float(w), float(x + bw + pad)),
+                "y2": min(float(h), float(y + bh + pad)),
+                "label": label,
+                "score": round(score, 4),
+                "source_model": "opencv",
+            }
+        )
+
+    final_boxes = _nms_boxes(candidates, iou_thr=0.45)[:max_boxes]
+    max_sc = max((float(b["score"]) for b in final_boxes), default=0.0)
+    return {
+        "boxes": final_boxes,
+        "max_score": round(max_sc, 4),
+        "scalars": {
+            "box_count": len(final_boxes),
+            "edge_blackhat_candidates": len(candidates),
+        },
+    }
+`
+
 	// IndustrialPreprocessPyCode implements optional denoising filter (mean/gaussian/bilateral)
 	// and workpiece alignment (contour/sift) with automatic inverse coordinate transform.
 	IndustrialPreprocessPyCode = `import cv2
@@ -408,6 +558,18 @@ func ResolveDisabledDAGSteps(steps []PipelineStep) {
 		if st.PointsSourceStep != nil && *st.PointsSourceStep >= 0 && *st.PointsSourceStep < idx {
 			markNeeded(*st.PointsSourceStep)
 		}
+		for _, rg := range st.RouteGuards {
+			if rg.IfStepIndex >= 0 && rg.IfStepIndex < idx {
+				markNeeded(rg.IfStepIndex)
+			}
+		}
+		if st.Model == ModelIfElse {
+			for _, cond := range ExtractCompiledConditions(st.Params) {
+				if cond.SourceStepIndex >= 0 && cond.SourceStepIndex < idx {
+					markNeeded(cond.SourceStepIndex)
+				}
+			}
+		}
 		if st.Model == ModelResultMerge && len(st.MergeSourceSteps) > 0 {
 			enabled := ParseEnabledMergeBranches(st.Params, len(st.MergeSourceSteps))
 			for bi, src := range st.MergeSourceSteps {
@@ -420,7 +582,8 @@ func ResolveDisabledDAGSteps(steps []PipelineStep) {
 		// Linear fallback: if a step has no explicit DAG source refs, depend on previous step.
 		if idx > 0 && st.ImageSourceStep == nil && st.OKSamplesSourceStep == nil &&
 			st.BoxesSourceStep == nil && st.MasksSourceStep == nil &&
-			st.HeatmapSourceStep == nil && st.PointsSourceStep == nil {
+			st.HeatmapSourceStep == nil && st.PointsSourceStep == nil &&
+			len(st.RouteGuards) == 0 && st.Model != ModelIfElse {
 			markNeeded(idx - 1)
 		}
 	}
@@ -439,6 +602,18 @@ func ResolveDisabledDAGSteps(steps []PipelineStep) {
 		markRef(st.MasksSourceStep)
 		markRef(st.HeatmapSourceStep)
 		markRef(st.PointsSourceStep)
+		for _, rg := range st.RouteGuards {
+			if rg.IfStepIndex >= 0 && rg.IfStepIndex < i {
+				consumed[rg.IfStepIndex] = true
+			}
+		}
+		if st.Model == ModelIfElse {
+			for _, cond := range ExtractCompiledConditions(st.Params) {
+				if cond.SourceStepIndex >= 0 && cond.SourceStepIndex < i {
+					consumed[cond.SourceStepIndex] = true
+				}
+			}
+		}
 		for _, src := range st.MergeSourceSteps {
 			if src >= 0 && src < i {
 				consumed[src] = true
@@ -940,7 +1115,7 @@ func MergeMultiBranchResults(
 			allRefBoxes,
 		)
 
-	case "concat":
+	case "concat", "triage_merge":
 		out := make([]Box, 0, len(allRefBoxes))
 		for i, br := range activeBranches {
 			for _, b := range br {
@@ -960,53 +1135,83 @@ func MergeMultiBranchResults(
 		out := mergeBoxesWBF(activeBranches, activeNames, iouThr, labelConflict)
 		return out, make([][]byte, len(out))
 
-	default: // "nms"
+	default: // "nms", "prefer_consensus"
 		iouThr := floatParamVal(params, "iou_threshold", 0.50)
 		if iouThr <= 0 || iouThr > 1 {
 			iouThr = 0.50
 		}
 		labelConflict := strings.ToLower(strings.TrimSpace(strParam(params, "label_conflict", "highest_score")))
-		out := mergeBoxesNMS(activeBranches, activeNames, iouThr, labelConflict)
+		preferConsensus := strategy == "prefer_consensus" || boolParam(params, "prefer_consensus", false)
+		out := mergeBoxesNMS(activeBranches, activeNames, iouThr, labelConflict, preferConsensus)
 		return out, make([][]byte, len(out))
 	}
 }
 
-func mergeBoxesNMS(branches [][]Box, branchNames []string, iouThr float64, labelConflict string) []Box {
-	pooled := make([]Box, 0)
+func mergeBoxesNMS(branches [][]Box, branchNames []string, iouThr float64, labelConflict string, preferConsensus bool) []Box {
+	type pooledItem struct {
+		box       Box
+		branchIdx int
+	}
+	pooled := make([]pooledItem, 0)
 	for i, br := range branches {
 		for _, b := range br {
 			nb := b
 			nb.Sources = mergeBoxSources(nb.Sources, branchNames[i])
-			pooled = append(pooled, nb)
+			pooled = append(pooled, pooledItem{box: nb, branchIdx: i})
 		}
 	}
 	sort.SliceStable(pooled, func(i, j int) bool {
-		if pooled[i].Score != pooled[j].Score {
-			return pooled[i].Score > pooled[j].Score
+		if pooled[i].box.Score != pooled[j].box.Score {
+			return pooled[i].box.Score > pooled[j].box.Score
 		}
-		return boxArea(pooled[i]) > boxArea(pooled[j])
+		return boxArea(pooled[i].box) > boxArea(pooled[j].box)
 	})
 	perClass := labelConflict == "keep_all"
-	kept := make([]Box, 0, len(pooled))
-	for _, b := range pooled {
+	type keptItem struct {
+		box       Box
+		branchSet map[int]bool
+	}
+	kept := make([]keptItem, 0, len(pooled))
+	for _, item := range pooled {
 		suppressed := false
 		for ki := range kept {
-			if perClass && !strings.EqualFold(kept[ki].Label, b.Label) {
+			if perClass && !strings.EqualFold(kept[ki].box.Label, item.box.Label) {
 				continue
 			}
-			if boxIoU(b, kept[ki]) >= iouThr {
-				for _, s := range b.Sources {
-					kept[ki].Sources = mergeBoxSources(kept[ki].Sources, s)
+			if boxIoU(item.box, kept[ki].box) >= iouThr {
+				for _, s := range item.box.Sources {
+					kept[ki].box.Sources = mergeBoxSources(kept[ki].box.Sources, s)
 				}
+				kept[ki].branchSet[item.branchIdx] = true
 				suppressed = true
 				break
 			}
 		}
 		if !suppressed {
-			kept = append(kept, b)
+			kept = append(kept, keptItem{
+				box:       item.box,
+				branchSet: map[int]bool{item.branchIdx: true},
+			})
 		}
 	}
-	return kept
+	if preferConsensus && len(kept) > 1 {
+		sort.SliceStable(kept, func(i, j int) bool {
+			ci := len(kept[i].branchSet) >= 2
+			cj := len(kept[j].branchSet) >= 2
+			if ci != cj {
+				return ci
+			}
+			if len(kept[i].branchSet) != len(kept[j].branchSet) {
+				return len(kept[i].branchSet) > len(kept[j].branchSet)
+			}
+			return kept[i].box.Score > kept[j].box.Score
+		})
+	}
+	out := make([]Box, len(kept))
+	for i := range kept {
+		out[i] = kept[i].box
+	}
+	return out
 }
 
 func mergeBoxesWBF(branches [][]Box, branchNames []string, iouThr float64, labelConflict string) []Box {
@@ -1112,6 +1317,11 @@ func (s *Service) runResultMergeStep(ctx context.Context, jobID int64, stepIdx i
 		return
 	}
 
+	if _, _, err := s.skipUnroutedImagesForStep(ctx, jobID, stepIdx, step); err != nil {
+		s.failJob(jobID, "处理多路汇总分支路由失败："+err.Error(), "")
+		return
+	}
+
 	var preDone int
 	_ = s.db.QueryRow(ctx, `SELECT count(*) FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index >= $2`, jobID, stepIdx).Scan(&preDone)
@@ -1211,7 +1421,14 @@ func (s *Service) runResultMergeStep(ctx context.Context, jobID int64, stepIdx i
 
 		branches := make([][]Box, len(srcSteps))
 		branchCounts := make(map[string]int, len(srcSteps))
+		nonSkippedCount := 0
+		singleNonSkippedIdx := -1
 		for bi, srcIdx := range srcSteps {
+			if isStepSnapshotSkipped(it.stepOutputs, srcIdx) {
+				branches[bi] = nil
+				branchCounts[branchLabels[bi]] = 0
+				continue
+			}
 			var bList []Box
 			if bs, ok := extractStepBoxes(it.stepOutputs, srcIdx); ok {
 				bList = bs
@@ -1222,25 +1439,41 @@ func (s *Service) runResultMergeStep(ctx context.Context, jobID int64, stepIdx i
 			branchCounts[branchLabels[bi]] = len(bList)
 			if bi < len(enabledMask) && enabledMask[bi] {
 				inputTotal += len(bList)
+				nonSkippedCount++
+				singleNonSkippedIdx = bi
 			}
 		}
 
-		var rawHM *RawHeatmap
-		hmPath := it.rawHeatmapPath
-		if step.HeatmapSourceStep != nil && *step.HeatmapSourceStep >= 0 {
-			if sp := extractStepRawHeatmap(it.stepOutputs, *step.HeatmapSourceStep); sp != "" {
-				hmPath = sp
-			}
-		}
-		if hmPath != "" {
-			if rawBytes, rerr := os.ReadFile(filepath.Join(rawDir, path.Base(hmPath))); rerr == nil {
-				if decoded, derr := DecodeRawHeatmap(rawBytes); derr == nil {
-					rawHM = &decoded
+		var merged []Box
+		var pngs [][]byte
+		strat := strings.ToLower(strings.TrimSpace(strParam(step.Params, "strategy", "mask_union")))
+		isMaskMerge := strat == "mask_union" || strat == "mask_intersection" || strat == "union" || strat == "intersection"
+		if nonSkippedCount == 1 && singleNonSkippedIdx >= 0 && (strat == "concat" || strat == "triage_merge" || boolParam(step.Params, "triage_merge", false)) {
+			// Single active branch after mutually exclusive if_else routing: preserve boxes verbatim
+			// (including VLM verdicts, vlm_conflict flags, labels, scores, masks, and heat_stats).
+			srcBoxes := branches[singleNonSkippedIdx]
+			merged = make([]Box, len(srcBoxes))
+			copy(merged, srcBoxes)
+			pngs = make([][]byte, len(merged))
+		} else {
+			var rawHM *RawHeatmap
+			if isMaskMerge {
+				hmPath := it.rawHeatmapPath
+				if step.HeatmapSourceStep != nil && *step.HeatmapSourceStep >= 0 {
+					if sp := extractStepRawHeatmap(it.stepOutputs, *step.HeatmapSourceStep); sp != "" {
+						hmPath = sp
+					}
+				}
+				if hmPath != "" {
+					if rawBytes, rerr := os.ReadFile(filepath.Join(rawDir, path.Base(hmPath))); rerr == nil {
+						if decoded, derr := DecodeRawHeatmap(rawBytes); derr == nil {
+							rawHM = &decoded
+						}
+					}
 				}
 			}
+			merged, pngs = MergeMultiBranchResults(branches, branchLabels, masksDir, rawHM, effThr, iw, ih, step.Params)
 		}
-
-		merged, pngs := MergeMultiBranchResults(branches, branchLabels, masksDir, rawHM, effThr, iw, ih, step.Params)
 		for bi := range merged {
 			if bi < len(pngs) && len(pngs[bi]) > 0 {
 				if os.MkdirAll(masksDir, 0o755) == nil {

@@ -84,6 +84,7 @@ import {
   type Notice,
 } from "@/features/annotation/side-panel"
 import { useEditorKeys } from "@/features/annotation/use-editor-keys"
+import { isViewableAIAssetUrl } from "@/features/reviews/ai-triage"
 import {
   ALL_REVIEW_IMAGES,
   fetchReviewImageAt,
@@ -307,12 +308,18 @@ export function ReviewEditorSkeleton() {
   )
 }
 
-/** 只看待审核的图片（Shift+A / Shift+D），数据集的范围不变。 */
+/** 只看待审核的图片（Shift+A / Shift+D），数据集、AI 分桶与排序保持不变。 */
 function pendingFiltersOf(filters: ReviewImageFilters): ReviewImageFilters {
   return {
     ...ALL_REVIEW_IMAGES,
     datasetId: filters.datasetId,
     status: "pending",
+    ...(filters.aiBucket && filters.aiBucket !== "all"
+      ? { aiBucket: filters.aiBucket }
+      : {}),
+    ...(filters.sort && filters.sort !== "position"
+      ? { sort: filters.sort }
+      : {}),
   }
 }
 
@@ -1160,7 +1167,10 @@ function Editor({
       </div>
     ) : null
 
-  const activeHeatmapUrl = !local ? (latest?.ai_metadata?.heatmap_url ?? null) : null
+  const rawHeatmapUrl = latest?.ai_metadata?.heatmap_url ?? null
+  const activeHeatmapUrl = isViewableAIAssetUrl(rawHeatmapUrl, local)
+    ? rawHeatmapUrl
+    : null
   const activeHeatmapLayer =
     activeHeatmapUrl && heatmapMode !== "off"
       ? {
@@ -1177,6 +1187,8 @@ function Editor({
         backLabel={backLabel}
         fileName={current?.file_name ?? "加载中…"}
         path={current?.path ?? ""}
+        aiBucket={latest?.ai_bucket}
+        aiRiskScore={latest?.ai_risk_score}
         position={position}
         total={neighbors?.total ?? null}
         positionRef={positionRef}

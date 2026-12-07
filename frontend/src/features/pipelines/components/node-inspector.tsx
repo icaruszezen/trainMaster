@@ -1044,7 +1044,9 @@ export function NodeInspector({
               )}
 
               {/* Built-in AI Prelabel models reuse ModelParamsEditor */}
-              {isPrelabelModelType(node.type) && node.type !== "opencv" && (() => {
+              {isPrelabelModelType(node.type) &&
+                node.type !== "opencv" &&
+                node.type !== "yolo" && (() => {
                 const effectiveParams =
                   node.type === "vlm"
                     ? (() => {
@@ -1411,6 +1413,12 @@ export function NodeInspector({
                           </SelectItem>
                           <SelectItem value="nms">NMS 非极大值抑制去重（框级）</SelectItem>
                           <SelectItem value="wbf">WBF 加权框融合（框级）</SelectItem>
+                          <SelectItem value="prefer_consensus">
+                            多支路共识优先（prefer_consensus）
+                          </SelectItem>
+                          <SelectItem value="triage_merge">
+                            漏检分级汇总（triage_merge · 互斥分支透传）
+                          </SelectItem>
                           <SelectItem value="concat">直接拼接保留全部框（框级）</SelectItem>
                         </SelectContent>
                       </Select>
@@ -1827,8 +1835,10 @@ export function NodeInspector({
             </div>
 
             {/* ========== OPTIONAL RUNTIME BINDING FOR LOCAL AI MODELS ========== */}
-            {spec.is_prelabel_model && spec.is_local_model && (() => {
-              const isOpenCV = node.type === "opencv"
+            {spec.is_prelabel_model &&
+              spec.is_local_model &&
+              node.type !== "yolo" && (() => {
+              const isOpenCV = node.type === "opencv" || node.type === "domain_group"
               const boundSvcId =
                 node.binding?.mode === "service" && node.binding.service_id
                   ? node.binding.service_id

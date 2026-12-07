@@ -116,6 +116,18 @@ MODEL_SPECS: dict[str, LocalModelSpec] = {
         required_modules=("cv2", "numpy"),
         weight_paths=(),
     ),
+    "yolo": LocalModelSpec(
+        key="yolo",
+        venv="prelabel-core",
+        required_modules=("torch", "ultralytics", "cv2", "numpy"),
+        weight_paths=(),
+    ),
+    "domain_group": LocalModelSpec(
+        key="domain_group",
+        venv="prelabel-core",
+        required_modules=("torch", "timm", "cv2", "numpy"),
+        weight_paths=(WeightRequirement("dinov2_vits14_pretrain.pth", optional=True),),
+    ),
 }
 
 LOCAL_MODELS = tuple(MODEL_SPECS.keys())
@@ -221,6 +233,10 @@ def _path_ready(target: Path, is_dir: bool) -> bool:
 
 def check_weights_present(models_dir: Path, spec: LocalModelSpec) -> tuple[bool, list[str]]:
     """检查模型所需权重是否就绪（支持可选权重与替代权重路径）。"""
+    # GroundingDINO supports HuggingFace format directory (groundingdino-hf/) as a
+    # self-contained alternative to classic .pth + bert-base-uncased weights.
+    if spec.key == "groundingdino" and _path_ready(models_dir / "groundingdino-hf", True):
+        return True, []
     missing: list[str] = []
     for req in spec.weight_paths:
         if req.optional:
@@ -270,10 +286,16 @@ def probe_capabilities(
     for key, spec in MODEL_SPECS.items():
         candidates = _iter_candidate_pythons(spec, venvs_dir=venvs_dir)
         py_exe = candidates[0]
-        missing_mods = probe_fn(py_exe, spec.required_modules)
+        required_mods = spec.required_modules
+        gdino_needs_classic_pkg = key == "groundingdino" and not _path_ready(
+            models_dir / "groundingdino-hf", True
+        )
+        if gdino_needs_classic_pkg and "groundingdino" not in required_mods:
+            required_mods = (*required_mods, "groundingdino")
+        missing_mods = probe_fn(py_exe, required_mods)
         if missing_mods and len(candidates) > 1:
             for alt_py in candidates[1:]:
-                alt_missing = probe_fn(alt_py, spec.required_modules)
+                alt_missing = probe_fn(alt_py, required_mods)
                 if not alt_missing:
                     py_exe = alt_py
                     missing_mods = []
@@ -283,6 +305,8 @@ def probe_capabilities(
         reason = ""
         if not runtime_ok:
             reason = f"缺少 Python 依赖：{', '.join(missing_mods)}"
+            if gdino_needs_classic_pkg and "groundingdino" in missing_mods:
+                reason += "（可安装 groundingdino 包或放置 HuggingFace 目录 groundingdino-hf/）"
         elif not weights_ok:
             reason = f"本地缺少权重：{', '.join(missing_weights)}（执行时若平台已存放将自动拉取）"
         result[key] = {

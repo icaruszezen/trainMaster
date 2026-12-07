@@ -31,6 +31,7 @@ const reviewerToolName = "trainmaster-reviewer.exe"
 type createPackageRequest struct {
 	Statuses   []string `json:"statuses"`
 	DatasetIDs []int64  `json:"dataset_ids"`
+	AIBuckets  []string `json:"ai_buckets"`
 }
 
 type packageResponse struct {
@@ -49,7 +50,9 @@ func (s *server) createReviewPackage(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSON(w, r, &req) {
 		return
 	}
-	t, err := s.reviews.CreatePackage(r.Context(), id, review.PackageInput{Statuses: req.Statuses, DatasetIDs: req.DatasetIDs})
+	t, err := s.reviews.CreatePackage(r.Context(), id, review.PackageInput{
+		Statuses: req.Statuses, DatasetIDs: req.DatasetIDs, AIBuckets: req.AIBuckets,
+	})
 	if err != nil {
 		s.reviewError(w, r, err)
 		return

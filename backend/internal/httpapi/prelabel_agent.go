@@ -24,6 +24,7 @@ func (s *server) agentPrelabelRoutes(r chi.Router) {
 			r.Get("/step-ok-images/{file}", s.agentPrelabelStepOKImageFile)
 			r.Get("/artifacts/{kind}/{file}", s.agentPrelabelJobArtifact)
 			r.Route("/steps/{stepIndex}", func(r chi.Router) {
+				r.Get("/model", s.agentPrelabelStepModel)
 				r.Get("/images", s.agentPrelabelStepImages)
 				r.Post("/progress", s.agentPrelabelStepProgress)
 				r.Post("/ok-results", s.agentPrelabelStepOKResults)
@@ -34,6 +35,7 @@ func (s *server) agentPrelabelRoutes(r chi.Router) {
 		})
 
 		r.Route("/invocations/{invocationID}", func(r chi.Router) {
+			r.Get("/model", s.agentPrelabelInvokeModel)
 			r.Post("/complete", s.agentPrelabelInvokeComplete)
 			r.Post("/fail", s.agentPrelabelInvokeFail)
 		})
@@ -139,6 +141,19 @@ func (s *server) agentPrelabelStepParams(w http.ResponseWriter, r *http.Request)
 		return 0, 0, 0, false
 	}
 	return jobID, idx, nodeID, true
+}
+
+func (s *server) agentPrelabelStepModel(w http.ResponseWriter, r *http.Request) {
+	jobID, stepIdx, nodeID, ok := s.agentPrelabelStepParams(w, r)
+	if !ok {
+		return
+	}
+	f, err := s.prelabel.OpenStepModel(r.Context(), jobID, stepIdx, nodeID)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	serveModelFile(w, r, f)
 }
 
 func (s *server) agentPrelabelStepImages(w http.ResponseWriter, r *http.Request) {
@@ -322,6 +337,23 @@ func (s *server) agentPrelabelStepFail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *server) agentPrelabelInvokeModel(w http.ResponseWriter, r *http.Request) {
+	nodeID, ok := s.agentPrelabelNode(w, r)
+	if !ok {
+		return
+	}
+	invID, ok := pathIDOr404(w, r, "invocationID", "单图调用记录不存在")
+	if !ok {
+		return
+	}
+	f, err := s.prelabel.OpenInvokeModel(r.Context(), invID, nodeID)
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	serveModelFile(w, r, f)
 }
 
 func (s *server) agentPrelabelInvokeComplete(w http.ResponseWriter, r *http.Request) {

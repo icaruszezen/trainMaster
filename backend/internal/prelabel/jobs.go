@@ -63,7 +63,7 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 		if st.Model == ModelResultMerge {
 			strat := strings.ToLower(strings.TrimSpace(strParam(params, "strategy", "mask_union")))
 			switch strat {
-			case "mask_union", "mask_intersection", "nms", "wbf", "concat":
+			case "mask_union", "mask_intersection", "nms", "wbf", "concat", "prefer_consensus", "triage_merge":
 				params["strategy"] = strat
 			case "union":
 				params["strategy"] = "mask_union"
@@ -103,7 +103,7 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 		}
 		var svcID *int64
 		if st.ServiceID != nil && *st.ServiceID > 0 {
-			if st.Model == ModelOpenCV || st.Model == ModelBoxFilter || st.Model == ModelResultMerge {
+			if st.Model == ModelOpenCV || st.Model == ModelBoxFilter || st.Model == ModelResultMerge || st.Model == ModelYOLO || st.Model == ModelDomainGroup || st.Model == ModelIfElse {
 				return nil, newError(ErrInvalid, "步骤 %d（%s）不支持绑定常驻模型服务，请使用自动调度或指定算力节点", i+1, st.Model)
 			}
 			v := *st.ServiceID
@@ -186,6 +186,20 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 				return nil, newError(ErrInvalid, "步骤 %d（多路结果合并）至少需要启用 1 条输入分支", i+1)
 			}
 		}
+		var routeGuards []RouteGuard
+		if len(st.RouteGuards) > 0 {
+			routeGuards = make([]RouteGuard, 0, len(st.RouteGuards))
+			for _, rg := range st.RouteGuards {
+				if rg.IfStepIndex < 0 || rg.IfStepIndex >= i || out[rg.IfStepIndex].Model != ModelIfElse {
+					return nil, newError(ErrInvalid, "步骤 %d 的分支路由守卫引用了无效的条件节点索引：%d", i+1, rg.IfStepIndex)
+				}
+				br := strings.ToLower(strings.TrimSpace(rg.Branch))
+				if br != "true" && br != "false" {
+					return nil, newError(ErrInvalid, "步骤 %d 的分支路由守卫分支无效：%s", i+1, rg.Branch)
+				}
+				routeGuards = append(routeGuards, RouteGuard{IfStepIndex: rg.IfStepIndex, Branch: br})
+			}
+		}
 		var mergeLabels []string
 		if len(st.MergeSourceLabels) > 0 {
 			mergeLabels = append([]string(nil), st.MergeSourceLabels...)
@@ -208,6 +222,7 @@ func normalizePipeline(steps []PipelineStep) ([]PipelineStep, error) {
 			PointsSourceStep:    ptsSrcStep,
 			MergeSourceSteps:    mergeSrcs,
 			MergeSourceLabels:   mergeLabels,
+			RouteGuards:         routeGuards,
 			Disabled:            st.Disabled,
 		}
 	}
@@ -407,9 +422,20 @@ func (s *Service) CreateJob(ctx context.Context, in CreateJobInput) (Job, error)
 	for i := range steps {
 		st := &steps[i]
 		key := strconv.Itoa(i)
-		if st.Model == ModelOpenCV {
+		if st.Model == ModelYOLO && !st.Disabled {
+			mid := int64(intParam(st.Params, "model_id", 0))
+			if mid <= 0 {
+				return Job{}, newError(ErrInvalid, "步骤 %d（YOLO 模型推理）必须绑定一个模型仓库权重（model_id）", i+1)
+			}
+			if s.models != nil {
+				if _, merr := s.models.GetModel(ctx, mid); merr != nil {
+					return Job{}, newError(ErrInvalid, "步骤 %d 绑定的 YOLO 模型 #%d 不存在或已被删除", i+1, mid)
+				}
+			}
+		}
+		if st.Model == ModelOpenCV || st.Model == ModelYOLO || st.Model == ModelDomainGroup || st.Model == ModelIfElse {
 			if (st.ServiceID != nil && *st.ServiceID > 0) || serviceBindings[key] > 0 {
-				return Job{}, newError(ErrInvalid, "步骤 %d 为 OpenCV 脚本节点，不支持绑定常驻模型服务", i+1)
+				return Job{}, newError(ErrInvalid, "步骤 %d（%s）不支持绑定常驻模型服务", i+1, st.Model)
 			}
 			continue
 		}
@@ -1288,6 +1314,10 @@ func (s *Service) ListJobImages(ctx context.Context, jobID int64, q JobImagesQue
 		where += " AND EXISTS (SELECT 1 FROM jsonb_array_elements(ji.boxes) b WHERE coalesce((b->>'rejected')::boolean, false) = true)"
 	case "needs_review":
 		where += " AND EXISTS (SELECT 1 FROM jsonb_array_elements(ji.boxes) b WHERE coalesce(b->>'review_status', '') = 'needs_review')"
+	case "vlm_conflict":
+		where += " AND EXISTS (SELECT 1 FROM jsonb_array_elements(ji.boxes) b WHERE coalesce(b->>'review_status', '') = 'vlm_conflict')"
+	case TriageBucketP0Leak, TriageBucketP1Suspect, TriageBucketP2YoloFP, TriageBucketP2YoloOK, TriageBucketP3OK:
+		where += " AND ji.triage_bucket = " + add(q.Filter)
 	case "flagged":
 		where += " AND jsonb_array_length(ji.image_flags) > 0"
 	case "with_masks":
@@ -1306,12 +1336,14 @@ func (s *Service) ListJobImages(ctx context.Context, jobID int64, q JobImagesQue
 	orderBy := "ji.position ASC"
 	switch q.Sort {
 	case "", "position":
+	case "risk_desc":
+		orderBy = "ji.risk_score DESC, ji.position ASC"
 	case "score_desc":
 		orderBy = `(SELECT max((e.v->>'max_score')::double precision)
 			FROM jsonb_each(coalesce(ji.step_outputs, '{}'::jsonb)) AS e(k, v)
 			WHERE e.v ? 'max_score' AND jsonb_typeof(e.v->'max_score') = 'number') DESC NULLS LAST, ji.position ASC`
 	default:
-		return nil, 0, &Error{Kind: ErrBadRequest, Message: "sort 参数只能是 position 或 score_desc"}
+		return nil, 0, &Error{Kind: ErrBadRequest, Message: "sort 参数只能是 position、score_desc 或 risk_desc"}
 	}
 
 	var total int
@@ -1323,7 +1355,8 @@ func (s *Service) ListJobImages(ctx context.Context, jobID int64, q JobImagesQue
 			ji.last_step_index, ji.error, ji.boxes, ji.step_outputs, ji.image_verdict,
 			ji.heatmap_path, ji.raw_heatmap_path,
 			ji.nearest_ok_dataset_id, ji.nearest_ok_image_id, ji.nearest_ok_score,
-			ji.image_flags, ji.pose_summary, ji.complete_summary, ji.vlm_records, ji.updated_at
+			ji.image_flags, ji.pose_summary, ji.complete_summary, ji.vlm_records,
+			ji.domain_group, ji.route_flags, ji.triage_bucket, ji.risk_score, ji.updated_at
 		FROM prelabel_job_images ji
 		LEFT JOIN datasets d ON d.id = ji.dataset_id
 		LEFT JOIN prelabel_job_datasets jd ON jd.job_id = ji.job_id AND jd.dataset_id = ji.dataset_id
@@ -1341,7 +1374,8 @@ func (s *Service) ListJobImages(ctx context.Context, jobID int64, q JobImagesQue
 			&it.Status, &it.LastStepIndex, &it.Error, &it.Boxes, &it.StepOutputs, &it.ImageVerdict,
 			&it.HeatmapPath, &it.RawHeatmapPath,
 			&it.NearestOKDatasetID, &it.NearestOKImageID, &it.NearestOKScore,
-			&it.ImageFlags, &it.PoseSummary, &it.CompleteSummary, &it.VLMRecords, &it.UpdatedAt); err != nil {
+			&it.ImageFlags, &it.PoseSummary, &it.CompleteSummary, &it.VLMRecords,
+			&it.DomainGroup, &it.RouteFlags, &it.TriageBucket, &it.RiskScore, &it.UpdatedAt); err != nil {
 			return nil, 0, err
 		}
 		if it.Boxes == nil {
@@ -1437,7 +1471,10 @@ func stepBoundServiceID(steps []PipelineStep, bindings map[string]int64, stepIdx
 	if stepIdx < 0 || stepIdx >= len(steps) ||
 		steps[stepIdx].Model == ModelOpenCV ||
 		steps[stepIdx].Model == ModelBoxFilter ||
-		steps[stepIdx].Model == ModelResultMerge {
+		steps[stepIdx].Model == ModelResultMerge ||
+		steps[stepIdx].Model == ModelYOLO ||
+		steps[stepIdx].Model == ModelDomainGroup ||
+		steps[stepIdx].Model == ModelIfElse {
 		return 0
 	}
 	if steps[stepIdx].ServiceID != nil && *steps[stepIdx].ServiceID > 0 {
@@ -1462,6 +1499,20 @@ func (s *Service) dispatchStep(jobID int64, stepIdx int, steps []PipelineStep, b
 			release()
 			s.advanceStep(context.Background(), jobID, stepIdx, summary)
 		})
+		return
+	}
+	if len(st.RouteGuards) > 0 {
+		if routed, _, rerr := s.skipUnroutedImagesForStep(context.Background(), jobID, stepIdx, st); rerr == nil && routed == 0 {
+			s.launchJobRunner(jobID, func(ctx context.Context, release func()) {
+				summary := StepSummary{StepIndex: stepIdx, Model: st.Model, Status: StatusSkipped}
+				release()
+				s.advanceStep(context.Background(), jobID, stepIdx, summary)
+			})
+			return
+		}
+	}
+	if st.Model == ModelIfElse {
+		s.launchIfElseStep(jobID, stepIdx)
 		return
 	}
 	if st.Model == ModelVLM {
@@ -1506,7 +1557,7 @@ func (s *Service) resumeServerVLMJobs(ctx context.Context) {
 			continue
 		}
 		if idx >= 0 && idx < len(steps) {
-			if steps[idx].Disabled {
+			if steps[idx].Disabled || steps[idx].Model == ModelIfElse {
 				s.dispatchStep(id, idx, steps, bindings)
 			} else if steps[idx].Model == ModelVLM {
 				s.launchVLMStep(id, idx)
@@ -1646,6 +1697,11 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 				}
 			}
 		}
+	}
+
+	if _, _, err := s.skipUnroutedImagesForStep(ctx, jobID, stepIdx, step); err != nil {
+		s.failJob(jobID, "处理常驻服务步骤分支路由失败："+err.Error(), "")
+		return
 	}
 
 	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, width, height, boxes, step_outputs
@@ -1999,6 +2055,11 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 
 	wholeImageMode := boolParam(step.Params, "whole_image_mode", false)
 	dropRejected := boolParam(step.Params, "drop_rejected", true)
+	preserveLabels := boolParam(step.Params, "preserve_labels", false)
+	fixedLabel := strings.TrimSpace(strParam(step.Params, "fixed_label", ""))
+	cropExpand := floatParamVal(step.Params, "crop_expand", defaultCropExpand)
+	minCropPx := intParam(step.Params, "min_crop_px", defaultMinCropPx)
+	usePseudoOKRef := boolParam(step.Params, "use_pseudo_ok_ref", false)
 	workers := intParam(step.Params, "workers", 4)
 	if workers < 1 {
 		workers = 1
@@ -2016,6 +2077,12 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 		Cloud:              cloudCfg,
 		CloudMode:          cloudMode,
 		CloudConfThreshold: cloudConfThr,
+		ReviewProtocol:     reviewProtocol,
+		CropExpand:         cropExpand,
+		MinCropPx:          minCropPx,
+		KeepRejected:       !dropRejected,
+		PreserveLabel:      preserveLabels,
+		FixedLabel:         fixedLabel,
 		Types:              closedTypes,
 		ObjectContext:      objectContext,
 		Votes:              votes,
@@ -2046,6 +2113,9 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	var refImg image.Image
 	if useOKRef {
 		okPool = s.loadOKRefPool(ctx, jobID, okSrcStep)
+		if len(okPool) == 0 && usePseudoOKRef {
+			okPool = s.loadPseudoOKRefPool(ctx, jobID, okSrcStep)
+		}
 		if j.ReferenceDatasetID != nil && j.ReferenceImageID != nil {
 			for i := range okPool {
 				if okPool[i].imageID == *j.ReferenceImageID {
@@ -2081,8 +2151,20 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	panelsDir := filepath.Join(s.jobDir(jobID), "review_panels")
 	_ = os.MkdirAll(panelsDir, 0o755)
 
+	if _, _, err := s.skipUnroutedImagesForStep(ctx, jobID, stepIdx, step); err != nil {
+		s.failJob(jobID, "处理 VLM 分支路由失败："+err.Error(), "")
+		return
+	}
+
+	var preDone int
+	_ = s.db.QueryRow(ctx, `SELECT count(*) FROM prelabel_job_images
+		WHERE job_id = $1 AND role = 'target' AND last_step_index >= $2`, jobID, stepIdx).Scan(&preDone)
+	if preDone > 0 {
+		s.updateJobProgress(jobID, preDone)
+	}
+
 	// Load target images needing this step.
-	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, width, height, boxes, step_outputs, nearest_ok_dataset_id, nearest_ok_image_id
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, width, height, boxes, step_outputs, nearest_ok_dataset_id, nearest_ok_image_id, domain_group
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2
 		ORDER BY position`, jobID, stepIdx)
@@ -2096,6 +2178,7 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 		boxes                  []Box
 		nearestOKDatasetID     *int64
 		nearestOKImageID       *int64
+		domainGroup            string
 		stepImageFile          string
 		activeTF               *CoordTransform
 	}
@@ -2103,7 +2186,7 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	for rows.Next() {
 		var w workItem
 		var stepOuts map[string]json.RawMessage
-		if scanErr := rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.width, &w.height, &w.boxes, &stepOuts, &w.nearestOKDatasetID, &w.nearestOKImageID); scanErr == nil {
+		if scanErr := rows.Scan(&w.id, &w.datasetID, &w.imageID, &w.width, &w.height, &w.boxes, &stepOuts, &w.nearestOKDatasetID, &w.nearestOKImageID, &w.domainGroup); scanErr == nil {
 			if step.BoxesSourceStep != nil && *step.BoxesSourceStep >= 0 {
 				if bs, ok := extractStepBoxes(stepOuts, *step.BoxesSourceStep); ok {
 					w.boxes = bs
@@ -2131,7 +2214,7 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	var (
 		wg               sync.WaitGroup
 		mu               sync.Mutex
-		doneCount        int
+		doneCount        = preDone
 		inputBoxes       int
 		acceptedBoxes    int
 		rejectedBoxes    int
@@ -2146,6 +2229,43 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 		for it := range workCh {
 			if ctx.Err() != nil {
 				return
+			}
+			// Fast-path: in review mode without whole_image_mode, images with 0 active boxes
+			// need no VLM API call — skip redundant NAS image downloads & JPEG decoding.
+			if vlmMode != "detect" && vlmMode != "ground" && vlmMode != "point" && vlmMode != "whole_image" && !wholeImageMode {
+				hasActive := false
+				for _, b := range it.boxes {
+					if !b.Rejected {
+						hasActive = true
+						break
+					}
+				}
+				if !hasActive {
+					stepKey := strconv.Itoa(stepIdx)
+					stepSnap, _ := json.Marshal(map[string]any{
+						"model":           ModelVLM,
+						"mode":            vlmMode,
+						"review_protocol": reviewProtocol,
+						"boxes":           []Box{},
+						"image_flags":     []ImageFlag{},
+					})
+					_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images
+						SET status = 'done', last_step_index = $2, error = '', boxes = $3,
+							step_outputs = jsonb_set(coalesce(step_outputs, '{}'::jsonb), ARRAY[$4], $5::jsonb, true),
+							image_flags = $6,
+							pose_summary = NULL,
+							complete_summary = NULL,
+							vlm_records = $7,
+							updated_at = now()
+						WHERE id = $1`,
+						it.id, stepIdx, []Box{}, stepKey, stepSnap, []ImageFlag{}, []VLMBoxRecord{})
+					mu.Lock()
+					doneCount++
+					cur := doneCount
+					mu.Unlock()
+					s.updateJobProgress(jobID, cur)
+					continue
+				}
 			}
 			var imgBytes []byte
 			var err error
@@ -2255,30 +2375,41 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 						vcp := v
 						nb.VLM = &vcp
 						if v.IsDefect {
-							nb.Label = v.Type
-							nb.Score = v.Confidence
+							if !preserveLabels {
+								if fixedLabel != "" {
+									nb.Label = fixedLabel
+								} else {
+									nb.Label = v.Type
+								}
+								nb.Score = v.Confidence
+							}
 							nb.Rejected = false
 							nb.ReviewStatus = ReviewStatusVLMLabeled
 							localAcc++
+							outBoxes = append(outBoxes, nb)
+						} else if !dropRejected {
+							nb.Rejected = false
+							nb.ReviewStatus = ReviewStatusVLMConflict
+							vcp.ReviewStatus = ReviewStatusVLMConflict
+							nb.VLM = &vcp
+							localAcc++
+							localRej++
+							localNeedsRev++
 							outBoxes = append(outBoxes, nb)
 						} else {
 							nb.Rejected = true
 							nb.ReviewStatus = ReviewStatusVLMDropped
 							localRej++
-							if !dropRejected {
-								outBoxes = append(outBoxes, nb)
-							} else {
-								// Keep marked rejected so job detail can display VLM rejected boxes, while review export filters rejected=true.
-								outBoxes = append(outBoxes, nb)
-							}
+							// Keep marked rejected so job detail can display VLM rejected boxes, while review export filters rejected=true.
+							outBoxes = append(outBoxes, nb)
 						}
 					}
 				} else if len(activeIn) > 0 {
-					// Default industrial protocol: strict_3img (3 independent images + fixed system prompt + closed defect types + pose/complete flags).
+					// Default industrial protocols: strict_3img or context_3img (3 independent images + fixed system prompt + pose/complete flags).
 					var chosenRef image.Image
 					var chosenRefFile string
 					if useOKRef && (len(okPool) > 0 || it.nearestOKImageID != nil) {
-						chosenRef, chosenRefFile, matchedDID, matchedIID, matchedSc = s.resolveNearestOKForTarget(ctx, jobID, okSrcStep, okPool, targetImg, it.nearestOKDatasetID, it.nearestOKImageID)
+						chosenRef, chosenRefFile, matchedDID, matchedIID, matchedSc = s.resolveNearestOKForTargetInDomain(ctx, jobID, okSrcStep, okPool, targetImg, it.nearestOKDatasetID, it.nearestOKImageID, it.domainGroup, it.datasetID, it.imageID)
 					}
 					outBoxes = make([]Box, 0, len(activeIn))
 					vlmRecs = make([]VLMBoxRecord, 0, len(activeIn))
@@ -2297,29 +2428,17 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 						}
 						vlmRecs = append(vlmRecs, rec)
 
-						nb := b
-						vcp := verdict
-						nb.VLM = &vcp
-						nb.ReviewStatus = verdict.ReviewStatus
-						if verdict.ReviewStatus == ReviewStatusNeedsReview {
-							nb.Rejected = false
-							if verdict.Type != "" {
-								nb.Label = verdict.Type
-							}
+						nb, acc, rej, needRev := applyStrictVLMVerdict(b, verdict, strictOpts)
+						if acc {
 							localAcc++
-							localNeedsRev++
-							outBoxes = append(outBoxes, nb)
-						} else if verdict.IsDefect {
-							nb.Rejected = false
-							nb.Label = verdict.Type
-							nb.Score = verdict.Confidence
-							localAcc++
-							outBoxes = append(outBoxes, nb)
-						} else {
-							nb.Rejected = true
-							localRej++
-							outBoxes = append(outBoxes, nb)
 						}
+						if rej {
+							localRej++
+						}
+						if needRev {
+							localNeedsRev++
+						}
+						outBoxes = append(outBoxes, nb)
 					}
 					imgFlags, poseSum, compSum = AggregateImageFlags(vlmRecs)
 				} else {
@@ -2517,9 +2636,14 @@ func (s *Service) advanceStep(ctx context.Context, jobID int64, stepIdx int, ste
 // annotation version snapshot, writes summary.json, automatically creates the linked ready
 // review task, and marks the job succeeded.
 func (s *Service) finalizeJob(ctx context.Context, j Job) {
+	if err := s.computeTriageForJob(ctx, j.ID, j.Pipeline); err != nil {
+		s.failJob(j.ID, "计算 AI 分桶与风险分失败："+err.Error(), "")
+		return
+	}
 	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, status, error,
 			boxes, step_outputs, image_verdict, heatmap_path,
-			image_flags, pose_summary, complete_summary, vlm_records
+			image_flags, pose_summary, complete_summary, vlm_records,
+			domain_group, triage_bucket, risk_score
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target'
 		ORDER BY position`, j.ID)

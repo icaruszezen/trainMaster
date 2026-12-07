@@ -12,6 +12,7 @@ import (
 
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
 	"github.com/icaruszezen/trainmaster/backend/internal/review"
+	"github.com/icaruszezen/trainmaster/backend/internal/reviewfile"
 )
 
 // Model reviews (模型审图), below /api/v1/reviews: a model runs over the
@@ -35,6 +36,7 @@ func (s *server) reviewRoutes(r chi.Router) {
 		r.Get("/images/{imageID}/neighbors", s.getReviewImageNeighbors)
 		r.Put("/images/{imageID}/annotation", s.saveReviewAnnotation)
 		r.Put("/images/{imageID}/status", s.setReviewImageStatus)
+		r.Post("/batch-status", s.batchSetReviewImageStatus)
 		r.Get("/images/{imageID}/file", s.serveReviewImage)
 		r.Get("/images/{imageID}/thumbnail", s.serveReviewThumbnail)
 		r.Get("/labels", s.listReviewLabels)
@@ -275,6 +277,14 @@ func reviewImageFilters(w http.ResponseWriter, r *http.Request) (review.ImageQue
 	if q.Inference, ok = enumParam(w, r, "inference", review.FilterAll, review.FilterFailed); !ok {
 		return q, false
 	}
+	if q.AIBucket, ok = enumParam(w, r, "ai_bucket", review.FilterAll,
+		reviewfile.AIBucketP0Leak, reviewfile.AIBucketP1Suspect,
+		reviewfile.AIBucketP2YoloFP, reviewfile.AIBucketP2YoloOK, reviewfile.AIBucketP3OK); !ok {
+		return q, false
+	}
+	if q.Sort, ok = enumParam(w, r, "sort", review.SortPosition, review.SortRiskDesc); !ok {
+		return q, false
+	}
 	return q, true
 }
 
@@ -385,6 +395,23 @@ func (s *server) setReviewImageStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, img)
+}
+
+func (s *server) batchSetReviewImageStatus(w http.ResponseWriter, r *http.Request) {
+	id, ok := reviewID(w, r)
+	if !ok {
+		return
+	}
+	var req review.BatchStatusInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	res, err := s.reviews.BatchSetStatus(r.Context(), id, req)
+	if err != nil {
+		s.reviewError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *server) serveReviewImage(w http.ResponseWriter, r *http.Request) {

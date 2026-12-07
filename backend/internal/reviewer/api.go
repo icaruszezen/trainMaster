@@ -50,6 +50,8 @@ func (s *Server) routes() http.Handler {
 			r.Get("/images/{imageID}/neighbors", s.getNeighbors)
 			r.Put("/images/{imageID}/annotation", s.saveAnnotation)
 			r.Put("/images/{imageID}/status", s.setStatus)
+			r.Post("/batch-status", s.batchSetStatus)
+			r.Get("/ai-assets/{kind}/{file}", s.serveAIAsset)
 			r.Get("/images/{imageID}/file", s.serveImage)
 			r.Get("/images/{imageID}/thumbnail", s.serveThumbnail)
 			r.Get("/labels", s.listLabels)
@@ -256,6 +258,14 @@ func imageFilters(w http.ResponseWriter, r *http.Request) (ImageQuery, bool) {
 	if q.Inference, ok = enumParam(w, r, "inference", filterAll, filterFailed); !ok {
 		return q, false
 	}
+	if q.AIBucket, ok = enumParam(w, r, "ai_bucket", filterAll,
+		reviewfile.AIBucketP0Leak, reviewfile.AIBucketP1Suspect,
+		reviewfile.AIBucketP2YoloFP, reviewfile.AIBucketP2YoloOK, reviewfile.AIBucketP3OK); !ok {
+		return q, false
+	}
+	if q.Sort, ok = enumParam(w, r, "sort", sortPosition, sortRiskDesc); !ok {
+		return q, false
+	}
 	return q, true
 }
 
@@ -381,6 +391,51 @@ func (s *Server) setStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *Server) batchSetStatus(w http.ResponseWriter, r *http.Request) {
+	var req BatchStatusInput
+	if !decodeJSON(w, r, &req, maxJSONBody) {
+		return
+	}
+	p, err := s.currentFor(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	res, err := p.BatchSetStatus(req)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) serveAIAsset(w http.ResponseWriter, r *http.Request) {
+	p, err := s.current()
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	kind := chi.URLParam(r, "kind")
+	file := chi.URLParam(r, "file")
+	f, fi, err := p.OpenAIAsset(kind, file)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	defer f.Close()
+	lower := strings.ToLower(fi.Name())
+	switch {
+	case strings.HasSuffix(lower, ".png"):
+		w.Header().Set("Content-Type", "image/png")
+	case strings.HasSuffix(lower, ".jpg"), strings.HasSuffix(lower, ".jpeg"):
+		w.Header().Set("Content-Type", "image/jpeg")
+	case strings.HasSuffix(lower, ".webp"):
+		w.Header().Set("Content-Type", "image/webp")
+	}
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }
 
 func (s *Server) serveImage(w http.ResponseWriter, r *http.Request) {

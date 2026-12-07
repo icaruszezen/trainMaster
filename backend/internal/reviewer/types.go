@@ -29,17 +29,42 @@ import (
 // would bring the database into the program). A test compares them. The
 // local types (Session, ...) are the contract with frontend/src/reviewer.
 
+// BucketCounts mirrors review.BucketCounts for AI triage priority buckets.
+type BucketCounts struct {
+	P0Leak    int `json:"p0_leak"`
+	P1Suspect int `json:"p1_suspect"`
+	P2YoloFP  int `json:"p2_yolo_fp"`
+	P2YoloOK  int `json:"p2_yolo_ok"`
+	P3OK      int `json:"p3_ok"`
+}
+
+func (b *BucketCounts) addBucket(bucket string, n int) {
+	switch bucket {
+	case reviewfile.AIBucketP0Leak:
+		b.P0Leak += n
+	case reviewfile.AIBucketP1Suspect:
+		b.P1Suspect += n
+	case reviewfile.AIBucketP2YoloFP:
+		b.P2YoloFP += n
+	case reviewfile.AIBucketP2YoloOK:
+		b.P2YoloOK += n
+	case reviewfile.AIBucketP3OK:
+		b.P3OK += n
+	}
+}
+
 // Counts are the numbers of images of the package (or of one of its
 // datasets). Every image of a package was inferred.
 type Counts struct {
-	Total           int `json:"total"`
-	Inferred        int `json:"inferred"`
-	InferenceFailed int `json:"inference_failed"`
-	Pending         int `json:"pending"`
-	Approved        int `json:"approved"`
-	NeedsSample     int `json:"needs_sample"`
-	Edited          int `json:"edited"`
-	Merged          int `json:"merged"` // always 0: merging happens on the platform
+	Total           int           `json:"total"`
+	Inferred        int           `json:"inferred"`
+	InferenceFailed int           `json:"inference_failed"`
+	Pending         int           `json:"pending"`
+	Approved        int           `json:"approved"`
+	NeedsSample     int           `json:"needs_sample"`
+	Edited          int           `json:"edited"`
+	Merged          int           `json:"merged"` // always 0: merging happens on the platform
+	BucketCounts    *BucketCounts `json:"bucket_counts,omitempty"`
 }
 
 // Dataset is a dataset of the package with the counts of its images.
@@ -93,6 +118,23 @@ type Image struct {
 	ReviewedAt        *time.Time           `json:"reviewed_at"`
 	MergedAt          *time.Time           `json:"merged_at"` // always null
 	AnnotationVersion string               `json:"annotation_version"`
+	AIBucket          string               `json:"ai_bucket,omitempty"`
+	AIRiskScore       float64              `json:"ai_risk_score,omitempty"`
+}
+
+// BatchStatusInput mirrors review.BatchStatusInput for offline batch approval.
+type BatchStatusInput struct {
+	Status        string   `json:"status"`
+	AIBucket      string   `json:"ai_bucket,omitempty"`
+	DatasetID     int64    `json:"dataset_id,omitempty"`
+	CurrentStatus string   `json:"current_status,omitempty"`
+	MaxRiskScore  *float64 `json:"max_risk_score,omitempty"`
+	ImageIDs      []int64  `json:"image_ids,omitempty"`
+}
+
+// BatchStatusResult mirrors review.BatchStatusResult.
+type BatchStatusResult struct {
+	Updated int `json:"updated"`
 }
 
 // ImageDetail adds the boxes: the annotation as the VOC file has it now and
