@@ -928,6 +928,7 @@ class DINOv2Runner:
             peak_window=_param_int(eff, "peak_window", 3),
             box_source=str(eff.get("box_source", "heat")),
             heat_ratio=_param_float(eff, "heat_ratio", 0.55),
+            min_core_ratio=_param_float(eff, "min_core_ratio", 0.0),
             min_area=_param_int(eff, "min_area", 120),
             min_box_frac=_param_float(eff, "min_box_frac", 0.0002),
             max_box_frac=_param_float(eff, "max_box_frac", 0.70),
@@ -1782,6 +1783,7 @@ class AnomalibRunner:
             peak_window=_param_int(eff, "peak_window", 3),
             box_source=str(eff.get("box_source", "mask")),
             heat_ratio=_param_float(eff, "heat_ratio", 0.55),
+            min_core_ratio=_param_float(eff, "min_core_ratio", 0.0),
             min_area=_param_int(eff, "min_area", 120),
             min_box_frac=_param_float(eff, "min_box_frac", 0.0002),
             max_box_frac=_param_float(eff, "max_box_frac", 0.70),
@@ -3180,7 +3182,11 @@ class SAM2Runner:
 
         tighten = bool(eff.get("tighten_boxes", True))
         mask_mode = str(eff.get("mask_mode", "largest"))
-        conf_thresh = float(eff.get("confidence_threshold", 0.50))
+        conf_thresh = float(
+            eff.get("confidence_threshold", eff.get("sam_conf", 0.50))
+            if eff.get("confidence_threshold") is not None
+            else eff.get("sam_conf", 0.50)
+        )
         pil = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
         proc_kwargs: dict[str, Any] = {"images": pil, "return_tensors": "pt"}
@@ -3249,6 +3255,8 @@ class SAM2Runner:
 
         drop_invalid = bool(eff.get("drop_invalid_mask", False))
         split_components = bool(eff.get("split_components", False))
+        fallback_input_mask = bool(eff.get("fallback_to_input_mask", False))
+        union_masks = bool(eff.get("union_masks", False))
         min_area = _param_int(eff, "min_area", 40)
 
         out_boxes: list[dict[str, Any]] = []
@@ -3261,7 +3269,8 @@ class SAM2Runner:
                 m_np = post_masks[idx].numpy()
                 s_np = scores_all[idx].reshape(-1) if idx < len(scores_all) else np.ones(len(m_np))
                 mask_bin, mask_score = self._select_mask(m_np, s_np, mask_mode, conf_thresh)
-            if drop_invalid or split_components:
+            in_mask_bin = _decode_box_input_mask(box, w, h) if fallback_input_mask else None
+            if drop_invalid or split_components or fallback_input_mask:
                 r_boxes, r_masks = industrial_ops.refine_sam_mask_boxes(
                     box,
                     mask_bin,
@@ -3272,6 +3281,8 @@ class SAM2Runner:
                     tighten=tighten,
                     drop_invalid_mask=drop_invalid,
                     split_components=split_components,
+                    fallback_to_input_mask=fallback_input_mask,
+                    input_mask_bin=in_mask_bin,
                     min_area=min_area,
                     attach_fn=_attach_mask_to_box,
                     overlay=overlay,
@@ -3293,6 +3304,16 @@ class SAM2Runner:
                 masks_b64.append(m_b64)
                 out_boxes.append(nb)
 
+        if union_masks and out_boxes:
+            out_boxes, masks_b64 = industrial_ops.union_sam_masks_to_boxes(
+                out_boxes,
+                masks_b64,
+                w,
+                h,
+                min_area=min_area,
+                source_model="sam2",
+            )
+
         return {
             "ok": True,
             "width": w,
@@ -3301,6 +3322,24 @@ class SAM2Runner:
             "masks_b64": masks_b64,
             "mask_overlay_b64": _encode_png_b64(overlay),
         }
+
+
+def _decode_box_input_mask(box: dict[str, Any], w: int, h: int) -> Any | None:
+    """Decode optional embedded input mask_rle on a box for SAM heat-core fallback."""
+    rle = box.get("mask_rle")
+    if not isinstance(rle, dict):
+        return None
+    try:
+        from . import tm_cv
+
+        m = tm_cv.decode_mask_rle(rle)
+        if m is not None and m.shape != (h, w):
+            import cv2
+
+            m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+        return (m > 0).astype("uint8") if m is not None else None
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -3568,7 +3607,11 @@ class SAM3Runner:
 
         tighten = bool(eff.get("tighten_boxes", True))
         mask_mode = str(eff.get("mask_mode", "largest"))
-        conf_thresh = float(eff.get("confidence_threshold", 0.50))
+        conf_thresh = float(
+            eff.get("confidence_threshold", eff.get("sam_conf", 0.50))
+            if eff.get("confidence_threshold") is not None
+            else eff.get("sam_conf", 0.50)
+        )
         max_boxes = int(eff.get("max_boxes", 30))
 
         # Point prompt mode: accept explicit points or fall back to centers of input_boxes.
@@ -3759,6 +3802,7 @@ class SAM3Runner:
                     # Standard per-box refinement reusing the single encoded image state.
                     drop_invalid = bool(eff.get("drop_invalid_mask", False))
                     split_components = bool(eff.get("split_components", False))
+                    fallback_input_mask = bool(eff.get("fallback_to_input_mask", False))
                     min_area = _param_int(eff, "min_area", 40)
                     for idx, box in enumerate(active_boxes):
                         if hasattr(self.processor, "reset_all_prompts"):
@@ -3791,7 +3835,10 @@ class SAM3Runner:
                                 best_i = int(np.argmax(areas))
                                 mask_bin = (masks_np[best_i] > 0.5).astype(np.uint8)
                                 mask_score = float(scores_np[best_i])
-                        if drop_invalid or split_components:
+                        in_mask_bin = (
+                            _decode_box_input_mask(box, w, h) if fallback_input_mask else None
+                        )
+                        if drop_invalid or split_components or fallback_input_mask:
                             r_boxes, r_masks = industrial_ops.refine_sam_mask_boxes(
                                 box,
                                 mask_bin,
@@ -3802,6 +3849,8 @@ class SAM3Runner:
                                 tighten=tighten,
                                 drop_invalid_mask=drop_invalid,
                                 split_components=split_components,
+                                fallback_to_input_mask=fallback_input_mask,
+                                input_mask_bin=in_mask_bin,
                                 min_area=min_area,
                                 attach_fn=_attach_mask_to_box,
                                 overlay=overlay,
@@ -3896,6 +3945,7 @@ class SAM3Runner:
                 # Performance fix: batch all bboxes into a single Ultralytics SAM predict call!
                 drop_invalid = bool(eff.get("drop_invalid_mask", False))
                 split_components = bool(eff.get("split_components", False))
+                fallback_input_mask = bool(eff.get("fallback_to_input_mask", False))
                 min_area = _param_int(eff, "min_area", 40)
                 res = self.model.predict(
                     source=bgr, bboxes=all_bboxes, device=self.device, verbose=False
@@ -3921,7 +3971,8 @@ class SAM3Runner:
                     mask_score = (
                         float(confs[idx]) if (confs is not None and idx < len(confs)) else 1.0
                     )
-                    if drop_invalid or split_components:
+                    in_mask_bin = _decode_box_input_mask(box, w, h) if fallback_input_mask else None
+                    if drop_invalid or split_components or fallback_input_mask:
                         r_boxes, r_masks = industrial_ops.refine_sam_mask_boxes(
                             box,
                             mask_bin,
@@ -3932,6 +3983,8 @@ class SAM3Runner:
                             tighten=tighten,
                             drop_invalid_mask=drop_invalid,
                             split_components=split_components,
+                            fallback_to_input_mask=fallback_input_mask,
+                            input_mask_bin=in_mask_bin,
                             min_area=min_area,
                             attach_fn=_attach_mask_to_box,
                             overlay=overlay,
@@ -3952,6 +4005,16 @@ class SAM3Runner:
                         )
                         masks_b64.append(m_b64)
                         out_boxes.append(nb)
+
+        if bool(eff.get("union_masks", False)) and out_boxes:
+            out_boxes, masks_b64 = industrial_ops.union_sam_masks_to_boxes(
+                out_boxes,
+                masks_b64,
+                w,
+                h,
+                min_area=_param_int(eff, "min_area", 40),
+                source_model="sam3",
+            )
 
         return {
             "ok": True,

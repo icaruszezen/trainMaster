@@ -826,6 +826,7 @@ export function PipelineCanvas({
             label: string
             sourceText: string | null
             missingRequired: boolean
+            disabled?: boolean
           }[] = []
 
           if (node.type === "end") {
@@ -848,6 +849,14 @@ export function PipelineCanvas({
             const keys = Object.keys(node.inputs ?? {})
               .filter((k) => k.startsWith("boxes_"))
               .sort((a, b) => compareMultiInputKeys(a, b, "boxes_"))
+            const enabledMap =
+              node.params?.enabled_inputs && typeof node.params.enabled_inputs === "object"
+                ? (node.params.enabled_inputs as Record<string, unknown>)
+                : {}
+            const labelsMap =
+              node.params?.branch_labels && typeof node.params.branch_labels === "object"
+                ? (node.params.branch_labels as Record<string, unknown>)
+                : {}
             const boundSlotsCount = keys.filter((k) => {
               const b = node.inputs[k]
               return Boolean(
@@ -863,13 +872,16 @@ export function PipelineCanvas({
                 b?.mode === "ref" && b.source_node_id && b.source_output
                   ? nodeMap.get(b.source_node_id)
                   : undefined
+              const branchDisabled = enabledMap[k] === false
+              const customLabel = String(labelsMap[k] ?? "").trim()
               inputChips.push({
                 key: k,
-                label: `检测框路 ${idx + 1}`,
+                label: customLabel || `检测框路 ${idx + 1}`,
                 sourceText: srcNode
                   ? `${srcNode.title}.${b?.source_output}`
                   : null,
                 missingRequired: boundSlotsCount < 2 && !srcNode,
+                disabled: branchDisabled,
               })
             })
           } else if (node.type !== "start" && node.type !== "if_else") {
@@ -1093,6 +1105,30 @@ export function PipelineCanvas({
                   </div>
                 )}
 
+                {/* Result Merge strategy summary */}
+                {node.type === "result_merge" && (() => {
+                  const strat = String(node.params?.strategy ?? "mask_union")
+                  const stratLabel =
+                    strat === "mask_union"
+                      ? "像素掩码并集"
+                      : strat === "mask_intersection"
+                        ? "像素掩码交集"
+                        : strat === "wbf"
+                          ? "WBF 框融合"
+                          : strat === "concat"
+                            ? "直接拼接"
+                            : "NMS 去重"
+                  const activeCnt = inputChips.filter((c) => !c.disabled).length
+                  return (
+                    <div className="flex items-center justify-between gap-1.5 rounded-md border border-sky-500/25 bg-sky-500/10 px-2 py-1 text-[10px] text-sky-800 dark:text-sky-200">
+                      <span className="font-medium">{stratLabel}</span>
+                      <span className="tabular-nums opacity-85">
+                        {activeCnt}/{inputChips.length} 路启用
+                      </span>
+                    </div>
+                  )
+                })()}
+
                 {/* Inputs section */}
                 {inputChips.length > 0 && (
                   <div className="grid gap-1">
@@ -1106,18 +1142,25 @@ export function PipelineCanvas({
                           "flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[10px]",
                           chip.missingRequired
                             ? "border-destructive/40 bg-destructive/5 text-destructive"
-                            : "border-border/60 bg-muted/35"
+                            : chip.disabled
+                              ? "border-dashed border-border/60 bg-muted/20 text-muted-foreground opacity-70"
+                              : "border-border/60 bg-muted/35"
                         )}
                       >
-                        <span className="shrink-0 font-medium">{chip.label}</span>
+                        <span className="shrink-0 font-medium">
+                          {chip.label}
+                          {chip.disabled ? "（停用）" : ""}
+                        </span>
                         <span
                           className={cn(
                             "truncate font-mono text-[10px]",
-                            chip.sourceText
-                              ? "text-primary"
-                              : chip.missingRequired
-                                ? "text-destructive"
-                                : "text-muted-foreground"
+                            chip.disabled
+                              ? "text-muted-foreground line-through"
+                              : chip.sourceText
+                                ? "text-primary"
+                                : chip.missingRequired
+                                  ? "text-destructive"
+                                  : "text-muted-foreground"
                           )}
                         >
                           {chip.sourceText ? `← ${chip.sourceText}` : "未绑定"}

@@ -357,6 +357,7 @@ type HeatmapExtractOptions struct {
 	Threshold    float64
 	PeakWindow   int     // 3 or 5
 	HeatRatio    float64 // 0..1; smaller => larger box (core_thr = max(thr, peak * heatRatio))
+	MinCoreRatio float64 // 0..1; filter heat cores smaller than min_core_ratio * component area
 	DefaultLabel string
 	SourceModel  string
 	Post         BoxPostprocessOptions
@@ -553,6 +554,11 @@ func ExtractBoxesFromRawHeatmap(
 		}
 		if len(corePixels) == 0 || maxX < minX || maxY < minY {
 			continue
+		}
+		if opts.MinCoreRatio > 0 && len(cd.pixels) > 0 {
+			if float64(len(corePixels))/float64(len(cd.pixels)) < opts.MinCoreRatio {
+				continue
+			}
 		}
 
 		x1 := math.Round(float64(minX)*scaleX*100) / 100
@@ -864,7 +870,7 @@ func (s *Service) runBoxFilterStep(ctx context.Context, jobID int64, stepIdx int
 	_ = s.db.QueryRow(ctx, `SELECT count(*) FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index >= $2`, jobID, stepIdx).Scan(&preDone)
 
-	rows, err := s.db.Query(ctx, `SELECT id, width, height, boxes
+	rows, err := s.db.Query(ctx, `SELECT id, width, height, boxes, step_outputs
 		FROM prelabel_job_images
 		WHERE job_id = $1 AND role = 'target' AND last_step_index < $2
 		ORDER BY position`, jobID, stepIdx)
@@ -873,14 +879,15 @@ func (s *Service) runBoxFilterStep(ctx context.Context, jobID int64, stepIdx int
 		return
 	}
 	type item struct {
-		id    int64
-		w, h  *int
-		boxes []Box
+		id          int64
+		w, h        *int
+		boxes       []Box
+		stepOutputs map[string]json.RawMessage
 	}
 	var items []item
 	for rows.Next() {
 		var it item
-		if rows.Scan(&it.id, &it.w, &it.h, &it.boxes) == nil {
+		if rows.Scan(&it.id, &it.w, &it.h, &it.boxes, &it.stepOutputs) == nil {
 			items = append(items, it)
 		}
 	}
@@ -900,8 +907,14 @@ func (s *Service) runBoxFilterStep(ctx context.Context, jobID int64, stepIdx int
 		if it.h != nil {
 			ih = *it.h
 		}
-		inputTotal += len(it.boxes)
-		kept, dropped := FilterAndPostprocessBoxes(it.boxes, iw, ih, opts)
+		inBoxes := it.boxes
+		if step.BoxesSourceStep != nil && *step.BoxesSourceStep >= 0 {
+			if srcBoxes, ok := extractStepBoxes(it.stepOutputs, *step.BoxesSourceStep); ok {
+				inBoxes = srcBoxes
+			}
+		}
+		inputTotal += len(inBoxes)
+		kept, dropped := FilterAndPostprocessBoxes(inBoxes, iw, ih, opts)
 		outputTotal += len(kept)
 		droppedTotal += len(dropped)
 

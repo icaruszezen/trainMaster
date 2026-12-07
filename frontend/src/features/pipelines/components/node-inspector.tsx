@@ -849,56 +849,111 @@ export function NodeInspector({
               )}
             </div>
 
-            {node.type === "result_merge" ? (
-              <div className="grid gap-2.5">
-                {Object.keys(node.inputs)
-                  .filter((k) => k.startsWith("boxes_"))
-                  .sort((a, b) => compareMultiInputKeys(a, b, "boxes_"))
-                  .map((slotKey, idx) => (
-                    <div
-                      key={slotKey}
-                      className="grid gap-1.5 rounded-lg border bg-muted/20 p-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-xs font-medium">
-                            检测框路 {idx + 1}
-                          </span>
-                          <PortTypeBadge type="boxes" />
-                          {idx < 2 && (
-                            <Badge variant="secondary" className="h-4 px-1 text-[9px]">
-                              必选
-                            </Badge>
-                          )}
+            {node.type === "result_merge" ? (() => {
+              const slotKeys = Object.keys(node.inputs)
+                .filter((k) => k.startsWith("boxes_"))
+                .sort((a, b) => compareMultiInputKeys(a, b, "boxes_"))
+              const enabledMap =
+                node.params?.enabled_inputs && typeof node.params.enabled_inputs === "object"
+                  ? (node.params.enabled_inputs as Record<string, unknown>)
+                  : {}
+              const labelsMap =
+                node.params?.branch_labels && typeof node.params.branch_labels === "object"
+                  ? (node.params.branch_labels as Record<string, unknown>)
+                  : {}
+              return (
+                <div className="grid gap-2.5">
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    各输入分支支持独立启用/停用；停用某一路后，执行时将自动跳过该路独占的上游节点。
+                  </p>
+                  {slotKeys.map((slotKey, idx) => {
+                    const isEnabled = enabledMap[slotKey] !== false
+                    const customLabel = String(labelsMap[slotKey] ?? "").trim()
+                    return (
+                      <div
+                        key={slotKey}
+                        className={cn(
+                          "grid gap-1.5 rounded-lg border p-2.5 transition",
+                          isEnabled
+                            ? "bg-muted/20"
+                            : "border-dashed bg-muted/10 opacity-75"
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="truncate text-xs font-medium">
+                              {customLabel || `检测框路 ${idx + 1}`}
+                            </span>
+                            <PortTypeBadge type="boxes" />
+                            {!isEnabled ? (
+                              <Badge
+                                variant="outline"
+                                className="h-4 border-dashed px-1 text-[9px] text-muted-foreground"
+                              >
+                                已停用 · 自动跳过
+                              </Badge>
+                            ) : idx < 2 ? (
+                              <Badge variant="secondary" className="h-4 px-1 text-[9px]">
+                                必选
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <Switch
+                              size="sm"
+                              disabled={readOnly}
+                              checked={isEnabled}
+                              title={isEnabled ? "停用该分支" : "启用该分支"}
+                              onCheckedChange={(checked) => {
+                                setParam("enabled_inputs", {
+                                  ...enabledMap,
+                                  [slotKey]: checked,
+                                })
+                              }}
+                            />
+                            {!readOnly && idx >= 2 && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="size-6 text-muted-foreground hover:text-destructive"
+                                onClick={() => {
+                                  patchNode((prev) => {
+                                    const nextInputs = { ...prev.inputs }
+                                    delete nextInputs[slotKey]
+                                    const nextEnabled = { ...enabledMap }
+                                    delete nextEnabled[slotKey]
+                                    const nextLabels = { ...labelsMap }
+                                    delete nextLabels[slotKey]
+                                    return {
+                                      ...prev,
+                                      inputs: nextInputs,
+                                      params: {
+                                        ...prev.params,
+                                        enabled_inputs: nextEnabled,
+                                        branch_labels: nextLabels,
+                                      },
+                                    }
+                                  })
+                                }}
+                              >
+                                <Trash2 className="size-3" />
+                              </Button>
+                            )}
+                          </div>
                         </div>
-                        {!readOnly && idx >= 2 && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            className="size-6 text-muted-foreground hover:text-destructive"
-                            onClick={() => {
-                              patchNode((prev) => {
-                                const nextInputs = { ...prev.inputs }
-                                delete nextInputs[slotKey]
-                                return { ...prev, inputs: nextInputs }
-                              })
-                            }}
-                          >
-                            <Trash2 className="size-3" />
-                          </Button>
+                        {renderUpstreamSelect(
+                          node.inputs[slotKey],
+                          "boxes",
+                          false,
+                          (b) => setInputBinding(slotKey, b)
                         )}
                       </div>
-                      {renderUpstreamSelect(
-                        node.inputs[slotKey],
-                        "boxes",
-                        false,
-                        (b) => setInputBinding(slotKey, b)
-                      )}
-                    </div>
-                  ))}
-              </div>
-            ) : (
+                    )
+                  })}
+                </div>
+              )
+            })() : (
               <div className="grid gap-2.5">
                 {spec.inputs.map((inp) => {
                   const allowStatic =
@@ -1331,57 +1386,100 @@ export function NodeInspector({
               )}
 
               {/* Result Merge Parameters */}
-              {node.type === "result_merge" && (
-                <div className="grid gap-3">
-                  <div className="grid gap-1.5">
-                    <Label className="text-xs">融合策略</Label>
-                    <Select
-                      disabled={readOnly}
-                      value={String(node.params?.strategy ?? "nms")}
-                      onValueChange={(v) => setParam("strategy", v)}
-                    >
-                      <SelectTrigger className="h-8 text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="nms">NMS 非极大值抑制去重（推荐）</SelectItem>
-                        <SelectItem value="wbf">WBF 加权框融合</SelectItem>
-                        <SelectItem value="concat">直接拼接保留全部框</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div className="grid gap-1">
-                      <Label className="text-xs">合并 IoU 阈值</Label>
-                      <NumericParamInput
-                        disabled={readOnly}
-                        step="0.05"
-                        min={0.1}
-                        max={0.95}
-                        fallback={0.5}
-                        value={Number(node.params?.iou_threshold ?? 0.5)}
-                        onChange={(v) => setParam("iou_threshold", v)}
-                      />
-                    </div>
-                    <div className="grid gap-1">
-                      <Label className="text-xs">重框类别冲突处理</Label>
+              {node.type === "result_merge" && (() => {
+                const strategy = String(node.params?.strategy ?? "mask_union")
+                const isMaskMerge =
+                  strategy === "mask_union" || strategy === "mask_intersection"
+                return (
+                  <div className="grid gap-3">
+                    <div className="grid gap-1.5">
+                      <Label className="text-xs">多路汇总策略 (strategy)</Label>
                       <Select
                         disabled={readOnly}
-                        value={String(node.params?.label_conflict ?? "highest_score")}
-                        onValueChange={(v) => setParam("label_conflict", v)}
+                        value={strategy}
+                        onValueChange={(v) => setParam("strategy", v)}
                       >
                         <SelectTrigger className="h-8 text-xs">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="highest_score">取高置信度类别</SelectItem>
-                          <SelectItem value="keep_all">按类分别 NMS</SelectItem>
+                          <SelectItem value="mask_union">
+                            像素掩码并集 → 连通域出框（mask_union · 推荐）
+                          </SelectItem>
+                          <SelectItem value="mask_intersection">
+                            像素掩码交集 → 连通域出框（mask_intersection · 严过滤）
+                          </SelectItem>
+                          <SelectItem value="nms">NMS 非极大值抑制去重（框级）</SelectItem>
+                          <SelectItem value="wbf">WBF 加权框融合（框级）</SelectItem>
+                          <SelectItem value="concat">直接拼接保留全部框（框级）</SelectItem>
                         </SelectContent>
                       </Select>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        {isMaskMerge
+                          ? "将所有已启用分支的像素掩码（无掩码框自动栅格化）按像素做并集或交集后提取 8-连通域，统一生成检测框、PNG Mask 与 COCO RLE。"
+                          : "在检测框坐标层面合并多路输出。"}
+                      </p>
                     </div>
+                    {isMaskMerge ? (
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div className="grid gap-1">
+                          <Label className="text-xs">连通域最小面积 (px²)</Label>
+                          <NumericParamInput
+                            disabled={readOnly}
+                            integer
+                            min={0}
+                            max={100000}
+                            fallback={40}
+                            value={Number(node.params?.min_area ?? 40)}
+                            onChange={(v) => setParam("min_area", v)}
+                          />
+                        </div>
+                        <div className="grid gap-1">
+                          <Label className="text-xs">默认融合标签名</Label>
+                          <Input
+                            disabled={readOnly}
+                            className="h-8 text-xs"
+                            value={String(node.params?.default_label ?? "defect")}
+                            onChange={(e) => setParam("default_label", e.target.value)}
+                            placeholder="defect"
+                          />
+                        </div>
+                      </div>
+                    ) : strategy !== "concat" ? (
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div className="grid gap-1">
+                          <Label className="text-xs">合并 IoU 阈值</Label>
+                          <NumericParamInput
+                            disabled={readOnly}
+                            step="0.05"
+                            min={0.1}
+                            max={0.95}
+                            fallback={0.5}
+                            value={Number(node.params?.iou_threshold ?? 0.5)}
+                            onChange={(v) => setParam("iou_threshold", v)}
+                          />
+                        </div>
+                        <div className="grid gap-1">
+                          <Label className="text-xs">重框类别冲突处理</Label>
+                          <Select
+                            disabled={readOnly}
+                            value={String(node.params?.label_conflict ?? "highest_score")}
+                            onValueChange={(v) => setParam("label_conflict", v)}
+                          >
+                            <SelectTrigger className="h-8 text-xs">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="highest_score">取高置信度类别</SelectItem>
+                              <SelectItem value="keep_all">按类分别 NMS</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
-                </div>
-              )}
+                )
+              })()}
 
               {/* IF/ELSE Condition Builder */}
               {node.type === "if_else" && (() => {

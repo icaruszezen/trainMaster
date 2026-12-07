@@ -315,7 +315,7 @@ export function PipelinesPage() {
               <div className="mt-0.5 text-xl font-semibold tabular-nums">
                 {stats.compatible}
                 <span className="ml-1.5 text-xs font-normal text-muted-foreground">
-                  套线性兼容
+                  套可直接运行（含并行汇总）
                 </span>
               </div>
             </div>

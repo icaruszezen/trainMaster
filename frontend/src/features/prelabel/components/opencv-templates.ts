@@ -483,6 +483,290 @@ def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
     return out
 `,
   },
+  {
+    key: "industrial_preprocess",
+    name: "工业前处理（可选去噪滤波 + 轮廓 / SIFT 对齐）",
+    category: "preprocess",
+    badge: "工业规范 · 前处理",
+    description:
+      "支持均值/高斯/双边滤波与轮廓矩形/SIFT 自动工件对齐，失败自动回退原图，并自动同步预处理 OK 图集与输出 coord_transform 逆映射坐标。",
+    recommendedOutputs: ["image", "ok_samples", "boxes"],
+    defaultUserParams: {
+      filter_mode: "none",
+      filter_kernel: 3,
+      align_mode: "none",
+      max_angle_deg: 45.0,
+    },
+    code: `import cv2
+import numpy as np
+import tm_cv
+
+
+def _apply_filter(bgr: np.ndarray, mode: str, k: int) -> np.ndarray:
+    m = str(mode or "none").strip().lower()
+    if m in ("", "none", "off"):
+        return bgr
+    k = max(3, int(k or 3) | 1)
+    k = min(k, 15)
+    if m == "mean":
+        return cv2.blur(bgr, (k, k))
+    if m == "gaussian":
+        return cv2.GaussianBlur(bgr, (k, k), 0)
+    if m == "bilateral":
+        return cv2.bilateralFilter(bgr, k, 50.0, 50.0)
+    return bgr
+
+
+def _main_contour_rect(bgr: np.ndarray):
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    _, th = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    border_mean = float(np.mean(np.concatenate([th[0, :], th[-1, :], th[:, 0], th[:, -1]])))
+    if border_mean > 127.0:
+        th = 255 - th
+    contours, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    largest = max(contours, key=cv2.contourArea)
+    area = float(cv2.contourArea(largest))
+    img_area = float(bgr.shape[0] * bgr.shape[1])
+    if area < 0.02 * img_area or area > 0.96 * img_area:
+        return None
+    return cv2.minAreaRect(largest)
+
+
+def _align_contour(img: np.ndarray, ref: np.ndarray, max_deg: float):
+    r_cur = _main_contour_rect(img)
+    r_ref = _main_contour_rect(ref)
+    if r_cur is None or r_ref is None:
+        return None
+    (cx, cy), (w1, h1), ang1 = r_cur
+    (rcx, rcy), (w2, h2), ang2 = r_ref
+    if min(w1, h1, w2, h2) < 8.0:
+        return None
+    if w1 < h1:
+        ang1 += 90.0
+    if w2 < h2:
+        ang2 += 90.0
+    d_ang = ang2 - ang1
+    while d_ang > 90.0:
+        d_ang -= 180.0
+    while d_ang < -90.0:
+        d_ang += 180.0
+    if abs(d_ang) > max_deg:
+        return None
+    m = cv2.getRotationMatrix2D((cx, cy), -d_ang, 1.0)
+    m[0, 2] += rcx - cx
+    m[1, 2] += rcy - cy
+    return m.astype(np.float32)
+
+
+def _align_sift(img: np.ndarray, ref: np.ndarray):
+    if not hasattr(cv2, "SIFT_create"):
+        return None
+    g1 = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    g2 = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY)
+    sift = cv2.SIFT_create(nfeatures=1200)
+    kp1, des1 = sift.detectAndCompute(g1, None)
+    kp2, des2 = sift.detectAndCompute(g2, None)
+    if des1 is None or des2 is None or len(kp1) < 8 or len(kp2) < 8:
+        return None
+    knn = cv2.BFMatcher(cv2.NORM_L2).knnMatch(des1, des2, k=2)
+    good = [m for pair in knn if len(pair) == 2 for m, n in [pair] if m.distance < 0.75 * n.distance]
+    if len(good) < 8:
+        return None
+    src_pts = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+    dst_pts = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    m, inliers = cv2.estimateAffinePartial2D(src_pts, dst_pts, method=cv2.RANSAC, ransacReprojThreshold=5.0)
+    if m is None or inliers is None or int(np.sum(inliers)) < 8:
+        return None
+    return m.astype(np.float32)
+
+
+def setup(params: dict, ctx: tm_cv.Context) -> None:
+    if ctx.ok_reference_path:
+        try:
+            ctx.state["ref_img"] = ctx.read_image(ctx.ok_reference_path)
+        except Exception:
+            pass
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    img = inputs["image"]
+    filter_mode = str(params.get("filter_mode", "none") or "none").strip().lower()
+    filter_kernel = int(params.get("filter_kernel", 3) or 3)
+    align_mode = str(params.get("align_mode", "none") or "none").strip().lower()
+    max_deg = float(params.get("max_angle_deg", 45.0) or 45.0)
+
+    out_img = _apply_filter(img, filter_mode, filter_kernel)
+    coord_tf = None
+    aligned = False
+
+    if align_mode in ("contour", "sift") and ctx.role != "ok_sample":
+        ref = ctx.state.get("ref_img")
+        if ref is None:
+            ref = inputs.get("ok_reference")
+        if ref is not None:
+            if ref.shape[:2] != out_img.shape[:2]:
+                ref = cv2.resize(ref, (out_img.shape[1], out_img.shape[0]))
+            m = _align_contour(out_img, ref, max_deg) if align_mode == "contour" else _align_sift(out_img, ref)
+            if m is not None:
+                sx = float(np.hypot(m[0, 0], m[1, 0]))
+                sy = float(np.hypot(m[0, 1], m[1, 1]))
+                if 0.7 <= sx <= 1.4 and 0.7 <= sy <= 1.4:
+                    out_img, coord_tf = tm_cv.warp_affine(out_img, m)
+                    aligned = True
+
+    res = {
+        "image": out_img,
+        "scalars": {"filter_mode": filter_mode, "align_mode": align_mode, "aligned": aligned},
+    }
+    if coord_tf is not None:
+        res["coord_transform"] = coord_tf
+    return res
+`,
+  },
+  {
+    key: "heatmap_sam_prompt",
+    name: "热图热核 SAM 提示框提取（sam_ratio + 热核兜底掩码）",
+    category: "detect",
+    badge: "工业规范 · 路 1 mask",
+    description:
+      "读取上游原始 float32 异常热图与 OK 校准阈值，按 sam_ratio / min_core_ratio 生成 SAM 提示框与热核兜底掩码，供下游 SAM 3 / SAM 2.1 分割使用。",
+    recommendedOutputs: ["boxes", "masks", "max_score", "box_count"],
+    defaultUserParams: {
+      sam_ratio: 0.8,
+      min_core_ratio: 0.2,
+      peak_window: 3,
+      min_area: 120,
+      max_boxes: 2,
+      threshold_multiplier: 1.0,
+      label: "defect",
+    },
+    code: `import tm_cv
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    img = inputs["image"]
+    hm = inputs.get("heatmap")
+    if hm is None:
+        return {"boxes": [], "masks": [], "max_score": 0.0, "scalars": {"missing_heatmap": True}}
+
+    h, w = img.shape[:2]
+    thr = tm_cv.get_calibrated_threshold(params, ctx, default=0.50)
+    boxes, masks, max_score = tm_cv.extract_heat_cores(
+        hm,
+        w,
+        h,
+        threshold=thr,
+        ratio=float(params.get("sam_ratio", 0.80)),
+        min_core_ratio=float(params.get("min_core_ratio", 0.20)),
+        peak_window=int(params.get("peak_window", 3)),
+        min_area=int(params.get("min_area", 120)),
+        max_boxes=int(params.get("max_boxes", 2)),
+        label=str(params.get("label", "defect") or "defect"),
+        source_model="sam_prompt",
+    )
+    return {
+        "boxes": boxes,
+        "masks": masks,
+        "max_score": round(max_score, 6),
+        "scalars": {"effective_threshold": round(thr, 6), "sam_prompt_count": len(boxes)},
+    }
+`,
+  },
+  {
+    key: "heatmap_heat_core",
+    name: "heat 热核收缩直接出框与掩码（免分割）",
+    category: "detect",
+    badge: "工业规范 · 路 2 heat",
+    description:
+      "基于原始异常热图与 OK 校准阈值执行局部峰值检测与热核收缩（heat_ratio 越小框越大，min_core_ratio 过滤过小热核），快速产出紧致框与热核像素掩码。",
+    recommendedOutputs: ["boxes", "masks", "max_score", "box_count"],
+    defaultUserParams: {
+      heat_ratio: 0.8,
+      min_core_ratio: 0.2,
+      peak_window: 3,
+      min_area: 120,
+      max_boxes: 2,
+      threshold_multiplier: 1.0,
+      label: "defect",
+    },
+    code: `import tm_cv
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    img = inputs["image"]
+    hm = inputs.get("heatmap")
+    if hm is None:
+        return {"boxes": [], "masks": [], "max_score": 0.0, "scalars": {"missing_heatmap": True}}
+
+    h, w = img.shape[:2]
+    thr = tm_cv.get_calibrated_threshold(params, ctx, default=0.50)
+    boxes, masks, max_score = tm_cv.extract_heat_cores(
+        hm,
+        w,
+        h,
+        threshold=thr,
+        ratio=float(params.get("heat_ratio", 0.80)),
+        min_core_ratio=float(params.get("min_core_ratio", 0.20)),
+        peak_window=int(params.get("peak_window", 3)),
+        min_area=int(params.get("min_area", 120)),
+        max_boxes=int(params.get("max_boxes", 2)),
+        label=str(params.get("label", "defect") or "defect"),
+        source_model="heat",
+    )
+    return {
+        "boxes": boxes,
+        "masks": masks,
+        "max_score": round(max_score, 6),
+        "scalars": {"effective_threshold": round(thr, 6), "heat_box_count": len(boxes)},
+    }
+`,
+  },
+  {
+    key: "heatmap_vis_threshold",
+    name: "vis 整图 0~255 阈值二值化粗定位",
+    category: "detect",
+    badge: "工业规范 · 路 3 vis",
+    description:
+      "将原始异常热图整图 min-max 归一化至 0~255，按 vis_thr（默认 200）二值化并提取连通域外接框与掩码，适合快速粗定位调试或并集兜底。",
+    recommendedOutputs: ["boxes", "masks", "max_score", "box_count"],
+    defaultUserParams: {
+      vis_thr: 200,
+      min_area: 120,
+      max_boxes: 2,
+      label: "defect",
+    },
+    code: `import tm_cv
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    img = inputs["image"]
+    hm = inputs.get("heatmap")
+    if hm is None:
+        return {"boxes": [], "masks": [], "max_score": 0.0, "scalars": {"missing_heatmap": True}}
+
+    h, w = img.shape[:2]
+    vis_thr = int(params.get("vis_thr", 200))
+    boxes, masks, max_score = tm_cv.extract_vis_mask(
+        hm,
+        w,
+        h,
+        vis_thr=vis_thr,
+        min_area=int(params.get("min_area", 120)),
+        max_boxes=int(params.get("max_boxes", 2)),
+        label=str(params.get("label", "defect") or "defect"),
+        source_model="vis",
+    )
+    return {
+        "boxes": boxes,
+        "masks": masks,
+        "max_score": round(max_score, 6),
+        "scalars": {"vis_thr": vis_thr, "vis_box_count": len(boxes)},
+    }
+`,
+  },
 ]
 
 export function findOpenCVTemplate(key: string): OpenCVCodeTemplate | undefined {

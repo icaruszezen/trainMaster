@@ -664,3 +664,72 @@ def test_large_spec_file_and_ok_preprocess_fail_fast(tmp_path: Path) -> None:
     fail_posts = [p for path, p in no_img_client.posts if path == "/jobs/88/steps/0/fail"]
     assert len(fail_posts) == 1
     assert "OK" in fail_posts[0]["error"]
+
+
+def test_opencv_calibration_context_and_industrial_branch_helpers(tmp_path: Path) -> None:
+    from trainmaster_trainer.prelabel import industrial_ops
+
+    img = np.full((80, 80, 3), 120, dtype=np.uint8)
+    img_path = tmp_path / "sample.png"
+    cv2.imwrite(str(img_path), img)
+
+    # Create a TMHM raw heatmap with a bright hotspot at [20..36, 24..40] (score=9.0).
+    raw = np.zeros((40, 40), dtype=np.float32)
+    raw[10:18, 12:20] = 9.0
+    b64, _ = industrial_ops.encode_raw_heatmap_b64(raw)
+    hm_path = tmp_path / "sample.tmhm.gz"
+    hm_path.write_bytes(base64.b64decode(b64))
+
+    # 1. Verify ctx.calibration & tm_cv.extract_heat_cores
+    code_heat = """
+import tm_cv
+
+def run(inputs, params, ctx):
+    h, w = inputs["image"].shape[:2]
+    thr = tm_cv.get_calibrated_threshold(params, ctx, default=0.5)
+    boxes, masks, max_score = tm_cv.extract_heat_cores(
+        inputs["heatmap"],
+        w,
+        h,
+        threshold=thr,
+        ratio=float(params.get("heat_ratio", 0.80)),
+        min_core_ratio=float(params.get("min_core_ratio", 0.20)),
+        min_area=int(params.get("min_area", 20)),
+    )
+    return {"boxes": boxes, "masks": masks, "max_score": max_score, "scalars": {"cal_thr": float(thr)}}
+"""
+    runner_heat = opencv_runner.OpenCVRunner(
+        {
+            "code": code_heat,
+            "user_params": {"heat_ratio": 0.80, "min_core_ratio": 0.20, "min_area": 20},
+            "_calibration": {"threshold": 5.0, "effective_threshold": 4.5},
+        }
+    )
+    res_heat = runner_heat.infer(str(img_path), heatmap_path=str(hm_path))
+    assert res_heat["ok"] is True, res_heat
+    assert res_heat["scalars"]["cal_thr"] == pytest.approx(4.5, abs=1e-4)
+    assert len(res_heat["boxes"]) == 1
+    assert len(res_heat["masks_b64"]) == 1 and res_heat["masks_b64"][0]
+
+    # 2. Verify tm_cv.extract_vis_mask
+    code_vis = """
+import tm_cv
+
+def run(inputs, params, ctx):
+    h, w = inputs["image"].shape[:2]
+    boxes, masks, max_score = tm_cv.extract_vis_mask(
+        inputs["heatmap"],
+        w,
+        h,
+        vis_thr=int(params.get("vis_thr", 200)),
+        min_area=int(params.get("min_area", 20)),
+    )
+    return {"boxes": boxes, "masks": masks, "max_score": max_score}
+"""
+    runner_vis = opencv_runner.OpenCVRunner(
+        {"code": code_vis, "user_params": {"vis_thr": 200, "min_area": 20}}
+    )
+    res_vis = runner_vis.infer(str(img_path), heatmap_path=str(hm_path))
+    assert res_vis["ok"] is True, res_vis
+    assert len(res_vis["boxes"]) == 1
+    assert len(res_vis["masks_b64"]) == 1 and res_vis["masks_b64"][0]

@@ -12,7 +12,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 )
 
-const maxPrelabelCompiledSteps = 8
+const maxPrelabelCompiledSteps = 16
 
 // NormalizeGraph returns a defensive copy of g with initialized slices/maps and
 // default handles/outputs populated where omitted.
@@ -519,15 +519,39 @@ func ValidateGraph(raw Graph) ValidationResult {
 				return compareMultiInputKeys(a, b, spec.MultiInputPrefix)
 			})
 			boundCount := 0
+			boundKeys := make([]string, 0, len(keys))
 			for idx, k := range keys {
 				b := n.Inputs[k]
 				if b.Mode == BindRef && b.SourceNodeID != "" && b.SourceOutput != "" {
 					boundCount++
+					boundKeys = append(boundKeys, k)
 				}
 				validateRef(n, k, spec.MultiInputType, b, false, fmt.Sprintf("检测框路 %d", idx+1))
 			}
 			if boundCount < spec.MinMultiInputs {
 				addErr("merge_too_few_inputs", n.ID, "", "boxes_1", fmt.Sprintf("多路结果合并节点「%s」至少需要绑定 %d 路检测框输入（当前 %d 路）", n.Title, spec.MinMultiInputs, boundCount))
+			}
+			strat := strings.ToLower(strings.TrimSpace(stringParam(n.Params, "strategy", "mask_union")))
+			switch strat {
+			case "mask_union", "mask_intersection", "union", "intersection", "nms", "wbf", "concat":
+			default:
+				addErr("merge_invalid_strategy", n.ID, "", "", fmt.Sprintf("多路结果合并节点「%s」的融合策略无效：%s", n.Title, strat))
+			}
+			if len(boundKeys) > 0 {
+				enabledFlags := prelabel.ParseEnabledMergeBranches(n.Params, len(keys))
+				anyActive := false
+				for idx, k := range keys {
+					b := n.Inputs[k]
+					if b.Mode == BindRef && b.SourceNodeID != "" && b.SourceOutput != "" {
+						if idx < len(enabledFlags) && enabledFlags[idx] {
+							anyActive = true
+							break
+						}
+					}
+				}
+				if !anyActive {
+					addErr("merge_all_disabled", n.ID, "", "boxes_1", fmt.Sprintf("多路结果合并节点「%s」至少需要启用 1 路输入分支", n.Title))
+				}
 			}
 
 		case NodeIfElse:
@@ -639,7 +663,7 @@ func ValidateGraph(raw Graph) ValidationResult {
 	}
 
 	res.Valid = len(res.Errors) == 0
-	res.Prelabel = compilePrelabel(g, nodeMap, nodeOutputs, outEdges, inEdges, res.Valid)
+	res.Prelabel = compilePrelabel(g, nodeMap, nodeOutputs, outEdges, inEdges, res.TopologicalOrder, reachableFromStart, canReachEnd, res.Valid)
 	res.PrelabelCompatible = res.Prelabel.Compatible
 	return res
 }
@@ -752,6 +776,9 @@ func compilePrelabel(
 	nodeOutputs map[string]map[string]NodeOutputField,
 	outEdges map[string][]Edge,
 	inEdges map[string][]Edge,
+	topo []string,
+	reachableFromStart map[string]bool,
+	canReachEnd map[string]bool,
 	graphValid bool,
 ) PrelabelCompilation {
 	comp := PrelabelCompilation{
@@ -765,6 +792,7 @@ func compilePrelabel(
 	}
 
 	var startNode *Node
+	var endNode *Node
 	endCount := 0
 	var nonPrelabelTypes []string
 
@@ -775,9 +803,10 @@ func compilePrelabel(
 			startNode = n
 		case NodeEnd:
 			endCount++
+			endNode = n
 		default:
 			spec, ok := FindNodeSpec(n.Type)
-			if !ok || (!spec.IsPrelabelModel && n.Type != NodeBoxFilter) {
+			if !ok || (!spec.IsPrelabelModel && n.Type != NodeBoxFilter && n.Type != NodeResultMerge) {
 				if !slices.Contains(nonPrelabelTypes, spec.ShortName) && spec.ShortName != "" {
 					nonPrelabelTypes = append(nonPrelabelTypes, spec.ShortName)
 				}
@@ -786,58 +815,41 @@ func compilePrelabel(
 	}
 
 	if len(nonPrelabelTypes) > 0 {
-		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含非预标注扩展节点（%s），当前智能预标注批量引擎暂仅支持内置 AI 预标注模型与框后处理节点", strings.Join(nonPrelabelTypes, "、")))
+		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含非预标注扩展节点（%s），当前智能预标注批量引擎仅支持内置 AI 模型、OpenCV Python、框后处理与多路结果合并节点", strings.Join(nonPrelabelTypes, "、")))
 	}
-	if endCount != 1 {
-		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含 %d 个结束节点（智能预标注批量任务仅支持单终点的线性链路）", endCount))
+	if endCount != 1 || endNode == nil {
+		comp.Reasons = append(comp.Reasons, fmt.Sprintf("包含 %d 个结束节点（智能预标注批量任务仅支持单终点汇总交付）", endCount))
 	}
 	if startNode == nil {
 		comp.Reasons = append(comp.Reasons, "缺少开始节点")
 		return comp
 	}
-
-	// Walk strictly linear chain from start to end.
-	chain := []Node{}
-	visited := map[string]bool{startNode.ID: true}
-	cur := *startNode
-	isLinear := true
-
-	for {
-		outs := outEdges[cur.ID]
-		if cur.Type == NodeEnd {
-			break
-		}
-		if len(outs) != 1 {
-			isLinear = false
-			if len(outs) > 1 {
-				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」存在并行分支，智能预标注批量引擎暂仅支持线性顺序链路", cur.Title))
-			} else {
-				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」未连向结束节点", cur.Title))
-			}
-			break
-		}
-		next := nodeMap[outs[0].Target]
-		if len(inEdges[next.ID]) != 1 {
-			isLinear = false
-			comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」存在多路汇聚输入，智能预标注批量引擎暂仅支持线性顺序链路", next.Title))
-			break
-		}
-		if visited[next.ID] {
-			isLinear = false
-			comp.Reasons = append(comp.Reasons, "存在循环连线")
-			break
-		}
-		visited[next.ID] = true
-		if next.Type != NodeEnd {
-			chain = append(chain, next)
-		}
-		cur = next
+	if endNode != nil && len(inEdges[endNode.ID]) != 1 {
+		comp.Reasons = append(comp.Reasons, "多路并行分支需先经「多路结果合并 (result_merge)」汇聚后再连向唯一「结束」节点")
 	}
 
-	if isLinear && len(visited) != len(g.Nodes) {
-		isLinear = false
-		comp.Reasons = append(comp.Reasons, "画布存在游离或未参与主链路的节点")
+	// Ensure every node is reachable from Start and can reach End (no detached islands or dead branches).
+	for _, n := range g.Nodes {
+		if n.Type != NodeStart && !reachableFromStart[n.ID] {
+			comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」未从「开始」节点连入，存在游离节点", n.Title))
+			break
+		}
+		if n.Type != NodeEnd && !canReachEnd[n.ID] {
+			comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」未连向「结束」节点，存在死分支", n.Title))
+			break
+		}
 	}
+
+	// Collect executable nodes in topological order (excluding Start and End).
+	chain := make([]Node, 0, len(topo))
+	for _, id := range topo {
+		n, ok := nodeMap[id]
+		if !ok || n.Type == NodeStart || n.Type == NodeEnd {
+			continue
+		}
+		chain = append(chain, n)
+	}
+
 	if len(chain) == 0 {
 		comp.Reasons = append(comp.Reasons, "请至少在开始与结束节点之间放置 1 个 AI 模型节点")
 	}
@@ -845,15 +857,66 @@ func compilePrelabel(
 		comp.Reasons = append(comp.Reasons, fmt.Sprintf("模型步骤超过预标注单任务上限（最多 %d 步）", maxPrelabelCompiledSteps))
 	}
 
-	if len(comp.Reasons) > 0 || !isLinear {
+	if len(comp.Reasons) > 0 {
 		return comp
 	}
 
-	// Verify sequential image/ok_samples/box dataflow & build PipelineStep list.
+	// Verify the final node in topological order is the unique predecessor of End so final boxes flow cleanly.
+	if endNode != nil && len(inEdges[endNode.ID]) == 1 {
+		endPredID := inEdges[endNode.ID][0].Source
+		if chain[len(chain)-1].ID != endPredID {
+			// Reorder only if endPredID is in chain — topological sort guarantees all its ancestors precede it,
+			// so moving endPredID to the tail is safe only if it has no other outgoing edges except to End.
+			if len(outEdges[endPredID]) == 1 && outEdges[endPredID][0].Target == endNode.ID {
+				reordered := make([]Node, 0, len(chain))
+				var tailNode Node
+				for _, cn := range chain {
+					if cn.ID == endPredID {
+						tailNode = cn
+						continue
+					}
+					reordered = append(reordered, cn)
+				}
+				chain = append(reordered, tailNode)
+			}
+		}
+	}
+
+	// Compute whether graph contains any parallel fan-out / fan-in.
+	isDAG := false
+	for _, n := range chain {
+		if len(outEdges[n.ID]) > 1 || len(inEdges[n.ID]) > 1 || n.Type == NodeResultMerge {
+			isDAG = true
+			break
+		}
+	}
+
+	// Build step index map & compile typed DAG references into PipelineStep list.
 	chainIdxByID := make(map[string]int, len(chain))
 	for i, n := range chain {
 		chainIdxByID[n.ID] = i
 	}
+
+	// Helper: check if srcID is a strict topological ancestor of dstID.
+	isAncestor := func(srcID, dstID string) bool {
+		seen := map[string]bool{dstID: true}
+		q := []string{dstID}
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			for _, e := range inEdges[cur] {
+				if e.Source == srcID {
+					return true
+				}
+				if !seen[e.Source] {
+					seen[e.Source] = true
+					q = append(q, e.Source)
+				}
+			}
+		}
+		return false
+	}
+
 	steps := make([]prelabel.PipelineStep, 0, len(chain))
 	for i, n := range chain {
 		spec, _ := FindNodeSpec(n.Type)
@@ -910,40 +973,142 @@ func compilePrelabel(
 			}
 		}
 
-		// Verify box binding aligns with linear step semantics (allow skipping intermediate OpenCV pass-through nodes).
+		// Resolve boxes source step (supports DAG multi-branch references).
+		var boxesSourceStep *int
 		if b, ok := n.Inputs["boxes"]; ok && b.Mode == BindRef && b.SourceNodeID != "" {
-			if i == 0 {
-				if b.SourceNodeID == startNode.ID {
+			if b.SourceNodeID == startNode.ID {
+				onlyOpenCVBefore := true
+				for prev := 0; prev < i; prev++ {
+					if chain[prev].Type != NodeOpenCV {
+						onlyOpenCVBefore = false
+						break
+					}
+				}
+				if i == 0 || onlyOpenCVBefore {
 					if srcOut, ok := nodeOutputs[startNode.ID][b.SourceOutput]; ok && srcOut.Type == PortBoxes {
 						comp.NeedsInputBoxes = true
 						comp.SuggestedBoxSrc = prelabel.BoxSourceDatasetBase
 					}
+				} else {
+					comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」在非首步直接引用「开始」已有候选框，请改用上游检测或汇总节点的输出框", n.Title))
 				}
-			} else if b.SourceNodeID != chain[i-1].ID {
-				srcIdx, inChain := chainIdxByID[b.SourceNodeID]
-				onlyOpenCVBetween := inChain && srcIdx < i
-				if onlyOpenCVBetween {
-					for mid := srcIdx + 1; mid < i; mid++ {
-						if chain[mid].Type != NodeOpenCV {
-							onlyOpenCVBetween = false
-							break
-						}
-					}
-				}
-				if !onlyOpenCVBetween {
-					comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的检测框输入未连接紧邻上游节点「%s」，线性预标注引擎按顺序传递检测框", n.Title, chain[i-1].Title))
+			} else if srcIdx, inChain := chainIdxByID[b.SourceNodeID]; inChain && srcIdx < i {
+				if isDAG || srcIdx != i-1 {
+					idxCopy := srcIdx
+					boxesSourceStep = &idxCopy
 				}
 			}
 		}
 
-		// Verify points binding aligns with linear step semantics.
+		// Resolve masks source step.
+		var masksSourceStep *int
+		if m, ok := n.Inputs["masks"]; ok && m.Mode == BindRef && m.SourceNodeID != "" {
+			if srcIdx, inChain := chainIdxByID[m.SourceNodeID]; inChain && srcIdx < i {
+				idxCopy := srcIdx
+				masksSourceStep = &idxCopy
+			}
+		}
+
+		// Resolve heatmap source step.
+		var heatmapSourceStep *int
+		if hm, ok := n.Inputs["heatmap"]; ok && hm.Mode == BindRef && hm.SourceNodeID != "" {
+			if srcIdx, inChain := chainIdxByID[hm.SourceNodeID]; inChain && srcIdx < i {
+				idxCopy := srcIdx
+				heatmapSourceStep = &idxCopy
+			}
+		}
+
+		// Resolve points source step.
+		var pointsSourceStep *int
 		if p, ok := n.Inputs["points"]; ok && p.Mode == BindRef && p.SourceNodeID != "" {
-			if i == 0 {
-				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」在首步绑定了点位输入，线性预标注引擎不支持从开始节点导入外部点位", n.Title))
-			} else if p.SourceNodeID != chain[i-1].ID {
-				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」的点位输入未连接紧邻上游节点「%s」，线性预标注引擎按顺序传递点位", n.Title, chain[i-1].Title))
-			} else if n.Type == NodeSAM2 {
-				params["use_points"] = true
+			if p.SourceNodeID == startNode.ID {
+				comp.Reasons = append(comp.Reasons, fmt.Sprintf("节点「%s」绑定了开始节点的外部点位输入，预标注引擎暂不支持从开始节点导入外部点位", n.Title))
+			} else if srcIdx, inChain := chainIdxByID[p.SourceNodeID]; inChain && srcIdx < i {
+				if isDAG || srcIdx != i-1 {
+					idxCopy := srcIdx
+					pointsSourceStep = &idxCopy
+				}
+				if n.Type == NodeSAM2 {
+					params["use_points"] = true
+				}
+			}
+		}
+
+		// Resolve result_merge multi-branch inputs, labels, and normalized enabled_inputs map.
+		var mergeSourceSteps []int
+		var mergeSourceLabels []string
+		if n.Type == NodeResultMerge {
+			slotKeys := make([]string, 0, len(n.Inputs))
+			for k := range n.Inputs {
+				if strings.HasPrefix(k, spec.MultiInputPrefix) {
+					slotKeys = append(slotKeys, k)
+				}
+			}
+			slices.SortFunc(slotKeys, func(a, b string) int {
+				return compareMultiInputKeys(a, b, spec.MultiInputPrefix)
+			})
+			origEnabled := prelabel.ParseEnabledMergeBranches(params, len(slotKeys))
+			origLabels := map[string]string{}
+			if rawLabels, ok := params["branch_labels"].(map[string]any); ok {
+				for lk, lv := range rawLabels {
+					if lv != nil {
+						origLabels[lk] = strings.TrimSpace(fmt.Sprint(lv))
+					}
+				}
+			} else if rawLabels, ok := params["branch_labels"].(map[string]string); ok {
+				for lk, lv := range rawLabels {
+					origLabels[lk] = strings.TrimSpace(lv)
+				}
+			}
+
+			normEnabled := map[string]bool{}
+			normLabels := map[string]string{}
+			for slotIdx, k := range slotKeys {
+				b := n.Inputs[k]
+				if b.Mode != BindRef || b.SourceNodeID == "" || b.SourceOutput == "" {
+					continue
+				}
+				if b.SourceNodeID == startNode.ID {
+					comp.Reasons = append(comp.Reasons, fmt.Sprintf("多路结果合并节点「%s」的输入「%s」暂不支持直接引用「开始」节点", n.Title, k))
+					continue
+				}
+				srcIdx, inChain := chainIdxByID[b.SourceNodeID]
+				if !inChain || srcIdx >= i {
+					comp.Reasons = append(comp.Reasons, fmt.Sprintf("多路结果合并节点「%s」的输入「%s」未指向有效上游步骤", n.Title, k))
+					continue
+				}
+				branchNum := len(mergeSourceSteps) + 1
+				normKey := fmt.Sprintf("boxes_%d", branchNum)
+				en := true
+				if slotIdx < len(origEnabled) {
+					en = origEnabled[slotIdx]
+				}
+				normEnabled[normKey] = en
+				lbl := origLabels[k]
+				if lbl == "" {
+					lbl = chain[srcIdx].Title
+				}
+				normLabels[normKey] = lbl
+				mergeSourceSteps = append(mergeSourceSteps, srcIdx)
+				mergeSourceLabels = append(mergeSourceLabels, lbl)
+			}
+			params["enabled_inputs"] = normEnabled
+			params["branch_labels"] = normLabels
+
+			// Attach nearest upstream heatmap-producing ancestor so mask merge preserves heat_stats.
+			for prev := i - 1; prev >= 0; prev-- {
+				pm := chain[prev].Type
+				emitsHM := (pm != NodeOpenCV && prelabel.ModelProducesHeatmaps(pm)) ||
+					(pm == NodeOpenCV && nodeOutputs[chain[prev].ID]["heatmap"].Enabled)
+				if emitsHM && isAncestor(chain[prev].ID, n.ID) {
+					idxCopy := prev
+					heatmapSourceStep = &idxCopy
+					break
+				}
+			}
+			strat := strings.ToLower(strings.TrimSpace(stringParam(params, "strategy", "mask_union")))
+			if strat == "mask_union" || strat == "mask_intersection" || strat == "union" || strat == "intersection" {
+				comp.ProducesMasks = true
 			}
 		}
 
@@ -957,7 +1122,7 @@ func compilePrelabel(
 			if outMask, ok := nodeOutputs[n.ID]["masks"]; ok && outMask.Enabled {
 				comp.ProducesMasks = true
 			}
-		} else {
+		} else if n.Type != NodeResultMerge {
 			if prelabel.ModelProducesHeatmaps(n.Type) {
 				comp.ProducesHeatmaps = true
 			}
@@ -975,10 +1140,18 @@ func compilePrelabel(
 
 		step := prelabel.PipelineStep{
 			StepIndex:           i,
+			NodeKey:             n.ID,
+			Title:               n.Title,
 			Model:               n.Type,
 			Params:              params,
 			ImageSourceStep:     imageSourceStep,
 			OKSamplesSourceStep: okSourceStep,
+			BoxesSourceStep:     boxesSourceStep,
+			MasksSourceStep:     masksSourceStep,
+			HeatmapSourceStep:   heatmapSourceStep,
+			PointsSourceStep:    pointsSourceStep,
+			MergeSourceSteps:    mergeSourceSteps,
+			MergeSourceLabels:   mergeSourceLabels,
 		}
 		if spec.IsLocalModel {
 			switch n.Binding.Mode {
@@ -1012,6 +1185,7 @@ func compilePrelabel(
 		return comp
 	}
 
+	prelabel.ResolveDisabledDAGSteps(steps)
 	comp.Compatible = true
 	comp.Steps = steps
 	return comp

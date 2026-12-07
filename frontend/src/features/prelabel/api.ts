@@ -16,7 +16,7 @@ export type PrelabelModelKey =
   | "vlm"
   | "opencv"
 
-export type PrelabelStepModelKey = PrelabelModelKey | "box_filter"
+export type PrelabelStepModelKey = PrelabelModelKey | "box_filter" | "result_merge"
 
 export type CoordTransform = {
   type: "identity" | "roi" | "resize" | "affine" | "homography" | string
@@ -135,7 +135,18 @@ export type PresetStep = {
   model: PrelabelStepModelKey
   optional?: boolean
   title: string
+  node_key?: string
   params: Record<string, unknown>
+  image_source_step?: number | null
+  ok_samples_source_step?: number | null
+  process_ok_samples?: boolean
+  boxes_source_step?: number | null
+  masks_source_step?: number | null
+  heatmap_source_step?: number | null
+  points_source_step?: number | null
+  merge_source_steps?: number[]
+  merge_source_labels?: string[]
+  disabled?: boolean
 }
 
 export type WorkflowPreset = {
@@ -293,6 +304,8 @@ export type InputBoxSource = {
 
 export type PipelineStep = {
   step_index: number
+  node_key?: string
+  title?: string
   model: PrelabelStepModelKey
   params: Record<string, unknown>
   service_id?: number | null
@@ -301,6 +314,13 @@ export type PipelineStep = {
   image_source_step?: number | null
   ok_samples_source_step?: number | null
   process_ok_samples?: boolean
+  boxes_source_step?: number | null
+  masks_source_step?: number | null
+  heatmap_source_step?: number | null
+  points_source_step?: number | null
+  merge_source_steps?: number[]
+  merge_source_labels?: string[]
+  disabled?: boolean
 }
 
 export type DataCheckSummary = {
@@ -378,10 +398,14 @@ export type AnnotationVersion = {
 export type RecomputeBoxesInput = {
   name?: string
   source_ann_id?: number | null
-  box_source?: "heat" | "mask"
+  box_source?: "heat" | "mask" | "vis"
+  box_sources?: ("mask" | "heat" | "vis")[]
+  combine_mode?: "union" | "intersection"
   threshold_multiplier?: number | null
   threshold_override?: number | null
   heat_ratio?: number | null
+  min_core_ratio?: number | null
+  vis_thr?: number | null
   peak_window?: number
   nms_iou?: number | null
   contain_thr?: number | null
@@ -549,6 +573,8 @@ export type CreateJobInput = {
   reference_image_id?: number | null
   input_box_source?: InputBoxSource
   pipeline: {
+    node_key?: string
+    title?: string
     model: PrelabelStepModelKey
     params: Record<string, unknown>
     service_id?: number | null
@@ -557,6 +583,13 @@ export type CreateJobInput = {
     image_source_step?: number | null
     ok_samples_source_step?: number | null
     process_ok_samples?: boolean
+    boxes_source_step?: number | null
+    masks_source_step?: number | null
+    heatmap_source_step?: number | null
+    points_source_step?: number | null
+    merge_source_steps?: number[]
+    merge_source_labels?: string[]
+    disabled?: boolean
   }[]
   target_node_id?: number | null
   target_device?: string
@@ -787,6 +820,7 @@ export const MODEL_LABELS: Record<PrelabelModelKey, string> = {
 export const STEP_LABELS: Record<PrelabelStepModelKey, string> = {
   ...MODEL_LABELS,
   box_filter: "框后处理（NMS/包含/尺寸）",
+  result_merge: "多路结果合并（掩码并/交/NMS）",
 }
 
 export function stepDisplayName(model: PrelabelStepModelKey | string): string {

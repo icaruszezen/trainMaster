@@ -310,6 +310,7 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
       max_boxes: 3,
       score_threshold: 0.45,
       min_area: 120,
+      min_core_ratio: 0.2,
       default_label: "defect",
     },
   },
@@ -338,6 +339,7 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
       max_boxes: 3,
       score_threshold: 0.5,
       min_area: 120,
+      min_core_ratio: 0.2,
       default_label: "defect",
     },
   },
@@ -537,6 +539,8 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
       use_points: true,
       drop_invalid_mask: true,
       split_components: true,
+      fallback_to_input_mask: false,
+      union_masks: false,
     },
   },
   {
@@ -545,7 +549,7 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
     short_name: "SAM 3",
     category: "ai_model",
     description:
-      "支持基于上游框精修（box）、PCS 文本概念分割（text，无需上游框）、视觉范例（exemplar）与点提示（point），支持无效掩码丢弃与连通域拆框。",
+      "支持基于上游框精修（box）、PCS 文本概念分割（text，无需上游框）、视觉范例（exemplar）与点提示（point），支持无效掩码丢弃、热核兜底与并集拆框。",
     accent_color: "fuchsia",
     is_prelabel_model: true,
     is_local_model: true,
@@ -571,6 +575,8 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
       tighten_boxes: true,
       drop_invalid_mask: true,
       split_components: true,
+      fallback_to_input_mask: false,
+      union_masks: false,
     },
   },
   {
@@ -711,7 +717,7 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
     short_name: "结果合并",
     category: "control",
     description:
-      "汇聚多路并行检测节点的输出框，支持直接拼接、NMS 去重或 WBF 加权框融合，输出统一候选框集合。",
+      "汇聚多路并行分支的输出框与像素掩码，支持像素级掩码并集（mask_union）/ 交集（mask_intersection）按连通域出框，以及框级 NMS / WBF / 直接拼接，并支持各路独立开关（停用支路自动跳过）。",
     accent_color: "sky",
     output_handles: ["out"],
     accepts_multi_inputs: true,
@@ -724,12 +730,17 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
     ],
     outputs: [
       { key: "boxes", label: "合并后检测框", type: "boxes", default_enabled: true },
+      { key: "masks", label: "汇总像素掩码", type: "masks", default_enabled: true },
       { key: "box_count", label: "合并框数量", type: "number", default_enabled: true },
     ],
     default_params: {
-      strategy: "nms",
+      strategy: "mask_union",
       iou_threshold: 0.5,
       label_conflict: "highest_score",
+      min_area: 40,
+      default_label: "defect",
+      enabled_inputs: {},
+      branch_labels: {},
     },
   },
   {

@@ -54,6 +54,7 @@ class Context:
     ok_paths: list[str] = field(default_factory=list)
     ok_reference_path: str | None = None
     state: dict[str, Any] = field(default_factory=dict)
+    calibration: dict[str, Any] | None = None
 
     def read_image(self, path: str) -> Any:
         """读取任意本地路径图片为 BGR uint8 NumPy 数组。"""
@@ -634,6 +635,124 @@ def boxes_from_contours(
     boxes = [it[1] for it in items]
     masks = [it[2] for it in items if it[2] is not None]
     return boxes, masks
+
+
+def get_calibrated_threshold(
+    params: Mapping[str, Any] | None,
+    ctx: Context | None,
+    default: float = 0.5,
+) -> float:
+    """解析有效异常阈值：优先 params.threshold_override，其次上游 OK 校准阈值 × 倍率，最后回退 default。"""
+    p = params or {}
+    override = p.get("threshold_override")
+    if override is not None and str(override).strip() != "":
+        try:
+            v = float(override)
+            if math.isfinite(v) and v > 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+
+    mult = 1.0
+    raw_mult = p.get("threshold_multiplier")
+    if raw_mult is not None and str(raw_mult).strip() != "":
+        try:
+            m = float(raw_mult)
+            if math.isfinite(m) and m > 0:
+                mult = m
+        except (TypeError, ValueError):
+            pass
+
+    cal = ctx.calibration if (ctx is not None and isinstance(ctx.calibration, Mapping)) else None
+    if cal:
+        for key in ("effective_threshold", "threshold"):
+            raw_v = cal.get(key)
+            if raw_v is not None:
+                try:
+                    base = float(raw_v)
+                    if math.isfinite(base) and base > 0:
+                        if key == "effective_threshold":
+                            return base * mult
+                        return base * mult
+                except (TypeError, ValueError):
+                    pass
+
+    raw_def = p.get("threshold", default)
+    try:
+        v = float(raw_def)
+        if math.isfinite(v) and v > 0:
+            return v * mult
+    except (TypeError, ValueError):
+        pass
+    return float(default) * mult
+
+
+def extract_heat_cores(
+    heatmap: Any,
+    width: int,
+    height: int,
+    *,
+    threshold: float,
+    ratio: float = 0.80,
+    min_core_ratio: float = 0.20,
+    peak_window: int = 3,
+    min_area: int = 120,
+    max_boxes: int = 2,
+    label: str = "defect",
+    source_model: str = "heat",
+) -> tuple[list[dict[str, Any]], list[Any], float]:
+    """从原始 float32 异常热图提取局部峰值热核掩码与候选框（兼容 mask 提示框与 heat 分支）。"""
+    import numpy as np
+
+    boxes, masks_b64, _, max_score = industrial_ops.extract_boxes_from_raw_heatmap(
+        heatmap,
+        width,
+        height,
+        threshold=float(threshold),
+        peak_window=int(peak_window or 3),
+        box_source="heat",
+        heat_ratio=float(ratio),
+        min_core_ratio=float(min_core_ratio),
+        min_area=int(min_area),
+        min_box_frac=0.0,
+        max_box_frac=1.0,
+        nms_iou=0.0,
+        contain_thr=0.0,
+        max_boxes=int(max_boxes),
+        default_label=label,
+        source_model=source_model,
+    )
+    masks_arr: list[Any] = []
+    for mb in masks_b64:
+        if mb:
+            masks_arr.append(decode_mask_png_b64(mb))
+        else:
+            masks_arr.append(np.zeros((height, width), dtype=np.uint8))
+    return boxes, masks_arr, float(max_score)
+
+
+def extract_vis_mask(
+    heatmap: Any,
+    width: int,
+    height: int,
+    *,
+    vis_thr: int = 200,
+    min_area: int = 120,
+    max_boxes: int = 2,
+    label: str = "defect",
+    source_model: str = "vis",
+) -> tuple[list[dict[str, Any]], list[Any], float]:
+    """vis 模式：将原始异常热图 min-max 归一化至 0~255 后按 vis_thr 二值化并提取连通域掩码与框。"""
+    return industrial_ops.extract_vis_boxes_from_raw_heatmap(
+        heatmap,
+        width,
+        height,
+        vis_thr=int(vis_thr),
+        min_area=int(min_area),
+        max_boxes=int(max_boxes),
+        default_label=label,
+        source_model=source_model,
+    )
 
 
 def draw_boxes(

@@ -87,7 +87,7 @@ describe("pipeline graph utilities", () => {
     expect(cyclic.error).toContain("循环")
   })
 
-  it("supports multi-branch DAG with result_merge and marks it as non-linear DAG (valid, not prelabel compatible)", () => {
+  it("supports multi-branch DAG with result_merge and compiles it as prelabel-compatible parallel DAG", () => {
     const start = createNode("start", { x: 60, y: 200 }, [])
     const dinov2 = createNode("dinov2", { x: 360, y: 80 }, [start])
     const gdino = createNode("groundingdino", { x: 360, y: 320 }, [start, dinov2])
@@ -106,8 +106,10 @@ describe("pipeline graph utilities", () => {
 
     const val = validateGraphClient(g)
     expect(val.valid).toBe(true)
-    expect(val.prelabel_compatible).toBe(false)
-    expect(val.prelabel.reasons.length).toBeGreaterThan(0)
+    expect(val.prelabel_compatible).toBe(true)
+    expect(val.prelabel.steps).toHaveLength(3)
+    const mergeStep = val.prelabel.steps.find((s) => s.model === "result_merge")
+    expect(mergeStep?.merge_source_steps).toEqual([0, 1])
 
     const laidOut = autoLayoutGraph(g)
     const startX = laidOut.nodes.find((n) => n.id === start.id)!.position.x
@@ -489,7 +491,7 @@ describe("pipeline graph utilities", () => {
     expect(resPts.prelabel_compatible).toBe(true)
     expect(resPts.prelabel.steps[1].params.use_points).toBe(true)
 
-    // Non-adjacent points: VLM -> LLMDet -> SAM2(points from VLM)
+    // Non-adjacent points: VLM -> LLMDet -> SAM2(points from VLM) compiles via points_source_step=0
     const ld = createNode("llmdet", { x: 510, y: 180 }, [start, vlm])
     ld.inputs.image = { mode: "ref", source_node_id: start.id, source_output: "image" }
     const gNonAdj: PipelineGraph = {
@@ -504,7 +506,129 @@ describe("pipeline graph utilities", () => {
     }
     const resNonAdj = validateGraphClient(gNonAdj)
     expect(resNonAdj.valid).toBe(true)
-    expect(resNonAdj.prelabel_compatible).toBe(false)
+    expect(resNonAdj.prelabel_compatible).toBe(true)
+    expect(resNonAdj.prelabel.steps[2].points_source_step).toBe(0)
+  })
+
+  it("compiles 3-branch parallel Python + result_merge DAG with disabled-branch skipping and roundtrip", () => {
+    const start = createNode("start", { x: 40, y: 240 }, [])
+    start.outputs = start.outputs.map((o) =>
+      o.key === "ok_samples" || o.key === "ok_reference" ? { ...o, enabled: true } : o
+    )
+    const prep = createNode("opencv", { x: 340, y: 240 }, [start])
+    prep.id = "py_prep"
+    prep.title = "Python 前处理"
+    prep.inputs = {
+      image: { mode: "ref", source_node_id: start.id, source_output: "image" },
+      ok_samples: { mode: "ref", source_node_id: start.id, source_output: "ok_samples" },
+    }
+    prep.outputs = prep.outputs.map((o) =>
+      o.key === "ok_samples" ? { ...o, enabled: true } : o
+    )
+
+    const anom = createNode("anomalib", { x: 640, y: 240 }, [start, prep])
+    anom.id = "anom"
+    anom.inputs = {
+      image: { mode: "ref", source_node_id: prep.id, source_output: "image" },
+      ok_samples: { mode: "ref", source_node_id: prep.id, source_output: "ok_samples" },
+    }
+
+    const pySam = createNode("opencv", { x: 940, y: 60 }, [start, prep, anom])
+    pySam.id = "py_sam_prompt"
+    pySam.title = "Python SAM 提示框"
+    pySam.inputs = {
+      image: { mode: "ref", source_node_id: prep.id, source_output: "image" },
+      heatmap: { mode: "ref", source_node_id: anom.id, source_output: "heatmap" },
+    }
+    pySam.outputs = pySam.outputs.map((o) => (o.key === "masks" ? { ...o, enabled: true } : o))
+
+    const sam3 = createNode("sam3", { x: 1240, y: 60 }, [start, prep, anom, pySam])
+    sam3.id = "sam3"
+    sam3.inputs = {
+      image: { mode: "ref", source_node_id: prep.id, source_output: "image" },
+      boxes: { mode: "ref", source_node_id: pySam.id, source_output: "boxes" },
+    }
+
+    const pyHeat = createNode("opencv", { x: 1090, y: 240 }, [start, prep, anom, pySam, sam3])
+    pyHeat.id = "py_heat"
+    pyHeat.title = "Python heat 热核直出"
+    pyHeat.inputs = {
+      image: { mode: "ref", source_node_id: prep.id, source_output: "image" },
+      heatmap: { mode: "ref", source_node_id: anom.id, source_output: "heatmap" },
+    }
+    pyHeat.outputs = pyHeat.outputs.map((o) => (o.key === "masks" ? { ...o, enabled: true } : o))
+
+    const pyVis = createNode("opencv", { x: 1090, y: 420 }, [start, prep, anom, pySam, sam3, pyHeat])
+    pyVis.id = "py_vis"
+    pyVis.title = "Python vis 阈值二值化"
+    pyVis.inputs = {
+      image: { mode: "ref", source_node_id: prep.id, source_output: "image" },
+      heatmap: { mode: "ref", source_node_id: anom.id, source_output: "heatmap" },
+    }
+    pyVis.outputs = pyVis.outputs.map((o) => (o.key === "masks" ? { ...o, enabled: true } : o))
+
+    const merge = createNode("result_merge", { x: 1540, y: 240 }, [
+      start, prep, anom, pySam, sam3, pyHeat, pyVis,
+    ])
+    merge.id = "merge"
+    merge.inputs = {
+      boxes_1: { mode: "ref", source_node_id: sam3.id, source_output: "boxes" },
+      boxes_2: { mode: "ref", source_node_id: pyHeat.id, source_output: "boxes" },
+      boxes_3: { mode: "ref", source_node_id: pyVis.id, source_output: "boxes" },
+    }
+    merge.params = {
+      strategy: "mask_union",
+      min_area: 40,
+      enabled_inputs: { boxes_1: true, boxes_2: true, boxes_3: false },
+      branch_labels: { boxes_1: "mask", boxes_2: "heat", boxes_3: "vis" },
+    }
+
+    const end = createNode("end", { x: 1840, y: 240 }, [
+      start, prep, anom, pySam, sam3, pyHeat, pyVis, merge,
+    ])
+    end.inputs.final_boxes = { mode: "ref", source_node_id: merge.id, source_output: "boxes" }
+
+    const g: PipelineGraph = {
+      version: 1,
+      nodes: [start, prep, anom, pySam, sam3, pyHeat, pyVis, merge, end],
+      edges: [
+        { id: "e1", source: start.id, source_handle: "out", target: prep.id, target_handle: "in" },
+        { id: "e2", source: prep.id, source_handle: "out", target: anom.id, target_handle: "in" },
+        { id: "e3", source: anom.id, source_handle: "out", target: pySam.id, target_handle: "in" },
+        { id: "e4", source: pySam.id, source_handle: "out", target: sam3.id, target_handle: "in" },
+        { id: "e5", source: anom.id, source_handle: "out", target: pyHeat.id, target_handle: "in" },
+        { id: "e6", source: anom.id, source_handle: "out", target: pyVis.id, target_handle: "in" },
+        { id: "e7", source: sam3.id, source_handle: "out", target: merge.id, target_handle: "in" },
+        { id: "e8", source: pyHeat.id, source_handle: "out", target: merge.id, target_handle: "in" },
+        { id: "e9", source: pyVis.id, source_handle: "out", target: merge.id, target_handle: "in" },
+        { id: "e10", source: merge.id, source_handle: "out", target: end.id, target_handle: "in" },
+      ],
+    }
+
+    const val = validateGraphClient(g)
+    expect(val.valid).toBe(true)
+    expect(val.prelabel_compatible).toBe(true)
+    expect(val.prelabel.steps).toHaveLength(7)
+    expect(val.prelabel.produces_masks).toBe(true)
+    const visStep = val.prelabel.steps.find((s) => s.node_key === "py_vis")
+    const samStep = val.prelabel.steps.find((s) => s.node_key === "sam3")
+    expect(visStep?.disabled).toBe(true)
+    expect(samStep?.disabled).toBeFalsy()
+
+    // Roundtrip through buildGraphFromPrelabelSteps produces a valid parallel DAG
+    const rebuilt = buildGraphFromPrelabelSteps(val.prelabel.steps)
+    const rebuiltVal = validateGraphClient(rebuilt)
+    expect(rebuiltVal.valid).toBe(true)
+    expect(rebuiltVal.prelabel_compatible).toBe(true)
+    expect(rebuiltVal.prelabel.steps.some((s) => s.model === "result_merge")).toBe(true)
+
+    // All branches disabled -> validation error merge_all_disabled
+    const gAllOff: PipelineGraph = JSON.parse(JSON.stringify(g))
+    const mNode = gAllOff.nodes.find((n) => n.id === "merge")!
+    mNode.params.enabled_inputs = { boxes_1: false, boxes_2: false, boxes_3: false }
+    const valAllOff = validateGraphClient(gAllOff)
+    expect(valAllOff.valid).toBe(false)
+    expect(valAllOff.errors.some((e) => e.code === "merge_all_disabled")).toBe(true)
   })
 
   it("validates OpenCV node contract, compiles intermediate image/ok_samples routing, and supports custom scalars in if_else", () => {

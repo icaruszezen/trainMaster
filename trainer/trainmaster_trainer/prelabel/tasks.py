@@ -527,10 +527,14 @@ class PrelabelStepTask:
                 image_timeout = max(1.0, min(120.0, t_sec))
                 startup_timeout = max(15.0, min(120.0, image_timeout * 2.0))
 
+            worker_params = dict(params)
+            if model_key == "opencv" and isinstance(self.task.get("calibration"), dict):
+                worker_params["_calibration"] = self.task["calibration"]
+
             worker_spec: dict[str, Any] = {
                 "model": model_key,
                 "models_dir": str(models_dir),
-                "params": params,
+                "params": worker_params,
                 "ok_paths": ok_paths,
             }
             if ok_reference_path:

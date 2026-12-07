@@ -30,6 +30,7 @@ _RESERVED_PARAM_KEYS: frozenset[str] = frozenset(
         "prompt",
         "apply_to_ok_samples",
         "emit_output_image",
+        "_calibration",
     }
 )
 
@@ -259,6 +260,10 @@ class OpenCVRunner:
             str(self.base_params.get("default_label") or "defect").strip() or "defect"
         )
         self.state: dict[str, Any] = {}
+        raw_cal = self.base_params.get("_calibration")
+        self.calibration: dict[str, Any] | None = (
+            copy.deepcopy(dict(raw_cal)) if isinstance(raw_cal, Mapping) else None
+        )
         self.setup_logs = ""
         self._setup_logs_emitted = False
 
@@ -312,6 +317,7 @@ class OpenCVRunner:
                 ok_paths=list(self.ok_paths),
                 ok_reference_path=self.ok_reference_path,
                 state=self.state,
+                calibration=copy.deepcopy(self.calibration) if self.calibration else None,
             )
             try:
                 with contextlib.redirect_stdout(setup_buf), contextlib.redirect_stderr(setup_buf):
@@ -406,6 +412,13 @@ class OpenCVRunner:
             "prompt": prompt,
         }
 
+        cal_payload = merged.get("_calibration")
+        eff_cal = (
+            copy.deepcopy(dict(cal_payload))
+            if isinstance(cal_payload, Mapping)
+            else (copy.deepcopy(self.calibration) if self.calibration else None)
+        )
+
         ctx = tm_cv.Context(
             image_id=image_id,
             width=w,
@@ -414,6 +427,7 @@ class OpenCVRunner:
             ok_paths=eff_ok_paths,
             ok_reference_path=ref_path,
             state=self.state,
+            calibration=eff_cal,
         )
 
         log_buf = io.StringIO()

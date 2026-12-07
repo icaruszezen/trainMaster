@@ -12,30 +12,34 @@ import (
 
 func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 	specs := BuiltinTemplateSpecs()
-	if len(specs) < 14 {
-		t.Fatalf("expected at least 14 built-in templates, got %d", len(specs))
+	if len(specs) < 15 {
+		t.Fatalf("expected at least 15 built-in templates, got %d", len(specs))
 	}
-	if specs[0].Key != "builtin_industrial_autolabel_full" || specs[0].Order != 1 {
-		t.Fatalf("expected Order 1 built-in to be builtin_industrial_autolabel_full, got %q (order=%d)", specs[0].Key, specs[0].Order)
+	if specs[0].Key != "builtin_industrial_autolabel_3branch_py" || specs[0].Order != 1 {
+		t.Fatalf("expected Order 1 built-in to be builtin_industrial_autolabel_3branch_py, got %q (order=%d)", specs[0].Key, specs[0].Order)
 	}
-	if specs[1].Key != "builtin_dinov2_fast_autolabel" || specs[1].Order != 2 {
-		t.Fatalf("expected Order 2 built-in to be builtin_dinov2_fast_autolabel, got %q (order=%d)", specs[1].Key, specs[1].Order)
+	if specs[1].Key != "builtin_industrial_autolabel_full" || specs[1].Order != 2 {
+		t.Fatalf("expected Order 2 built-in to be builtin_industrial_autolabel_full, got %q (order=%d)", specs[1].Key, specs[1].Order)
+	}
+	if specs[2].Key != "builtin_dinov2_fast_autolabel" || specs[2].Order != 3 {
+		t.Fatalf("expected Order 3 built-in to be builtin_dinov2_fast_autolabel, got %q (order=%d)", specs[2].Key, specs[2].Order)
 	}
 	expectedCompatible := map[string]bool{
-		"builtin_industrial_autolabel_full": true,
-		"builtin_dinov2_fast_autolabel":     true,
-		"builtin_dinov2_local":              true,
-		"builtin_anomalib_sam3":             true,
-		"builtin_groundingdino_local":       true,
-		"builtin_dinov2_vlm_sam3":           true,
-		"builtin_open_vocab_vlm":            true,
-		"builtin_llmdet_sam2_apache":        true,
-		"builtin_wevisone_allinone":         true,
-		"builtin_yoloe26_realtime":          true,
-		"builtin_musc_zero_ok":              true,
-		"builtin_vlm_direct_sam2":           true,
-		"builtin_parallel_ensemble_dag":     false,
-		"builtin_yolo_branch_dag":           false,
+		"builtin_industrial_autolabel_3branch_py": true,
+		"builtin_industrial_autolabel_full":       true,
+		"builtin_dinov2_fast_autolabel":           true,
+		"builtin_dinov2_local":                    true,
+		"builtin_anomalib_sam3":                   true,
+		"builtin_groundingdino_local":             true,
+		"builtin_dinov2_vlm_sam3":                 true,
+		"builtin_open_vocab_vlm":                  true,
+		"builtin_llmdet_sam2_apache":              true,
+		"builtin_wevisone_allinone":               true,
+		"builtin_yoloe26_realtime":                true,
+		"builtin_musc_zero_ok":                    true,
+		"builtin_vlm_direct_sam2":                 true,
+		"builtin_parallel_ensemble_dag":           true,
+		"builtin_yolo_branch_dag":                 false,
 	}
 	for _, spec := range specs {
 		res := ValidateGraph(spec.Graph)
@@ -52,6 +56,36 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 		}
 		if wantCompat && len(res.Prelabel.Steps) == 0 {
 			t.Errorf("compatible built-in template %q produced 0 prelabel steps", spec.Key)
+		}
+		if spec.Key == "builtin_industrial_autolabel_3branch_py" {
+			steps := res.Prelabel.Steps
+			if len(steps) != 9 {
+				t.Fatalf("3-branch python template expected 9 steps, got %d", len(steps))
+			}
+			if steps[0].Model != "opencv" || !steps[0].ProcessOKSamples {
+				t.Errorf("step 0 should be opencv preprocess with process_ok_samples=true, got %+v", steps[0])
+			}
+			if steps[1].Model != "anomalib" || steps[1].ImageSourceStep == nil || *steps[1].ImageSourceStep != 0 || steps[1].OKSamplesSourceStep == nil || *steps[1].OKSamplesSourceStep != 0 {
+				t.Errorf("step 1 should be anomalib reading step 0 image & ok_samples, got %+v", steps[1])
+			}
+			if steps[6].Model != "result_merge" || len(steps[6].MergeSourceSteps) != 3 {
+				t.Errorf("step 6 should be result_merge with 3 merge sources, got %+v", steps[6])
+			}
+			if steps[6].HeatmapSourceStep == nil || *steps[6].HeatmapSourceStep != 1 {
+				t.Errorf("step 6 (result_merge) HeatmapSourceStep should point to anomalib_1 (1), got %v", steps[6].HeatmapSourceStep)
+			}
+			// By default vis branch (node py_vis) is disabled & auto-skipped while mask + heat stay active.
+			var foundDisabledVis bool
+			for _, st := range steps {
+				if st.NodeKey == "py_vis" {
+					foundDisabledVis = st.Disabled
+				} else if st.Disabled {
+					t.Errorf("unexpected disabled step %q (%s) in default 3-branch template", st.NodeKey, st.Model)
+				}
+			}
+			if !foundDisabledVis {
+				t.Errorf("expected py_vis branch step to be marked Disabled=true by default")
+			}
 		}
 		if spec.Key == "builtin_industrial_autolabel_full" {
 			wantModels := []string{"anomalib", "sam3", "box_filter", "vlm"}
@@ -238,7 +272,7 @@ func TestModeAwareNodeValidation(t *testing.T) {
 		t.Fatalf("SAM 2.1 receiving points should set use_points=true, got %+v", resSam2Pts.Prelabel.Steps[1].Params)
 	}
 
-	// Non-adjacent points: VLM -> LLMDet -> SAM2(points from VLM) must be incompatible with linear prelabel.
+	// Non-adjacent points: VLM -> LLMDet -> SAM2(points from VLM) compiles via explicit PointsSourceStep.
 	nonAdjPoints := Graph{
 		Version: 1,
 		Nodes: []Node{
@@ -263,8 +297,12 @@ func TestModeAwareNodeValidation(t *testing.T) {
 		},
 	}
 	resNonAdj := ValidateGraph(nonAdjPoints)
-	if !resNonAdj.Valid || resNonAdj.PrelabelCompatible {
-		t.Fatalf("non-adjacent points binding should be valid DAG but NOT linear prelabel compatible, got valid=%v compat=%v", resNonAdj.Valid, resNonAdj.PrelabelCompatible)
+	if !resNonAdj.Valid || !resNonAdj.PrelabelCompatible {
+		t.Fatalf("non-adjacent points binding should compile via PointsSourceStep, got valid=%v compat=%v reasons=%v",
+			resNonAdj.Valid, resNonAdj.PrelabelCompatible, resNonAdj.Prelabel.Reasons)
+	}
+	if len(resNonAdj.Prelabel.Steps) != 3 || resNonAdj.Prelabel.Steps[2].PointsSourceStep == nil || *resNonAdj.Prelabel.Steps[2].PointsSourceStep != 0 {
+		t.Fatalf("expected step 2 PointsSourceStep=0, got %+v", resNonAdj.Prelabel.Steps)
 	}
 
 	// 7. YOLOE-26 visual mode requires boxes unless inline exemplar_boxes are set.
@@ -289,6 +327,88 @@ func TestModeAwareNodeValidation(t *testing.T) {
 	if resYoloe.Valid || !hasIssueCode(resYoloe.Errors, "missing_required_input") {
 		t.Fatalf("YOLOE-26 visual mode without boxes must fail validation, got valid=%v errors=%+v", resYoloe.Valid, resYoloe.Errors)
 	}
+}
+
+func TestThreeBranchParallelMergeValidationAndDisabledSkip(t *testing.T) {
+	specs := BuiltinTemplateSpecs()
+	baseGraph := specs[0].Graph // builtin_industrial_autolabel_3branch_py
+
+	// 1. Disabling ALL branches on result_merge must fail validation with merge_all_disabled.
+	gAllOff := cloneGraphForTest(baseGraph)
+	for i := range gAllOff.Nodes {
+		if gAllOff.Nodes[i].Type == NodeResultMerge {
+			gAllOff.Nodes[i].Params["enabled_inputs"] = map[string]any{
+				"boxes_1": false,
+				"boxes_2": false,
+				"boxes_3": false,
+			}
+		}
+	}
+	resAllOff := ValidateGraph(gAllOff)
+	if resAllOff.Valid || !hasIssueCode(resAllOff.Errors, "merge_all_disabled") {
+		t.Fatalf("disabling all merge branches must fail with merge_all_disabled, got valid=%v errors=%+v", resAllOff.Valid, resAllOff.Errors)
+	}
+
+	// 2. Disabling mask branch (boxes_1=false) and enabling heat+vis marks BOTH py_sam_prompt AND sam3 disabled,
+	//    while keeping shared py_prep and anomalib enabled.
+	gNoMask := cloneGraphForTest(baseGraph)
+	for i := range gNoMask.Nodes {
+		if gNoMask.Nodes[i].Type == NodeResultMerge {
+			gNoMask.Nodes[i].Params["strategy"] = "mask_intersection"
+			gNoMask.Nodes[i].Params["enabled_inputs"] = map[string]any{
+				"boxes_1": false,
+				"boxes_2": true,
+				"boxes_3": true,
+			}
+		}
+	}
+	resNoMask := ValidateGraph(gNoMask)
+	if !resNoMask.Valid || !resNoMask.PrelabelCompatible {
+		t.Fatalf("expected valid & prelabel compatible when mask branch disabled, errors=%+v reasons=%v", resNoMask.Errors, resNoMask.Prelabel.Reasons)
+	}
+	disabledKeys := map[string]bool{}
+	for _, st := range resNoMask.Prelabel.Steps {
+		if st.Disabled {
+			disabledKeys[st.NodeKey] = true
+		}
+	}
+	if !disabledKeys["py_sam_prompt"] || !disabledKeys["sam3_1"] || len(disabledKeys) != 2 {
+		t.Fatalf("expected only py_sam_prompt and sam3_1 to be disabled, got %+v", disabledKeys)
+	}
+
+	// 3. Invalid result_merge strategy fails validation with merge_invalid_strategy.
+	gBadStrat := cloneGraphForTest(baseGraph)
+	for i := range gBadStrat.Nodes {
+		if gBadStrat.Nodes[i].Type == NodeResultMerge {
+			gBadStrat.Nodes[i].Params["strategy"] = "bogus_strategy"
+		}
+	}
+	resBadStrat := ValidateGraph(gBadStrat)
+	if resBadStrat.Valid || !hasIssueCode(resBadStrat.Errors, "merge_invalid_strategy") {
+		t.Fatalf("invalid result_merge strategy must fail with merge_invalid_strategy, got valid=%v errors=%+v", resBadStrat.Valid, resBadStrat.Errors)
+	}
+}
+
+func cloneGraphForTest(g Graph) Graph {
+	out := Graph{
+		Version: g.Version,
+		Nodes:   make([]Node, len(g.Nodes)),
+		Edges:   append([]Edge(nil), g.Edges...),
+	}
+	for i, n := range g.Nodes {
+		cp := n
+		cp.Params = make(map[string]any, len(n.Params))
+		for k, v := range n.Params {
+			cp.Params[k] = v
+		}
+		cp.Inputs = make(map[string]InputBinding, len(n.Inputs))
+		for k, v := range n.Inputs {
+			cp.Inputs[k] = v
+		}
+		cp.Outputs = append([]NodeOutputField(nil), n.Outputs...)
+		out.Nodes[i] = cp
+	}
+	return out
 }
 
 func TestValidateGraphDetectsCyclesAndTypeMismatches(t *testing.T) {

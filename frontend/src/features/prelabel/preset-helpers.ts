@@ -53,11 +53,12 @@ export function pickDefaultPresetKey(
     )
   }
   return (
+    vlm.find((p) => p.key === "industrial_autolabel_3branch_py")?.key ??
     vlm.find((p) => p.key === "industrial_autolabel_full")?.key ??
     vlm.find((p) => p.key === "defect_recommended")?.key ??
     vlm[0]?.key ??
     local[0]?.key ??
-    "industrial_autolabel_full"
+    "industrial_autolabel_3branch_py"
   )
 }
 
@@ -112,7 +113,8 @@ export function modelProducesMasks(model: PrelabelStepModelKey): boolean {
     model === "sam2" ||
     model === "sam3" ||
     model === "yoloe26" ||
-    model === "wevisone"
+    model === "wevisone" ||
+    model === "result_merge"
   )
 }
 
@@ -146,7 +148,7 @@ export function stepNeedsInputBoxes(
   model: PrelabelStepModelKey,
   params?: Record<string, unknown>
 ): boolean {
-  if (model === "box_filter") return true
+  if (model === "box_filter" || model === "result_merge") return true
   if (model === "sam2") return true
   if (model === "sam3") {
     const mode = String(params?.prompt_mode ?? "box").toLowerCase()
@@ -177,15 +179,24 @@ export function stepNeedsInputBoxes(
 export type RemappableDraftStep = {
   uid: string
   model: PrelabelStepModelKey
+  params?: Record<string, unknown>
   image_source_step?: number | null
   ok_samples_source_step?: number | null
   process_ok_samples?: boolean
+  boxes_source_step?: number | null
+  masks_source_step?: number | null
+  heatmap_source_step?: number | null
+  points_source_step?: number | null
+  merge_source_steps?: number[]
+  merge_source_labels?: string[]
+  disabled?: boolean
 }
 
 /**
- * Re-indexes OpenCV step reference pointers (`image_source_step`, `ok_samples_source_step`,
- * and `process_ok_samples`) after reordering or deleting steps in the New Prelabel Job editor
- * so downstream steps never point to missing, non-OpenCV, or later steps.
+ * Re-indexes step reference pointers (`image_source_step`, `ok_samples_source_step`,
+ * `boxes_source_step`, `masks_source_step`, `heatmap_source_step`, `points_source_step`,
+ * `merge_source_steps`, and `process_ok_samples`) after reordering or deleting steps in
+ * the New Prelabel Job editor so downstream steps never point to missing or later steps.
  */
 export function remapDraftStepReferences<T extends RemappableDraftStep>(
   prevSteps: readonly T[],
@@ -205,54 +216,98 @@ export function remapDraftStepReferences<T extends RemappableDraftStep>(
     }
   }
 
+  const remapPointer = (
+    oldIdx: number | null | undefined,
+    newIdx: number,
+    requireOpenCV = false
+  ): number | undefined => {
+    if (typeof oldIdx !== "number" || oldIdx < 0 || oldIdx >= prevSteps.length) {
+      return undefined
+    }
+    const mapped = newIndexByUid.get(prevSteps[oldIdx].uid)
+    if (mapped === undefined || mapped >= newIdx) return undefined
+    if (requireOpenCV && nextSteps[mapped].model !== "opencv") return undefined
+    return mapped
+  }
+
   const nextOkConsumers = new Set<number>()
   const remapped = nextSteps.map((step, newIdx) => {
-    let nextImgSrc: number | undefined
-    if (
-      typeof step.image_source_step === "number" &&
-      step.image_source_step >= 0 &&
-      step.image_source_step < prevSteps.length
-    ) {
-      const srcUid = prevSteps[step.image_source_step].uid
-      const mapped = newIndexByUid.get(srcUid)
-      if (
-        mapped !== undefined &&
-        mapped < newIdx &&
-        nextSteps[mapped].model === "opencv"
-      ) {
-        nextImgSrc = mapped
-      }
+    const nextImgSrc = remapPointer(step.image_source_step, newIdx, true)
+    const nextOkSrc = remapPointer(step.ok_samples_source_step, newIdx, true)
+    if (nextOkSrc !== undefined) {
+      nextOkConsumers.add(nextOkSrc)
     }
-
-    let nextOkSrc: number | undefined
-    if (
-      typeof step.ok_samples_source_step === "number" &&
-      step.ok_samples_source_step >= 0 &&
-      step.ok_samples_source_step < prevSteps.length
-    ) {
-      const srcUid = prevSteps[step.ok_samples_source_step].uid
-      const mapped = newIndexByUid.get(srcUid)
-      if (
-        mapped !== undefined &&
-        mapped < newIdx &&
-        nextSteps[mapped].model === "opencv"
-      ) {
-        nextOkSrc = mapped
-        nextOkConsumers.add(mapped)
-      }
-    }
+    const nextBoxesSrc = remapPointer(step.boxes_source_step, newIdx)
+    const nextMasksSrc = remapPointer(step.masks_source_step, newIdx)
+    const nextHeatmapSrc = remapPointer(step.heatmap_source_step, newIdx)
+    const nextPointsSrc = remapPointer(step.points_source_step, newIdx)
 
     const updated: T = { ...step }
-    if (nextImgSrc !== undefined) {
-      updated.image_source_step = nextImgSrc
-    } else {
-      delete updated.image_source_step
+    const setOrDel = (
+      key:
+        | "image_source_step"
+        | "ok_samples_source_step"
+        | "boxes_source_step"
+        | "masks_source_step"
+        | "heatmap_source_step"
+        | "points_source_step",
+      val: number | undefined
+    ) => {
+      if (val !== undefined) {
+        updated[key] = val
+      } else {
+        delete updated[key]
+      }
     }
-    if (nextOkSrc !== undefined) {
-      updated.ok_samples_source_step = nextOkSrc
-    } else {
-      delete updated.ok_samples_source_step
+    setOrDel("image_source_step", nextImgSrc)
+    setOrDel("ok_samples_source_step", nextOkSrc)
+    setOrDel("boxes_source_step", nextBoxesSrc)
+    setOrDel("masks_source_step", nextMasksSrc)
+    setOrDel("heatmap_source_step", nextHeatmapSrc)
+    setOrDel("points_source_step", nextPointsSrc)
+
+    if (Array.isArray(step.merge_source_steps)) {
+      const nextMerge: number[] = []
+      const nextLabels: string[] = []
+      const oldEnabled =
+        step.params?.enabled_inputs && typeof step.params.enabled_inputs === "object"
+          ? (step.params.enabled_inputs as Record<string, unknown>)
+          : null
+      const nextEnabled: Record<string, boolean> = {}
+      const nextBranchLabels: Record<string, string> = {}
+
+      step.merge_source_steps.forEach((oldSrc, bi) => {
+        const mapped = remapPointer(oldSrc, newIdx)
+        if (mapped === undefined) return
+        const newKey = `boxes_${nextMerge.length + 1}`
+        const oldKey = `boxes_${bi + 1}`
+        const lbl = step.merge_source_labels?.[bi] ?? ""
+        nextMerge.push(mapped)
+        nextLabels.push(lbl)
+        if (oldEnabled) {
+          nextEnabled[newKey] = oldEnabled[oldKey] !== false
+        }
+        if (lbl) {
+          nextBranchLabels[newKey] = lbl
+        }
+      })
+
+      if (nextMerge.length > 0) {
+        updated.merge_source_steps = nextMerge
+        updated.merge_source_labels = nextLabels
+        if (updated.params && oldEnabled) {
+          updated.params = {
+            ...updated.params,
+            enabled_inputs: nextEnabled,
+            branch_labels: nextBranchLabels,
+          }
+        }
+      } else {
+        delete updated.merge_source_steps
+        delete updated.merge_source_labels
+      }
     }
+
     return updated
   })
 

@@ -621,6 +621,18 @@ export function PrelabelJobDetailPage() {
                         VLM 已标
                       </Badge>
                     )}
+                    {Array.isArray(ann.params?.box_sources) &&
+                      (ann.params.box_sources as unknown[]).length > 0 && (
+                        <Badge
+                          variant="outline"
+                          className="border-sky-500/40 bg-sky-500/10 px-1 py-0 text-[10px] text-sky-700 dark:text-sky-300"
+                        >
+                          {(ann.params.box_sources as unknown[]).map(String).join("+")}
+                          {(ann.params.box_sources as unknown[]).length > 1
+                            ? ` · ${ann.params?.combine_mode === "intersection" ? "交集" : "并集"}`
+                            : ""}
+                        </Badge>
+                      )}
                     {isActive && (
                       <Badge className="bg-primary px-1 py-0 text-[10px]">当前激活</Badge>
                     )}
@@ -639,34 +651,58 @@ export function PrelabelJobDetailPage() {
       {/* 流程步骤看板 */}
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-sm font-medium">流程执行链路与统计</CardTitle>
+          <CardTitle className="flex flex-wrap items-center gap-2 text-sm font-medium">
+            <span>流程执行链路与统计</span>
+            {job.pipeline.some((s) => s.model === "result_merge") && (
+              <Badge
+                variant="outline"
+                className="border-sky-500/40 bg-sky-500/10 text-[10px] font-normal text-sky-700 dark:text-sky-300"
+              >
+                多路并行汇总 DAG
+              </Badge>
+            )}
+          </CardTitle>
         </CardHeader>
         <CardContent className="grid gap-4">
           <div className="flex flex-wrap items-center gap-2">
             {job.pipeline.map((st, idx) => {
               const sum = job.summary.steps?.find((s) => s.step_index === idx)
-              const isDone = job.status === "succeeded" || idx < job.current_step_index
+              const isSkipped = Boolean(st.disabled) || sum?.status === "skipped"
+              const isDone =
+                !isSkipped && (job.status === "succeeded" || idx < job.current_step_index)
               const isCurrent =
+                !isSkipped &&
                 (job.status === "running" || job.status === "queued") &&
                 idx === job.current_step_index
               const stepMakesHeatmap = modelProducesHeatmaps(st.model)
+              const stepLabel = st.title?.trim() || stepDisplayName(st.model)
               return (
                 <div key={idx} className="flex items-center gap-2">
                   {idx > 0 && <ArrowRight className="size-4 text-muted-foreground" />}
                   <div
                     className={`grid gap-1 rounded-lg border px-3 py-2 text-xs ${
-                      isCurrent
-                        ? "border-primary bg-primary/10"
-                        : isDone
-                          ? "border-emerald-500/40 bg-emerald-500/5"
-                          : "bg-muted/20"
+                      isSkipped
+                        ? "border-dashed bg-muted/15 text-muted-foreground opacity-75"
+                        : isCurrent
+                          ? "border-primary bg-primary/10"
+                          : isDone
+                            ? "border-emerald-500/40 bg-emerald-500/5"
+                            : "bg-muted/20"
                     }`}
                   >
                     <div className="flex items-center gap-1.5 font-medium">
                       {isDone && <CheckCircle2 className="size-3.5 text-emerald-500" />}
-                      <span>
-                        步骤 {idx + 1} · {stepDisplayName(st.model)}
+                      <span className={isSkipped ? "line-through" : undefined}>
+                        步骤 {idx + 1} · {stepLabel}
                       </span>
+                      {isSkipped && (
+                        <Badge
+                          variant="outline"
+                          className="h-4 border-dashed px-1 text-[9px] text-muted-foreground"
+                        >
+                          已跳过
+                        </Badge>
+                      )}
                       {stepMakesHeatmap && (
                         <Flame
                           className="size-3.5 text-orange-500"
@@ -674,7 +710,11 @@ export function PrelabelJobDetailPage() {
                         />
                       )}
                     </div>
-                    {sum && (sum.output_boxes > 0 || sum.rejected_boxes || sum.masks_generated) ? (
+                    {isSkipped ? (
+                      <div className="text-[11px] text-muted-foreground">
+                        该支路在汇总节点未启用，已自动跳过
+                      </div>
+                    ) : sum && (sum.output_boxes > 0 || sum.rejected_boxes || sum.masks_generated) ? (
                       <div className="text-[11px] text-muted-foreground">
                         产出 {sum.output_boxes} 框
                         {sum.rejected_boxes ? ` · 拒检 ${sum.rejected_boxes}` : ""}

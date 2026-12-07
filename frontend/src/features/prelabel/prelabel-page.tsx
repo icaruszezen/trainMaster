@@ -412,11 +412,14 @@ export function PrelabelHubPage() {
                           {/* 流程步骤链徽标 */}
                           <div className="flex flex-wrap items-center gap-1 text-xs">
                             {job.pipeline.map((step, i) => {
+                              const skipped = Boolean(step.disabled)
                               const active =
+                                !skipped &&
                                 (job.status === "running" || job.status === "queued") &&
                                 i === job.current_step_index
                               const done =
-                                job.status === "succeeded" || i < job.current_step_index
+                                !skipped &&
+                                (job.status === "succeeded" || i < job.current_step_index)
                               return (
                                 <span key={i} className="inline-flex items-center gap-1">
                                   {i > 0 && (
@@ -424,9 +427,13 @@ export function PrelabelHubPage() {
                                   )}
                                   <Badge
                                     variant={active ? "default" : done ? "secondary" : "outline"}
-                                    className="text-[11px]"
+                                    className={
+                                      skipped
+                                        ? "border-dashed text-[11px] text-muted-foreground line-through opacity-70"
+                                        : "text-[11px]"
+                                    }
                                   >
-                                    {i + 1}. {stepDisplayName(step.model)}
+                                    {i + 1}. {step.title?.trim() || stepDisplayName(step.model)}
                                   </Badge>
                                 </span>
                               )

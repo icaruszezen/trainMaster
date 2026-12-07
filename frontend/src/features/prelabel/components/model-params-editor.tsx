@@ -1,5 +1,6 @@
 import { useState } from "react"
 
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -26,6 +27,7 @@ type Props = {
   onChange: (next: Record<string, unknown>) => void
   vlmPresets?: VLMPreset[]
   projectClasses?: string[]
+  mergeSourceLabels?: string[]
   compact?: boolean
   disabled?: boolean
 }
@@ -152,6 +154,7 @@ export function ModelParamsEditor({
   onChange,
   vlmPresets = [],
   projectClasses = [],
+  mergeSourceLabels = [],
   compact = false,
   disabled = false,
 }: Props) {
@@ -338,18 +341,32 @@ export function ModelParamsEditor({
           </div>
 
           {boxSource === "heat" && (
-            <div className="grid gap-1.5">
-              <Label className="text-xs">热核保留比例 (heat_ratio)</Label>
-              <NumericParamInput
-                disabled={disabled}
-                step="0.05"
-                min={0.05}
-                max={0.95}
-                fallback={0.55}
-                value={Number(params.heat_ratio ?? 0.55)}
-                onChange={(v) => set("heat_ratio", v)}
-              />
-            </div>
+            <>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">热核保留比例 (heat_ratio)</Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  step="0.05"
+                  min={0.05}
+                  max={0.95}
+                  fallback={0.8}
+                  value={Number(params.heat_ratio ?? 0.8)}
+                  onChange={(v) => set("heat_ratio", v)}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">最小热核占比 (min_core_ratio)</Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  step="0.05"
+                  min={0}
+                  max={1.0}
+                  fallback={0.2}
+                  value={Number(params.min_core_ratio ?? 0.2)}
+                  onChange={(v) => set("min_core_ratio", v)}
+                />
+              </div>
+            </>
           )}
 
           <div className="grid gap-1.5">
@@ -955,6 +972,28 @@ export function ModelParamsEditor({
             onCheckedChange={(checked) => set("use_points", checked)}
           />
         </div>
+        <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 sm:col-span-2">
+          <Label className="text-xs font-normal">
+            分割失败或低置信时回退上游热核掩码兜底（fallback_to_input_mask）
+          </Label>
+          <Switch
+            size="sm"
+            disabled={disabled}
+            checked={Boolean(params.fallback_to_input_mask ?? false)}
+            onCheckedChange={(checked) => set("fallback_to_input_mask", checked)}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 sm:col-span-2">
+          <Label className="text-xs font-normal">
+            合并所有框掩码取像素并集后按连通域统一出框（union_masks）
+          </Label>
+          <Switch
+            size="sm"
+            disabled={disabled}
+            checked={Boolean(params.union_masks ?? false)}
+            onCheckedChange={(checked) => set("union_masks", checked)}
+          />
+        </div>
       </div>
     )
   }
@@ -1011,14 +1050,14 @@ export function ModelParamsEditor({
           </Select>
         </div>
         <div className="grid min-w-0 gap-1.5">
-          <Label className="text-xs">置信度阈值</Label>
+          <Label className="text-xs">置信度阈值 (sam_conf)</Label>
           <NumericParamInput
             disabled={disabled}
             step="0.05"
             min={0.05}
             max={0.99}
-            fallback={0.5}
-            value={Number(params.confidence_threshold ?? 0.5)}
+            fallback={0.2}
+            value={Number(params.confidence_threshold ?? params.sam_conf ?? 0.5)}
             onChange={(v) => set("confidence_threshold", v)}
           />
         </div>
@@ -1053,6 +1092,28 @@ export function ModelParamsEditor({
             onCheckedChange={(checked) => set("split_components", checked)}
           />
         </div>
+        <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 sm:col-span-2">
+          <Label className="text-xs font-normal">
+            分割失败或低置信时回退上游热核掩码兜底（fallback_to_input_mask）
+          </Label>
+          <Switch
+            size="sm"
+            disabled={disabled}
+            checked={Boolean(params.fallback_to_input_mask ?? false)}
+            onCheckedChange={(checked) => set("fallback_to_input_mask", checked)}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 sm:col-span-2">
+          <Label className="text-xs font-normal">
+            合并所有框掩码取像素并集后按连通域统一出框（union_masks）
+          </Label>
+          <Switch
+            size="sm"
+            disabled={disabled}
+            checked={Boolean(params.union_masks ?? false)}
+            onCheckedChange={(checked) => set("union_masks", checked)}
+          />
+        </div>
       </div>
     )
   }
@@ -1065,6 +1126,165 @@ export function ModelParamsEditor({
         compact={compact}
         disabled={disabled}
       />
+    )
+  }
+
+  if (model === "result_merge") {
+    const strategy = String(params.strategy ?? "mask_union")
+    const isMaskMerge = strategy === "mask_union" || strategy === "mask_intersection"
+    const enabledMap =
+      params.enabled_inputs && typeof params.enabled_inputs === "object"
+        ? (params.enabled_inputs as Record<string, unknown>)
+        : {}
+    const labelsMap =
+      params.branch_labels && typeof params.branch_labels === "object"
+        ? (params.branch_labels as Record<string, unknown>)
+        : {}
+    const branchCount = Math.max(
+      mergeSourceLabels.length,
+      Object.keys(enabledMap).filter((k) => k.startsWith("boxes_")).length,
+      Object.keys(labelsMap).filter((k) => k.startsWith("boxes_")).length
+    )
+    const branchSlots = Array.from({ length: branchCount }, (_, i) => {
+      const key = `boxes_${i + 1}`
+      const label =
+        String(labelsMap[key] ?? "").trim() ||
+        mergeSourceLabels[i] ||
+        `输入分支 ${i + 1}`
+      const active = enabledMap[key] !== false
+      return { key, label, active }
+    })
+    const activeCount = branchSlots.filter((b) => b.active).length
+
+    return (
+      <div className="grid gap-3">
+        {branchSlots.length > 0 && (
+          <div className="grid gap-2 rounded-lg border border-sky-500/25 bg-sky-500/5 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label className="text-xs font-medium">
+                并行输出支路开关（停用支路将自动跳过其独占上游步骤）
+              </Label>
+              <Badge variant="secondary" className="text-[10px] tabular-nums">
+                已启用 {activeCount} / {branchSlots.length} 路
+              </Badge>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-3">
+              {branchSlots.map((slot) => (
+                <div
+                  key={slot.key}
+                  className={cn(
+                    "flex items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-2 transition",
+                    !slot.active && "border-dashed opacity-65"
+                  )}
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-xs font-medium">{slot.label}</div>
+                    <div className="text-[10px] text-muted-foreground">
+                      {slot.active ? "参与像素/框汇总" : "已停用 · 自动跳过"}
+                    </div>
+                  </div>
+                  <Switch
+                    size="sm"
+                    disabled={disabled || (slot.active && activeCount <= 1)}
+                    checked={slot.active}
+                    onCheckedChange={(checked) => {
+                      if (!checked && activeCount <= 1) return
+                      const nextEnabled: Record<string, boolean> = {}
+                      for (const b of branchSlots) {
+                        nextEnabled[b.key] = b.key === slot.key ? checked : b.active
+                      }
+                      set("enabled_inputs", nextEnabled)
+                    }}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className={gridClass}>
+          <div className={cn("grid gap-1.5", compact ? "col-span-2" : "sm:col-span-2")}>
+            <Label className="text-xs">多路汇总策略 (strategy)</Label>
+            <Select
+              disabled={disabled}
+              value={strategy}
+              onValueChange={(v) => set("strategy", v)}
+            >
+              <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="mask_union">
+                  mask_union（像素掩码并集 → 连通域出框 · 推荐）
+                </SelectItem>
+                <SelectItem value="mask_intersection">
+                  mask_intersection（像素掩码交集 → 连通域出框 · 严过滤）
+                </SelectItem>
+                <SelectItem value="nms">nms（框级 NMS 去重）</SelectItem>
+                <SelectItem value="wbf">wbf（框级加权框融合）</SelectItem>
+                <SelectItem value="concat">concat（直接拼接保留全部框）</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          {isMaskMerge ? (
+            <>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">连通域最小面积 (px²)</Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  integer
+                  min={0}
+                  max={100000}
+                  fallback={40}
+                  value={Number(params.min_area ?? 40)}
+                  onChange={(v) => set("min_area", v)}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">默认融合标签名</Label>
+                <Input
+                  disabled={disabled}
+                  className="h-8 text-xs"
+                  value={String(params.default_label ?? "defect")}
+                  onChange={(e) => set("default_label", e.target.value)}
+                  placeholder="defect"
+                />
+              </div>
+            </>
+          ) : strategy !== "concat" ? (
+            <>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">合并 IoU 阈值</Label>
+                <NumericParamInput
+                  disabled={disabled}
+                  step="0.05"
+                  min={0.1}
+                  max={0.95}
+                  fallback={0.5}
+                  value={Number(params.iou_threshold ?? 0.5)}
+                  onChange={(v) => set("iou_threshold", v)}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">类别冲突处理</Label>
+                <Select
+                  disabled={disabled}
+                  value={String(params.label_conflict ?? "highest_score")}
+                  onValueChange={(v) => set("label_conflict", v)}
+                >
+                  <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="highest_score">取高置信度类别</SelectItem>
+                    <SelectItem value="keep_all">按类分别 NMS</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </>
+          ) : null}
+        </div>
+      </div>
     )
   }
 

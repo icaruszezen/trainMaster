@@ -33,7 +33,7 @@ const (
 	exportTicketTTL     = time.Hour
 	maxDatasetsPerJob   = 50
 	maxImagesPerJob     = 200_000
-	maxPipelineSteps    = 8
+	maxPipelineSteps    = 16
 	maxJobNameRunes     = 64
 	maxJobDescRunes     = 500
 	maxErrorRunes       = 500
