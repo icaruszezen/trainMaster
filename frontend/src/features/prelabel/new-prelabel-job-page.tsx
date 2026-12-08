@@ -12,7 +12,6 @@ import {
   CheckCircle2,
   Cpu,
   Database,
-  ExternalLink,
   Flame,
   GitMerge,
   Layers,
@@ -68,11 +67,12 @@ import {
   pipelineKeys,
   pipelineTemplatesQuery,
 } from "@/features/pipelines/api"
+import { PrelabelPipelineSelector } from "@/features/pipelines/components/prelabel-pipeline-selector"
 import {
   buildGraphFromPrelabelSteps,
   resolveDisabledDAGSteps,
 } from "@/features/pipelines/graph-utils"
-import { pipelineEditorPath, PIPELINES_PATH } from "@/features/pipelines/paths"
+import { pipelineEditorPath } from "@/features/pipelines/paths"
 import type { PipelineTemplate } from "@/features/pipelines/types"
 import {
   createPrelabelJob,
@@ -1173,127 +1173,12 @@ export function NewPrelabelJobPage() {
                 </div>
               </div>
 
-              {/* 已校验兼容的 AI 流水线模板 */}
-              {compatiblePipelineTemplates.length > 0 && (
-                <div className="grid gap-2.5 border-t pt-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Workflow className="size-4 text-primary" />
-                      <span className="text-sm font-semibold">
-                        AI 流水线模板（已校验兼容）
-                      </span>
-                      <Badge variant="secondary" className="text-[10px]">
-                        {compatiblePipelineTemplates.length} 套可用
-                      </Badge>
-                    </div>
-                    <Link
-                      to={PIPELINES_PATH}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-                    >
-                      前往 AI流水线 编排更多模板
-                      <ExternalLink className="size-3" />
-                    </Link>
-                  </div>
-                  <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
-                    {compatiblePipelineTemplates.map((tpl) => {
-                      const isSelected = selectedPipelineTemplate?.id === tpl.id
-                      const compiled = tpl.validation.prelabel
-                      const tplIsParallelDAG = compiled.steps.some(
-                        (s) => s.model === "result_merge"
-                      )
-                      return (
-                        <button
-                          key={tpl.id}
-                          type="button"
-                          onClick={() => applyPipelineTemplate(tpl)}
-                          className={cn(
-                            "grid content-start gap-2 rounded-lg border p-3 text-left transition",
-                            isSelected
-                              ? "border-primary bg-primary/5 ring-1 ring-primary"
-                              : "bg-card hover:border-primary/40"
-                          )}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <span className="line-clamp-1 text-sm font-medium leading-snug">
-                              {tpl.name}
-                            </span>
-                            <Badge
-                              variant={tpl.is_builtin ? "secondary" : "outline"}
-                              className={cn(
-                                "shrink-0 text-[10px]",
-                                !tpl.is_builtin &&
-                                  "border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300"
-                              )}
-                            >
-                              {tpl.is_builtin ? "内置模板" : "自定义"}
-                            </Badge>
-                          </div>
-                          <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                            {tpl.description || "可视化流水线编排模板"}
-                          </p>
-                          <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[11px]">
-                            {compiled.steps.map((st, idx) => (
-                              <span
-                                key={`${tpl.id}-st-${idx}`}
-                                className="inline-flex items-center gap-1"
-                              >
-                                {idx > 0 && (
-                                  <ArrowRight className="size-3 text-muted-foreground/70" />
-                                )}
-                                <span
-                                  className={cn(
-                                    "rounded px-1.5 py-0.5 font-medium",
-                                    st.disabled
-                                      ? "border border-dashed text-muted-foreground line-through"
-                                      : "bg-muted text-foreground"
-                                  )}
-                                >
-                                  {st.title || stepDisplayName(st.model)}
-                                </span>
-                              </span>
-                            ))}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                            {tplIsParallelDAG && (
-                              <Badge
-                                variant="outline"
-                                className="gap-1 border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-300"
-                              >
-                                <GitMerge className="size-2.5" />
-                                并行汇总 DAG
-                              </Badge>
-                            )}
-                            {compiled.produces_heatmaps && (
-                              <Badge
-                                variant="outline"
-                                className="gap-1 border-orange-500/40 bg-orange-500/10 px-1.5 py-0 text-[10px] text-orange-700 dark:text-orange-300"
-                              >
-                                <Flame className="size-2.5" />
-                                热力图
-                              </Badge>
-                            )}
-                            {compiled.uses_vlm && (
-                              <Badge
-                                variant="outline"
-                                className="gap-1 border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
-                              >
-                                <Bot className="size-2.5" />
-                                VLM
-                              </Badge>
-                            )}
-                            <Badge
-                              variant="secondary"
-                              className="px-1.5 py-0 text-[10px]"
-                            >
-                              {compiled.needs_ok_samples ? "需 OK 正样本" : "无需 OK 图"}
-                            </Badge>
-                          </div>
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-              )}
+              {/* 已校验兼容的 AI 流水线模板（与 /ai/pipelines 统一场景视觉与置顶状态） */}
+              <PrelabelPipelineSelector
+                templates={compatiblePipelineTemplates}
+                selectedTemplateId={selectedPipelineTemplate?.id ?? null}
+                onSelect={applyPipelineTemplate}
+              />
 
               {/* 单模型快捷入口 */}
               <div className="flex flex-wrap items-center gap-2 border-t pt-3">
