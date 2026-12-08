@@ -1,5 +1,6 @@
 import { getNodeAccent, getNodeSpec } from "@/features/pipelines/catalog"
 import type { NodeSpec, PipelineGraph } from "@/features/pipelines/types"
+import { cn } from "@/lib/utils"
 
 type Props = {
   graph: PipelineGraph
@@ -20,7 +21,10 @@ export function MiniTopology({ graph, catalog, className }: Props) {
   if (nodes.length === 0) {
     return (
       <div
-        className={`flex h-28 items-center justify-center rounded-lg border border-dashed bg-muted/30 text-xs text-muted-foreground ${className ?? ""}`}
+        className={cn(
+          "flex h-28 items-center justify-center rounded-lg border border-dashed bg-muted/30 text-xs text-muted-foreground",
+          className
+        )}
       >
         空白画布（尚无节点）
       </div>
@@ -55,7 +59,10 @@ export function MiniTopology({ graph, catalog, className }: Props) {
 
   return (
     <div
-      className={`relative h-32 w-full overflow-hidden rounded-lg border bg-muted/25 ${className ?? ""}`}
+      className={cn(
+        "relative h-32 w-full overflow-hidden rounded-lg border bg-muted/25",
+        className
+      )}
       style={{
         backgroundImage:
           "radial-gradient(circle, color-mix(in oklch, var(--foreground) 11%, transparent) 1px, transparent 1px)",
