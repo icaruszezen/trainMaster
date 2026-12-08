@@ -481,23 +481,124 @@ export function describeEdgeDataFlows(
   return { labels, types, branchLabel }
 }
 
+export const CANVAS_NODE_WIDTH = 276
+export const CANVAS_COL_SPACING = 416
+export const CANVAS_ROW_GAP = 64
+
+const NODE_INNER_CONTENT_WIDTH = CANVAS_NODE_WIDTH - 24 // px-3 on both sides
+
+function estimatePillWidth(label: string): number {
+  let textW = 0
+  for (const ch of label) {
+    textW += ch.charCodeAt(0) > 127 ? 10.5 : 6
+  }
+  // 12px horizontal padding + 6px dot + 4px gap + 2px border
+  return Math.min(NODE_INNER_CONTENT_WIDTH, Math.ceil(textW) + 24)
+}
+
+function estimateOutputPillRows(outputs: NodeOutputField[]): number {
+  if (outputs.length === 0) return 1
+  let rows = 1
+  let curW = 0
+  for (const o of outputs) {
+    const w = estimatePillWidth(o.label || o.key)
+    if (curW > 0 && curW + 4 + w > NODE_INNER_CONTENT_WIDTH) {
+      rows += 1
+      curW = w
+    } else {
+      curW = curW === 0 ? w : curW + 4 + w
+    }
+  }
+  return rows
+}
+
 /**
- * Layered Sugiyama-style auto-layout that spaces nodes cleanly from left to right.
+ * Estimates the rendered pixel height of a node card on PipelineCanvas (with a small
+ * safety buffer) so auto-layout, fitView, and minimap bounds never overlap or clip tall cards.
  */
-export function autoLayoutGraph(graph: PipelineGraph): PipelineGraph {
+export function estimateCanvasNodeHeight(
+  node: PipelineNode,
+  catalog?: NodeSpec[]
+): number {
+  const spec = getNodeSpec(node.type, catalog)
+  const enabledOutputs = (node.outputs ?? []).filter((o) => o.enabled)
+
+  let inputChipCount = 0
+  if (node.type === "end") {
+    inputChipCount = enabledOutputs.length
+  } else if (node.type === "result_merge") {
+    inputChipCount = Object.keys(node.inputs ?? {}).filter((k) =>
+      k.startsWith("boxes_")
+    ).length
+  } else if (node.type !== "start" && node.type !== "if_else") {
+    for (const inp of spec.inputs) {
+      const b = node.inputs?.[inp.key]
+      const hasRef = Boolean(
+        b?.mode === "ref" && b.source_node_id && b.source_output
+      )
+      const hasStatic = Boolean(
+        b?.mode === "static" &&
+          b.static_value !== undefined &&
+          String(b.static_value).trim() !== ""
+      )
+      const required = isNodeInputRequired(node, inp)
+      if (!required && !hasRef && !hasStatic) continue
+      inputChipCount += 1
+    }
+  }
+
+  const sections: number[] = []
+  if (node.type === "if_else") {
+    sections.push(48)
+  }
+  if (node.type === "result_merge") {
+    sections.push(28)
+  }
+  if (inputChipCount > 0) {
+    sections.push(16 + inputChipCount * 30)
+  }
+  if (node.type !== "end") {
+    const rows = estimateOutputPillRows(enabledOutputs)
+    sections.push(16 + rows * 26)
+  }
+
+  const bodyContent =
+    sections.reduce((acc, h) => acc + h, 0) +
+    Math.max(0, sections.length - 1) * 8
+  // 2px border + 52px header + 20px body vertical padding + 8px font-metrics buffer
+  return 82 + bodyContent
+}
+
+/**
+ * Layered Sugiyama-style auto-layout that spaces nodes cleanly from left to right
+ * using estimated card heights and parent-barycenter vertical alignment.
+ */
+export function autoLayoutGraph(
+  graph: PipelineGraph,
+  catalog?: NodeSpec[]
+): PipelineGraph {
   const next = cloneGraph(graph)
   if (next.nodes.length === 0) return next
 
+  const nodeMap = new Map<string, PipelineNode>()
+  const origIndex = new Map<string, number>()
+  const origY = new Map<string, number>()
   const outEdges = new Map<string, PipelineEdge[]>()
+  const inEdges = new Map<string, PipelineEdge[]>()
   const inDegree = new Map<string, number>()
-  for (const n of next.nodes) {
+  next.nodes.forEach((n, idx) => {
+    nodeMap.set(n.id, n)
+    origIndex.set(n.id, idx)
+    origY.set(n.id, n.position.y)
     outEdges.set(n.id, [])
+    inEdges.set(n.id, [])
     inDegree.set(n.id, 0)
-  }
+  })
   for (const e of next.edges) {
     if (e.source === e.target) continue
     if (!outEdges.has(e.source) || !inDegree.has(e.target)) continue
     outEdges.get(e.source)!.push(e)
+    inEdges.get(e.target)!.push(e)
     inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1)
   }
 
@@ -570,32 +671,124 @@ export function autoLayoutGraph(graph: PipelineGraph): PipelineGraph {
     }
   }
 
-  // Group by layer and order nicely by current Y position.
+  // Group by layer and compute per-node estimated heights.
   const columns = new Map<number, PipelineNode[]>()
+  const heights = new Map<string, number>()
   for (const n of next.nodes) {
     const col = layer.get(n.id) ?? 0
     const arr = columns.get(col) ?? []
     arr.push(n)
     columns.set(col, arr)
+    heights.set(n.id, estimateCanvasNodeHeight(n, catalog))
   }
 
-  const colSpacing = 330
-  const rowSpacing = 235
   const startX = 64
-  const centerY = 260
-
+  const minTopY = 56
+  const placedCenterY = new Map<string, number>()
+  const provisionalTopY = new Map<string, number>()
   const sortedCols = Array.from(columns.keys()).sort((a, b) => a - b)
+
   for (const colIdx of sortedCols) {
     const colNodes = columns.get(colIdx)!
-    colNodes.sort((a, b) => a.position.y - b.position.y || a.id.localeCompare(b.id))
-    const totalH = (colNodes.length - 1) * rowSpacing
-    const startY = Math.max(56, centerY - totalH / 2)
-    colNodes.forEach((n, idx) => {
-      n.position = {
-        x: Math.round(startX + colIdx * colSpacing),
-        y: Math.round(startY + idx * rowSpacing),
+    const desiredCenter = new Map<string, number>()
+    const hasParentAnchor = new Map<string, boolean>()
+
+    for (const n of colNodes) {
+      const parentTargets: number[] = []
+      for (const e of inEdges.get(n.id) ?? []) {
+        const pCenter = placedCenterY.get(e.source)
+        if (pCenter === undefined) continue
+        const srcNode = nodeMap.get(e.source)
+        const handleBias =
+          srcNode?.type === "if_else"
+            ? e.source_handle === "false"
+              ? 40
+              : -40
+            : 0
+        parentTargets.push(pCenter + handleBias)
       }
+      if (parentTargets.length > 0) {
+        const avg =
+          parentTargets.reduce((sum, v) => sum + v, 0) / parentTargets.length
+        desiredCenter.set(n.id, avg)
+        hasParentAnchor.set(n.id, true)
+      } else {
+        desiredCenter.set(n.id, 0)
+        hasParentAnchor.set(n.id, false)
+      }
+    }
+
+    colNodes.sort((a, b) => {
+      const aHas = hasParentAnchor.get(a.id) ?? false
+      const bHas = hasParentAnchor.get(b.id) ?? false
+      if (aHas && bHas) {
+        const diff =
+          (desiredCenter.get(a.id) ?? 0) - (desiredCenter.get(b.id) ?? 0)
+        if (Math.abs(diff) > 1) return diff
+      }
+      const oy = (origY.get(a.id) ?? 0) - (origY.get(b.id) ?? 0)
+      if (oy !== 0) return oy
+      return (origIndex.get(a.id) ?? 0) - (origIndex.get(b.id) ?? 0)
     })
+
+    // Place nodes around desired vertical anchors while guaranteeing >= CANVAS_ROW_GAP.
+    const tops: number[] = []
+    for (let i = 0; i < colNodes.length; i++) {
+      const n = colNodes[i]
+      const h = heights.get(n.id) ?? 180
+      let top = (desiredCenter.get(n.id) ?? 0) - h / 2
+      if (i > 0) {
+        const prevH = heights.get(colNodes[i - 1].id) ?? 180
+        top = Math.max(top, tops[i - 1] + prevH + CANVAS_ROW_GAP)
+      }
+      tops.push(top)
+    }
+
+    // Re-center the column block around the midpoint of its desired anchors so symmetric
+    // fan-outs (e.g. 5 branches from start) stay balanced around their parent.
+    const firstTop = tops[0]
+    const lastBottom =
+      tops[tops.length - 1] + (heights.get(colNodes[colNodes.length - 1].id) ?? 180)
+    const actualMid = (firstTop + lastBottom) / 2
+    const desiredMid =
+      ((desiredCenter.get(colNodes[0].id) ?? 0) +
+        (desiredCenter.get(colNodes[colNodes.length - 1].id) ?? 0)) /
+      2
+    const delta = desiredMid - actualMid
+
+    for (let i = 0; i < colNodes.length; i++) {
+      const n = colNodes[i]
+      const h = heights.get(n.id) ?? 180
+      const y = tops[i] + delta
+      provisionalTopY.set(n.id, y)
+      placedCenterY.set(n.id, y + h / 2)
+    }
+  }
+
+  // Normalize global vertical offset so the top-most card starts cleanly at >= minTopY
+  // and snap every card to the 8px canvas grid while strictly preserving >= CANVAS_ROW_GAP.
+  let globalMinY = Infinity
+  for (const y of provisionalTopY.values()) {
+    if (y < globalMinY) globalMinY = y
+  }
+  const shiftY =
+    globalMinY === Infinity ? 200 : Math.max(minTopY - globalMinY, 200)
+
+  for (const colIdx of sortedCols) {
+    const colNodes = columns.get(colIdx)!
+    const x = Math.round((startX + colIdx * CANVAS_COL_SPACING) / 8) * 8
+    let prevBottom = -Infinity
+    for (const n of colNodes) {
+      const h = heights.get(n.id) ?? 180
+      const rawY = (provisionalTopY.get(n.id) ?? 0) + shiftY
+      let snappedY = Math.max(minTopY, Math.round(rawY / 8) * 8)
+      if (prevBottom !== -Infinity) {
+        const minAllowedY = Math.ceil((prevBottom + CANVAS_ROW_GAP) / 8) * 8
+        if (snappedY < minAllowedY) snappedY = minAllowedY
+      }
+      n.position = { x, y: snappedY }
+      prevBottom = snappedY + h
+    }
   }
 
   return next
@@ -2078,7 +2271,7 @@ export function buildGraphFromPrelabelSteps(
     })
   }
 
-  const start = createNode("start", { x: 60, y: 200 }, nodes, catalog)
+  const start = createNode("start", { x: 64, y: 200 }, nodes, catalog)
   start.outputs = start.outputs.map((o) => {
     if (o.key === "ok_samples") return { ...o, enabled: needsOK }
     if (o.key === "ok_reference") return { ...o, enabled: usesVLM }
@@ -2099,7 +2292,7 @@ export function buildGraphFromPrelabelSteps(
   steps.forEach((st, idx) => {
     const node = createNode(
       st.model,
-      { x: 60 + (idx + 1) * 320, y: 200 },
+      { x: 64 + (idx + 1) * CANVAS_COL_SPACING, y: 200 },
       nodes,
       catalog
     )
@@ -2535,7 +2728,7 @@ export function buildGraphFromPrelabelSteps(
 
   const end = createNode(
     "end",
-    { x: 60 + (steps.length + 1) * 320, y: 200 },
+    { x: 64 + (steps.length + 1) * CANVAS_COL_SPACING, y: 200 },
     nodes,
     catalog
   )
@@ -2597,5 +2790,5 @@ export function buildGraphFromPrelabelSteps(
   addEdge(prevId, end.id)
 
   const graph: PipelineGraph = { version: 1, nodes, edges }
-  return isDAG ? autoLayoutGraph(graph) : graph
+  return isDAG ? autoLayoutGraph(graph, catalog) : graph
 }

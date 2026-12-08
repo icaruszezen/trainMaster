@@ -31,7 +31,8 @@ export function MiniTopology({ graph, catalog, className }: Props) {
     )
   }
 
-  // Normalize coordinates into compact viewBox.
+  // Normalize coordinates into compact viewBox, gently expanding scale if a compact
+  // legacy graph would otherwise cause mini-node boxes to overlap.
   const xs = nodes.map((n) => n.position.x)
   const ys = nodes.map((n) => n.position.y)
   const minX = Math.min(...xs)
@@ -39,8 +40,30 @@ export function MiniTopology({ graph, catalog, className }: Props) {
   const minY = Math.min(...ys)
   const maxY = Math.max(...ys)
 
-  const scaleX = maxX > minX ? 0.48 : 1
-  const scaleY = maxY > minY ? 0.46 : 1
+  let scaleX = maxX > minX ? 0.48 : 1
+  let scaleY = maxY > minY ? 0.46 : 1
+  if (nodes.length > 1) {
+    let minSameBandDx = Infinity
+    let minSameColDy = Infinity
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const dx = Math.abs(nodes[i].position.x - nodes[j].position.x)
+        const dy = Math.abs(nodes[i].position.y - nodes[j].position.y)
+        if (dx > 1 && dy < 160 && dx < minSameBandDx) {
+          minSameBandDx = dx
+        }
+        if (dy > 1 && dx < 260 && dy < minSameColDy) {
+          minSameColDy = dy
+        }
+      }
+    }
+    if (minSameBandDx < Infinity && minSameBandDx * scaleX < NODE_W + 24) {
+      scaleX = Math.min(0.85, (NODE_W + 24) / minSameBandDx)
+    }
+    if (minSameColDy < Infinity && minSameColDy * scaleY < NODE_H + 14) {
+      scaleY = Math.min(0.85, (NODE_H + 14) / minSameColDy)
+    }
+  }
 
   const mapped = new Map<string, { x: number; y: number }>()
   for (const n of nodes) {
