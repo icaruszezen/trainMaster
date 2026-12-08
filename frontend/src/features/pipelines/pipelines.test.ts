@@ -14,10 +14,14 @@ import {
 import {
   autoLayoutGraph,
   buildGraphFromPrelabelSteps,
+  CANVAS_COL_SPACING,
+  CANVAS_NODE_WIDTH,
+  CANVAS_ROW_GAP,
   connectNodesWithAutoBind,
   createBlankGraph,
   createNode,
   describeEdgeDataFlows,
+  estimateCanvasNodeHeight,
   isNodeInputRequired,
   resolveDisabledDAGSteps,
   validateGraphClient,
@@ -1220,6 +1224,64 @@ describe("pipeline graph utilities", () => {
     }
     expect(finalMerge.route_guards).toBeUndefined()
     expect(finalMerge.merge_source_steps).toHaveLength(5)
+
+    // Auto-layout must leave generous horizontal & vertical clearance between ALL 18 cards
+    // (including tall 5-input result_merge and multi-output opencv cards) with zero overlaps.
+    for (let i = 0; i < graph.nodes.length; i++) {
+      const a = graph.nodes[i]
+      const hA = estimateCanvasNodeHeight(a)
+      for (let j = i + 1; j < graph.nodes.length; j++) {
+        const b = graph.nodes[j]
+        const hB = estimateCanvasNodeHeight(b)
+        const horizClear =
+          a.position.x + CANVAS_NODE_WIDTH + 100 <= b.position.x ||
+          b.position.x + CANVAS_NODE_WIDTH + 100 <= a.position.x
+        const vertClear =
+          a.position.y + hA + CANVAS_ROW_GAP <= b.position.y ||
+          b.position.y + hB + CANVAS_ROW_GAP <= a.position.y
+        expect(horizClear || vertClear).toBe(true)
+      }
+    }
+  })
+
+  it("autoLayoutGraph respects tall multi-input cards and places IF branch above ELSE branch", () => {
+    const start = createNode("start", { x: 0, y: 0 }, [])
+    const cond = createNode("if_else", { x: 0, y: 0 }, [start])
+    const mergeTall = createNode("result_merge", { x: 0, y: 400 }, [start, cond])
+    mergeTall.id = "merge_tall"
+    mergeTall.inputs = {
+      boxes_1: { mode: "ref", source_node_id: "a", source_output: "boxes" },
+      boxes_2: { mode: "ref", source_node_id: "b", source_output: "boxes" },
+      boxes_3: { mode: "ref", source_node_id: "c", source_output: "boxes" },
+      boxes_4: { mode: "ref", source_node_id: "d", source_output: "boxes" },
+      boxes_5: { mode: "ref", source_node_id: "e", source_output: "boxes" },
+    }
+    const filterBottom = createNode("box_filter", { x: 0, y: 0 }, [start, cond, mergeTall])
+    filterBottom.id = "filter_bottom"
+
+    const tallHeight = estimateCanvasNodeHeight(mergeTall)
+    expect(tallHeight).toBeGreaterThanOrEqual(300)
+
+    const laidOut = autoLayoutGraph({
+      version: 1,
+      nodes: [start, cond, mergeTall, filterBottom],
+      edges: [
+        { id: "e1", source: start.id, source_handle: "out", target: cond.id, target_handle: "in" },
+        { id: "e2", source: cond.id, source_handle: "true", target: mergeTall.id, target_handle: "in" },
+        { id: "e3", source: cond.id, source_handle: "false", target: filterBottom.id, target_handle: "in" },
+      ],
+    })
+
+    const condPos = laidOut.nodes.find((n) => n.id === cond.id)!.position
+    const truePos = laidOut.nodes.find((n) => n.id === mergeTall.id)!.position
+    const falsePos = laidOut.nodes.find((n) => n.id === filterBottom.id)!.position
+
+    // Horizontal spacing must match CANVAS_COL_SPACING (>= 140px clear gap between 276px cards).
+    expect(truePos.x - condPos.x).toBe(CANVAS_COL_SPACING)
+    // IF (true) branch must sit above ELSE (false) branch even though its original y was larger,
+    // and the vertical gap must clear the tall 5-input result_merge card height + CANVAS_ROW_GAP.
+    expect(truePos.y).toBeLessThan(falsePos.y)
+    expect(falsePos.y - (truePos.y + tallHeight)).toBeGreaterThanOrEqual(CANVAS_ROW_GAP)
   })
 })
 

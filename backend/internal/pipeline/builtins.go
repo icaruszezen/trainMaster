@@ -56,13 +56,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 40, Y: 260},
+					Position: Position{X: 48, Y: 384},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(true, true, false, false),
 				},
 				{
 					ID: "py_preprocess", Type: NodeOpenCV, Title: "Python 前处理（滤波 / 工件对齐）",
-					Position: Position{X: 290, Y: 260},
+					Position: Position{X: 464, Y: 312},
 					Inputs: map[string]InputBinding{
 						"image":        ref("start_1", "image"),
 						"ok_samples":   ref("start_1", "ok_samples"),
@@ -93,7 +93,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "anomalib_1", Type: NodeAnomalib, Title: "Anomalib 正常建模与 OK 校准",
-					Position: Position{X: 560, Y: 260},
+					Position: Position{X: 880, Y: 344},
 					Inputs: map[string]InputBinding{
 						"image":      ref("py_preprocess", "image"),
 						"ok_samples": ref("py_preprocess", "ok_samples"),
@@ -123,7 +123,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "py_sam_prompt", Type: NodeOpenCV, Title: "路 1a · Python 热核 SAM 提示框",
-					Position: Position{X: 840, Y: 50},
+					Position: Position{X: 1296, Y: 48},
 					Inputs: map[string]InputBinding{
 						"image":   ref("start_1", "image"),
 						"heatmap": ref("anomalib_1", "heatmap"),
@@ -156,7 +156,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "sam3_1", Type: NodeSAM3, Title: "路 1b · SAM 3 分割（热核兜底）",
-					Position: Position{X: 1120, Y: 50},
+					Position: Position{X: 1712, Y: 56},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 						"boxes": ref("py_sam_prompt", "boxes"),
@@ -179,7 +179,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "py_heat", Type: NodeOpenCV, Title: "路 2 · Python heat 热核直出",
-					Position: Position{X: 980, Y: 260},
+					Position: Position{X: 1504, Y: 344},
 					Inputs: map[string]InputBinding{
 						"image":   ref("start_1", "image"),
 						"heatmap": ref("anomalib_1", "heatmap"),
@@ -212,7 +212,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "py_vis", Type: NodeOpenCV, Title: "路 3 · Python vis 整图阈值",
-					Position: Position{X: 980, Y: 470},
+					Position: Position{X: 1504, Y: 640},
 					Inputs: map[string]InputBinding{
 						"image":   ref("start_1", "image"),
 						"heatmap": ref("anomalib_1", "heatmap"),
@@ -242,7 +242,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "merge_1", Type: NodeResultMerge, Title: "三路掩码汇总（并集 / 交集）",
-					Position: Position{X: 1410, Y: 260},
+					Position: Position{X: 2128, Y: 312},
 					Inputs: map[string]InputBinding{
 						"boxes_1": ref("sam3_1", "boxes"),
 						"boxes_2": ref("py_heat", "boxes"),
@@ -273,7 +273,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "filter_1", Type: NodeBoxFilter, Title: "框后处理（包含 / 占比 / 上限）",
-					Position: Position{X: 1690, Y: 260},
+					Position: Position{X: 2544, Y: 368},
 					Inputs: map[string]InputBinding{
 						"boxes": ref("merge_1", "boxes"),
 					},
@@ -296,7 +296,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_1", Type: NodeVLM, Title: "VLM 严格三图审核与分类",
-					Position: Position{X: 1970, Y: 260},
+					Position: Position{X: 2960, Y: 344},
 					Inputs: map[string]InputBinding{
 						"image":        ref("start_1", "image"),
 						"boxes":        ref("filter_1", "boxes"),
@@ -323,7 +323,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 2250, Y: 260},
+					Position: Position{X: 3376, Y: 352},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("vlm_1", "boxes"),
 						"masks":       ref("merge_1", "masks"),
@@ -367,13 +367,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 40, Y: 180},
+					Position: Position{X: 48, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(true, true, false, false),
 				},
 				{
 					ID: "anomalib_1", Type: NodeAnomalib, Title: "Anomalib 异常建库与热图",
-					Position: Position{X: 300, Y: 180},
+					Position: Position{X: 464, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":      ref("start_1", "image"),
 						"ok_samples": ref("start_1", "ok_samples"),
@@ -402,7 +402,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "sam3_1", Type: NodeSAM3, Title: "SAM 3 像素抠图与拆框",
-					Position: Position{X: 590, Y: 180},
+					Position: Position{X: 880, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 						"boxes": ref("anomalib_1", "boxes"),
@@ -423,7 +423,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "filter_1", Type: NodeBoxFilter, Title: "框后处理（NMS / 包含 / 尺寸）",
-					Position: Position{X: 880, Y: 180},
+					Position: Position{X: 1296, Y: 200},
 					Inputs: map[string]InputBinding{
 						"boxes": ref("sam3_1", "boxes"),
 					},
@@ -445,7 +445,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_1", Type: NodeVLM, Title: "VLM 严格三图审核与分类",
-					Position: Position{X: 1170, Y: 180},
+					Position: Position{X: 1712, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":        ref("start_1", "image"),
 						"boxes":        ref("filter_1", "boxes"),
@@ -472,7 +472,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 1460, Y: 180},
+					Position: Position{X: 2128, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("vlm_1", "boxes"),
 						"masks":       ref("sam3_1", "masks"),
@@ -509,13 +509,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 40, Y: 180},
+					Position: Position{X: 48, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(true, true, false, false),
 				},
 				{
 					ID: "dinov2_1", Type: NodeDINOv2, Title: "DINOv2 kNN 异常与热核抽框",
-					Position: Position{X: 320, Y: 180},
+					Position: Position{X: 464, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":      ref("start_1", "image"),
 						"ok_samples": ref("start_1", "ok_samples"),
@@ -545,7 +545,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "filter_1", Type: NodeBoxFilter, Title: "框后处理（NMS / 包含 / 尺寸）",
-					Position: Position{X: 640, Y: 180},
+					Position: Position{X: 880, Y: 200},
 					Inputs: map[string]InputBinding{
 						"boxes": ref("dinov2_1", "boxes"),
 					},
@@ -567,7 +567,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_1", Type: NodeVLM, Title: "VLM 严格三图审核与分类",
-					Position: Position{X: 960, Y: 180},
+					Position: Position{X: 1296, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":        ref("start_1", "image"),
 						"boxes":        ref("filter_1", "boxes"),
@@ -594,7 +594,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 1280, Y: 180},
+					Position: Position{X: 1712, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("vlm_1", "boxes"),
 						"heatmap":     ref("dinov2_1", "heatmap"),
@@ -628,13 +628,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 70, Y: 180},
+					Position: Position{X: 64, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(true, false, false, false),
 				},
 				{
 					ID: "dinov2_1", Type: NodeDINOv2, Title: "DINOv2 异常检测",
-					Position: Position{X: 410, Y: 180},
+					Position: Position{X: 480, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":      ref("start_1", "image"),
 						"ok_samples": ref("start_1", "ok_samples"),
@@ -648,7 +648,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 770, Y: 180},
+					Position: Position{X: 896, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("dinov2_1", "boxes"),
 						"heatmap":     ref("dinov2_1", "heatmap"),
@@ -680,13 +680,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 60, Y: 180},
+					Position: Position{X: 48, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(true, false, false, false),
 				},
 				{
 					ID: "anomalib_1", Type: NodeAnomalib, Title: "Anomalib PatchCore",
-					Position: Position{X: 370, Y: 180},
+					Position: Position{X: 464, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":      ref("start_1", "image"),
 						"ok_samples": ref("start_1", "ok_samples"),
@@ -700,7 +700,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "sam3_1", Type: NodeSAM3, Title: "SAM 3 像素抠图",
-					Position: Position{X: 700, Y: 180},
+					Position: Position{X: 880, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 						"boxes": ref("anomalib_1", "boxes"),
@@ -714,7 +714,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 1030, Y: 180},
+					Position: Position{X: 1296, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("sam3_1", "boxes"),
 						"masks":       ref("sam3_1", "masks"),
@@ -747,13 +747,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 70, Y: 180},
+					Position: Position{X: 64, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(false, false, false, true),
 				},
 				{
 					ID: "gdino_1", Type: NodeGroundingDINO, Title: "GroundingDINO 检测",
-					Position: Position{X: 410, Y: 180},
+					Position: Position{X: 480, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":  ref("start_1", "image"),
 						"prompt": ref("start_1", "prompt"),
@@ -765,7 +765,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 770, Y: 180},
+					Position: Position{X: 896, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("gdino_1", "boxes"),
 					},
@@ -793,13 +793,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 50, Y: 180},
+					Position: Position{X: 48, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(true, true, false, false),
 				},
 				{
 					ID: "dinov2_1", Type: NodeDINOv2, Title: "DINOv2 候选框提取",
-					Position: Position{X: 340, Y: 180},
+					Position: Position{X: 464, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":      ref("start_1", "image"),
 						"ok_samples": ref("start_1", "ok_samples"),
@@ -813,7 +813,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_1", Type: NodeVLM, Title: "VLM 对比复核与归类",
-					Position: Position{X: 650, Y: 180},
+					Position: Position{X: 880, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":        ref("start_1", "image"),
 						"boxes":        ref("dinov2_1", "boxes"),
@@ -832,7 +832,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "sam3_1", Type: NodeSAM3, Title: "SAM 3 掩码收紧",
-					Position: Position{X: 960, Y: 180},
+					Position: Position{X: 1296, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 						"boxes": ref("vlm_1", "boxes"),
@@ -846,7 +846,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 1270, Y: 180},
+					Position: Position{X: 1712, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("sam3_1", "boxes"),
 						"masks":       ref("sam3_1", "masks"),
@@ -882,13 +882,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 60, Y: 180},
+					Position: Position{X: 48, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(false, true, false, false),
 				},
 				{
 					ID: "gdino_1", Type: NodeGroundingDINO, Title: "GroundingDINO 初检",
-					Position: Position{X: 370, Y: 180},
+					Position: Position{X: 464, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 					},
@@ -899,7 +899,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_1", Type: NodeVLM, Title: "VLM 审核确认",
-					Position: Position{X: 700, Y: 180},
+					Position: Position{X: 880, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":        ref("start_1", "image"),
 						"boxes":        ref("gdino_1", "boxes"),
@@ -918,7 +918,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 1030, Y: 180},
+					Position: Position{X: 1296, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("vlm_1", "boxes"),
 						"verdicts":    ref("vlm_1", "verdicts"),
@@ -949,13 +949,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 40, Y: 210},
+					Position: Position{X: 48, Y: 232},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(true, true, false, false),
 				},
 				{
 					ID: "dinov2_1", Type: NodeDINOv2, Title: "DINOv2 未知异常",
-					Position: Position{X: 340, Y: 70},
+					Position: Position{X: 464, Y: 64},
 					Inputs: map[string]InputBinding{
 						"image":      ref("start_1", "image"),
 						"ok_samples": ref("start_1", "ok_samples"),
@@ -969,7 +969,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "gdino_1", Type: NodeGroundingDINO, Title: "GroundingDINO 已知缺陷",
-					Position: Position{X: 340, Y: 340},
+					Position: Position{X: 464, Y: 368},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 					},
@@ -980,7 +980,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "merge_1", Type: NodeResultMerge, Title: "多路 NMS 合并",
-					Position: Position{X: 670, Y: 210},
+					Position: Position{X: 880, Y: 192},
 					Inputs: map[string]InputBinding{
 						"boxes_1": ref("dinov2_1", "boxes"),
 						"boxes_2": ref("gdino_1", "boxes"),
@@ -993,7 +993,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "filter_1", Type: NodeBoxFilter, Title: "低分噪点过滤",
-					Position: Position{X: 960, Y: 210},
+					Position: Position{X: 1296, Y: 224},
 					Inputs: map[string]InputBinding{
 						"boxes": ref("merge_1", "boxes"),
 					},
@@ -1006,7 +1006,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_1", Type: NodeVLM, Title: "VLM 联合终审",
-					Position: Position{X: 1250, Y: 210},
+					Position: Position{X: 1712, Y: 192},
 					Inputs: map[string]InputBinding{
 						"image":        ref("start_1", "image"),
 						"boxes":        ref("filter_1", "boxes"),
@@ -1022,7 +1022,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（联合输出）",
-					Position: Position{X: 1550, Y: 210},
+					Position: Position{X: 2128, Y: 208},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("vlm_1", "boxes"),
 						"heatmap":     ref("dinov2_1", "heatmap"),
@@ -1059,13 +1059,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 40, Y: 220},
+					Position: Position{X: 48, Y: 232},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(false, true, false, false),
 				},
 				{
 					ID: "yolo_1", Type: NodeYOLO, Title: "YOLO 高速初检",
-					Position: Position{X: 330, Y: 220},
+					Position: Position{X: 464, Y: 208},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 					},
@@ -1078,7 +1078,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "if_1", Type: NodeIfElse, Title: "检出目标分流",
-					Position: Position{X: 640, Y: 220},
+					Position: Position{X: 880, Y: 216},
 					Inputs:   map[string]InputBinding{},
 					Outputs: []NodeOutputField{
 						{Key: "matched", Label: "分支命中结果", Type: PortBoolean, Enabled: true, Builtin: true},
@@ -1098,7 +1098,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_1", Type: NodeVLM, Title: "VLM 复核疑似缺陷",
-					Position: Position{X: 960, Y: 80},
+					Position: Position{X: 1296, Y: 64},
 					Inputs: map[string]InputBinding{
 						"image":        ref("start_1", "image"),
 						"boxes":        ref("yolo_1", "boxes"),
@@ -1114,7 +1114,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "sam3_1", Type: NodeSAM3, Title: "SAM 3 像素精修",
-					Position: Position{X: 1270, Y: 80},
+					Position: Position{X: 1712, Y: 72},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 						"boxes": ref("vlm_1", "boxes"),
@@ -1128,7 +1128,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_ng", Type: NodeEnd, Title: "结束（缺陷精修输出）",
-					Position: Position{X: 1580, Y: 80},
+					Position: Position{X: 2128, Y: 80},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("sam3_1", "boxes"),
 						"masks":       ref("sam3_1", "masks"),
@@ -1143,7 +1143,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_ok", Type: NodeEnd, Title: "结束（OK 直通放行）",
-					Position: Position{X: 960, Y: 360},
+					Position: Position{X: 1296, Y: 384},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("yolo_1", "boxes"),
 					},
@@ -1175,13 +1175,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 60, Y: 180},
+					Position: Position{X: 48, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(false, false, false, true),
 				},
 				{
 					ID: "llmdet_1", Type: NodeLLMDet, Title: "LLMDet 开放检测",
-					Position: Position{X: 370, Y: 180},
+					Position: Position{X: 464, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":  ref("start_1", "image"),
 						"prompt": ref("start_1", "prompt"),
@@ -1193,7 +1193,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "sam2_1", Type: NodeSAM2, Title: "SAM 2.1 像素分割",
-					Position: Position{X: 700, Y: 180},
+					Position: Position{X: 880, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 						"boxes": ref("llmdet_1", "boxes"),
@@ -1207,7 +1207,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 1030, Y: 180},
+					Position: Position{X: 1296, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("sam2_1", "boxes"),
 						"masks":       ref("sam2_1", "masks"),
@@ -1238,13 +1238,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 70, Y: 180},
+					Position: Position{X: 64, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(false, false, false, true),
 				},
 				{
 					ID: "wevisone_1", Type: NodeWeVisOne, Title: "WeVisOne-VL 统一分割",
-					Position: Position{X: 410, Y: 180},
+					Position: Position{X: 480, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":  ref("start_1", "image"),
 						"prompt": ref("start_1", "prompt"),
@@ -1258,7 +1258,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 770, Y: 180},
+					Position: Position{X: 896, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("wevisone_1", "boxes"),
 						"masks":       ref("wevisone_1", "masks"),
@@ -1288,13 +1288,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 70, Y: 180},
+					Position: Position{X: 64, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(false, false, false, true),
 				},
 				{
 					ID: "yoloe26_1", Type: NodeYOLOE26, Title: "YOLOE-26 检测与分割",
-					Position: Position{X: 410, Y: 180},
+					Position: Position{X: 480, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":  ref("start_1", "image"),
 						"prompt": ref("start_1", "prompt"),
@@ -1308,7 +1308,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 770, Y: 180},
+					Position: Position{X: 896, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("yoloe26_1", "boxes"),
 						"masks":       ref("yoloe26_1", "masks"),
@@ -1338,13 +1338,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 70, Y: 180},
+					Position: Position{X: 64, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(false, false, false, false),
 				},
 				{
 					ID: "musc_1", Type: NodeMuSc, Title: "MuSc 零样本互评",
-					Position: Position{X: 410, Y: 180},
+					Position: Position{X: 480, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 					},
@@ -1357,7 +1357,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 770, Y: 180},
+					Position: Position{X: 896, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("musc_1", "boxes"),
 						"heatmap":     ref("musc_1", "heatmap"),
@@ -1389,13 +1389,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（输入）",
-					Position: Position{X: 60, Y: 180},
+					Position: Position{X: 48, Y: 200},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(false, true, false, false),
 				},
 				{
 					ID: "vlm_1", Type: NodeVLM, Title: "VLM 中文直接定位",
-					Position: Position{X: 370, Y: 180},
+					Position: Position{X: 464, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image":        ref("start_1", "image"),
 						"ok_reference": ref("start_1", "ok_reference"),
@@ -1410,7 +1410,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "sam2_1", Type: NodeSAM2, Title: "SAM 2.1 像素精修",
-					Position: Position{X: 700, Y: 180},
+					Position: Position{X: 880, Y: 200},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 						"boxes": ref("vlm_1", "boxes"),
@@ -1424,7 +1424,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（输出）",
-					Position: Position{X: 1030, Y: 180},
+					Position: Position{X: 1296, Y: 200},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("sam2_1", "boxes"),
 						"masks":       ref("sam2_1", "masks"),
@@ -1455,13 +1455,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（待审数据集）",
-					Position: Position{X: 40, Y: 320},
+					Position: Position{X: 48, Y: 368},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(false, false, false, false),
 				},
 				{
 					ID: "domain_1", Type: NodeDomainGroup, Title: "自动工况子域聚类",
-					Position: Position{X: 290, Y: 320},
+					Position: Position{X: 464, Y: 344},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 					},
@@ -1480,7 +1480,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "yolo_1", Type: NodeYOLO, Title: "YOLO 低阈值初筛 (conf=0.05)",
-					Position: Position{X: 550, Y: 320},
+					Position: Position{X: 880, Y: 336},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 					},
@@ -1499,7 +1499,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "if_high", Type: NodeIfElse, Title: "桶 A 分流（conf ≥ 0.25）",
-					Position: Position{X: 820, Y: 320},
+					Position: Position{X: 1296, Y: 344},
 					Inputs:   map[string]InputBinding{},
 					Outputs: []NodeOutputField{
 						{Key: "matched", Label: "是否命中高置信桶 A", Type: PortBoolean, Enabled: true, Builtin: true},
@@ -1519,7 +1519,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "filter_a", Type: NodeBoxFilter, Title: "桶 A · 高置信过滤 (conf ≥ 0.25)",
-					Position: Position{X: 1100, Y: 80},
+					Position: Position{X: 1712, Y: 64},
 					Inputs: map[string]InputBinding{
 						"boxes": ref("yolo_1", "boxes"),
 					},
@@ -1542,7 +1542,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "if_gray", Type: NodeIfElse, Title: "桶 B 分流（0.05 ≤ conf < 0.25）",
-					Position: Position{X: 1100, Y: 460},
+					Position: Position{X: 1712, Y: 480},
 					Inputs:   map[string]InputBinding{},
 					Outputs: []NodeOutputField{
 						{Key: "matched", Label: "是否命中低置信灰带桶 B", Type: PortBoolean, Enabled: true, Builtin: true},
@@ -1562,7 +1562,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "dino_c", Type: NodeDINOv2, Title: "桶 C1 · 分域伪 OK 自举 DINOv2",
-					Position: Position{X: 1390, Y: 520},
+					Position: Position{X: 2128, Y: 560},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 					},
@@ -1595,7 +1595,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "cv_c", Type: NodeOpenCV, Title: "桶 C2 · OpenCV 边缘崩缺 + 表面黑帽",
-					Position: Position{X: 1390, Y: 740},
+					Position: Position{X: 2128, Y: 824},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 					},
@@ -1627,7 +1627,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "merge_c", Type: NodeResultMerge, Title: "桶 C · 双路互补候选融合",
-					Position: Position{X: 1680, Y: 630},
+					Position: Position{X: 2544, Y: 680},
 					Inputs: map[string]InputBinding{
 						"boxes_1": ref("dino_c", "boxes"),
 						"boxes_2": ref("cv_c", "boxes"),
@@ -1655,7 +1655,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_a", Type: NodeVLM, Title: "桶 A · VLM 复核（只标存疑不删框）",
-					Position: Position{X: 1980, Y: 80},
+					Position: Position{X: 2960, Y: 64},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 						"boxes": ref("filter_a", "boxes"),
@@ -1682,7 +1682,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_b", Type: NodeVLM, Title: "桶 B · 灰带漏检 VLM 审核",
-					Position: Position{X: 1980, Y: 310},
+					Position: Position{X: 2960, Y: 360},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 						"boxes": ref("yolo_1", "boxes"),
@@ -1709,7 +1709,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_c", Type: NodeVLM, Title: "桶 C · 漏检候选 VLM 终审",
-					Position: Position{X: 1980, Y: 630},
+					Position: Position{X: 2960, Y: 696},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 						"boxes": ref("merge_c", "boxes"),
@@ -1736,7 +1736,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "merge_final", Type: NodeResultMerge, Title: "三桶结果汇聚与五级风险分桶",
-					Position: Position{X: 2300, Y: 320},
+					Position: Position{X: 3376, Y: 328},
 					Inputs: map[string]InputBinding{
 						"boxes_1": ref("vlm_a", "boxes"),
 						"boxes_2": ref("vlm_b", "boxes"),
@@ -1764,7 +1764,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（生成五桶智能审图任务）",
-					Position: Position{X: 2600, Y: 320},
+					Position: Position{X: 3792, Y: 408},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("merge_final", "boxes"),
 					},
@@ -1806,13 +1806,13 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 			Nodes: []Node{
 				{
 					ID: "start_1", Type: NodeStart, Title: "开始（多模态平面/长侧待审集）",
-					Position: Position{X: 40, Y: 360},
+					Position: Position{X: 48, Y: 416},
 					Inputs:   map[string]InputBinding{},
 					Outputs:  startOutputs(false, false, false, false),
 				},
 				{
 					ID: "pre_roi", Type: NodeOpenCV, Title: "前处理 · 黑帧拦截 + camera_8 紧致 ROI",
-					Position: Position{X: 280, Y: 360},
+					Position: Position{X: 464, Y: 368},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 					},
@@ -1849,7 +1849,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "if_black", Type: NodeIfElse, Title: "纯黑触发失败帧拦截（is_black_frame）",
-					Position: Position{X: 540, Y: 360},
+					Position: Position{X: 880, Y: 392},
 					Inputs:   map[string]InputBinding{},
 					Outputs: []NodeOutputField{
 						{Key: "matched", Label: "是否纯黑触发失败帧", Type: PortBoolean, Enabled: true, Builtin: true},
@@ -1869,7 +1869,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "filter_black", Type: NodeBoxFilter, Title: "异常拦截 · 纯黑帧隔离",
-					Position: Position{X: 800, Y: 40},
+					Position: Position{X: 1296, Y: 48},
 					Inputs: map[string]InputBinding{
 						"boxes": ref("pre_roi", "boxes"),
 					},
@@ -1892,7 +1892,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "domain_1", Type: NodeDomainGroup, Title: "自动工况子域聚类 (max=64, cpf=4)",
-					Position: Position{X: 800, Y: 360},
+					Position: Position{X: 1296, Y: 392},
 					Inputs: map[string]InputBinding{
 						"image": ref("pre_roi", "image"),
 					},
@@ -1911,7 +1911,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "yolo_1", Type: NodeYOLO, Title: "单模型 YOLO 低阈值初筛 (conf=0.05, 640)",
-					Position: Position{X: 1060, Y: 360},
+					Position: Position{X: 1712, Y: 384},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 					},
@@ -1930,7 +1930,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "if_high", Type: NodeIfElse, Title: "桶 A 分流（conf ≥ 0.25）",
-					Position: Position{X: 1320, Y: 360},
+					Position: Position{X: 2128, Y: 392},
 					Inputs:   map[string]InputBinding{},
 					Outputs: []NodeOutputField{
 						{Key: "matched", Label: "是否命中高置信桶 A", Type: PortBoolean, Enabled: true, Builtin: true},
@@ -1950,7 +1950,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "if_a_gate", Type: NodeIfElse, Title: "桶 A 门控（conf ≥ 0.65 直通 P2a）",
-					Position: Position{X: 1580, Y: 160},
+					Position: Position{X: 2544, Y: 280},
 					Inputs:   map[string]InputBinding{},
 					Outputs: []NodeOutputField{
 						{Key: "matched", Label: "是否直通 P2a（跳过 VLM）", Type: PortBoolean, Enabled: true, Builtin: true},
@@ -1970,7 +1970,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "if_gray", Type: NodeIfElse, Title: "桶 B 分流（0.05 ≤ conf < 0.25）",
-					Position: Position{X: 1580, Y: 540},
+					Position: Position{X: 2544, Y: 664},
 					Inputs:   map[string]InputBinding{},
 					Outputs: []NodeOutputField{
 						{Key: "matched", Label: "是否命中低置信灰带桶 B", Type: PortBoolean, Enabled: true, Builtin: true},
@@ -1990,7 +1990,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "filter_a_high", Type: NodeBoxFilter, Title: "桶 A1 · 高信直通 P2a (conf ≥ 0.65)",
-					Position: Position{X: 1840, Y: 60},
+					Position: Position{X: 2960, Y: 128},
 					Inputs: map[string]InputBinding{
 						"boxes": ref("yolo_1", "boxes"),
 					},
@@ -2013,7 +2013,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "filter_a_mid", Type: NodeBoxFilter, Title: "桶 A2 · 中信过滤 (0.25 ≤ conf < 0.65)",
-					Position: Position{X: 1840, Y: 240},
+					Position: Position{X: 2960, Y: 384},
 					Inputs: map[string]InputBinding{
 						"boxes": ref("yolo_1", "boxes"),
 					},
@@ -2036,7 +2036,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "dino_c", Type: NodeDINOv2, Title: "桶 C · 分域伪 OK 自举 DINOv2-S/14",
-					Position: Position{X: 1840, Y: 640},
+					Position: Position{X: 2960, Y: 944},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 					},
@@ -2069,7 +2069,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "cv_white_filter", Type: NodeOpenCV, Title: "桶 C · 纯白背景偏移框后滤",
-					Position: Position{X: 2100, Y: 640},
+					Position: Position{X: 3376, Y: 936},
 					Inputs: map[string]InputBinding{
 						"image": ref("start_1", "image"),
 						"boxes": ref("dino_c", "boxes"),
@@ -2102,7 +2102,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_a", Type: NodeVLM, Title: "桶 A2 · 中信 VLM 复核（只标存疑不删框）",
-					Position: Position{X: 2380, Y: 240},
+					Position: Position{X: 3792, Y: 384},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 						"boxes": ref("filter_a_mid", "boxes"),
@@ -2130,7 +2130,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_b", Type: NodeVLM, Title: "桶 B · 灰带漏检 VLM 审核",
-					Position: Position{X: 2380, Y: 440},
+					Position: Position{X: 3792, Y: 664},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 						"boxes": ref("yolo_1", "boxes"),
@@ -2158,7 +2158,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "vlm_c", Type: NodeVLM, Title: "桶 C · VLM 优先级排序（升 P0 / 存疑进 P1 不删框）",
-					Position: Position{X: 2380, Y: 640},
+					Position: Position{X: 3792, Y: 944},
 					Inputs: map[string]InputBinding{
 						"image": ref("domain_1", "image"),
 						"boxes": ref("cv_white_filter", "boxes"),
@@ -2186,7 +2186,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "merge_final", Type: NodeResultMerge, Title: "五路结果汇聚与五级风险分桶",
-					Position: Position{X: 2680, Y: 360},
+					Position: Position{X: 4208, Y: 304},
 					Inputs: map[string]InputBinding{
 						"boxes_1": ref("filter_a_high", "boxes"),
 						"boxes_2": ref("vlm_a", "boxes"),
@@ -2220,7 +2220,7 @@ var builtinTemplateSpecs = []BuiltinTemplateSpec{
 				},
 				{
 					ID: "end_1", Type: NodeEnd, Title: "结束（生成五桶智能审图任务）",
-					Position: Position{X: 2980, Y: 360},
+					Position: Position{X: 4624, Y: 400},
 					Inputs: map[string]InputBinding{
 						"final_boxes": ref("merge_final", "boxes"),
 					},

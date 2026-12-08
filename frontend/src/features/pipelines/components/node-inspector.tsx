@@ -224,7 +224,7 @@ export function NodeInspector({
       )
 
     return (
-      <div className="grid gap-1.5">
+      <div className="grid min-w-0 grid-cols-1 gap-1.5">
         <Select
           disabled={readOnly}
           value={currentValue}
@@ -442,7 +442,7 @@ export function NodeInspector({
 
         {/* ========== START NODE: PIPELINE INPUTS ========== */}
         {node.type === "start" && (
-          <div className="grid gap-3">
+          <div className="grid min-w-0 grid-cols-1 gap-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 text-xs font-semibold">
                 <ArrowUpFromLine className="size-3.5 text-emerald-600" />
@@ -488,11 +488,11 @@ export function NodeInspector({
               <code className="rounded bg-muted px-1">开始.ok_samples</code>）。
             </p>
 
-            <div className="grid gap-2">
+            <div className="grid min-w-0 grid-cols-1 gap-2">
               {node.outputs.map((field, idx) => (
                 <div
                   key={idx}
-                  className="grid gap-2 rounded-lg border bg-muted/20 p-2.5"
+                  className="grid min-w-0 grid-cols-1 gap-2 rounded-lg border bg-muted/20 p-2.5"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
@@ -607,15 +607,15 @@ export function NodeInspector({
 
         {/* ========== END NODE: FINAL PIPELINE OUTPUTS ========== */}
         {node.type === "end" && (
-          <div className="grid gap-4">
-            <div className="grid gap-1.5">
+          <div className="grid min-w-0 grid-cols-1 gap-4">
+            <div className="grid min-w-0 grid-cols-1 gap-1.5">
               <Label className="text-xs">输出交付目标</Label>
               <Select
                 disabled={readOnly}
                 value={String(node.params?.sink_mode ?? "review_task")}
                 onValueChange={(v) => setParam("sink_mode", v)}
               >
-                <SelectTrigger className="h-8 text-xs">
+                <SelectTrigger className="h-8 w-full min-w-0 overflow-hidden text-xs [&>span]:truncate">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -632,7 +632,7 @@ export function NodeInspector({
               </Select>
             </div>
 
-            <div className="grid gap-2.5">
+            <div className="grid min-w-0 grid-cols-1 gap-2.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5 text-xs font-semibold">
                   <ArrowDownToLine className="size-3.5 text-primary" />
@@ -684,7 +684,7 @@ export function NodeInspector({
                 node.outputs.map((outField, idx) => (
                   <div
                     key={idx}
-                    className="grid gap-2 rounded-lg border bg-muted/20 p-2.5"
+                    className="grid min-w-0 grid-cols-1 gap-2 rounded-lg border bg-muted/20 p-2.5"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5">
@@ -772,7 +772,7 @@ export function NodeInspector({
                         }}
                       />
                     </div>
-                    <div className="grid gap-1">
+                    <div className="grid min-w-0 grid-cols-1 gap-1">
                       <Label className="text-[11px] text-muted-foreground">
                         数据来源（任一上游节点的已启用输出）
                       </Label>
@@ -818,7 +818,7 @@ export function NodeInspector({
 
         {/* ========== STANDARD MODEL & CONTROL NODES: INPUTS ========== */}
         {node.type !== "start" && node.type !== "end" && node.type !== "if_else" && (
-          <div className="grid gap-3">
+          <div className="grid min-w-0 grid-cols-1 gap-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 text-xs font-semibold">
                 <ArrowDownToLine className="size-3.5 text-primary" />
@@ -862,7 +862,7 @@ export function NodeInspector({
                   ? (node.params.branch_labels as Record<string, unknown>)
                   : {}
               return (
-                <div className="grid gap-2.5">
+                <div className="grid min-w-0 grid-cols-1 gap-2.5">
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
                     各输入分支支持独立启用/停用；停用某一路后，执行时将自动跳过该路独占的上游节点。
                   </p>
@@ -873,7 +873,7 @@ export function NodeInspector({
                       <div
                         key={slotKey}
                         className={cn(
-                          "grid gap-1.5 rounded-lg border p-2.5 transition",
+                          "grid min-w-0 grid-cols-1 gap-1.5 rounded-lg border p-2.5 transition",
                           isEnabled
                             ? "bg-muted/20"
                             : "border-dashed bg-muted/10 opacity-75"
@@ -954,7 +954,7 @@ export function NodeInspector({
                 </div>
               )
             })() : (
-              <div className="grid gap-2.5">
+              <div className="grid min-w-0 grid-cols-1 gap-2.5">
                 {spec.inputs.map((inp) => {
                   const allowStatic =
                     inp.type === "text" ||
@@ -964,7 +964,7 @@ export function NodeInspector({
                   return (
                     <div
                       key={inp.key}
-                      className="grid gap-1.5 rounded-lg border bg-muted/20 p-2.5"
+                      className="grid min-w-0 grid-cols-1 gap-1.5 rounded-lg border bg-muted/20 p-2.5"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
@@ -1001,7 +1001,7 @@ export function NodeInspector({
         {node.type !== "start" && node.type !== "end" && (
           <>
             <Separator />
-            <div className="grid gap-3">
+            <div className="grid min-w-0 grid-cols-1 gap-3">
               <div className="flex items-center gap-1.5 text-xs font-semibold">
                 <Settings2 className="size-3.5 text-primary" />
                 节点参数配置
@@ -1107,8 +1107,8 @@ export function NodeInspector({
                   : null
                 const modelMissing = boundModelId !== null && !matchedModel
                 return (
-                  <div className="grid gap-3">
-                    <div className="grid gap-1.5 rounded-lg border bg-indigo-500/5 p-2.5">
+                  <div className="grid min-w-0 grid-cols-1 gap-3">
+                    <div className="grid min-w-0 grid-cols-1 gap-1.5 rounded-lg border bg-indigo-500/5 p-2.5">
                       <Label className="flex items-center gap-1.5 text-xs">
                         <Boxes className="size-3.5 text-indigo-600" />
                         绑定模型仓库权重（可选）
@@ -1154,7 +1154,7 @@ export function NodeInspector({
                           }
                         }}
                       >
-                        <SelectTrigger className="h-8 text-xs">
+                        <SelectTrigger className="h-8 w-full min-w-0 overflow-hidden text-xs [&>span]:truncate">
                           <SelectValue placeholder="运行时再选择仓库模型" />
                         </SelectTrigger>
                         <SelectContent>
@@ -1393,15 +1393,15 @@ export function NodeInspector({
                 const isMaskMerge =
                   strategy === "mask_union" || strategy === "mask_intersection"
                 return (
-                  <div className="grid gap-3">
-                    <div className="grid gap-1.5">
+                  <div className="grid min-w-0 grid-cols-1 gap-3">
+                    <div className="grid min-w-0 grid-cols-1 gap-1.5">
                       <Label className="text-xs">多路汇总策略 (strategy)</Label>
                       <Select
                         disabled={readOnly}
                         value={strategy}
                         onValueChange={(v) => setParam("strategy", v)}
                       >
-                        <SelectTrigger className="h-8 text-xs">
+                        <SelectTrigger className="h-8 w-full min-w-0 overflow-hidden text-xs [&>span]:truncate">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1474,7 +1474,7 @@ export function NodeInspector({
                             value={String(node.params?.label_conflict ?? "highest_score")}
                             onValueChange={(v) => setParam("label_conflict", v)}
                           >
-                            <SelectTrigger className="h-8 text-xs">
+                            <SelectTrigger className="h-8 w-full min-w-0 overflow-hidden text-xs [&>span]:truncate">
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
@@ -1500,7 +1500,7 @@ export function NodeInspector({
                   setParam("conditions", next)
 
                 return (
-                  <div className="grid gap-3">
+                  <div className="grid min-w-0 grid-cols-1 gap-3">
                     <div className="flex items-center justify-between gap-2">
                       <Label className="text-xs">多条件逻辑组合</Label>
                       <Select
@@ -1518,7 +1518,7 @@ export function NodeInspector({
                       </Select>
                     </div>
 
-                    <div className="grid gap-2">
+                    <div className="grid min-w-0 grid-cols-1 gap-2">
                       {conds.map((c, idx) => {
                         const opMeta = CONDITION_OPERATORS.find(
                           (op) => op.value === c.operator
@@ -1526,7 +1526,7 @@ export function NodeInspector({
                         return (
                           <div
                             key={c.id || idx}
-                            className="grid gap-2 rounded-lg border bg-muted/20 p-2.5"
+                            className="grid min-w-0 grid-cols-1 gap-2 rounded-lg border bg-muted/20 p-2.5"
                           >
                             <div className="flex items-center justify-between">
                               <span className="text-[11px] font-medium">
@@ -1608,7 +1608,7 @@ export function NodeInspector({
                                   )
                                 }
                               >
-                                <SelectTrigger className="h-8 text-xs">
+                                <SelectTrigger className="h-8 w-full min-w-0 overflow-hidden text-xs [&>span]:truncate">
                                   <SelectValue />
                                 </SelectTrigger>
                                 <SelectContent>
@@ -1674,7 +1674,7 @@ export function NodeInspector({
             <Separator />
 
             {/* ========== OUTPUTS TOGGLE SECTION ========== */}
-            <div className="grid gap-2.5">
+            <div className="grid min-w-0 grid-cols-1 gap-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold">
                   <ArrowUpFromLine className="size-3.5 text-emerald-600" />
@@ -1719,25 +1719,28 @@ export function NodeInspector({
                   ? "勾选本节点暴露给下游的标准输出；也可声明脚本返回的自定义标量字段（数值 / 文本 / 布尔）供条件分支或结束节点引用。"
                   : "勾选本节点向下游暴露的输出字段；关闭后下游节点将不可引用该字段。"}
               </p>
-              <div className="grid gap-1.5">
+              <div className="grid min-w-0 grid-cols-1 gap-1.5">
                 {node.outputs.map((outField, idx) => (
                   <div
                     key={`${outField.builtin ? outField.key : "custom"}-${idx}`}
-                    className="grid gap-2 rounded-lg border bg-muted/20 px-2.5 py-2"
+                    className="grid min-w-0 grid-cols-1 gap-2 rounded-lg border bg-muted/20 px-2.5 py-2"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-xs font-medium">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate text-xs font-medium">
                             {outField.label || outField.key}
                           </span>
                           <PortTypeBadge type={outField.type} />
                         </div>
-                        <code className="mt-0.5 block truncate text-[10px] text-muted-foreground">
+                        <code
+                          title={`{{${node.title || node.id}.${outField.key}}}`}
+                          className="mt-0.5 block truncate text-[10px] text-muted-foreground"
+                        >
                           {`{{${node.title || node.id}.${outField.key}}}`}
                         </code>
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex shrink-0 items-center gap-1.5">
                         <Switch
                           size="sm"
                           disabled={readOnly}
@@ -1869,7 +1872,7 @@ export function NodeInspector({
               return (
                 <>
                   <Separator />
-                  <div className="grid gap-2.5">
+                  <div className="grid min-w-0 grid-cols-1 gap-2.5">
                     <div className="flex items-center gap-1.5 text-xs font-semibold">
                       <Radio className="size-3.5 text-emerald-600" />
                       {isOpenCV
@@ -1906,7 +1909,7 @@ export function NodeInspector({
                         }
                       }}
                     >
-                      <SelectTrigger className="h-8 text-xs">
+                      <SelectTrigger className="h-8 w-full min-w-0 overflow-hidden text-xs [&>span]:truncate">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -1939,7 +1942,7 @@ export function NodeInspector({
                           })
                         }
                       >
-                        <SelectTrigger className="h-8 text-xs">
+                        <SelectTrigger className="h-8 w-full min-w-0 overflow-hidden text-xs [&>span]:truncate">
                           <SelectValue placeholder="选择常驻模型在线服务…" />
                         </SelectTrigger>
                         <SelectContent>
@@ -1972,7 +1975,7 @@ export function NodeInspector({
                             })
                           }
                         >
-                          <SelectTrigger className="h-8 text-xs">
+                          <SelectTrigger className="h-8 w-full min-w-0 overflow-hidden text-xs [&>span]:truncate">
                             <SelectValue placeholder="选择节点…" />
                           </SelectTrigger>
                           <SelectContent>
@@ -2002,7 +2005,7 @@ export function NodeInspector({
                             })
                           }
                         >
-                          <SelectTrigger className="h-8 text-xs">
+                          <SelectTrigger className="h-8 w-full min-w-0 overflow-hidden text-xs [&>span]:truncate">
                             <SelectValue
                               placeholder={isOpenCV ? "默认 CPU" : "自动选卡"}
                             />

@@ -67,12 +67,10 @@ import {
   NODE_CATEGORY_META,
 } from "@/features/pipelines/catalog"
 import { NodeInspector } from "@/features/pipelines/components/node-inspector"
-import {
-  CANVAS_NODE_WIDTH,
-  PipelineCanvas,
-} from "@/features/pipelines/components/pipeline-canvas"
+import { PipelineCanvas } from "@/features/pipelines/components/pipeline-canvas"
 import {
   autoLayoutGraph,
+  CANVAS_COL_SPACING,
   cloneGraph,
   connectNodesWithAutoBind,
   createBlankGraph,
@@ -387,8 +385,8 @@ export function PipelineEditorPage() {
             graph.nodes[0]
           if (!anchor) return { x: 240, y: 200 }
           return {
-            x: anchor.position.x + CANVAS_NODE_WIDTH + 68,
-            y: anchor.position.y + (graph.nodes.length % 3) * 28,
+            x: anchor.position.x + CANVAS_COL_SPACING,
+            y: anchor.position.y + (graph.nodes.length % 3) * 32,
           }
         })()
 
@@ -484,10 +482,10 @@ export function PipelineEditorPage() {
 
   const handleAutoLayout = useCallback(() => {
     if (readOnly) return
-    commitGraph((prev) => autoLayoutGraph(prev))
+    commitGraph((prev) => autoLayoutGraph(prev, catalog))
     setFitNonce((n) => n + 1)
     toast.success("已自动整理节点布局")
-  }, [readOnly, commitGraph])
+  }, [readOnly, commitGraph, catalog])
 
   const handleSave = useCallback(async () => {
     if (readOnly || saving || invalidTemplateId) return

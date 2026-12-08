@@ -1579,3 +1579,151 @@ func TestOpenCVNodeValidationAndPrelabelCompilation(t *testing.T) {
 			refRes.Valid, refRes.PrelabelCompatible, refRes.Prelabel.NeedsOKSamples, refRes.Prelabel.Reasons)
 	}
 }
+
+func estimateCanvasNodeHeightForTest(n Node) float64 {
+	const (
+		cardWidth      = 276.0
+		innerContentW  = cardWidth - 24.0
+		pillRowGap     = 4.0
+		sectionGap     = 8.0
+		baseCardChrome = 82.0 // 2px border + 52px header + 20px body padding + 8px buffer
+	)
+
+	enabledOutputs := make([]NodeOutputField, 0, len(n.Outputs))
+	for _, o := range n.Outputs {
+		if o.Enabled {
+			enabledOutputs = append(enabledOutputs, o)
+		}
+	}
+
+	inputChips := 0
+	switch n.Type {
+	case NodeEnd:
+		inputChips = len(enabledOutputs)
+	case NodeResultMerge:
+		for k := range n.Inputs {
+			if strings.HasPrefix(k, "boxes_") {
+				inputChips++
+			}
+		}
+	case NodeStart, NodeIfElse:
+		inputChips = 0
+	default:
+		if spec, ok := FindNodeSpec(n.Type); ok {
+			for _, inp := range spec.Inputs {
+				b := n.Inputs[inp.Key]
+				hasRef := b.Mode == BindRef && b.SourceNodeID != "" && b.SourceOutput != ""
+				hasStatic := b.Mode == BindStatic && !isEmptyStatic(b.StaticValue)
+				if inp.Required || hasRef || hasStatic {
+					inputChips++
+				}
+			}
+		}
+	}
+
+	sections := make([]float64, 0, 4)
+	if n.Type == NodeIfElse {
+		sections = append(sections, 48)
+	}
+	if n.Type == NodeResultMerge {
+		sections = append(sections, 28)
+	}
+	if inputChips > 0 {
+		sections = append(sections, 16+float64(inputChips)*30)
+	}
+	if n.Type != NodeEnd {
+		rows := 1
+		curW := 0.0
+		for _, o := range enabledOutputs {
+			label := o.Label
+			if label == "" {
+				label = o.Key
+			}
+			textW := 0.0
+			for _, r := range label {
+				if r > 127 {
+					textW += 10.5
+				} else {
+					textW += 6.0
+				}
+			}
+			pillW := textW + 24.0
+			if pillW > innerContentW {
+				pillW = innerContentW
+			}
+			if curW > 0 && curW+pillRowGap+pillW > innerContentW {
+				rows++
+				curW = pillW
+			} else if curW == 0 {
+				curW = pillW
+			} else {
+				curW += pillRowGap + pillW
+			}
+		}
+		sections = append(sections, 16+float64(rows)*26)
+	}
+
+	body := 0.0
+	for i, h := range sections {
+		body += h
+		if i > 0 {
+			body += sectionGap
+		}
+	}
+	return baseCardChrome + body
+}
+
+func TestBuiltinTemplatesHaveNonOverlappingCanvasLayout(t *testing.T) {
+	const (
+		cardWidth     = 276.0
+		minHorizGap   = 100.0
+		minVertGap    = 56.0
+		minEdgeHorizX = 100.0
+	)
+
+	for _, spec := range BuiltinTemplateSpecs() {
+		g := NormalizeGraph(spec.Graph)
+		byID := make(map[string]Node, len(g.Nodes))
+		heights := make(map[string]float64, len(g.Nodes))
+		for _, n := range g.Nodes {
+			byID[n.ID] = n
+			heights[n.ID] = estimateCanvasNodeHeightForTest(n)
+		}
+
+		for i := 0; i < len(g.Nodes); i++ {
+			a := g.Nodes[i]
+			hA := heights[a.ID]
+			for j := i + 1; j < len(g.Nodes); j++ {
+				b := g.Nodes[j]
+				hB := heights[b.ID]
+				horizSeparated := a.Position.X+cardWidth+minHorizGap <= b.Position.X ||
+					b.Position.X+cardWidth+minHorizGap <= a.Position.X
+				vertSeparated := a.Position.Y+hA+minVertGap <= b.Position.Y ||
+					b.Position.Y+hB+minVertGap <= a.Position.Y
+				if !horizSeparated && !vertSeparated {
+					t.Errorf(
+						"built-in template %q has overlapping/crowded nodes %q (x=%.0f..%.0f, y=%.0f..%.0f) and %q (x=%.0f..%.0f, y=%.0f..%.0f)",
+						spec.Key,
+						a.ID, a.Position.X, a.Position.X+cardWidth, a.Position.Y, a.Position.Y+hA,
+						b.ID, b.Position.X, b.Position.X+cardWidth, b.Position.Y, b.Position.Y+hB,
+					)
+				}
+			}
+		}
+
+		for _, e := range g.Edges {
+			src, okS := byID[e.Source]
+			dst, okD := byID[e.Target]
+			if !okS || !okD {
+				continue
+			}
+			gapX := dst.Position.X - (src.Position.X + cardWidth)
+			if gapX < minEdgeHorizX {
+				t.Errorf(
+					"built-in template %q edge %q (%s -> %s) has horizontal card gap %.0fpx < %.0fpx",
+					spec.Key, e.ID, src.ID, dst.ID, gapX, minEdgeHorizX,
+				)
+			}
+		}
+	}
+}

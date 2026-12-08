@@ -30,7 +30,9 @@ import {
   PORT_TYPE_MAP,
 } from "@/features/pipelines/catalog"
 import {
+  CANVAS_NODE_WIDTH,
   describeEdgeDataFlows,
+  estimateCanvasNodeHeight,
   isNodeInputRequired,
 } from "@/features/pipelines/graph-utils"
 import type {
@@ -44,7 +46,7 @@ import type {
 } from "@/features/pipelines/types"
 import { cn } from "@/lib/utils"
 
-export const CANVAS_NODE_WIDTH = 276
+export { CANVAS_NODE_WIDTH }
 const INPUT_ANCHOR_Y = 44
 const OUTPUT_ANCHOR_Y = 44
 const IF_TRUE_ANCHOR_Y = 66
@@ -243,13 +245,18 @@ export function PipelineCanvas({
     const minX = Math.min(...xs)
     const maxX = Math.max(...xs) + CANVAS_NODE_WIDTH
     const minY = Math.min(...ys)
-    const maxY = Math.max(...ys) + 195
+    const maxY = Math.max(
+      ...graph.nodes.map((n) => n.position.y + estimateCanvasNodeHeight(n, catalog))
+    )
     const contentW = Math.max(320, maxX - minX)
     const contentH = Math.max(220, maxY - minY)
-    const pad = 42
+    const pad = 48
     const zoom = Math.max(
-      0.42,
-      Math.min(1.05, Math.min((rect.width - pad * 2) / contentW, (rect.height - pad * 2) / contentH))
+      0.18,
+      Math.min(
+        1.05,
+        Math.min((rect.width - pad * 2) / contentW, (rect.height - pad * 2) / contentH)
+      )
     )
     const cx = (minX + maxX) / 2
     const cy = (minY + maxY) / 2
@@ -258,7 +265,7 @@ export function PipelineCanvas({
       x: rect.width / 2 - cx * zoom,
       y: rect.height / 2 - cy * zoom,
     })
-  }, [graph.nodes])
+  }, [graph.nodes, catalog])
 
   const fitViewRef = useRef(fitView)
 
@@ -300,12 +307,13 @@ export function PipelineCanvas({
     const rect = containerRef.current?.getBoundingClientRect()
     if (!target || !rect) return
     const z = Math.max(viewportRef.current.zoom, 0.85)
+    const targetHeight = estimateCanvasNodeHeight(target, catalog)
     setViewport({
       zoom: z,
       x: rect.width / 2 - (target.position.x + CANVAS_NODE_WIDTH / 2) * z,
-      y: rect.height / 2 - (target.position.y + 90) * z,
+      y: rect.height / 2 - (target.position.y + targetHeight / 2) * z,
     })
-  }, [focusRequest])
+  }, [focusRequest, catalog])
 
   // Non-passive wheel listener so zoom prevents page scroll without browser console warnings.
   useEffect(() => {
@@ -316,7 +324,7 @@ export function PipelineCanvas({
       const rect = el.getBoundingClientRect()
       const factor = e.deltaY < 0 ? 1.09 : 0.92
       setViewport((vp) => {
-        const nextZoom = Math.max(0.32, Math.min(1.65, vp.zoom * factor))
+        const nextZoom = Math.max(0.18, Math.min(1.65, vp.zoom * factor))
         const mx = e.clientX - rect.left
         const my = e.clientY - rect.top
         const ratio = nextZoom / vp.zoom
@@ -555,7 +563,7 @@ export function PipelineCanvas({
   const zoomStep = (delta: number) => {
     const rect = containerRef.current?.getBoundingClientRect()
     setViewport((vp) => {
-      const nextZoom = Math.max(0.35, Math.min(1.6, vp.zoom + delta))
+      const nextZoom = Math.max(0.2, Math.min(1.65, vp.zoom + delta))
       if (!rect) return { ...vp, zoom: nextZoom }
       const cx = rect.width / 2
       const cy = rect.height / 2
@@ -588,14 +596,35 @@ export function PipelineCanvas({
     const minX = Math.min(...xs) - 100
     const minY = Math.min(...ys) - 100
     const maxX = Math.max(...xs) + CANVAS_NODE_WIDTH + 120
-    const maxY = Math.max(...ys) + 260
+    const maxY =
+      Math.max(
+        ...graph.nodes.map((n) => n.position.y + estimateCanvasNodeHeight(n, catalog))
+      ) + 120
     return {
       minX,
       minY,
       width: Math.max(600, maxX - minX),
       height: Math.max(360, maxY - minY),
     }
-  }, [graph.nodes])
+  }, [graph.nodes, catalog])
+
+  // Render normal edges first so active/hovered/selected edges and their delete controls sit on top.
+  const orderedEdges = useMemo(() => {
+    const regular: PipelineEdge[] = []
+    const emphasized: PipelineEdge[] = []
+    for (const edge of graph.edges) {
+      if (
+        edge.id === selectedEdgeId ||
+        edge.id === hoveredEdgeId ||
+        activeEdges.has(edge.id)
+      ) {
+        emphasized.push(edge)
+      } else {
+        regular.push(edge)
+      }
+    }
+    return [...regular, ...emphasized]
+  }, [graph.edges, selectedEdgeId, hoveredEdgeId, activeEdges])
 
   const renderEdge = (edge: PipelineEdge) => {
     const src = nodeMap.get(edge.source)
@@ -663,17 +692,18 @@ export function PipelineCanvas({
         {/* Midpoint data-flow pill or delete trigger */}
         {(badgeText || (isSelected && !readOnly)) && (
           <foreignObject
-            x={midX - 96}
+            x={midX - 74}
             y={midY - 14}
-            width={192}
+            width={148}
             height={28}
             className="overflow-visible"
           >
             <div className="flex items-center justify-center gap-1">
               {badgeText && (
                 <span
+                  title={badgeText}
                   className={cn(
-                    "inline-flex max-w-[164px] items-center truncate rounded-full border px-2 py-0.5 text-[10px] font-medium shadow-xs backdrop-blur-xs",
+                    "inline-flex max-w-[118px] items-center truncate rounded-full border px-2 py-0.5 text-[10px] font-medium shadow-xs backdrop-blur-xs",
                     isSelected || isHovered
                       ? "border-primary/50 bg-background text-primary"
                       : src.type === "if_else" && edge.source_handle === "true"
@@ -781,7 +811,7 @@ export function PipelineCanvas({
             </marker>
           </defs>
 
-          {graph.edges.map(renderEdge)}
+          {orderedEdges.map(renderEdge)}
 
           {/* Active wire being drawn */}
           {pendingConn && (
@@ -1014,193 +1044,224 @@ export function PipelineCanvas({
                 </>
               )}
 
-              {/* Header */}
-              <div
-                className={cn(
-                  "flex items-center gap-2.5 rounded-t-xl px-3 py-2.5",
-                  accent.headerBg
-                )}
-              >
+              {/* Clipped card interior so long titles/input chips never bleed outside card borders */}
+              <div className="w-full min-w-0 overflow-hidden rounded-[inherit]">
+                {/* Header */}
                 <div
                   className={cn(
-                    "flex size-7 shrink-0 items-center justify-center rounded-lg shadow-xs",
-                    accent.iconBox
+                    "flex min-w-0 items-center gap-2.5 px-3 py-2.5",
+                    accent.headerBg
                   )}
                 >
-                  <Icon className="size-3.5" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs font-semibold leading-tight">
-                    {node.title || spec.short_name}
+                  <div
+                    className={cn(
+                      "flex size-7 shrink-0 items-center justify-center rounded-lg shadow-xs",
+                      accent.iconBox
+                    )}
+                  >
+                    <Icon className="size-3.5" />
                   </div>
-                  <div className="truncate text-[10px] text-muted-foreground">
-                    {spec.short_name}
-                    {node.type === "yolo" &&
-                    node.binding?.mode === "warehouse_model" &&
-                    node.binding?.warehouse_model_name
-                      ? ` · ${node.binding.warehouse_model_name}`
-                      : ""}
-                  </div>
-                </div>
-
-                {/* Validation / Runtime badges */}
-                <div className="flex shrink-0 items-center gap-1">
-                  {node.binding?.mode === "service" && node.binding?.service_id && (
-                    <span
-                      title="已绑定在线服务"
-                      className="inline-flex size-5 items-center justify-center rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                  <div className="min-w-0 flex-1">
+                    <div
+                      title={node.title || spec.short_name}
+                      className="truncate text-xs font-semibold leading-tight"
                     >
-                      <Radio className="size-3" />
-                    </span>
-                  )}
-                  {node.binding?.mode === "node" &&
-                    (node.binding?.node_id || node.binding?.device) && (
+                      {node.title || spec.short_name}
+                    </div>
+                    <div
+                      title={
+                        node.type === "yolo" &&
+                        node.binding?.mode === "warehouse_model" &&
+                        node.binding?.warehouse_model_name
+                          ? `${spec.short_name} · ${node.binding.warehouse_model_name}`
+                          : spec.short_name
+                      }
+                      className="truncate text-[10px] text-muted-foreground"
+                    >
+                      {spec.short_name}
+                      {node.type === "yolo" &&
+                      node.binding?.mode === "warehouse_model" &&
+                      node.binding?.warehouse_model_name
+                        ? ` · ${node.binding.warehouse_model_name}`
+                        : ""}
+                    </div>
+                  </div>
+
+                  {/* Validation / Runtime badges */}
+                  <div className="flex shrink-0 items-center gap-1">
+                    {node.binding?.mode === "service" && node.binding?.service_id && (
                       <span
-                        title="已指定算力节点 / 设备"
-                        className="inline-flex size-5 items-center justify-center rounded bg-blue-500/15 text-blue-600 dark:text-blue-300"
+                        title="已绑定在线服务"
+                        className="inline-flex size-5 items-center justify-center rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
                       >
-                        <Cpu className="size-3" />
+                        <Radio className="size-3" />
                       </span>
                     )}
-                  {counts && counts.errors > 0 && (
-                    <span
-                      title={`${counts.errors} 项配置错误`}
-                      className="inline-flex items-center gap-0.5 rounded-full bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive"
-                    >
-                      <AlertCircle className="size-3" />
-                      {counts.errors}
-                    </span>
-                  )}
-                  {(!counts || counts.errors === 0) &&
-                    counts &&
-                    counts.warnings > 0 && (
-                      <span
-                        title={`${counts.warnings} 项提示`}
-                        className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
-                      >
-                        <AlertTriangle className="size-3" />
-                        {counts.warnings}
-                      </span>
-                    )}
-                </div>
-              </div>
-
-              {/* Body: Inputs & Outputs */}
-              <div className="grid gap-2 px-3 py-2.5 text-[11px]">
-                {/* IF/ELSE condition summary */}
-                {node.type === "if_else" && (
-                  <div className="grid gap-1.5 pr-6">
-                    <div className="flex items-center justify-between text-[10px] text-muted-foreground">
-                      <span>条件路由</span>
-                      <Badge variant="outline" className="h-4 px-1 text-[9px]">
-                        {String(node.params?.logical_operator ?? "and").toUpperCase()}
-                      </Badge>
-                    </div>
-                    <div className="rounded-md bg-muted/50 px-2 py-1 text-[10px] text-muted-foreground">
-                      {Array.isArray(node.params?.conditions) &&
-                      node.params.conditions.length > 0
-                        ? `已配置 ${node.params.conditions.length} 条分支判断规则`
-                        : "点击右侧配置判断规则"}
-                    </div>
-                  </div>
-                )}
-
-                {/* Result Merge strategy summary */}
-                {node.type === "result_merge" && (() => {
-                  const strat = String(node.params?.strategy ?? "mask_union")
-                  const stratLabel =
-                    strat === "mask_union"
-                      ? "像素掩码并集"
-                      : strat === "mask_intersection"
-                        ? "像素掩码交集"
-                        : strat === "wbf"
-                          ? "WBF 框融合"
-                          : strat === "concat"
-                            ? "直接拼接"
-                            : "NMS 去重"
-                  const activeCnt = inputChips.filter((c) => !c.disabled).length
-                  return (
-                    <div className="flex items-center justify-between gap-1.5 rounded-md border border-sky-500/25 bg-sky-500/10 px-2 py-1 text-[10px] text-sky-800 dark:text-sky-200">
-                      <span className="font-medium">{stratLabel}</span>
-                      <span className="tabular-nums opacity-85">
-                        {activeCnt}/{inputChips.length} 路启用
-                      </span>
-                    </div>
-                  )
-                })()}
-
-                {/* Inputs section */}
-                {inputChips.length > 0 && (
-                  <div className="grid gap-1">
-                    <div className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
-                      {node.type === "end" ? "产出映射" : "输入来源"}
-                    </div>
-                    {inputChips.map((chip) => (
-                      <div
-                        key={chip.key}
-                        className={cn(
-                          "flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[10px]",
-                          chip.missingRequired
-                            ? "border-destructive/40 bg-destructive/5 text-destructive"
-                            : chip.disabled
-                              ? "border-dashed border-border/60 bg-muted/20 text-muted-foreground opacity-70"
-                              : "border-border/60 bg-muted/35"
-                        )}
-                      >
-                        <span className="shrink-0 font-medium">
-                          {chip.label}
-                          {chip.disabled ? "（停用）" : ""}
-                        </span>
+                    {node.binding?.mode === "node" &&
+                      (node.binding?.node_id || node.binding?.device) && (
                         <span
-                          className={cn(
-                            "truncate font-mono text-[10px]",
-                            chip.disabled
-                              ? "text-muted-foreground line-through"
-                              : chip.sourceText
-                                ? "text-primary"
-                                : chip.missingRequired
-                                  ? "text-destructive"
-                                  : "text-muted-foreground"
-                          )}
+                          title="已指定算力节点 / 设备"
+                          className="inline-flex size-5 items-center justify-center rounded bg-blue-500/15 text-blue-600 dark:text-blue-300"
                         >
-                          {chip.sourceText ? `← ${chip.sourceText}` : "未绑定"}
+                          <Cpu className="size-3" />
+                        </span>
+                      )}
+                    {counts && counts.errors > 0 && (
+                      <span
+                        title={`${counts.errors} 项配置错误`}
+                        className="inline-flex items-center gap-0.5 rounded-full bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive"
+                      >
+                        <AlertCircle className="size-3" />
+                        {counts.errors}
+                      </span>
+                    )}
+                    {(!counts || counts.errors === 0) &&
+                      counts &&
+                      counts.warnings > 0 && (
+                        <span
+                          title={`${counts.warnings} 项提示`}
+                          className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                        >
+                          <AlertTriangle className="size-3" />
+                          {counts.warnings}
+                        </span>
+                      )}
+                  </div>
+                </div>
+
+                {/* Body: Inputs & Outputs */}
+                <div className="flex min-w-0 flex-col gap-2 px-3 py-2.5 text-[11px]">
+                  {/* IF/ELSE condition summary */}
+                  {node.type === "if_else" && (
+                    <div className="flex min-w-0 flex-col gap-1.5 pr-8">
+                      <div className="flex min-w-0 items-center justify-between text-[10px] text-muted-foreground">
+                        <span className="truncate">条件路由</span>
+                        <Badge variant="outline" className="h-4 shrink-0 px-1 text-[9px]">
+                          {String(node.params?.logical_operator ?? "and").toUpperCase()}
+                        </Badge>
+                      </div>
+                      <div className="truncate rounded-md bg-muted/50 px-2 py-1 text-[10px] text-muted-foreground">
+                        {Array.isArray(node.params?.conditions) &&
+                        node.params.conditions.length > 0
+                          ? `已配置 ${node.params.conditions.length} 条分支判断规则`
+                          : "点击右侧配置判断规则"}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Result Merge strategy summary */}
+                  {node.type === "result_merge" && (() => {
+                    const strat = String(node.params?.strategy ?? "mask_union")
+                    const stratLabel =
+                      strat === "mask_union"
+                        ? "像素掩码并集"
+                        : strat === "mask_intersection"
+                          ? "像素掩码交集"
+                          : strat === "wbf"
+                            ? "WBF 框融合"
+                            : strat === "concat"
+                              ? "直接拼接"
+                              : strat === "triage_merge"
+                                ? "漏检分级汇总"
+                                : strat === "prefer_consensus"
+                                  ? "共识优先融合"
+                                  : "NMS 去重"
+                    const activeCnt = inputChips.filter((c) => !c.disabled).length
+                    return (
+                      <div className="flex min-w-0 items-center justify-between gap-1.5 rounded-md border border-sky-500/25 bg-sky-500/10 px-2 py-1 text-[10px] text-sky-800 dark:text-sky-200">
+                        <span className="min-w-0 truncate font-medium">
+                          {stratLabel}
+                        </span>
+                        <span className="shrink-0 tabular-nums opacity-85">
+                          {activeCnt}/{inputChips.length} 路启用
                         </span>
                       </div>
-                    ))}
-                  </div>
-                )}
+                    )
+                  })()}
 
-                {/* Outputs section */}
-                {node.type !== "end" && (
-                  <div className="grid gap-1">
-                    <div className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
-                      {node.type === "start" ? "流水线入参" : "启用输出"}
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {enabledOutputs.length === 0 ? (
-                        <span className="text-[10px] text-muted-foreground">
-                          未开启输出字段
-                        </span>
-                      ) : (
-                        enabledOutputs.map((o) => (
-                          <span
-                            key={o.key}
-                            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background px-1.5 py-0.5 text-[10px] font-medium"
-                            title={`${o.label} (${PORT_TYPE_MAP[o.type]?.label ?? o.type})`}
+                  {/* Inputs section */}
+                  {inputChips.length > 0 && (
+                    <div className="flex min-w-0 flex-col gap-1">
+                      <div className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
+                        {node.type === "end" ? "产出映射" : "输入来源"}
+                      </div>
+                      {inputChips.map((chip) => {
+                        const labelText = `${chip.label}${chip.disabled ? "（停用）" : ""}`
+                        const sourceDisplay = chip.sourceText
+                          ? `← ${chip.sourceText}`
+                          : "未绑定"
+                        return (
+                          <div
+                            key={chip.key}
+                            title={`${labelText} ${sourceDisplay}`}
+                            className={cn(
+                              "flex w-full min-w-0 items-center justify-between gap-2 overflow-hidden rounded-md border px-2 py-1 text-[10px]",
+                              chip.missingRequired
+                                ? "border-destructive/40 bg-destructive/5 text-destructive"
+                                : chip.disabled
+                                  ? "border-dashed border-border/60 bg-muted/20 text-muted-foreground opacity-70"
+                                  : "border-border/60 bg-muted/35"
+                            )}
                           >
                             <span
+                              title={labelText}
+                              className="max-w-[46%] shrink-0 truncate font-medium"
+                            >
+                              {labelText}
+                            </span>
+                            <span
+                              title={sourceDisplay}
                               className={cn(
-                                "size-1.5 rounded-full",
-                                PORT_TYPE_DOT_CLASSES[o.type]
+                                "min-w-0 flex-1 truncate text-right font-mono text-[10px]",
+                                chip.disabled
+                                  ? "text-muted-foreground line-through"
+                                  : chip.sourceText
+                                    ? "text-primary"
+                                    : chip.missingRequired
+                                      ? "text-destructive"
+                                      : "text-muted-foreground"
                               )}
-                            />
-                            {o.label}
-                          </span>
-                        ))
-                      )}
+                            >
+                              {sourceDisplay}
+                            </span>
+                          </div>
+                        )
+                      })}
                     </div>
-                  </div>
-                )}
+                  )}
+
+                  {/* Outputs section */}
+                  {node.type !== "end" && (
+                    <div className="flex min-w-0 flex-col gap-1">
+                      <div className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
+                        {node.type === "start" ? "流水线入参" : "启用输出"}
+                      </div>
+                      <div className="flex min-w-0 flex-wrap gap-1">
+                        {enabledOutputs.length === 0 ? (
+                          <span className="text-[10px] text-muted-foreground">
+                            未开启输出字段
+                          </span>
+                        ) : (
+                          enabledOutputs.map((o) => (
+                            <span
+                              key={o.key}
+                              className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border border-border/70 bg-background px-1.5 py-0.5 text-[10px] font-medium"
+                              title={`${o.label} (${PORT_TYPE_MAP[o.type]?.label ?? o.type})`}
+                            >
+                              <span
+                                className={cn(
+                                  "size-1.5 shrink-0 rounded-full",
+                                  PORT_TYPE_DOT_CLASSES[o.type]
+                                )}
+                              />
+                              <span className="truncate">{o.label}</span>
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           )
@@ -1240,13 +1301,14 @@ export function PipelineCanvas({
           {graph.nodes.map((n) => {
             const accent = getNodeAccent(n.type, catalog)
             const isSel = selectedNodeId === n.id
+            const h = estimateCanvasNodeHeight(n, catalog)
             return (
               <rect
                 key={n.id}
                 x={n.position.x}
                 y={n.position.y}
                 width={CANVAS_NODE_WIDTH}
-                height={120}
+                height={h}
                 rx={24}
                 fill={accent.miniFill}
                 stroke={isSel ? "#0f172a" : "none"}
