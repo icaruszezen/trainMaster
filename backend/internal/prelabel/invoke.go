@@ -283,6 +283,7 @@ func (s *Service) invokeViaResidentService(
 			MaxScore:       resp.MaxScore,
 			HeatmapB64:     resp.HeatmapB64,
 			MaskOverlayB64: resp.MaskOverlayB64,
+			Scalars:        resp.Scalars,
 			ElapsedSeconds: time.Since(started).Seconds(),
 			Device:         dev,
 			Meta:           meta,

@@ -930,6 +930,334 @@ def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
     }
 `,
   },
+  {
+    key: "plane_cam8_roi_preprocess",
+    name: "平面/多模态黑帧拦截 + camera_8 紧致 ROI 前处理",
+    category: "preprocess",
+    badge: "平面多模态 · ROI",
+    description:
+      "拦截纯黑触发失败帧（输出标量 is_black_frame=True），并自动识别上方大面积纯白背景的长侧视角（如 camera_8）通过 tm_cv.roi_crop 裁出下方工件条（自动排除倾斜底座与侧边阴影并逆映射回原图），其余正常视角零拷贝透传。",
+    recommendedOutputs: ["image", "boxes", "max_score", "box_count"],
+    defaultUserParams: {
+      black_frame_luma_thresh: 15.0,
+      white_luma_thresh: 235,
+      white_row_frac: 0.98,
+      min_top_white_frac: 0.55,
+      min_roi_trigger_height: 200,
+      edge_dark_frac: 0.15,
+      pad_x: 24,
+      pad_top: 18,
+      pad_bottom: 28,
+      min_roi_w: 64,
+      min_roi_h: 32,
+    },
+    code: `import cv2
+import numpy as np
+import tm_cv
+
+
+def _p_float(params: dict, key: str, default: float) -> float:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _p_int(params: dict, key: str, default: int) -> int:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    return int(round(float(val)))
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    """平面/多模态前处理：拦截纯黑触发失败帧 + 自动裁出大白背景长侧（如 camera_8）紧致 ROI。"""
+    img = inputs["image"]
+    h, w = img.shape[:2]
+    gray = img if len(img.shape) == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    mean_luma = float(np.mean(gray))
+
+    black_thr = _p_float(params, "black_frame_luma_thresh", 15.0)
+    if mean_luma < black_thr:
+        return {
+            "boxes": [],
+            "max_score": 0.0,
+            "scalars": {
+                "is_black_frame": True,
+                "roi_applied": False,
+                "mean_luma": round(mean_luma, 2),
+                "top_white_frac": 0.0,
+            },
+        }
+
+    white_luma = _p_int(params, "white_luma_thresh", 235)
+    white_row_frac = _p_float(params, "white_row_frac", 0.98)
+    min_top_white = _p_float(params, "min_top_white_frac", 0.55)
+    min_trigger_h = _p_int(params, "min_roi_trigger_height", 200)
+    edge_dark_frac = _p_float(params, "edge_dark_frac", 0.15)
+    pad_x = max(0, _p_int(params, "pad_x", 24))
+    pad_top = max(0, _p_int(params, "pad_top", 18))
+    pad_bottom = max(0, _p_int(params, "pad_bottom", 28))
+    min_roi_w = max(16, _p_int(params, "min_roi_w", 64))
+    min_roi_h = max(16, _p_int(params, "min_roi_h", 32))
+
+    row_white = np.mean(gray >= white_luma, axis=1) >= white_row_frac
+    top_non_white = h
+    consec = 0
+    for y in range(h):
+        if not bool(row_white[y]):
+            consec += 1
+            if consec >= 3:
+                top_non_white = y - 2
+                break
+        else:
+            consec = 0
+    top_white_ratio = float(top_non_white) / float(max(1, h))
+
+    if h >= min_trigger_h and top_white_ratio >= min_top_white and top_non_white < h - 8:
+        non_white = gray < white_luma
+        sub = non_white[top_non_white:h, :]
+        row_dark_frac = np.mean(sub, axis=1)
+        edge_w = min(w, max(4, min(16, w // 20)))
+        left_edge_frac = np.mean(sub[:, :edge_w], axis=1)
+        right_edge_frac = np.mean(sub[:, w - edge_w :], axis=1)
+        full_base = (row_dark_frac > 0.90) | (
+            (left_edge_frac > 0.50) & (right_edge_frac > 0.50) & (row_dark_frac > 0.78)
+        )
+        base_start = sub.shape[0]
+        base_consec = 0
+        for r_i in range(sub.shape[0]):
+            if bool(full_base[r_i]):
+                base_consec += 1
+                if base_consec >= 2:
+                    base_start = r_i - 1
+                    break
+            else:
+                base_consec = 0
+
+        if base_start > 0:
+            rdf_above = row_dark_frac[:base_start]
+            fb_above = full_base[:base_start]
+            edge_touch = (left_edge_frac[:base_start] > edge_dark_frac) | (
+                right_edge_frac[:base_start] > edge_dark_frac
+            )
+            non_base_rows = np.where((rdf_above >= 0.02) & (~fb_above))[0]
+            clean_rows = np.where((rdf_above >= 0.02) & (~fb_above) & (~edge_touch))[0]
+        else:
+            non_base_rows = np.where(row_dark_frac < 0.0)[0]
+            clean_rows = non_base_rows
+
+        min_clean = max(3, min(10, non_base_rows.size // 3))
+        if clean_rows.size >= min_clean:
+            part_rows = clean_rows
+        else:
+            part_rows = non_base_rows
+
+        if part_rows.size >= 3:
+            last_part_y = top_non_white + int(non_base_rows[-1])
+            col_counts = np.sum(sub[part_rows, :], axis=0)
+            col_thr = max(2, int(part_rows.size * 0.25))
+            active_cols = np.where(col_counts >= col_thr)[0]
+            if active_cols.size >= 8:
+                gap_merge = max(4, min(8, w // 128))
+                border_margin = min(w // 4, edge_w + 4)
+                segs: list[tuple[int, int]] = []
+                seg_start = int(active_cols[0])
+                prev_c = seg_start
+                for c_idx in range(1, active_cols.size):
+                    cur_c = int(active_cols[c_idx])
+                    if cur_c > prev_c + gap_merge:
+                        segs.append((seg_start, prev_c))
+                        seg_start = cur_c
+                    prev_c = cur_c
+                segs.append((seg_start, prev_c))
+                interior = [
+                    s for s in segs if s[0] >= border_margin and s[1] < (w - border_margin)
+                ]
+                border_segs = [
+                    s for s in segs if s[0] < border_margin or s[1] >= (w - border_margin)
+                ]
+                int_w = sum(s[1] - s[0] + 1 for s in interior)
+                max_border_w = max(
+                    (s[1] - s[0] + 1 for s in border_segs), default=0
+                )
+                min_int_vs_border = max(24, w // 32)
+                use_interior = bool(interior) and int_w >= 8 and (
+                    not border_segs
+                    or int_w >= min_int_vs_border
+                    or int_w * 4 >= max_border_w
+                )
+                if use_interior:
+                    x1 = max(0, interior[0][0] - pad_x)
+                    x2 = min(w, interior[-1][1] + 1 + pad_x)
+                else:
+                    x1 = max(0, int(active_cols[0]) - pad_x)
+                    x2 = min(w, int(active_cols[-1]) + 1 + pad_x)
+            else:
+                x1, x2 = 0, w
+            y1 = max(0, top_non_white - pad_top)
+            y2 = min(h, last_part_y + 1 + pad_bottom)
+        else:
+            x1, x2 = 0, w
+            y1 = max(0, top_non_white - pad_top)
+            y2 = h
+
+        if (x2 - x1) < min_roi_w and w >= min_roi_w:
+            cx = (x1 + x2) // 2
+            x1 = max(0, min(w - min_roi_w, cx - min_roi_w // 2))
+            x2 = x1 + min_roi_w
+        if (y2 - y1) < min_roi_h and h >= min_roi_h:
+            cy = (y1 + y2) // 2
+            y1 = max(0, min(h - min_roi_h, cy - min_roi_h // 2))
+            y2 = y1 + min_roi_h
+
+        rw, rh = x2 - x1, y2 - y1
+        if rw >= min_roi_w and rh >= min_roi_h and (rw * rh) < int(0.85 * w * h):
+            cropped, coord_tf = tm_cv.roi_crop(img, x1, y1, x2, y2)
+            return {
+                "image": cropped,
+                "coord_transform": coord_tf,
+                "boxes": [],
+                "max_score": 0.0,
+                "scalars": {
+                    "is_black_frame": False,
+                    "roi_applied": True,
+                    "mean_luma": round(mean_luma, 2),
+                    "top_white_frac": round(top_white_ratio, 4),
+                    "roi_w": int(cropped.shape[1]),
+                    "roi_h": int(cropped.shape[0]),
+                },
+            }
+
+    return {
+        "boxes": [],
+        "max_score": 0.0,
+        "scalars": {
+            "is_black_frame": False,
+            "roi_applied": False,
+            "mean_luma": round(mean_luma, 2),
+            "top_white_frac": round(top_white_ratio, 4),
+        },
+    }
+`,
+  },
+  {
+    key: "white_bg_box_filter",
+    name: "纯白背景偏移框后滤（亮度方差 + 工件前景轮廓保护）",
+    category: "postprocess",
+    badge: "后处理 · 去白边误报",
+    description:
+      "滤除上游异常检测（如 DINOv2）落在纯白背光空背景上的边缘偏移框（同时满足：框内 >88% 像素灰度 >235、标准差 <18 且工件填充前景掩码重叠 <15%），保护明场过曝工件内部（如 camera_2/3）候选框不被误删。",
+    recommendedOutputs: ["boxes", "max_score", "box_count"],
+    defaultUserParams: {
+      white_luma_thresh: 235.0,
+      white_frac_thresh: 0.88,
+      std_thresh: 18.0,
+      fg_luma_thresh: 220.0,
+      max_fg_overlap: 0.15,
+      close_ksize: 9,
+    },
+    code: `import cv2
+import numpy as np
+import tm_cv
+
+
+def _p_float(params: dict, key: str, default: float) -> float:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _p_int(params: dict, key: str, default: int) -> int:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    return int(round(float(val)))
+
+
+def _box_float(box: dict, key: str, default: float = 0.0) -> float:
+    val = box.get(key)
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    """纯白背景偏移框后滤：仅丢弃同时满足纯白低方差且落在工件外轮廓前景掩码之外的空背景误报框。"""
+    img = inputs["image"]
+    boxes = list(inputs.get("boxes") or [])
+    if not boxes:
+        return {
+            "boxes": [],
+            "max_score": 0.0,
+            "scalars": {"kept_count": 0, "dropped_white_bg": 0},
+        }
+
+    gray = img if len(img.shape) == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape[:2]
+    luma_thr = _p_float(params, "white_luma_thresh", 235.0)
+    frac_thr = _p_float(params, "white_frac_thresh", 0.88)
+    std_thr = _p_float(params, "std_thresh", 18.0)
+    fg_luma_thr = _p_float(params, "fg_luma_thresh", 220.0)
+    max_fg_overlap = _p_float(params, "max_fg_overlap", 0.15)
+    close_ksize = _p_int(params, "close_ksize", 9)
+
+    part_mask = None
+    kept: list[dict] = []
+    dropped = 0
+    for b in boxes:
+        bx1 = _box_float(b, "x1", 0.0)
+        by1 = _box_float(b, "y1", 0.0)
+        bx2 = _box_float(b, "x2", 0.0)
+        by2 = _box_float(b, "y2", 0.0)
+        if bx1 > bx2:
+            bx1, bx2 = bx2, bx1
+        if by1 > by2:
+            by1, by2 = by2, by1
+        x1 = max(0, min(w - 1, int(round(bx1))))
+        y1 = max(0, min(h - 1, int(round(by1))))
+        x2 = max(x1 + 1, min(w, int(round(bx2))))
+        y2 = max(y1 + 1, min(h, int(round(by2))))
+        patch = gray[y1:y2, x1:x2]
+        if patch.size == 0:
+            dropped += 1
+            continue
+        white_frac = float(np.mean(patch > luma_thr))
+        luma_std = float(np.std(patch))
+        if white_frac > frac_thr and luma_std < std_thr:
+            if part_mask is None:
+                fg_bin = (gray < fg_luma_thr).astype(np.uint8) * 255
+                if close_ksize >= 3:
+                    k = close_ksize | 1
+                    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
+                    fg_bin = cv2.morphologyEx(fg_bin, cv2.MORPH_CLOSE, kernel)
+                found = cv2.findContours(
+                    fg_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                contours = found[0] if len(found) == 2 else found[1]
+                part_mask = np.zeros((h, w), dtype=np.uint8)
+                min_area = max(16, int(0.0005 * h * w))
+                valid = [c for c in contours if cv2.contourArea(c) >= min_area]
+                if valid:
+                    cv2.drawContours(part_mask, valid, -1, 255, thickness=cv2.FILLED)
+            fg_overlap = float(np.mean(part_mask[y1:y2, x1:x2] > 0))
+            if fg_overlap < max_fg_overlap:
+                dropped += 1
+                continue
+        kept.append(dict(b))
+
+    max_sc = max((_box_float(b, "score", 0.0) for b in kept), default=0.0)
+    return {
+        "boxes": kept,
+        "max_score": round(max_sc, 4),
+        "scalars": {
+            "kept_count": len(kept),
+            "dropped_white_bg": dropped,
+        },
+    }
+`,
+  },
 ]
 
 export function findOpenCVTemplate(key: string): OpenCVCodeTemplate | undefined {

@@ -1060,6 +1060,11 @@ func (s *Service) readOKSampleBytes(ctx context.Context, jobID, jobImgID, datase
 		if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
 			return raw, nil
 		}
+		// Pseudo-OK references are target images whose OpenCV ROI outputs live in step_images/.
+		pTarget := filepath.Join(s.jobDir(jobID), "step_images", stepOutputImageFileName(*okSrcStep, jobImgID))
+		if raw, err := os.ReadFile(pTarget); err == nil && len(raw) > 0 {
+			return raw, nil
+		}
 	}
 	return s.readDatasetImageBytes(ctx, datasetID, imageID)
 }
@@ -1097,8 +1102,9 @@ func (s *Service) loadOKRefPool(ctx context.Context, jobID int64, okSrcStep *int
 	return pool
 }
 
-// selectPseudoOKRefCandidates returns up to 120 clean 0-box target image references
-// (at most 10 per domain_group), excluding failed rows and ranking by lowest non-skipped
+// selectPseudoOKRefCandidates returns up to 256 clean 0-box target image references
+// (at most 10 per domain_group, ensuring >= 4 refs/domain even across 64-cluster datasets),
+// excluding failed and pure-black rows and ranking by lowest non-skipped
 // anomaly max_score (preferring truly 0-box images over rejected-only ones, then falling
 // back to risk_score ASC, position ASC).
 func (s *Service) selectPseudoOKRefCandidates(ctx context.Context, jobID int64) ([]okRefCandidate, error) {
@@ -1123,6 +1129,12 @@ func (s *Service) selectPseudoOKRefCandidates(ctx context.Context, jobID int64) 
 				AND ji.status <> 'failed'
 				AND NOT EXISTS (
 					SELECT 1
+					FROM jsonb_each(coalesce(ji.step_outputs, '{}'::jsonb)) AS se(key, val)
+					WHERE jsonb_typeof(se.val) = 'object'
+						AND se.val->'scalars'->'is_black_frame' = 'true'::jsonb
+				)
+				AND NOT EXISTS (
+					SELECT 1
 					FROM jsonb_array_elements(
 						CASE WHEN jsonb_typeof(ji.boxes) = 'array' THEN ji.boxes ELSE '[]'::jsonb END
 					) b
@@ -1141,7 +1153,7 @@ func (s *Service) selectPseudoOKRefCandidates(ctx context.Context, jobID int64) 
 		FROM ranked
 		WHERE rn <= 10
 		ORDER BY rn, domain_group
-		LIMIT 120`, jobID)
+		LIMIT 256`, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -1158,8 +1170,8 @@ func (s *Service) selectPseudoOKRefCandidates(ctx context.Context, jobID int64) 
 }
 
 // loadPseudoOKRefPool builds a compact same-domain pseudo-OK reference pool from clean 0-box
-// target images (up to 10 per domain_group, max 120 total distributed fairly across domains)
-// when no explicit OK dataset is provided. Failed rows are excluded and candidates are ranked
+// target images (up to 10 per domain_group, max 256 total distributed fairly across domains)
+// when no explicit OK dataset is provided. Failed and pure-black rows are excluded and candidates are ranked
 // within each domain_group by lowest non-skipped anomaly max_score (falling back to risk_score,
 // position when no anomaly step has run yet).
 func (s *Service) loadPseudoOKRefPool(ctx context.Context, jobID int64, okSrcStep *int) []okRefCandidate {

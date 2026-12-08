@@ -1488,7 +1488,7 @@ export function isNodeInputRequired(
   return isRequired
 }
 
-const MAX_PRELABEL_COMPILED_STEPS = 16
+const MAX_PRELABEL_COMPILED_STEPS = 24
 
 function compilePrelabelClient(
   graph: PipelineGraph,
@@ -2122,25 +2122,28 @@ export function buildGraphFromPrelabelSteps(
 
     // Bind image + required/relevant inputs cleanly.
     if (st.model !== "box_filter" && st.model !== "result_merge" && st.model !== "if_else") {
+      const prevIsDomainGroup =
+        idx > 0 && stepNodeByIndex[idx - 1]?.type === "domain_group"
+      const prevStep = idx > 0 ? steps[idx - 1] : null
+      const prevGuardsCovered =
+        prevIsDomainGroup &&
+        (prevStep?.route_guards ?? []).every((pg) =>
+          (st.route_guards ?? []).some(
+            (g) => g.if_step_index === pg.if_step_index && g.branch === pg.branch
+          )
+        )
+      const sameImageSrcAsPrevDG =
+        prevIsDomainGroup &&
+        prevGuardsCovered &&
+        (st.image_source_step ?? null) === (prevStep?.image_source_step ?? null)
+
       const imgSrcNode =
         st.image_source_step != null &&
         st.image_source_step >= 0 &&
         st.image_source_step < stepNodeByIndex.length
           ? stepNodeByIndex[st.image_source_step]
           : null
-      if (imgSrcNode && (imgSrcNode.type === "opencv" || imgSrcNode.type === "domain_group")) {
-        node.inputs.image = {
-          mode: "ref",
-          source_node_id: imgSrcNode.id,
-          source_output: "image",
-        }
-        addStepParent(st.image_source_step!)
-      } else if (
-        st.image_source_step == null &&
-        idx > 0 &&
-        stepNodeByIndex[idx - 1]?.type === "domain_group" &&
-        (st.route_guards?.length ?? 0) === 0
-      ) {
+      if (sameImageSrcAsPrevDG) {
         const dgNode = stepNodeByIndex[idx - 1]
         node.inputs.image = {
           mode: "ref",
@@ -2148,6 +2151,13 @@ export function buildGraphFromPrelabelSteps(
           source_output: "image",
         }
         addStepParent(idx - 1)
+      } else if (imgSrcNode && (imgSrcNode.type === "opencv" || imgSrcNode.type === "domain_group")) {
+        node.inputs.image = {
+          mode: "ref",
+          source_node_id: imgSrcNode.id,
+          source_output: "image",
+        }
+        addStepParent(st.image_source_step!)
       } else {
         node.inputs.image = {
           mode: "ref",
@@ -2178,12 +2188,35 @@ export function buildGraphFromPrelabelSteps(
         rawCompiled.forEach((rc, ci) => {
           const srcIdx = typeof rc.source_step_index === "number" ? rc.source_step_index : -1
           if (srcIdx >= 0 && srcIdx < stepNodeByIndex.length) {
+            const srcNode = stepNodeByIndex[srcIdx]
+            const outKey = String(rc.source_output ?? "box_count").trim() || "box_count"
+            const op = String(rc.operator ?? "gt").trim() || "gt"
+            // Ensure custom scalar outputs emitted by upstream OpenCV nodes (e.g. is_black_frame)
+            // exist and are enabled on the rebuilt graph node so validation round-trips cleanly.
+            const existingOut = srcNode.outputs.find((o) => o.key === outKey)
+            if (existingOut) {
+              existingOut.enabled = true
+            } else if (srcNode.type === "opencv") {
+              const inferredType: PipelinePortType =
+                op === "is_true" || op === "is_false"
+                  ? "boolean"
+                  : op === "gt" || op === "gte" || op === "lt" || op === "lte"
+                    ? "number"
+                    : "text"
+              srcNode.outputs.push({
+                key: outKey,
+                label: outKey,
+                type: inferredType,
+                enabled: true,
+                builtin: false,
+              })
+            }
             rebuilt.push({
               id: `cond_${ci + 1}`,
-              source_node_id: stepNodeByIndex[srcIdx].id,
-              source_output: String(rc.source_output ?? "box_count"),
-              operator: String(rc.operator ?? "gt"),
-              value: String(rc.value ?? "0"),
+              source_node_id: srcNode.id,
+              source_output: outKey,
+              operator: op,
+              value: String(rc.value ?? ""),
             })
             addStepParent(srcIdx)
           }
@@ -2462,6 +2495,32 @@ export function buildGraphFromPrelabelSteps(
         }
       } else if (stepParentIds.size === 0) {
         addEdge(prevId, node.id)
+      } else if (validGuards.length > 0) {
+        // All route guards are inherited from one or more data parents; only connect parents
+        // that satisfy every guard so unguarded ancestors (e.g. pre_roi feeding image into a
+        // guarded VLM branch) never create bypass edges that strip route guards on recompile.
+        const guardSet = new Set(validGuards.map(guardKey))
+        let added = 0
+        for (const pIdx of stepParentIndices) {
+          const pGuardKeys = new Set((stepGuardsByIndex[pIdx] ?? []).map(guardKey))
+          let coversAll = true
+          for (const gk of guardSet) {
+            if (!pGuardKeys.has(gk)) {
+              coversAll = false
+              break
+            }
+          }
+          if (coversAll) {
+            addEdge(stepNodeByIndex[pIdx].id, node.id)
+            added++
+          }
+        }
+        if (added === 0) {
+          for (const pid of stepParentIds) {
+            if (pid === start.id && stepParentIds.size > 1) continue
+            addEdge(pid, node.id)
+          }
+        }
       } else {
         for (const pid of stepParentIds) {
           if (pid === start.id && stepParentIds.size > 1) continue

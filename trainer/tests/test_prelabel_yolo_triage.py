@@ -774,3 +774,1168 @@ for raw in sys.stdin:
     }
     assert submitted[99]["fallback"] == "skip"
     assert submitted[99].get("max_score") is None
+
+
+def test_compute_musc_fallback_threshold_fixes_small_domain_low_scale_floor() -> None:
+    """MuSc fallback threshold adapts to max(p80, p50*1.25) instead of hardcoded 0.35/0.45 floor."""
+    # Real DINOv2-S/14 small-domain cosine-distance peaks (all < 0.35 -> previously 0% recall!).
+    peaks = [0.12, 0.14, 0.15, 0.16, 0.24, 0.29]
+    thr = worker._compute_musc_fallback_threshold(peaks, {"score_threshold": 0.45})
+    assert thr < 0.29, (
+        f"adaptive threshold {thr} must catch 0.29 outlier despite score_threshold=0.45"
+    )
+    assert thr >= 0.155 * 1.25 - 1e-9
+    # Verify outlier 0.29 passes while clean median 0.15 stays below threshold.
+    assert 0.29 >= thr > 0.16
+
+    # All-clean small domain: tight distribution -> p50*1.25 lifts threshold above max peak -> 0 FP!
+    clean_peaks = [0.14, 0.15, 0.15, 0.16, 0.17]
+    thr_clean = worker._compute_musc_fallback_threshold(clean_peaks, {"score_threshold": 0.45})
+    assert thr_clean == pytest.approx(0.15 * 1.25, rel=1e-6)
+    assert all(p < thr_clean for p in clean_peaks)
+
+    # Tiny 2-3 image domain also adapts instead of falling back to 0.45!
+    thr_three = worker._compute_musc_fallback_threshold(
+        [0.14, 0.15, 0.28], {"score_threshold": 0.45}
+    )
+    assert 0.15 < thr_three < 0.28
+
+    # Degenerate all-zero identical frames stay protected by 1e-4 positive floor (no whole-image FP).
+    thr_zero = worker._compute_musc_fallback_threshold([0.0, 0.0, 0.0, 0.0], {})
+    assert thr_zero == pytest.approx(1e-4, rel=1e-6)
+
+    # Explicit musc_min_threshold override is honored when configured.
+    thr_override = worker._compute_musc_fallback_threshold(
+        peaks, {"score_threshold": 0.45, "musc_min_threshold": 0.25}
+    )
+    assert thr_override == pytest.approx(0.25, rel=1e-6)
+
+    # Single-image batch has no peers -> falls back to score_threshold.
+    thr_single = worker._compute_musc_fallback_threshold([0.20], {"score_threshold": 0.42})
+    assert thr_single == pytest.approx(0.42, rel=1e-6)
+
+    # Non-finite values (NaN / Inf) are safely ignored.
+    thr_nan = worker._compute_musc_fallback_threshold(
+        [0.14, float("nan"), 0.16, float("inf"), 0.28], {"score_threshold": 0.45}
+    )
+    assert math.isfinite(thr_nan) and 0.16 < thr_nan < 0.28
+
+
+def test_opencv_skip_if_no_boxes_avoids_nas_download_on_empty_bucket_c(
+    tmp_path: Path,
+) -> None:
+    """OpenCV post-filter with skip_if_no_boxes=True skips downloading 0-box images while running boxed ones."""
+    fake_script = tmp_path / "fake_cv_worker.py"
+    fake_script.write_text(
+        """
+import json, sys
+
+spec = json.loads(sys.argv[sys.argv.index("--spec") + 1])
+sys.stdout.write(json.dumps({"ready": True, "model": spec["model"], "device": "cpu"}) + "\\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    if not raw.strip():
+        break
+    req = json.loads(raw)
+    boxes = req.get("boxes") or []
+    sys.stdout.write(json.dumps({
+        "id": req["id"],
+        "ok": True,
+        "width": 200,
+        "height": 200,
+        "boxes": boxes,
+        "max_score": max((float(b.get("score", 0.0)) for b in boxes), default=0.0),
+        "scalars": {"kept_count": len(boxes), "dropped_white_bg": 0},
+    }) + "\\n")
+    sys.stdout.flush()
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class _TrackingClient:
+        def __init__(self, items: list[dict[str, Any]]) -> None:
+            self.pages = [{"items": items, "remaining": len(items)}, {"items": [], "remaining": 0}]
+            self.downloaded: list[str] = []
+            self.posts: list[tuple[str, Any]] = []
+
+        def get(
+            self, path: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0
+        ) -> Any:
+            del headers, timeout
+            if "/images" in path:
+                return self.pages.pop(0) if self.pages else {"items": [], "remaining": 0}
+            return {"items": [], "total": 0}
+
+        def post(
+            self,
+            path: str,
+            payload: Any,
+            *,
+            headers: dict[str, str] | None = None,
+            timeout: float = 30.0,
+        ) -> Any:
+            del headers, timeout
+            self.posts.append((path, payload))
+            return {"ok": True, "lease_seconds": 90}
+
+        def download(
+            self,
+            path: str,
+            dest: Path,
+            *,
+            headers: dict[str, str] | None = None,
+            timeout: float = 120.0,
+        ) -> None:
+            del headers, timeout
+            self.downloaded.append(path)
+            dest.write_bytes(b"fake-img")
+
+    items = [
+        {"id": 1, "file_name": "clean_1.jpg", "url": "/img/1", "boxes": []},
+        {"id": 2, "file_name": "clean_2.jpg", "url": "/img/2", "boxes": []},
+        {
+            "id": 3,
+            "file_name": "hit_3.jpg",
+            "url": "/img/3",
+            "boxes": [{"x1": 10, "y1": 10, "x2": 30, "y2": 30, "label": "Other", "score": 0.7}],
+        },
+    ]
+    client = _TrackingClient(items)
+    task = {
+        "kind": prelabel.KIND_STEP,
+        "id": 201,
+        "step_index": 11,
+        "model": "opencv",
+        "params": {
+            "code": "def run(inputs, params, ctx):\n    return {'boxes': inputs['boxes']}\n",
+            "skip_if_no_boxes": True,
+        },
+        "images_url": "/step/images",
+        "progress_url": "/step/progress",
+        "results_url": "/step/results",
+        "complete_url": "/step/complete",
+        "fail_url": "/step/fail",
+    }
+
+    res = prelabel_tasks.PrelabelStepTask(
+        task,
+        client=client,  # type: ignore[arg-type]
+        node_key="k",
+        state_dir=tmp_path / "state-skip-cv",
+        command=[sys.executable, str(fake_script)],
+    ).run()
+    assert res == "succeeded"
+    # Only image #3 (with boxes) was downloaded from NAS; #1 and #2 short-circuited!
+    assert client.downloaded == ["/img/3"]
+    submitted = {
+        int(r["id"]): r
+        for path, payload in client.posts
+        if path == "/step/results"
+        for r in payload["results"]
+    }
+    assert set(submitted.keys()) == {1, 2, 3}
+    assert submitted[1]["boxes"] == [] and submitted[1]["scalars"] == {
+        "box_count": 0,
+        "skipped_empty_boxes": True,
+    }
+    assert submitted[2]["boxes"] == [] and submitted[2]["scalars"] == {
+        "box_count": 0,
+        "skipped_empty_boxes": True,
+    }
+    assert len(submitted[3]["boxes"]) == 1
+
+    # String "false" must NOT trigger bool("false") == True skipping!
+    client_false = _TrackingClient(items)
+    task_false = {
+        **task,
+        "params": {
+            "code": "def run(inputs, params, ctx):\n    return {'boxes': inputs['boxes']}\n",
+            "skip_if_no_boxes": "false",
+        },
+    }
+    res_false = prelabel_tasks.PrelabelStepTask(
+        task_false,
+        client=client_false,  # type: ignore[arg-type]
+        node_key="k",
+        state_dir=tmp_path / "state-skip-cv-false",
+        command=[sys.executable, str(fake_script)],
+    ).run()
+    assert res_false == "succeeded"
+    assert client_false.downloaded == ["/img/1", "/img/2", "/img/3"]
+
+
+def test_grouped_musc_fallback_keeps_small_subdomain_in_single_chunk(tmp_path: Path) -> None:
+    """Subdomain with 19 images (< bootstrap_min_ok=20) runs as one MuSc batch instead of splitting [16, 3]."""
+    fake_script = tmp_path / "fake_musc_chunk_worker.py"
+    fake_script.write_text(
+        """
+import json, sys
+
+spec = json.loads(sys.argv[sys.argv.index("--spec") + 1])
+sys.stdout.write(json.dumps({"ready": True, "model": spec["model"], "device": "cpu"}) + "\\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    if not raw.strip():
+        break
+    req = json.loads(raw)
+    if req.get("cmd") == "infer_musc_fallback":
+        items = req.get("items") or []
+        results = [
+            {
+                "id": it["id"],
+                "ok": True,
+                "width": 200,
+                "height": 200,
+                "boxes": [],
+                "max_score": 0.18,
+                "fallback": "musc",
+                "scalars": {"effective_threshold": 0.22, "chunk_len": len(items)},
+            }
+            for it in items
+        ]
+        sys.stdout.write(json.dumps({"id": req["id"], "ok": True, "results": results}) + "\\n")
+        sys.stdout.flush()
+        continue
+    sys.stdout.write(json.dumps({"id": req["id"], "ok": True}) + "\\n")
+    sys.stdout.flush()
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class _Client:
+        def __init__(self, items: list[dict[str, Any]]) -> None:
+            self.pages = [{"items": items, "remaining": len(items)}, {"items": [], "remaining": 0}]
+            self.posts: list[tuple[str, Any]] = []
+
+        def get(
+            self, path: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0
+        ) -> Any:
+            del headers, timeout
+            if "/images" in path:
+                return self.pages.pop(0) if self.pages else {"items": [], "remaining": 0}
+            return {"items": [], "total": 0}
+
+        def post(
+            self,
+            path: str,
+            payload: Any,
+            *,
+            headers: dict[str, str] | None = None,
+            timeout: float = 30.0,
+        ) -> Any:
+            del headers, timeout
+            self.posts.append((path, payload))
+            return {"ok": True, "lease_seconds": 90}
+
+        def download(
+            self,
+            path: str,
+            dest: Path,
+            *,
+            headers: dict[str, str] | None = None,
+            timeout: float = 120.0,
+        ) -> None:
+            del path, headers, timeout
+            dest.write_bytes(b"fake-img")
+
+    # 19 images (< bootstrap_min_ok=20) with default batch_size=16 -> must NOT split into [16, 3]!
+    items = [
+        {
+            "id": i,
+            "dataset_id": 7,
+            "image_id": 1000 + i,
+            "rel_path": f"cam8/img_{i}.jpg",
+            "file_name": f"img_{i}.jpg",
+            "domain_group": "cam8__small",
+            "url": f"/img/{i}",
+        }
+        for i in range(1, 20)
+    ]
+    client = _Client(items)
+    task = {
+        "kind": prelabel.KIND_STEP,
+        "id": 202,
+        "step_index": 10,
+        "model": "dinov2",
+        "params": {
+            "method": "memory_bank",
+            "group_by": "domain_group",
+            "auto_bootstrap_ok": True,
+            "bootstrap_min_ok": 20,
+            "bootstrap_max_ok": 60,
+            "bootstrap_fallback": "musc",
+        },
+        "images_url": "/step/images",
+        "progress_url": "/step/progress",
+        "results_url": "/step/results",
+        "complete_url": "/step/complete",
+        "fail_url": "/step/fail",
+    }
+
+    res = prelabel_tasks.PrelabelStepTask(
+        task,
+        client=client,  # type: ignore[arg-type]
+        node_key="k",
+        state_dir=tmp_path / "state-musc-chunk",
+        command=[sys.executable, str(fake_script)],
+    ).run()
+    assert res == "succeeded"
+    submitted = [
+        r for path, payload in client.posts if path == "/step/results" for r in payload["results"]
+    ]
+    assert len(submitted) == 19
+    assert all(r["scalars"]["chunk_len"] == 19 for r in submitted)
+
+
+def test_builtin_plane_opencv_scripts_parse_and_stay_synced_between_go_and_ts() -> None:
+    """Verify plane_cam8_roi_preprocess and white_bg_box_filter parse cleanly and match Go/TS."""
+    import ast
+    import re
+
+    repo_root = Path(__file__).resolve().parents[2]
+    merge_go = (repo_root / "backend/internal/prelabel/merge.go").read_text(encoding="utf-8")
+    ocv_ts = (
+        repo_root / "frontend/src/features/prelabel/components/opencv-templates.ts"
+    ).read_text(encoding="utf-8")
+
+    pairs = [
+        ("IndustrialPlaneCam8RoiPreprocessPyCode", "plane_cam8_roi_preprocess"),
+        ("IndustrialWhiteBgBoxFilterPyCode", "white_bg_box_filter"),
+    ]
+    for go_const, ts_key in pairs:
+        m_go = re.search(rf"{go_const}\s*=\s*`([^`]+)`", merge_go, re.S)
+        assert m_go is not None, f"missing Go constant {go_const}"
+        go_code = m_go.group(1)
+
+        m_ts = re.search(rf'key:\s*"{ts_key}".*?code:\s*`([^`]+)`', ocv_ts, re.S)
+        assert m_ts is not None, f"missing TS template {ts_key}"
+        ts_code = m_ts.group(1)
+
+        assert go_code == ts_code, f"Go {go_const} and TS {ts_key} scripts drifted out of sync!"
+        tree = ast.parse(go_code)
+        fn_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+        assert "run" in fn_names, f"{go_const} must define run(inputs, params, ctx)"
+
+
+def test_dinov2_and_anomalib_infer_musc_fallback_runtime_adaptive_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DINOv2Runner & AnomalibRunner infer_musc_fallback use adaptive threshold & emit effective_threshold."""
+
+    class _FakeVec:
+        def __init__(self, vals: list[float]) -> None:
+            self.vals = [float(v) for v in vals]
+
+        def astype(self, _dtype: Any) -> _FakeVec:
+            return self
+
+        def __truediv__(self, scalar: float) -> _FakeVec:
+            return _FakeVec([v / scalar for v in self.vals])
+
+    class _FakePatchMat:
+        def __init__(self, grid: int, dim: int = 4) -> None:
+            self.grid = grid
+            self.dim = dim
+
+        def mean(self, axis: int = 0) -> _FakeVec:
+            assert axis == 0
+            return _FakeVec([1.0] * self.dim)
+
+        def reshape(self, g1: int, g2: int, _d: int) -> tuple[int, int, int]:
+            return (g1, g2, self.dim)
+
+    class _FakePatchesTensor:
+        def __init__(self, grid: int) -> None:
+            self.grid = grid
+
+        def cpu(self) -> _FakePatchesTensor:
+            return self
+
+        def numpy(self) -> _FakePatchMat:
+            return _FakePatchMat(self.grid)
+
+    class _FakeBgr:
+        shape = (120, 200, 3)
+
+    class _FakeMap:
+        def __init__(self, peak: float) -> None:
+            self.peak = float(peak)
+            self.shape = (4, 4)
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.float32 = "float32"  # type: ignore[attr-defined]
+    fake_np.stack = lambda seq, axis=0: list(seq)  # type: ignore[attr-defined]
+    fake_np.max = lambda m: float(m.peak)  # type: ignore[attr-defined]
+    fake_np.linalg = types.SimpleNamespace(  # type: ignore[attr-defined]
+        norm=lambda v: math.sqrt(sum(x * x for x in v.vals))
+    )
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
+
+    peaks_by_path = {
+        "/img/0.jpg": 0.12,
+        "/img/1.jpg": 0.14,
+        "/img/2.jpg": 0.15,
+        "/img/3.jpg": 0.16,
+        "/img/4.jpg": 0.24,
+        "/img/5.jpg": 0.29,
+    }
+
+    def _fake_read_bgr(path: str) -> _FakeBgr:
+        if path == "/img/bad.jpg":
+            raise OSError("corrupt image")
+        return _FakeBgr()
+
+    seen_thresholds: list[float] = []
+
+    def _fake_extract_boxes(
+        score_map: _FakeMap,
+        _w: int,
+        _h: int,
+        *,
+        threshold: float,
+        **_kw: Any,
+    ) -> tuple[list[dict[str, Any]], list[str], str, float]:
+        seen_thresholds.append(float(threshold))
+        boxes = (
+            [{"x1": 10.0, "y1": 10.0, "x2": 30.0, "y2": 30.0, "score": score_map.peak}]
+            if score_map.peak >= threshold
+            else []
+        )
+        return boxes, [], "", score_map.peak
+
+    monkeypatch.setattr(worker, "_read_bgr", _fake_read_bgr)
+    monkeypatch.setattr(worker.industrial_ops, "apply_aug_filter", lambda bgr, *_a, **_kw: bgr)
+    monkeypatch.setattr(
+        worker.industrial_ops, "extract_boxes_from_raw_heatmap", _fake_extract_boxes
+    )
+    monkeypatch.setattr(worker.industrial_ops, "encode_raw_heatmap_b64", lambda _m: ("", [4, 4]))
+    monkeypatch.setattr(
+        worker,
+        "musc_score_batch",
+        lambda grids, _clss, **_kw: [
+            _FakeMap(peaks_by_path[f"/img/{i}.jpg"]) for i in range(len(grids))
+        ],
+    )
+
+    items = [{"id": i, "path": f"/img/{i}.jpg"} for i in range(6)] + [
+        {"id": 99, "path": "/img/bad.jpg"}
+    ]
+    expected_thr = worker._compute_musc_fallback_threshold(
+        list(peaks_by_path.values()), {"score_threshold": 0.45}
+    )
+    assert 0.16 < expected_thr < 0.29
+
+    # 1. DINOv2Runner.infer_musc_fallback
+    dino = object.__new__(worker.DINOv2Runner)
+    dino.device = "cpu"
+    dino.params = {"score_threshold": 0.45, "de_reflection": False}
+    dino._extract_tokens = lambda _bgr: (_FakePatchesTensor(4), 4)  # type: ignore[method-assign]
+
+    seen_thresholds.clear()
+    res_dino = dino.infer_musc_fallback(items)
+    assert len(res_dino) == 7
+    assert res_dino[6] == {"id": 99, "ok": False, "error": "corrupt image"}
+    assert len(seen_thresholds) == 6
+    assert all(math.isclose(thr, expected_thr, rel_tol=1e-6) for thr in seen_thresholds)
+    assert len(res_dino[0]["boxes"]) == 0 and len(res_dino[3]["boxes"]) == 0
+    assert (
+        len(res_dino[5]["boxes"]) == 1
+    )  # 0.29 outlier caught (previously missed under 0.35 floor!)
+    assert res_dino[5]["fallback"] == "musc"
+    assert math.isclose(res_dino[5]["scalars"]["effective_threshold"], expected_thr, abs_tol=1e-5)
+
+    # 2. AnomalibRunner.infer_musc_fallback
+    anom = object.__new__(worker.AnomalibRunner)
+    anom.device = "cpu"
+    anom.params = {"score_threshold": 0.45, "de_reflection": False}
+    anom._extract_tokens = lambda _bgr, multi_layer=True: (_FakePatchesTensor(4), 4)  # type: ignore[method-assign]
+
+    seen_thresholds.clear()
+    res_anom = anom.infer_musc_fallback(items)
+    assert len(res_anom) == 7
+    assert res_anom[6] == {"id": 99, "ok": False, "error": "corrupt image"}
+    assert len(seen_thresholds) == 6
+    assert all(math.isclose(thr, expected_thr, rel_tol=1e-6) for thr in seen_thresholds)
+    assert len(res_anom[0]["boxes"]) == 0 and len(res_anom[5]["boxes"]) == 1
+    assert res_anom[5]["fallback"] == "musc"
+    assert math.isclose(res_anom[5]["scalars"]["effective_threshold"], expected_thr, abs_tol=1e-5)
+
+
+def test_plane_cam8_roi_and_white_bg_filter_scripts_execute_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Execute real Go-synced plane_cam8_roi_preprocess & white_bg_box_filter scripts across edge cases."""
+    import re
+
+    from trainmaster_trainer.prelabel import tm_cv
+
+    class _FakeArray:
+        """Minimal 1D/2D/3D pure-Python numeric/bool array faithfully backing the two OpenCV scripts."""
+
+        def __init__(self, data: list[Any], shape: tuple[int, ...]) -> None:
+            self.data = data
+            self.shape = tuple(int(s) for s in shape)
+
+        @property
+        def size(self) -> int:
+            return math.prod(self.shape) if self.shape else 0
+
+        def copy(self) -> _FakeArray:
+            if len(self.shape) == 1:
+                return _FakeArray(list(self.data), self.shape)
+            if len(self.shape) == 2:
+                return _FakeArray([list(row) for row in self.data], self.shape)
+            return _FakeArray([[list(px) for px in row] for row in self.data], self.shape)
+
+        def _flat(self) -> list[Any]:
+            if len(self.shape) == 1:
+                return list(self.data)
+            if len(self.shape) == 2:
+                return [v for row in self.data for v in row]
+            return [c for row in self.data for px in row for c in px]
+
+        def _elem_op(self, other: Any, fn: Any) -> _FakeArray:
+            if len(self.shape) == 1:
+                if isinstance(other, _FakeArray):
+                    return _FakeArray(
+                        [fn(a, b) for a, b in zip(self.data, other.data, strict=True)],
+                        self.shape,
+                    )
+                return _FakeArray([fn(a, other) for a in self.data], self.shape)
+            assert len(self.shape) == 2
+            if isinstance(other, _FakeArray):
+                return _FakeArray(
+                    [
+                        [fn(a, b) for a, b in zip(r1, r2, strict=True)]
+                        for r1, r2 in zip(self.data, other.data, strict=True)
+                    ],
+                    self.shape,
+                )
+            return _FakeArray([[fn(a, other) for a in row] for row in self.data], self.shape)
+
+        def __ge__(self, other: Any) -> _FakeArray:
+            return self._elem_op(other, lambda a, b: a >= b)
+
+        def __gt__(self, other: Any) -> _FakeArray:
+            return self._elem_op(other, lambda a, b: a > b)
+
+        def __lt__(self, other: Any) -> _FakeArray:
+            return self._elem_op(other, lambda a, b: a < b)
+
+        def __and__(self, other: _FakeArray) -> _FakeArray:
+            return self._elem_op(other, lambda a, b: bool(a) and bool(b))
+
+        def __or__(self, other: _FakeArray) -> _FakeArray:
+            return self._elem_op(other, lambda a, b: bool(a) or bool(b))
+
+        def __invert__(self) -> _FakeArray:
+            return self._elem_op(None, lambda a, _: not bool(a))
+
+        def astype(self, _dtype: Any) -> _FakeArray:
+            return self._elem_op(None, lambda a, _: int(bool(a)) if isinstance(a, bool) else int(a))
+
+        def __mul__(self, other: Any) -> _FakeArray:
+            return self._elem_op(other, lambda a, b: a * b)
+
+        def __getitem__(self, key: Any) -> Any:
+            if len(self.shape) == 1:
+                if isinstance(key, slice):
+                    sub = self.data[key]
+                    return _FakeArray(sub, (len(sub),))
+                return self.data[int(key)]
+            if isinstance(key, tuple):
+                r_key, c_key = key[0], key[1]
+                if isinstance(r_key, _FakeArray):
+                    rows = [self.data[int(i)] for i in r_key.data]
+                elif isinstance(r_key, slice):
+                    rows = self.data[r_key]
+                else:
+                    rows = [self.data[int(r_key)]]
+                if isinstance(c_key, slice):
+                    sliced = [row[c_key] for row in rows]
+                else:
+                    sliced = [[row[int(c_key)]] for row in rows]
+                nh = len(sliced)
+                nw = len(sliced[0]) if nh > 0 else 0
+                if len(self.shape) == 3:
+                    return _FakeArray(sliced, (nh, nw, self.shape[2]))
+                return _FakeArray(sliced, (nh, nw))
+            raise TypeError(f"unsupported index: {key!r}")
+
+    def _np_mean(arr: _FakeArray, axis: int | None = None) -> Any:
+        if axis is None:
+            flat = [float(v) for v in arr._flat()]
+            return sum(flat) / len(flat) if flat else 0.0
+        assert len(arr.shape) == 2
+        if axis == 1:
+            return _FakeArray(
+                [sum(float(v) for v in row) / max(1, len(row)) for row in arr.data],
+                (arr.shape[0],),
+            )
+        assert axis == 0
+        h, w = arr.shape
+        return _FakeArray(
+            [sum(float(arr.data[r][c]) for r in range(h)) / max(1, h) for c in range(w)],
+            (w,),
+        )
+
+    def _np_sum(arr: _FakeArray, axis: int = 0) -> _FakeArray:
+        assert len(arr.shape) == 2 and axis == 0
+        h, w = arr.shape
+        return _FakeArray(
+            [sum(int(arr.data[r][c]) for r in range(h)) for c in range(w)],
+            (w,),
+        )
+
+    def _np_std(arr: _FakeArray) -> float:
+        flat = [float(v) for v in arr._flat()]
+        if not flat:
+            return 0.0
+        mu = sum(flat) / len(flat)
+        return math.sqrt(sum((v - mu) ** 2 for v in flat) / len(flat))
+
+    def _np_where(cond: _FakeArray) -> tuple[_FakeArray]:
+        assert len(cond.shape) == 1
+        idxs = [i for i, v in enumerate(cond.data) if bool(v)]
+        return (_FakeArray(idxs, (len(idxs),)),)
+
+    def _np_zeros(shape: tuple[int, int], dtype: Any = None) -> _FakeArray:
+        h, w = int(shape[0]), int(shape[1])
+        return _FakeArray([[0] * w for _ in range(h)], (h, w))
+
+    def _make_bgr(gray_rows: list[list[int]]) -> _FakeArray:
+        h = len(gray_rows)
+        w = len(gray_rows[0])
+        return _FakeArray([[[v, v, v] for v in row] for row in gray_rows], (h, w, 3))
+
+    def _cv2_get_structuring_element(shape: int, ksize: tuple[int, int]) -> list[tuple[int, int]]:
+        kw, kh = int(ksize[0]), int(ksize[1])
+        rx, ry = kw // 2, kh // 2
+        offsets: list[tuple[int, int]] = []
+        for dy in range(-ry, ry + 1):
+            if (
+                shape == 2 and rx > 0 and ry > 0
+            ):  # MORPH_ELLIPSE (matches OpenCV cvRound half-width)
+                max_dx = int(round(rx * math.sqrt(max(0.0, 1.0 - (dy * dy) / float(ry * ry)))))
+            else:
+                max_dx = rx
+            for dx in range(-max_dx, max_dx + 1):
+                offsets.append((dy, dx))
+        return offsets
+
+    def _cv2_morphology_ex(src: _FakeArray, op: int, kernel: list[tuple[int, int]]) -> _FakeArray:
+        assert op == 3  # MORPH_CLOSE: dilate then erode
+        h, w = src.shape
+        dil = [[0] * w for _ in range(h)]
+        for r in range(h):
+            row = src.data[r]
+            for c in range(w):
+                if row[c] > 0:
+                    for dy, dx in kernel:
+                        nr, nc = r + dy, c + dx
+                        if 0 <= nr < h and 0 <= nc < w:
+                            dil[nr][nc] = 255
+        out = [[0] * w for _ in range(h)]
+        for r in range(h):
+            drow = dil[r]
+            for c in range(w):
+                if drow[c] == 0:
+                    continue
+                ok = True
+                for dy, dx in kernel:
+                    nr, nc = r + dy, c + dx
+                    if 0 <= nr < h and 0 <= nc < w and dil[nr][nc] == 0:
+                        ok = False
+                        break
+                if ok:
+                    out[r][c] = 255
+        return _FakeArray(out, (h, w))
+
+    def _cv2_find_contours(
+        bin_img: _FakeArray, mode: int, _method: int
+    ) -> tuple[list[list[tuple[int, int]]], None]:
+        assert mode == 0  # RETR_EXTERNAL
+        h, w = bin_img.shape
+        # 4-connected flood-fill of exterior zero background from all frame borders.
+        ext = [[False] * w for _ in range(h)]
+        stack: list[tuple[int, int]] = []
+        for c in range(w):
+            if bin_img.data[0][c] == 0:
+                ext[0][c] = True
+                stack.append((0, c))
+            if bin_img.data[h - 1][c] == 0 and not ext[h - 1][c]:
+                ext[h - 1][c] = True
+                stack.append((h - 1, c))
+        for r in range(h):
+            if bin_img.data[r][0] == 0 and not ext[r][0]:
+                ext[r][0] = True
+                stack.append((r, 0))
+            if bin_img.data[r][w - 1] == 0 and not ext[r][w - 1]:
+                ext[r][w - 1] = True
+                stack.append((r, w - 1))
+        while stack:
+            r, c = stack.pop()
+            for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+                if 0 <= nr < h and 0 <= nc < w and not ext[nr][nc] and bin_img.data[nr][nc] == 0:
+                    ext[nr][nc] = True
+                    stack.append((nr, nc))
+        # Every non-exterior pixel belongs to a hole-filled external contour component (8-connected).
+        vis = [[False] * w for _ in range(h)]
+        contours: list[list[tuple[int, int]]] = []
+        for r in range(h):
+            for c in range(w):
+                if ext[r][c] or vis[r][c]:
+                    continue
+                comp: list[tuple[int, int]] = []
+                q = [(r, c)]
+                vis[r][c] = True
+                while q:
+                    cr, cc = q.pop()
+                    comp.append((cr, cc))
+                    for dr in (-1, 0, 1):
+                        for dc in (-1, 0, 1):
+                            if dr == 0 and dc == 0:
+                                continue
+                            nr, nc = cr + dr, cc + dc
+                            if 0 <= nr < h and 0 <= nc < w and not ext[nr][nc] and not vis[nr][nc]:
+                                vis[nr][nc] = True
+                                q.append((nr, nc))
+                contours.append(comp)
+        return contours, None
+
+    def _cv2_contour_area(contour: list[tuple[int, int]]) -> float:
+        return float(len(contour))
+
+    def _cv2_draw_contours(
+        dst: _FakeArray,
+        contours: list[list[tuple[int, int]]],
+        idx: int,
+        color: int,
+        thickness: int = -1,
+    ) -> _FakeArray:
+        assert thickness == -1
+        targets = contours if idx < 0 else [contours[idx]]
+        for comp in targets:
+            for r, c in comp:
+                dst.data[r][c] = int(color)
+        return dst
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.uint8 = "uint8"  # type: ignore[attr-defined]
+    fake_np.mean = _np_mean  # type: ignore[attr-defined]
+    fake_np.sum = _np_sum  # type: ignore[attr-defined]
+    fake_np.std = _np_std  # type: ignore[attr-defined]
+    fake_np.where = _np_where  # type: ignore[attr-defined]
+    fake_np.zeros = _np_zeros  # type: ignore[attr-defined]
+
+    fake_cv2 = types.ModuleType("cv2")
+    fake_cv2.COLOR_BGR2GRAY = 6  # type: ignore[attr-defined]
+    fake_cv2.MORPH_RECT = 0  # type: ignore[attr-defined]
+    fake_cv2.MORPH_ELLIPSE = 2  # type: ignore[attr-defined]
+    fake_cv2.MORPH_CLOSE = 3  # type: ignore[attr-defined]
+    fake_cv2.RETR_EXTERNAL = 0  # type: ignore[attr-defined]
+    fake_cv2.CHAIN_APPROX_SIMPLE = 2  # type: ignore[attr-defined]
+    fake_cv2.FILLED = -1  # type: ignore[attr-defined]
+    fake_cv2.cvtColor = lambda img, _code: _FakeArray(  # type: ignore[attr-defined]
+        [[int(px[0]) for px in row] for row in img.data],
+        (img.shape[0], img.shape[1]),
+    )
+    fake_cv2.getStructuringElement = _cv2_get_structuring_element  # type: ignore[attr-defined]
+    fake_cv2.morphologyEx = _cv2_morphology_ex  # type: ignore[attr-defined]
+    fake_cv2.findContours = _cv2_find_contours  # type: ignore[attr-defined]
+    fake_cv2.contourArea = _cv2_contour_area  # type: ignore[attr-defined]
+    fake_cv2.drawContours = _cv2_draw_contours  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    monkeypatch.setitem(sys.modules, "tm_cv", tm_cv)
+
+    repo_root = Path(__file__).resolve().parents[2]
+    merge_go = (repo_root / "backend/internal/prelabel/merge.go").read_text(encoding="utf-8")
+
+    def _compile_go_script(const_name: str) -> Any:
+        m = re.search(rf"{const_name}\s*=\s*`([^`]+)`", merge_go, re.S)
+        assert m is not None, f"missing {const_name}"
+        ns: dict[str, Any] = {}
+        exec(compile(m.group(1), f"<{const_name}>", "exec"), ns)
+        return ns["run"]
+
+    run_pre = _compile_go_script("IndustrialPlaneCam8RoiPreprocessPyCode")
+    run_filter = _compile_go_script("IndustrialWhiteBgBoxFilterPyCode")
+    ctx = tm_cv.Context(image_id=1, width=400, height=240)
+
+    # Case 1: Pure-black trigger failure frame -> intercepted, no intermediate PNG emitted.
+    black_img = _make_bgr([[2] * 320 for _ in range(220)])
+    out_black = run_pre({"image": black_img}, {}, ctx)
+    assert out_black["scalars"]["is_black_frame"] is True
+    assert out_black["scalars"]["roi_applied"] is False
+    assert "image" not in out_black and "coord_transform" not in out_black
+
+    # Case 2: camera_8 layout (400x240):
+    # - top 65% pure white (y=0..155, luma=250), plus a single noisy dust row at y=40 (must be ignored!)
+    # - centered workpiece strip at y=160..204, x=110..289 (width=180, luma=90)
+    # - full-width dark fixture base at y=205..239, x=0..399 (luma=30, must NOT widen horizontal ROI!)
+    cam8_rows = [[250] * 400 for _ in range(240)]
+    for x in range(180, 210):
+        cam8_rows[40][x] = 60  # 1-row dust speck (< 3 consecutive non-white rows)
+    for y in range(160, 205):
+        for x in range(110, 290):
+            cam8_rows[y][x] = 90
+    for y in range(205, 240):
+        for x in range(400):
+            cam8_rows[y][x] = 30
+    cam8_img = _make_bgr(cam8_rows)
+    out_cam8 = run_pre({"image": cam8_img}, {}, ctx)
+    assert out_cam8["scalars"]["is_black_frame"] is False
+    assert out_cam8["scalars"]["roi_applied"] is True
+    assert "image" in out_cam8 and "coord_transform" in out_cam8
+    tf = out_cam8["coord_transform"]
+    assert tf["type"] == "roi" and tf["src_size"] == [400, 240]
+    # Tight horizontal crop around [110-24, 290+24] = [86, 314] (width 228 << full width 400)!
+    assert out_cam8["scalars"]["roi_w"] == 228
+    assert tf["matrix"][0][2] == -86.0
+    # Vertical crop starts at 160 - 18 = 142 and ends at min(240, 205 + 28) = 233 (height 91).
+    assert out_cam8["scalars"]["roi_h"] == 91
+    assert tf["matrix"][1][2] == -142.0
+
+    # Case 2b (Issue A regression): Tilted dark base table higher on right edge than left edge.
+    # Magnet bar sits at x=120..280, y=160..195; tilted right-side base touches ONLY right edge
+    # on rows y=196..202 (plus a 1px edge transition row at y=195, x=396..399), before spanning
+    # full width at y=203..239. Must NOT leak into active_cols or pull x2 to 400!
+    tilted_rows = [[250] * 400 for _ in range(240)]
+    for y in range(160, 203):
+        for x in range(120, 280):
+            tilted_rows[y][x] = 90
+    for x in range(396, 400):
+        tilted_rows[195][x] = 40  # 1px residual transition row right above tilted table
+    for y in range(196, 203):
+        start_x = 390 - (y - 196) * 14
+        for x in range(start_x, 400):
+            tilted_rows[y][x] = 35
+    for y in range(203, 240):
+        for x in range(400):
+            tilted_rows[y][x] = 30
+    out_tilted = run_pre({"image": _make_bgr(tilted_rows)}, {}, ctx)
+    assert out_tilted["scalars"]["is_black_frame"] is False
+    assert out_tilted["scalars"]["roi_applied"] is True
+    # Tight horizontal crop around [120-24, 280+24] = [96, 304] (width 208 << 400)!
+    assert out_tilted["scalars"]["roi_w"] == 208
+    assert out_tilted["coord_transform"]["matrix"][0][2] == -96.0
+    assert out_tilted["coord_transform"]["matrix"][1][2] == -142.0
+    assert out_tilted["scalars"]["roi_h"] >= 70
+
+    # Case 2c (Issue A regression): Tall right-edge fixture/corner shadow touching x=399 alongside
+    # almost the entire magnet bar height (y=162..204, x=385..399) separated by a white gap from
+    # the centered magnet bar (x=120..280, y=160..204). Must neither collapse to full width 400
+    # nor clip the magnet bottom!
+    shadow_rows = [[250] * 400 for _ in range(240)]
+    for y in range(160, 205):
+        for x in range(120, 280):
+            shadow_rows[y][x] = 90
+    for y in range(162, 205):
+        for x in range(385, 400):
+            shadow_rows[y][x] = 180
+    for y in range(205, 240):
+        for x in range(400):
+            shadow_rows[y][x] = 30
+    out_shadow = run_pre({"image": _make_bgr(shadow_rows)}, {}, ctx)
+    assert out_shadow["scalars"]["roi_applied"] is True
+    assert out_shadow["scalars"]["roi_w"] == 208
+    assert out_shadow["coord_transform"]["matrix"][0][2] == -96.0
+    assert out_shadow["scalars"]["roi_h"] == 91
+    assert out_shadow["coord_transform"]["matrix"][1][2] == -142.0
+
+    # Case 2d (Spec 2 + bilateral edge shadows): Wide Spec 2 magnet (~63% of width = 252px on
+    # 400px canvas) + bilateral 12px dark edge shadows push row_dark_frac to 0.69 (> old 0.65).
+    # Must NOT prematurely trigger full_base and collapse to full width 400!
+    bilateral_rows = [[250] * 400 for _ in range(240)]
+    for y in range(160, 205):
+        for x in range(74, 326):  # 252px wide centered magnet
+            bilateral_rows[y][x] = 90
+        for x in range(12):
+            bilateral_rows[y][x] = 150
+        for x in range(388, 400):
+            bilateral_rows[y][x] = 150
+    for y in range(205, 240):
+        for x in range(400):
+            bilateral_rows[y][x] = 30
+    out_bilat = run_pre({"image": _make_bgr(bilateral_rows)}, {}, ctx)
+    assert out_bilat["scalars"]["roi_applied"] is True
+    assert out_bilat["scalars"]["roi_w"] == 300  # [74-24, 326+24] = [50, 350]
+    assert out_bilat["coord_transform"]["matrix"][0][2] == -50.0
+
+    # Case 2e (Gap-merge welding regression): Wide magnet (x=74..326) separated by a clean 9px
+    # white gap (x=326..334) from a tall right-edge shadow (x=335..399). Tighter gap_merge must
+    # NOT weld the magnet to the border shadow!
+    gap_rows = [[250] * 400 for _ in range(240)]
+    for y in range(160, 205):
+        for x in range(74, 326):
+            gap_rows[y][x] = 90
+        for x in range(335, 400):
+            gap_rows[y][x] = 140
+    for y in range(205, 240):
+        for x in range(400):
+            gap_rows[y][x] = 30
+    out_gap = run_pre({"image": _make_bgr(gap_rows)}, {}, ctx)
+    assert out_gap["scalars"]["roi_applied"] is True
+    assert out_gap["scalars"]["roi_w"] == 300
+    assert out_gap["coord_transform"]["matrix"][0][2] == -50.0
+
+    # Case 2f (Off-center magnet + tiny interior speck regression): A real off-center magnet
+    # touching the left edge (x=0..150) alongside a tiny 10px vertical speck (x=260..270) must
+    # NOT discard the 150px magnet in favor of the 10px speck; and a magnet sitting at x=20..200
+    # (outside border_margin=20) is treated directly as interior.
+    edge_mag_rows = [[250] * 400 for _ in range(240)]
+    for y in range(160, 205):
+        for x in range(150):
+            edge_mag_rows[y][x] = 90
+        for x in range(260, 270):
+            edge_mag_rows[y][x] = 160
+    for y in range(205, 240):
+        for x in range(400):
+            edge_mag_rows[y][x] = 30
+    out_edge_mag = run_pre({"image": _make_bgr(edge_mag_rows)}, {}, ctx)
+    assert out_edge_mag["scalars"]["roi_applied"] is True
+    assert out_edge_mag["coord_transform"]["matrix"][0][2] == 0.0
+    assert out_edge_mag["scalars"]["roi_w"] >= 174
+
+    # Case 2g (Residual edge-shadow shoulder just left of edge_w, as in real cam8 id=56218):
+    # Clean rows exclude x>=384 (edge_w=16), leaving a shoulder segment at x=374..382 (just 2px
+    # left of edge_w). border_margin=edge_w+4=20 still excludes the shoulder!
+    shoulder_rows = [[250] * 400 for _ in range(240)]
+    for y in range(160, 205):
+        for x in range(120, 280):
+            shoulder_rows[y][x] = 90
+    for y in range(175, 205):
+        for x in range(374, 383):
+            shoulder_rows[y][x] = 170
+    for y in range(195, 205):
+        for x in range(384, 400):
+            shoulder_rows[y][x] = 170
+    for y in range(205, 240):
+        for x in range(400):
+            shoulder_rows[y][x] = 30
+    out_shoulder = run_pre({"image": _make_bgr(shoulder_rows)}, {}, ctx)
+    assert out_shoulder["scalars"]["roi_applied"] is True
+    assert out_shoulder["scalars"]["roi_w"] == 208
+    assert out_shoulder["coord_transform"]["matrix"][0][2] == -96.0
+
+    # Case 3: Bright-field metallic plane (320x220, luma=175) -> zero-overhead passthrough.
+    plane_img = _make_bgr([[175] * 320 for _ in range(220)])
+    out_plane = run_pre({"image": plane_img}, {}, ctx)
+    assert out_plane["scalars"]["is_black_frame"] is False
+    assert out_plane["scalars"]["roi_applied"] is False
+    assert "image" not in out_plane
+
+    # Case 4: Short camera_9 (260x100 < min_roi_trigger_height=200) -> passthrough even with white top.
+    cam9_rows = [[250] * 260 for _ in range(60)] + [[110] * 260 for _ in range(40)]
+    out_cam9 = run_pre({"image": _make_bgr(cam9_rows)}, {}, ctx)
+    assert out_cam9["scalars"]["roi_applied"] is False and "image" not in out_cam9
+
+    # Case 5: Blank all-white frame -> passthrough (no empty crop crash).
+    white_img = _make_bgr([[252] * 320 for _ in range(220)])
+    out_white = run_pre({"image": white_img}, {}, ctx)
+    assert out_white["scalars"]["is_black_frame"] is False
+    assert out_white["scalars"]["roi_applied"] is False
+    assert "image" not in out_white
+
+    # Case 5b: Narrow broken chip (~2.7% width = 11px on 400px canvas) on camera_8 silhouette
+    # MUST be detected at y=160 (aligned white_row_frac=0.98 <-> part_rows>=0.02), not clipped!
+    chip_rows = [[250] * 400 for _ in range(220)]
+    for y in range(160, 185):
+        for x in range(195, 206):  # 11px / 400px = 2.75% dark (< old 4%, >= new 2%)
+            chip_rows[y][x] = 85
+    for y in range(185, 220):
+        for x in range(400):
+            chip_rows[y][x] = 35
+    out_chip = run_pre({"image": _make_bgr(chip_rows)}, {}, ctx)
+    assert out_chip["scalars"]["roi_applied"] is True
+    # Top of ROI must start at or above y=160 - pad_top (142), preserving the narrow chip top!
+    chip_ox = -out_chip["coord_transform"]["matrix"][0][2]
+    chip_oy = -out_chip["coord_transform"]["matrix"][1][2]
+    assert chip_oy <= 145 and chip_ox <= 195
+
+    # Case 5c: Float-string / empty-string params and 2D grayscale image do not crash pre_roi.
+    gray_cam8 = _FakeArray(cam8_rows, (240, 400))
+    out_pre_robust = run_pre(
+        {"image": gray_cam8},
+        {"pad_x": "24.0", "edge_dark_frac": "", "white_luma_thresh": "235.0"},
+        ctx,
+    )
+    assert out_pre_robust["scalars"]["roi_applied"] is True
+    assert out_pre_robust["scalars"]["roi_w"] == 228
+
+    # Case 6: white_bg_box_filter edge cases on a 100x100 canvas (top half white=250, bottom half metal=110,
+    # plus a sharp dark edge chip (20) inside a white-dominant 10x10 patch at x=40..50, y=10..20).
+    filt_rows = [[250] * 100 for _ in range(50)] + [[110] * 100 for _ in range(50)]
+    # 10 dark pixels (10% of 10x10 = 90% white > 0.88) with luma=20 -> std ~ 69 >> 18 -> MUST KEEP!
+    for x in range(40, 50):
+        filt_rows[19][x] = 20
+    filt_img = _make_bgr(filt_rows)
+
+    out_empty = run_filter({"image": filt_img, "boxes": []}, {}, ctx)
+    assert out_empty["boxes"] == [] and out_empty["scalars"] == {
+        "kept_count": 0,
+        "dropped_white_bg": 0,
+    }
+
+    in_boxes = [
+        {
+            "x1": 5,
+            "y1": 5,
+            "x2": 25,
+            "y2": 25,
+            "label": "Other",
+            "score": 0.65,
+            "source_model": "dinov2",
+        },
+        {
+            "x1": 10,
+            "y1": 60,
+            "x2": 30,
+            "y2": 80,
+            "label": "Other",
+            "score": 0.72,
+            "source_model": "dinov2",
+        },
+        {
+            "x1": 40,
+            "y1": 10,
+            "x2": 50,
+            "y2": 20,
+            "label": "Other",
+            "score": 0.58,
+            "source_model": "dinov2",
+        },
+        {
+            "x1": -10,
+            "y1": -5,
+            "x2": 10,
+            "y2": 10,
+            "label": "Other",
+            "score": 0.50,
+            "source_model": "dinov2",
+        },
+        {
+            # Swapped coords (x1 > x2, y1 > y2) over metal region -> MUST normalize & keep!
+            "x1": 35,
+            "y1": 85,
+            "x2": 15,
+            "y2": 65,
+            "label": "Other",
+            "score": 0.61,
+            "source_model": "dinov2",
+        },
+    ]
+    out_filt = run_filter({"image": filt_img, "boxes": in_boxes}, {}, ctx)
+    # Boxes 0 & 3 (pure white / clamped) dropped;
+    # Box 1 (metal), Box 2 (high-std chip), Box 4 (swapped metal) kept!
+    assert out_filt["scalars"] == {"kept_count": 3, "dropped_white_bg": 2}
+    assert [b["score"] for b in out_filt["boxes"]] == [0.72, 0.58, 0.61]
+    assert out_filt["boxes"][0]["source_model"] == "dinov2"
+    assert out_filt["max_score"] == 0.72
+
+    # Case 6b (Issue B regression): Bright overexposed camera_2/camera_3 workpiece interior
+    # (gray=252, std=0.0) enclosed by a dark perimeter ring (gray=90, 3px thick) with a 5px bright
+    # glare break in the top border (bridged by morphological close), surrounded by an outer pure-white
+    # margin (gray=250) with a tiny 2x2 dust speck.
+    bright_rows = [[250] * 120 for _ in range(100)]
+    # Dark perimeter ring x=20..99, y=15..84 (3px thick) enclosing overexposed interior (gray=252)
+    for y in range(15, 85):
+        for x in range(20, 100):
+            if y < 18 or y >= 82 or x < 23 or x >= 97:
+                bright_rows[y][x] = 90
+            else:
+                bright_rows[y][x] = 252
+    # 5px glare break in top dark border (bridged by default close_ksize=9)
+    for y in range(15, 18):
+        for x in range(58, 63):
+            bright_rows[y][x] = 250
+    # Tiny 2x2 dust speck in outer white margin at x=106..107, y=4..5 (area 4 < min_area=16)
+    for y in range(4, 6):
+        for x in range(106, 108):
+            bright_rows[y][x] = 150
+    bright_img = _make_bgr(bright_rows)
+
+    bright_boxes = [
+        # 0: Dead-center overexposed interior (white_frac=1.0, std=0.0) -> MUST KEEP (fg_overlap=1.0)
+        {"x1": 45, "y1": 35, "x2": 75, "y2": 65, "label": "Other", "score": 0.81},
+        # 1: Upper-left overexposed interior -> MUST KEEP (fg_overlap=1.0)
+        {"x1": 28, "y1": 22, "x2": 48, "y2": 42, "label": "Other", "score": 0.77},
+        # 2: Outer top-left pure white margin -> MUST DROP (fg_overlap=0.0)
+        {"x1": 0, "y1": 0, "x2": 16, "y2": 12, "label": "Other", "score": 0.68},
+        # 3: Outer bottom-right pure white margin -> MUST DROP (fg_overlap=0.0)
+        {"x1": 104, "y1": 88, "x2": 119, "y2": 99, "label": "Other", "score": 0.64},
+        # 4: Outer white margin containing tiny 2x2 dust speck (4/192=2% non-white, std~14<18) -> MUST DROP
+        {"x1": 102, "y1": 0, "x2": 118, "y2": 12, "label": "Other", "score": 0.62},
+    ]
+    out_bright = run_filter({"image": bright_img, "boxes": bright_boxes}, {}, ctx)
+    assert out_bright["scalars"] == {"kept_count": 2, "dropped_white_bg": 3}
+    assert [b["score"] for b in out_bright["boxes"]] == [0.81, 0.77]
+
+    # Verify disabling morphological close (close_ksize=0) executes cleanly and no longer bridges
+    # the 5px glare break (proving morphological closing is genuinely exercised).
+    out_noclose = run_filter(
+        {"image": bright_img, "boxes": [bright_boxes[0]]},
+        {"close_ksize": 0},
+        ctx,
+    )
+    assert out_noclose["scalars"] == {"kept_count": 0, "dropped_white_bg": 1}
+
+    # Case 6c (Issue B regression): Double-strip mirror view (camera_12/13) with two dark-bordered
+    # horizontal strips separated by a 30px pure-white gap. Both bright strip interiors MUST be kept
+    # while a white box in the empty gap between the strips MUST be dropped!
+    strip_rows = [[250] * 120 for _ in range(100)]
+    for y0, y1 in ((12, 34), (66, 88)):
+        for y in range(y0, y1):
+            for x in range(15, 105):
+                if y < y0 + 3 or y >= y1 - 3 or x < 18 or x >= 102:
+                    strip_rows[y][x] = 85
+                else:
+                    strip_rows[y][x] = 252
+    strip_img = _make_bgr(strip_rows)
+    strip_boxes = [
+        {"x1": 40, "y1": 17, "x2": 80, "y2": 29, "label": "Other", "score": 0.85},  # upper interior
+        {"x1": 40, "y1": 71, "x2": 80, "y2": 83, "label": "Other", "score": 0.82},  # lower interior
+        {
+            "x1": 40,
+            "y1": 42,
+            "x2": 80,
+            "y2": 58,
+            "label": "Other",
+            "score": 0.70,
+        },  # middle white gap
+    ]
+    out_strip = run_filter({"image": strip_img, "boxes": strip_boxes}, {}, ctx)
+    assert out_strip["scalars"] == {"kept_count": 2, "dropped_white_bg": 1}
+    assert [b["score"] for b in out_strip["boxes"]] == [0.85, 0.82]
+
+    # Case 6d: Completely blank pure-white frame (zero contours) -> drops white boxes without crashing.
+    blank_img = _make_bgr([[252] * 60 for _ in range(60)])
+    out_blank = run_filter(
+        {"image": blank_img, "boxes": [{"x1": 10, "y1": 10, "x2": 30, "y2": 30, "score": 0.55}]},
+        {},
+        ctx,
+    )
+    assert out_blank["scalars"] == {"kept_count": 0, "dropped_white_bg": 1}
+    assert out_blank["boxes"] == [] and out_blank["max_score"] == 0.0
+
+    # Case 6e: Float-string / empty-string params, score=None box, and 2D grayscale input do not crash.
+    gray_bright = _FakeArray(bright_rows, (100, 120))
+    out_flt_robust = run_filter(
+        {
+            "image": gray_bright,
+            "boxes": [
+                {"x1": 45, "y1": 35, "x2": 75, "y2": 65, "label": "Other", "score": None},
+                {"x1": 0, "y1": 0, "x2": 16, "y2": 12, "label": "Other", "score": ""},
+            ],
+        },
+        {"close_ksize": "9.0", "max_fg_overlap": "", "fg_luma_thresh": "220.0"},
+        ctx,
+    )
+    assert out_flt_robust["scalars"] == {"kept_count": 1, "dropped_white_bg": 1}
+    assert out_flt_robust["max_score"] == 0.0

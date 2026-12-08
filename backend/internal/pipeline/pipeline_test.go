@@ -2,7 +2,9 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -43,6 +45,7 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 		"builtin_parallel_ensemble_dag":           true,
 		"builtin_yolo_branch_dag":                 false,
 		"builtin_yolo_leak_triage":                true,
+		"builtin_yolo_leak_triage_plane":          true,
 	}
 	for _, spec := range specs {
 		res := ValidateGraph(spec.Graph)
@@ -221,6 +224,187 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 					}
 					if !slices.Equal(ps.RouteGuards, st.RouteGuards) {
 						t.Errorf("preset yolo_leak_triage step %d (%s) RouteGuards=%+v want %+v", i, ps.NodeKey, ps.RouteGuards, st.RouteGuards)
+					}
+				}
+			}
+		}
+		if spec.Key == "builtin_yolo_leak_triage_plane" {
+			if res.Prelabel.NeedsOKSamples {
+				t.Errorf("yolo_leak_triage_plane uses auto_bootstrap_ok=true and must NOT require external OK samples")
+			}
+			if !res.Prelabel.UsesVLM || !res.Prelabel.ProducesHeatmaps {
+				t.Errorf("yolo_leak_triage_plane should have UsesVLM=true and ProducesHeatmaps=true, got %+v", res.Prelabel)
+			}
+			steps := res.Prelabel.Steps
+			if len(steps) != 16 {
+				t.Fatalf("yolo_leak_triage_plane expected 16 compiled steps, got %d", len(steps))
+			}
+			byKey := map[string]int{}
+			for i, st := range steps {
+				byKey[st.NodeKey] = i
+				if st.Disabled {
+					t.Errorf("yolo_leak_triage_plane step %q (%s) unexpectedly disabled", st.NodeKey, st.Model)
+				}
+			}
+			// pre_roi (step 0) -> domain_1 -> yolo_1 & dino_c & VLMs must inherit ImageSourceStep = pre_roi (0).
+			preIdx := byKey["pre_roi"]
+			if preIdx != 0 || steps[preIdx].Model != NodeOpenCV {
+				t.Fatalf("pre_roi expected at step 0 (opencv), got idx=%d model=%q", preIdx, steps[preIdx].Model)
+			}
+			for _, imgConsumer := range []string{"domain_1", "yolo_1", "dino_c", "vlm_a", "vlm_b", "vlm_c"} {
+				st := steps[byKey[imgConsumer]]
+				if st.ImageSourceStep == nil || *st.ImageSourceStep != preIdx {
+					t.Errorf("%s ImageSourceStep=%v want pre_roi (%d)", imgConsumer, st.ImageSourceStep, preIdx)
+				}
+			}
+			// cv_white_filter inspects original image space directly on inverse-mapped dino_c boxes.
+			wfStep := steps[byKey["cv_white_filter"]]
+			if wfStep.ImageSourceStep != nil {
+				t.Errorf("cv_white_filter should read original image (nil ImageSourceStep), got %v", *wfStep.ImageSourceStep)
+			}
+			if wfStep.BoxesSourceStep == nil || *wfStep.BoxesSourceStep != byKey["dino_c"] {
+				t.Errorf("cv_white_filter BoxesSourceStep=%v want dino_c (%d)", wfStep.BoxesSourceStep, byKey["dino_c"])
+			}
+			if wfStep.Params["skip_if_no_boxes"] != true {
+				t.Errorf("cv_white_filter must set skip_if_no_boxes=true, got %+v", wfStep.Params)
+			}
+			preUserParams, _ := steps[preIdx].Params["user_params"].(map[string]any)
+			if edf, ok := floatParam(preUserParams, "edge_dark_frac"); !ok || edf != 0.15 {
+				t.Errorf("pre_roi user_params.edge_dark_frac=%v want 0.15", preUserParams["edge_dark_frac"])
+			}
+			wfUserParams, _ := wfStep.Params["user_params"].(map[string]any)
+			if fgThr, ok := floatParam(wfUserParams, "fg_luma_thresh"); !ok || fgThr != 220.0 {
+				t.Errorf("cv_white_filter user_params.fg_luma_thresh=%v want 220.0", wfUserParams["fg_luma_thresh"])
+			}
+			if maxOv, ok := floatParam(wfUserParams, "max_fg_overlap"); !ok || maxOv != 0.15 {
+				t.Errorf("cv_white_filter user_params.max_fg_overlap=%v want 0.15", wfUserParams["max_fg_overlap"])
+			}
+			if ck, ok := floatParam(wfUserParams, "close_ksize"); !ok || ck != 9 {
+				t.Errorf("cv_white_filter user_params.close_ksize=%v want 9", wfUserParams["close_ksize"])
+			}
+			// Verify domain_group scaling (max_clusters=64, clusters_per_folder=4) and single-model YOLO config.
+			dgParams := steps[byKey["domain_1"]].Params
+			if mc, ok := floatParam(dgParams, "max_clusters"); !ok || mc != 64 {
+				t.Errorf("domain_1 max_clusters=%v want 64", dgParams["max_clusters"])
+			}
+			if cpf, ok := floatParam(dgParams, "clusters_per_folder"); !ok || cpf != 4 {
+				t.Errorf("domain_1 clusters_per_folder=%v want 4", dgParams["clusters_per_folder"])
+			}
+			yoloParams := steps[byKey["yolo_1"]].Params
+			if c, ok := floatParam(yoloParams, "conf"); !ok || c != 0.05 {
+				t.Errorf("yolo_1 conf=%v want 0.05", yoloParams["conf"])
+			}
+			if sz, ok := floatParam(yoloParams, "imgsz"); !ok || sz != 640 {
+				t.Errorf("yolo_1 imgsz=%v want 640", yoloParams["imgsz"])
+			}
+			// Verify Bucket A confidence gate (0.65), DINOv2 de_reflection=false + MuSc fallback, no side_edge_blackhat,
+			// and Bucket C vlm_c drop_rejected=false with plane/mirror-reflection object_context.
+			if _, hasSideCV := byKey["cv_c"]; hasSideCV {
+				t.Errorf("yolo_leak_triage_plane must NOT include side_edge_blackhat cv_c")
+			}
+			gateConds := prelabel.ExtractCompiledConditions(steps[byKey["if_a_gate"]].Params)
+			if len(gateConds) != 1 || gateConds[0].SourceStepIndex != byKey["yolo_1"] || gateConds[0].SourceOutput != "max_conf" || gateConds[0].Value != "0.65" {
+				t.Errorf("if_a_gate compiled_conditions unexpected: %+v", gateConds)
+			}
+			blackConds := prelabel.ExtractCompiledConditions(steps[byKey["if_black"]].Params)
+			if len(blackConds) != 1 || blackConds[0].SourceStepIndex != preIdx || blackConds[0].SourceOutput != "is_black_frame" || blackConds[0].Operator != "is_true" {
+				t.Errorf("if_black compiled_conditions unexpected: %+v", blackConds)
+			}
+			dinoParams := steps[byKey["dino_c"]].Params
+			if dinoParams["de_reflection"] != false || dinoParams["bootstrap_fallback"] != "musc" {
+				t.Errorf("dino_c must have de_reflection=false & bootstrap_fallback=musc, got %+v", dinoParams)
+			}
+			vlmCParams := steps[byKey["vlm_c"]].Params
+			if vlmCParams["drop_rejected"] != false {
+				t.Errorf("vlm_c must have drop_rejected=false so micro-defects stay in P1 instead of P3_OK, got %+v", vlmCParams)
+			}
+			if ctxStr := strings.TrimSpace(stringParam(vlmCParams, "object_context", "")); !strings.Contains(ctxStr, "镜面") {
+				t.Errorf("vlm_c object_context should explain plane/long-side & mirror reflection, got %q", ctxStr)
+			}
+			// DINOv2 + white-bg post-filter must strictly precede all three VLM branches.
+			for _, preKey := range []string{"dino_c", "cv_white_filter"} {
+				for _, vlmKey := range []string{"vlm_a", "vlm_b", "vlm_c"} {
+					if byKey[preKey] >= byKey[vlmKey] {
+						t.Errorf("expected %s (step %d) to precede %s (step %d)", preKey, byKey[preKey], vlmKey, byKey[vlmKey])
+					}
+				}
+			}
+			// merge_final converges all 5 mutually exclusive branches with 0 RouteGuards and nil HeatmapSourceStep.
+			mf := steps[byKey["merge_final"]]
+			if len(mf.RouteGuards) != 0 || len(mf.MergeSourceSteps) != 5 || mf.HeatmapSourceStep != nil {
+				t.Errorf("merge_final unexpected: guards=%+v sources=%v hm=%v", mf.RouteGuards, mf.MergeSourceSteps, mf.HeatmapSourceStep)
+			}
+			// Exact lockstep check with prelabel.RecommendedPresets["yolo_leak_triage_plane"].
+			var matchedPreset *prelabel.WorkflowPreset
+			for i := range prelabel.RecommendedPresets {
+				if prelabel.RecommendedPresets[i].Key == "yolo_leak_triage_plane" {
+					matchedPreset = &prelabel.RecommendedPresets[i]
+					break
+				}
+			}
+			if matchedPreset == nil {
+				t.Errorf("expected prelabel.RecommendedPresets to expose yolo_leak_triage_plane")
+			} else if len(matchedPreset.Steps) != len(steps) {
+				t.Errorf("preset yolo_leak_triage_plane steps=%d want %d", len(matchedPreset.Steps), len(steps))
+			} else {
+				intPtrEq := func(a, b *int) bool {
+					if a == nil || b == nil {
+						return a == b
+					}
+					return *a == *b
+				}
+				for i, st := range steps {
+					ps := matchedPreset.Steps[i]
+					if ps.NodeKey != st.NodeKey || ps.Model != st.Model {
+						t.Errorf("preset yolo_leak_triage_plane step %d=(%s,%s) want (%s,%s)", i, ps.NodeKey, ps.Model, st.NodeKey, st.Model)
+					}
+					if !intPtrEq(ps.ImageSourceStep, st.ImageSourceStep) {
+						t.Errorf("preset yolo_leak_triage_plane step %d (%s) ImageSourceStep=%v want %v", i, ps.NodeKey, ps.ImageSourceStep, st.ImageSourceStep)
+					}
+					if !intPtrEq(ps.BoxesSourceStep, st.BoxesSourceStep) {
+						t.Errorf("preset yolo_leak_triage_plane step %d (%s) BoxesSourceStep=%v want %v", i, ps.NodeKey, ps.BoxesSourceStep, st.BoxesSourceStep)
+					}
+					if !intPtrEq(ps.HeatmapSourceStep, st.HeatmapSourceStep) {
+						t.Errorf("preset yolo_leak_triage_plane step %d (%s) HeatmapSourceStep=%v want %v", i, ps.NodeKey, ps.HeatmapSourceStep, st.HeatmapSourceStep)
+					}
+					if !slices.Equal(ps.MergeSourceSteps, st.MergeSourceSteps) {
+						t.Errorf("preset yolo_leak_triage_plane step %d (%s) MergeSourceSteps=%v want %v", i, ps.NodeKey, ps.MergeSourceSteps, st.MergeSourceSteps)
+					}
+					if !slices.Equal(ps.RouteGuards, st.RouteGuards) {
+						t.Errorf("preset yolo_leak_triage_plane step %d (%s) RouteGuards=%+v want %+v", i, ps.NodeKey, ps.RouteGuards, st.RouteGuards)
+					}
+					// Lockstep Params comparison against raw builtin Graph node Params (ignoring
+					// preset's model_id=0 placeholder on YOLO and compiled_conditions on if_else).
+					var rawNodeParams map[string]any
+					for _, nd := range spec.Graph.Nodes {
+						if nd.ID == st.NodeKey {
+							rawNodeParams = nd.Params
+							break
+						}
+					}
+					normParams := func(m map[string]any, model string) map[string]any {
+						raw, err := json.Marshal(m)
+						if err != nil {
+							t.Fatalf("marshal params step %d (%s): %v", i, st.NodeKey, err)
+						}
+						var out map[string]any
+						if err := json.Unmarshal(raw, &out); err != nil {
+							t.Fatalf("unmarshal params step %d (%s): %v", i, st.NodeKey, err)
+						}
+						if model == NodeYOLO {
+							if v, ok := out["model_id"].(float64); ok && v == 0 {
+								delete(out, "model_id")
+							}
+						}
+						if model == NodeIfElse {
+							delete(out, "compiled_conditions")
+						}
+						return out
+					}
+					gotP := normParams(ps.Params, ps.Model)
+					wantP := normParams(rawNodeParams, st.Model)
+					if !reflect.DeepEqual(gotP, wantP) {
+						t.Errorf("preset yolo_leak_triage_plane step %d (%s) Params drifted from builtin:\ngot:  %#v\nwant: %#v", i, ps.NodeKey, gotP, wantP)
 					}
 				}
 			}

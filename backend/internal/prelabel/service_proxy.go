@@ -119,6 +119,7 @@ type servedPredictResponse struct {
 	NearestOKScore  *float64       `json:"nearest_ok_score,omitempty"`
 	MaskOverlayB64  string         `json:"mask_overlay_b64,omitempty"`
 	ElapsedSeconds  float64        `json:"elapsed_seconds,omitempty"`
+	Scalars         map[string]any `json:"scalars,omitempty"`
 	Meta            map[string]any `json:"meta,omitempty"`
 }
 

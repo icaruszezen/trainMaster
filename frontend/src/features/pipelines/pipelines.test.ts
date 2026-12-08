@@ -991,6 +991,236 @@ describe("pipeline graph utilities", () => {
     expect(toggled[dinoStep.step_index].disabled).toBe(true)
     expect(toggled[cvStep.step_index].disabled).toBe(false)
   })
+
+  it("buildGraphFromPrelabelSteps round-trips 16-step yolo_leak_triage_plane DAG with pre_roi, is_black_frame, Bucket A 0.65 gate, and white_bg_box_filter", () => {
+    const steps = [
+      {
+        model: "opencv" as const,
+        title: "前处理 · 黑帧拦截 + cam8 ROI",
+        params: { code: "def run(inputs, params, ctx):\n    return {'boxes': []}\n" },
+      },
+      {
+        model: "if_else" as const,
+        title: "纯黑帧拦截",
+        params: {
+          logical_operator: "and",
+          compiled_conditions: [
+            { source_step_index: 0, source_output: "is_black_frame", operator: "is_true", value: "" },
+          ],
+        },
+      },
+      {
+        model: "box_filter" as const,
+        title: "纯黑帧隔离",
+        params: { min_score: 1.0, max_score: 1.0, max_boxes: 1, drop_rejected: true },
+        boxes_source_step: 0,
+        route_guards: [{ if_step_index: 1, branch: "true" as const }],
+      },
+      {
+        model: "domain_group" as const,
+        title: "工况分组 64",
+        params: { mode: "folder_and_visual", max_clusters: 64, clusters_per_folder: 4 },
+        image_source_step: 0,
+        route_guards: [{ if_step_index: 1, branch: "false" as const }],
+      },
+      {
+        model: "yolo" as const,
+        title: "单模型 YOLO 初筛",
+        params: { model_id: 9, conf: 0.05, imgsz: 640 },
+        image_source_step: 0,
+        route_guards: [{ if_step_index: 1, branch: "false" as const }],
+      },
+      {
+        model: "if_else" as const,
+        title: "桶 A 分流",
+        params: {
+          logical_operator: "and",
+          compiled_conditions: [
+            { source_step_index: 4, source_output: "max_conf", operator: "gte", value: "0.25" },
+          ],
+        },
+        route_guards: [{ if_step_index: 1, branch: "false" as const }],
+      },
+      {
+        model: "if_else" as const,
+        title: "桶 A 0.65 门控",
+        params: {
+          logical_operator: "and",
+          compiled_conditions: [
+            { source_step_index: 4, source_output: "max_conf", operator: "gte", value: "0.65" },
+          ],
+        },
+        route_guards: [
+          { if_step_index: 1, branch: "false" as const },
+          { if_step_index: 5, branch: "true" as const },
+        ],
+      },
+      {
+        model: "if_else" as const,
+        title: "桶 B 分流",
+        params: {
+          logical_operator: "and",
+          compiled_conditions: [
+            { source_step_index: 4, source_output: "max_conf", operator: "gte", value: "0.05" },
+          ],
+        },
+        route_guards: [
+          { if_step_index: 1, branch: "false" as const },
+          { if_step_index: 5, branch: "false" as const },
+        ],
+      },
+      {
+        model: "box_filter" as const,
+        title: "桶 A1 高信直通 P2a",
+        params: { min_score: 0.25, max_score: 1.0, max_boxes: 100, drop_rejected: true },
+        boxes_source_step: 4,
+        route_guards: [
+          { if_step_index: 1, branch: "false" as const },
+          { if_step_index: 5, branch: "true" as const },
+          { if_step_index: 6, branch: "true" as const },
+        ],
+      },
+      {
+        model: "box_filter" as const,
+        title: "桶 A2 中信过滤",
+        params: { min_score: 0.25, max_score: 1.0, max_boxes: 100, drop_rejected: true },
+        boxes_source_step: 4,
+        route_guards: [
+          { if_step_index: 1, branch: "false" as const },
+          { if_step_index: 5, branch: "true" as const },
+          { if_step_index: 6, branch: "false" as const },
+        ],
+      },
+      {
+        model: "dinov2" as const,
+        title: "桶 C DINOv2",
+        params: { auto_bootstrap_ok: true, group_by: "domain_group", de_reflection: false },
+        image_source_step: 0,
+        route_guards: [
+          { if_step_index: 1, branch: "false" as const },
+          { if_step_index: 5, branch: "false" as const },
+          { if_step_index: 7, branch: "false" as const },
+        ],
+      },
+      {
+        model: "opencv" as const,
+        title: "桶 C 白边后滤",
+        params: {
+          code: "def run(inputs, params, ctx):\n    return {'boxes': inputs['boxes']}\n",
+          skip_if_no_boxes: true,
+        },
+        boxes_source_step: 10,
+        route_guards: [
+          { if_step_index: 1, branch: "false" as const },
+          { if_step_index: 5, branch: "false" as const },
+          { if_step_index: 7, branch: "false" as const },
+        ],
+      },
+      {
+        model: "vlm" as const,
+        title: "桶 A2 中信 VLM",
+        params: {
+          mode: "review",
+          review_protocol: "context_3img",
+          drop_rejected: false,
+          preserve_labels: true,
+          use_pseudo_ok_ref: true,
+        },
+        image_source_step: 0,
+        boxes_source_step: 9,
+        route_guards: [
+          { if_step_index: 1, branch: "false" as const },
+          { if_step_index: 5, branch: "true" as const },
+          { if_step_index: 6, branch: "false" as const },
+        ],
+      },
+      {
+        model: "vlm" as const,
+        title: "桶 B 灰带 VLM",
+        params: {
+          mode: "review",
+          review_protocol: "context_3img",
+          drop_rejected: true,
+          fixed_label: "Other",
+          use_pseudo_ok_ref: true,
+        },
+        image_source_step: 0,
+        boxes_source_step: 4,
+        route_guards: [
+          { if_step_index: 1, branch: "false" as const },
+          { if_step_index: 5, branch: "false" as const },
+          { if_step_index: 7, branch: "true" as const },
+        ],
+      },
+      {
+        model: "vlm" as const,
+        title: "桶 C 不删框 VLM",
+        params: {
+          mode: "review",
+          review_protocol: "context_3img",
+          drop_rejected: false,
+          fixed_label: "Other",
+          use_pseudo_ok_ref: true,
+        },
+        image_source_step: 0,
+        boxes_source_step: 11,
+        route_guards: [
+          { if_step_index: 1, branch: "false" as const },
+          { if_step_index: 5, branch: "false" as const },
+          { if_step_index: 7, branch: "false" as const },
+        ],
+      },
+      {
+        model: "result_merge" as const,
+        title: "五路汇聚",
+        params: {
+          strategy: "concat",
+          triage_merge: true,
+          enabled_inputs: {
+            boxes_1: true,
+            boxes_2: true,
+            boxes_3: true,
+            boxes_4: true,
+            boxes_5: true,
+          },
+        },
+        merge_source_steps: [8, 12, 13, 14, 2],
+      },
+    ]
+
+    const graph = buildGraphFromPrelabelSteps(steps)
+    const val = validateGraphClient(graph)
+    expect(val.errors).toEqual([])
+    expect(val.warnings).toEqual([])
+    expect(val.valid).toBe(true)
+    expect(val.prelabel_compatible).toBe(true)
+    expect(val.prelabel.needs_ok_samples).toBe(false)
+    expect(val.prelabel.steps).toHaveLength(16)
+
+    const compiled = val.prelabel.steps
+    const preStep = compiled[0]
+    expect(preStep.model).toBe("opencv")
+    const dinoStep = compiled.find((s) => s.model === "dinov2")!
+    const whiteFilter = compiled.find((s) => s.title === "桶 C 白边后滤")!
+    const vlmA = compiled.find((s) => s.title === "桶 A2 中信 VLM")!
+    const vlmB = compiled.find((s) => s.title === "桶 B 灰带 VLM")!
+    const vlmC = compiled.find((s) => s.title === "桶 C 不删框 VLM")!
+    const finalMerge = compiled[compiled.length - 1]
+
+    expect(vlmA.route_guards).toHaveLength(3)
+    expect(vlmB.route_guards).toHaveLength(3)
+    expect(vlmC.route_guards).toHaveLength(3)
+    expect(vlmA.image_source_step).toBe(0)
+    expect(vlmC.image_source_step).toBe(0)
+    expect(whiteFilter.boxes_source_step).toBe(dinoStep.step_index)
+    expect(whiteFilter.image_source_step).toBeUndefined()
+    for (const vlm of [vlmA, vlmB, vlmC]) {
+      expect(dinoStep.step_index).toBeLessThan(vlm.step_index)
+      expect(whiteFilter.step_index).toBeLessThan(vlm.step_index)
+    }
+    expect(finalMerge.route_guards).toBeUndefined()
+    expect(finalMerge.merge_source_steps).toHaveLength(5)
+  })
 })
 
 describe("pipeline canvas interaction helpers", () => {

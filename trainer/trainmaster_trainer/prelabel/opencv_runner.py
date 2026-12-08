@@ -30,6 +30,7 @@ _RESERVED_PARAM_KEYS: frozenset[str] = frozenset(
         "prompt",
         "apply_to_ok_samples",
         "emit_output_image",
+        "skip_if_no_boxes",
         "_calibration",
     }
 )

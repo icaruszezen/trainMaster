@@ -379,6 +379,7 @@ func TestCallServicePredictAndMemoryBank(t *testing.T) {
 				Width:          64,
 				Height:         64,
 				ElapsedSeconds: 0.12,
+				Scalars:        map[string]any{"effective_threshold": 0.24},
 				Boxes: []Box{{
 					X1: 5, Y1: 6, X2: 40, Y2: 42, Label: "scratch", Score: 0.92, SourceModel: ModelGroundingDINO,
 				}},
@@ -440,6 +441,9 @@ func TestCallServicePredictAndMemoryBank(t *testing.T) {
 	}
 	if !resp.OK || len(resp.Boxes) != 1 || resp.Boxes[0].Label != "scratch" || resp.Device != "cuda:1" {
 		t.Fatalf("unexpected predict response: %+v", resp)
+	}
+	if thr, ok := resp.Scalars["effective_threshold"].(float64); !ok || thr != 0.24 {
+		t.Fatalf("expected scalars.effective_threshold=0.24, got %+v", resp.Scalars)
 	}
 
 	cal, err := svc.callServiceMemoryBank(context.Background(), ms, "tm_pl_secret", [][]byte{pngBytes, pngBytes, pngBytes})

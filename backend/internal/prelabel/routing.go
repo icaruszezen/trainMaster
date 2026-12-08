@@ -570,14 +570,28 @@ func ComputeImageTriage(
 	imageStatus string,
 ) (bucket string, riskScore float64) {
 	yoloHighThr := 0.25
+	seenHighThr := false
 	yoloLowThr := 0.05
 	hasYOLO := false
 	yoloMaxConf := 0.0
 	anomalyMaxScore := 0.0
-	anomalyBoxCount := 0
+	anomalyMaxBoxScore := 0.0
+	anomalyCalibThr := 0.0
+	anomalyMaxRelRatio := 0.0
+	anomalyHadRawBoxes := false
+	sawAnomalySnap := false
+	sawIndependentCVSnap := false
+	isBlackFrame := false
 	cvBoxCount := 0
 
 	stepKeys := resolveStepOutputKeys(steps)
+	// Map stepKey -> root anomaly stepKey so downstream deterministic post-filters
+	// (e.g. white-background OpenCV filter or box_filter on dino_c) update the surviving
+	// anomaly candidate count instead of fabricating false independent CV consensus.
+	anomalyRootByStep := make(map[int]int)
+	anomalyBoxesByRoot := make(map[int]int)
+	anomalyMaxBoxScoreByRoot := make(map[int]float64)
+
 	// Detect thresholds from pipeline steps (YOLO conf & if_else split thresholds).
 	for idx, st := range steps {
 		if st.Disabled {
@@ -603,7 +617,12 @@ func ComputeImageTriage(
 				if cond.SourceOutput == "max_conf" && (cond.Operator == "gte" || cond.Operator == "gt") {
 					if f, err := strconv.ParseFloat(strings.TrimSpace(cond.Value), 64); err == nil && f > 0 {
 						if f >= 0.15 {
-							yoloHighThr = f
+							// Take the lowest threshold >= 0.15 as the Bucket A entry boundary
+							// so inner Bucket A gates (e.g. >= 0.65 P2a bypass) never overwrite 0.25.
+							if !seenHighThr || f < yoloHighThr {
+								yoloHighThr = f
+								seenHighThr = true
+							}
 						} else if f < yoloHighThr {
 							yoloLowThr = f
 						}
@@ -611,32 +630,125 @@ func ComputeImageTriage(
 				}
 			}
 		case ModelDINOv2, ModelAnomalib, ModelMuSc:
+			anomalyRootByStep[stepKey] = stepKey
 			if len(raw) > 0 && !isStepSnapshotSkipped(stepOuts, stepKey) {
+				sawAnomalySnap = true
+				stepMaxScore := 0.0
 				if v, ok := extractConditionValue(stepOuts, nil, stepKey, "max_score"); ok {
-					if f, okF := toFloat64(v); okF && f > anomalyMaxScore {
-						anomalyMaxScore = f
+					if f, okF := toFloat64(v); okF {
+						stepMaxScore = f
+						if f > anomalyMaxScore {
+							anomalyMaxScore = f
+						}
 					}
 				}
+				if tv, okT := extractConditionValue(stepOuts, nil, stepKey, "effective_threshold"); okT {
+					if thr, okF := toFloat64(tv); okF && thr > 0 {
+						ratio := stepMaxScore / thr
+						if anomalyCalibThr <= 0 || ratio > anomalyMaxRelRatio {
+							anomalyCalibThr = thr
+							anomalyMaxRelRatio = ratio
+						}
+					}
+				}
+				cnt := 0
+				rootMaxBoxScore := 0.0
 				if bs, ok := extractStepBoxes(stepOuts, stepKey); ok {
 					for _, b := range bs {
 						if !b.Rejected {
-							anomalyBoxCount++
+							cnt++
+							if b.Score > rootMaxBoxScore {
+								rootMaxBoxScore = b.Score
+							}
 						}
 					}
+				}
+				anomalyBoxesByRoot[stepKey] = cnt
+				anomalyMaxBoxScoreByRoot[stepKey] = rootMaxBoxScore
+				if cnt > 0 {
+					anomalyHadRawBoxes = true
 				}
 			}
 		case ModelOpenCV:
 			if len(raw) > 0 && !isStepSnapshotSkipped(stepOuts, stepKey) {
-				if bs, ok := extractStepBoxes(stepOuts, stepKey); ok {
-					for _, b := range bs {
-						if !b.Rejected {
-							cvBoxCount++
+				if bf, okBF := extractConditionValue(stepOuts, nil, stepKey, "is_black_frame"); okBF {
+					if b, okB := toBoolValue(bf); okB && b {
+						isBlackFrame = true
+					}
+				}
+				isAnomalyPostFilter := false
+				if st.BoxesSourceStep != nil && *st.BoxesSourceStep >= 0 {
+					srcKey := *st.BoxesSourceStep
+					if srcKey < len(stepKeys) {
+						srcKey = stepKeys[srcKey]
+					}
+					if rootKey, okRoot := anomalyRootByStep[srcKey]; okRoot {
+						isAnomalyPostFilter = true
+						anomalyRootByStep[stepKey] = rootKey
+						keptCnt := 0
+						keptMaxBoxScore := 0.0
+						if bs, ok := extractStepBoxes(stepOuts, stepKey); ok {
+							for _, b := range bs {
+								if !b.Rejected {
+									keptCnt++
+									if b.Score > keptMaxBoxScore {
+										keptMaxBoxScore = b.Score
+									}
+								}
+							}
+						}
+						anomalyBoxesByRoot[rootKey] = keptCnt
+						anomalyMaxBoxScoreByRoot[rootKey] = keptMaxBoxScore
+					}
+				}
+				if !isAnomalyPostFilter {
+					sawIndependentCVSnap = true
+					if bs, ok := extractStepBoxes(stepOuts, stepKey); ok {
+						for _, b := range bs {
+							if !b.Rejected {
+								cvBoxCount++
+							}
 						}
 					}
 				}
 			}
+		case ModelBoxFilter:
+			if len(raw) > 0 && !isStepSnapshotSkipped(stepOuts, stepKey) && st.BoxesSourceStep != nil && *st.BoxesSourceStep >= 0 {
+				srcKey := *st.BoxesSourceStep
+				if srcKey < len(stepKeys) {
+					srcKey = stepKeys[srcKey]
+				}
+				if rootKey, okRoot := anomalyRootByStep[srcKey]; okRoot {
+					anomalyRootByStep[stepKey] = rootKey
+					keptCnt := 0
+					keptMaxBoxScore := 0.0
+					if bs, ok := extractStepBoxes(stepOuts, stepKey); ok {
+						for _, b := range bs {
+							if !b.Rejected {
+								keptCnt++
+								if b.Score > keptMaxBoxScore {
+									keptMaxBoxScore = b.Score
+								}
+							}
+						}
+					}
+					anomalyBoxesByRoot[rootKey] = keptCnt
+					anomalyMaxBoxScoreByRoot[rootKey] = keptMaxBoxScore
+				}
+			}
 		}
 	}
+
+	anomalyBoxCount := 0
+	for _, cnt := range anomalyBoxesByRoot {
+		anomalyBoxCount += cnt
+	}
+	for _, sc := range anomalyMaxBoxScoreByRoot {
+		if sc > anomalyMaxBoxScore {
+			anomalyMaxBoxScore = sc
+		}
+	}
+	anomalyFilteredOut := anomalyHadRawBoxes && anomalyBoxCount == 0
 
 	clamp01 := func(v float64) float64 {
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
@@ -654,6 +766,7 @@ func ComputeImageTriage(
 	keptCount := 0
 	hasVLMTrue := false
 	hasVLMConflict := false
+	hasVLMRejected := false
 	hasVLMNeedsReview := false
 	hasVLMError := false
 	maxVLMTrueConf := 0.0
@@ -662,7 +775,7 @@ func ComputeImageTriage(
 
 	// Only infer cross-branch consensus from box.Sources when step snapshots did not already
 	// provide explicit anomaly/CV counts, and only across non-rejected boxes' distinct model families.
-	if !dualConsensus && anomalyBoxCount == 0 && cvBoxCount == 0 {
+	if !dualConsensus && !sawAnomalySnap && !sawIndependentCVSnap {
 		for _, b := range finalBoxes {
 			if b.Rejected {
 				continue
@@ -688,6 +801,9 @@ func ComputeImageTriage(
 		if b.ReviewStatus == ReviewStatusVLMConflict {
 			hasVLMConflict = true
 		}
+		if b.ReviewStatus == ReviewStatusVLMDropped {
+			hasVLMRejected = true
+		}
 		if b.ReviewStatus == ReviewStatusNeedsReview {
 			hasVLMNeedsReview = true
 		}
@@ -707,6 +823,9 @@ func ComputeImageTriage(
 			if !b.Rejected && !b.VLM.IsDefect {
 				hasVLMConflict = true
 			}
+			if b.Rejected && !b.VLM.IsDefect {
+				hasVLMRejected = true
+			}
 		}
 		if !b.Rejected {
 			keptCount++
@@ -719,6 +838,9 @@ func ComputeImageTriage(
 		if rec.Status == ReviewStatusVLMConflict {
 			hasVLMConflict = true
 		}
+		if rec.Status == ReviewStatusVLMDropped || (!rec.IsDefect && rec.Error == "") {
+			hasVLMRejected = true
+		}
 		if rec.Status == ReviewStatusNeedsReview {
 			hasVLMNeedsReview = true
 		}
@@ -730,7 +852,7 @@ func ComputeImageTriage(
 			// P2b: VLM doubted a YOLO detection or review failed — flag for fast verification (never auto-delete).
 			return TriageBucketP2YoloFP, round4(0.40 + 0.14*(1.0-clamp01(yoloMaxConf)))
 		}
-		// P2a: YOLO + VLM consistent confirmation.
+		// P2a: YOLO + VLM consistent confirmation (or gated high-confidence bypass).
 		return TriageBucketP2YoloOK, round4(0.20 + 0.19*(1.0-clamp01(yoloMaxConf)))
 	}
 
@@ -751,7 +873,11 @@ func ComputeImageTriage(
 	if hasVLMTrue || (keptCount > 0 && !hasVLMConflict && !hasVLMNeedsReview) {
 		conf := maxVLMTrueConf
 		if conf <= 0 {
-			conf = clamp01(anomalyMaxScore)
+			if anomalyCalibThr > 0 {
+				conf = clamp01(anomalyMaxRelRatio / 2.0)
+			} else {
+				conf = clamp01(anomalyMaxScore)
+			}
 		}
 		score := 0.80 + 0.12*clamp01(conf)
 		if dualConsensus {
@@ -759,18 +885,48 @@ func ComputeImageTriage(
 		}
 		return TriageBucketP0Leak, round4(math.Min(1.0, score))
 	}
-	// Escalate to P1 only for VLM uncertainty/errors, image failures, dual-branch consensus
-	// rejected by VLM, or strongly elevated anomaly scores (avoid dumping normal 0-candidate
-	// DINOv2 images or single-branch VLM-rejected CV false positives into P1).
-	highAnomalyEscalate := (anomalyBoxCount > 0 && anomalyMaxScore >= 0.60) || (!hasAnyCandidate && anomalyMaxScore >= 0.75)
-	if hasVLMNeedsReview || hasVLMError || imageStatus == ImageFailed || dualConsensus || highAnomalyEscalate {
-		base := 0.55 + 0.24*clamp01(anomalyMaxScore)
+	// Escalate to P1 for VLM conflicts/uncertainty/errors, image/capture failures (e.g. pure-black
+	// trigger-failure frames), dual-branch consensus rejected by VLM, or calibrated anomaly hits
+	// (avoiding hardcoded 0.60 cutoffs that silently bury DINOv2-S/14 micro-defects in P3_OK,
+	// while still keeping clean 0-candidate images, post-filtered white-background FPs, and
+	// single-branch VLM-dropped OpenCV FPs in P3_OK).
+	var highAnomalyEscalate bool
+	if anomalyBoxCount > 0 {
+		if anomalyCalibThr > 0 {
+			highAnomalyEscalate = anomalyMaxRelRatio >= 0.85
+		} else {
+			highAnomalyEscalate = hasVLMConflict || hasVLMRejected || anomalyMaxScore >= 0.20 || anomalyMaxBoxScore >= 0.425
+		}
+	} else if !hasAnyCandidate && !anomalyFilteredOut {
+		if anomalyCalibThr > 0 {
+			// Require >= 2.0x effective_threshold (matching norm_conf >= 1.0 saturation) when
+			// 0 boxes survive so normal <p99 images with threshold_multiplier=0.72 whose tiny
+			// noise peaks are intentionally suppressed by min_area/min_core_ratio stay in P3_OK,
+			// while catastrophic unboxed anomalies (e.g. >70% full-part damage) still escalate.
+			highAnomalyEscalate = anomalyMaxRelRatio >= 2.0
+		} else {
+			highAnomalyEscalate = anomalyMaxScore >= 0.75
+		}
+	}
+	if hasVLMConflict || hasVLMNeedsReview || hasVLMError || imageStatus == ImageFailed || isBlackFrame || dualConsensus || highAnomalyEscalate {
+		sev := clamp01(anomalyMaxScore)
+		if anomalyCalibThr > 0 {
+			sev = clamp01(anomalyMaxRelRatio / 2.0)
+		}
+		base := 0.55 + 0.24*sev
+		if isBlackFrame && base < 0.56 {
+			base = 0.56
+		}
 		if dualConsensus && base < 0.70 {
 			base = 0.70
 		}
 		return TriageBucketP1Suspect, round4(math.Min(0.79, base))
 	}
-	return TriageBucketP3OK, round4(math.Min(0.19, 0.19*clamp01(anomalyMaxScore)))
+	p3Factor := clamp01(anomalyMaxScore)
+	if anomalyCalibThr > 0 {
+		p3Factor = clamp01(anomalyMaxRelRatio / 2.0)
+	}
+	return TriageBucketP3OK, round4(math.Min(0.19, 0.19*p3Factor))
 }
 
 // computeTriageForJob computes and persists triage_bucket & risk_score across

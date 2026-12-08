@@ -10,10 +10,13 @@ import (
 	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/database/dbtest"
+	"github.com/icaruszezen/trainmaster/backend/internal/storage"
 )
 
 func TestBuildContextThreeImagesExpandMinCropAndSameRelRegionOK(t *testing.T) {
@@ -605,6 +608,228 @@ func TestComputeImageTriageStepIndexResolution(t *testing.T) {
 	}
 }
 
+func TestPlaneMultiModalTriageBucketAGateCalibratedEscalationAndPostFilter(t *testing.T) {
+	var preset *WorkflowPreset
+	for i := range RecommendedPresets {
+		if RecommendedPresets[i].Key == "yolo_leak_triage_plane" {
+			preset = &RecommendedPresets[i]
+			break
+		}
+	}
+	if preset == nil {
+		t.Fatal("missing yolo_leak_triage_plane in RecommendedPresets")
+	}
+	rawSteps := make([]PipelineStep, len(preset.Steps))
+	for i, ps := range preset.Steps {
+		rawSteps[i] = PipelineStep{
+			NodeKey:             ps.NodeKey,
+			Title:               ps.Title,
+			Model:               ps.Model,
+			Params:              ps.Params,
+			ImageSourceStep:     ps.ImageSourceStep,
+			OKSamplesSourceStep: ps.OKSamplesSourceStep,
+			ProcessOKSamples:    ps.ProcessOKSamples,
+			BoxesSourceStep:     ps.BoxesSourceStep,
+			MasksSourceStep:     ps.MasksSourceStep,
+			HeatmapSourceStep:   ps.HeatmapSourceStep,
+			PointsSourceStep:    ps.PointsSourceStep,
+			MergeSourceSteps:    ps.MergeSourceSteps,
+			MergeSourceLabels:   ps.MergeSourceLabels,
+			RouteGuards:         ps.RouteGuards,
+			Disabled:            ps.Disabled,
+		}
+	}
+	steps, err := normalizePipeline(rawSteps)
+	if err != nil {
+		t.Fatalf("normalizePipeline(yolo_leak_triage_plane): %v", err)
+	}
+	if !PipelineEnablesTriage(steps) {
+		t.Fatal("yolo_leak_triage_plane must enable 5-tier AI triage")
+	}
+	snap := func(m map[string]any) json.RawMessage {
+		b, _ := json.Marshal(m)
+		return b
+	}
+
+	// 1. Bucket A high-confidence (>= 0.65) bypasses VLM straight to P2a_YOLO_OK.
+	bAHigh, rAHigh := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.88}),
+		"12": snap(map[string]any{"model": ModelVLM, "skipped": true}),
+	}, []Box{{X1: 10, Y1: 10, X2: 50, Y2: 50, Label: "KeShang", Score: 0.88, SourceModel: ModelYOLO}}, nil, ImageDone)
+	if bAHigh != TriageBucketP2YoloOK {
+		t.Fatalf("Bucket A >=0.65 bypass got %q, want %q", bAHigh, TriageBucketP2YoloOK)
+	}
+
+	// 2. Bucket A mid-confidence (0.25 <= conf < 0.65) MUST stay in Bucket A (NOT reclassified as Bucket B
+	//    even though if_a_gate checks max_conf >= 0.65!): VLM confirm -> P2a, VLM conflict -> P2b.
+	bAMidOK, rAMidOK := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0": snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4": snap(map[string]any{"model": ModelYOLO, "max_conf": 0.45}),
+	}, []Box{{X1: 10, Y1: 10, X2: 50, Y2: 50, Label: "KeShang", Score: 0.45, ReviewStatus: ReviewStatusVLMLabeled, VLM: &VLMBoxVerdict{IsDefect: true, Confidence: 0.86}}}, nil, ImageDone)
+	if bAMidOK != TriageBucketP2YoloOK {
+		t.Fatalf("Bucket A mid-conf (0.45) VLM confirmed got %q, want %q", bAMidOK, TriageBucketP2YoloOK)
+	}
+	bAMidFP, rAMidFP := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0": snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4": snap(map[string]any{"model": ModelYOLO, "max_conf": 0.45}),
+	}, []Box{{X1: 10, Y1: 10, X2: 50, Y2: 50, Label: "KeShang", Score: 0.45, ReviewStatus: ReviewStatusVLMConflict, VLM: &VLMBoxVerdict{IsDefect: false, Confidence: 0.80, ReviewStatus: ReviewStatusVLMConflict}}}, nil, ImageDone)
+	if bAMidFP != TriageBucketP2YoloFP {
+		t.Fatalf("Bucket A mid-conf (0.45) VLM conflict got %q, want %q", bAMidFP, TriageBucketP2YoloFP)
+	}
+
+	// 3. Bucket C DINOv2-S/14 micro-defect (max_score=0.34 < 0.60, effective_threshold=0.25) survives cv_white_filter:
+	//    - VLM confirms -> P0_LEAK (without fabricating +0.06 dual-consensus bonus from post-filter!)
+	//    - VLM rejects with drop_rejected=false (vlm_conflict) -> P1_SUSPECT (NOT buried in P3_OK!)
+	//    - VLM rejects with drop_rejected=true (vlm_dropped) -> ALSO P1_SUSPECT because 0.34 >= 0.25 * 0.85!
+	dinoBox := Box{X1: 20, Y1: 20, X2: 45, Y2: 45, Label: "Other", Score: 0.68, SourceModel: ModelDINOv2}
+	bCConfirm, rCConfirm := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"10": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.34, "boxes": []Box{dinoBox}, "scalars": map[string]any{"effective_threshold": 0.25}}),
+		"11": snap(map[string]any{"model": ModelOpenCV, "max_score": 0.68, "boxes": []Box{dinoBox}}),
+	}, []Box{{X1: 20, Y1: 20, X2: 45, Y2: 45, Label: "Other", Score: 0.90, SourceModel: ModelDINOv2, Sources: []string{"dinov2", "opencv"}, ReviewStatus: ReviewStatusVLMLabeled, VLM: &VLMBoxVerdict{IsDefect: true, Confidence: 0.90}}}, nil, ImageDone)
+	if bCConfirm != TriageBucketP0Leak {
+		t.Fatalf("Bucket C VLM confirmed DINOv2 leak got %q, want %q", bCConfirm, TriageBucketP0Leak)
+	}
+	// Verify cv_white_filter did NOT fabricate dualConsensus (+0.06): 0.80 + 0.12*0.90 = 0.908 (not 0.968).
+	if rCConfirm > 0.92 {
+		t.Fatalf("cv_white_filter post-filter fabricated false dual-branch consensus bonus: score=%.4f", rCConfirm)
+	}
+
+	bCConflict, rCConflict := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"10": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.34, "boxes": []Box{dinoBox}, "scalars": map[string]any{"effective_threshold": 0.25}}),
+		"11": snap(map[string]any{"model": ModelOpenCV, "max_score": 0.68, "boxes": []Box{dinoBox}}),
+	}, []Box{{X1: 20, Y1: 20, X2: 45, Y2: 45, Label: "Other", Score: 0.68, Rejected: false, ReviewStatus: ReviewStatusVLMConflict, VLM: &VLMBoxVerdict{IsDefect: false, Confidence: 0.78, ReviewStatus: ReviewStatusVLMConflict}}}, nil, ImageDone)
+	if bCConflict != TriageBucketP1Suspect {
+		t.Fatalf("Bucket C drop_rejected=false DINOv2 micro-defect got %q, want %q", bCConflict, TriageBucketP1Suspect)
+	}
+
+	bCDropped, rCDropped := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"10": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.34, "boxes": []Box{dinoBox}, "scalars": map[string]any{"effective_threshold": 0.25}}),
+		"11": snap(map[string]any{"model": ModelOpenCV, "max_score": 0.68, "boxes": []Box{dinoBox}}),
+	}, []Box{{X1: 20, Y1: 20, X2: 45, Y2: 45, Label: "Other", Score: 0.68, Rejected: true, ReviewStatus: ReviewStatusVLMDropped}}, nil, ImageDone)
+	if bCDropped != TriageBucketP1Suspect {
+		t.Fatalf("Bucket C drop_rejected=true DINOv2 calibrated hit (0.34 >= 0.85*0.25) got %q, want %q", bCDropped, TriageBucketP1Suspect)
+	}
+
+	// 4. Bucket C white-background FP filtered out by cv_white_filter (dino_c had 1 box, cv_white_filter dropped to 0) -> MUST go to P3_OK!
+	bWhiteFiltered, rWhiteFiltered := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"10": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.34, "boxes": []Box{dinoBox}, "scalars": map[string]any{"effective_threshold": 0.25}}),
+		"11": snap(map[string]any{"model": ModelOpenCV, "max_score": 0.0, "boxes": []Box{}}),
+	}, []Box{}, nil, ImageDone)
+	if bWhiteFiltered != TriageBucketP3OK {
+		t.Fatalf("white-bg filtered Bucket C image got %q, want %q", bWhiteFiltered, TriageBucketP3OK)
+	}
+
+	// 4b. Clean 0-box Bucket C image under threshold_multiplier=0.72 (p99=0.25 -> eff_thr=0.18,
+	//     normal <p99 single-patch noise max_score=0.23 suppressed by min_area/min_core_ratio -> ratio=1.28)
+	//     MUST stay in P3_OK rather than falsely flooding P1_SUSPECT!
+	bCleanSubP99, rCleanSubP99 := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"10": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.23, "boxes": []Box{}, "scalars": map[string]any{"effective_threshold": 0.18}}),
+		"11": snap(map[string]any{"model": ModelOpenCV, "max_score": 0.0, "boxes": []Box{}, "scalars": map[string]any{"box_count": 0, "skipped_empty_boxes": true}}),
+	}, []Box{}, nil, ImageDone)
+	if bCleanSubP99 != TriageBucketP3OK || rCleanSubP99 <= 0 || rCleanSubP99 >= 0.19 {
+		t.Fatalf("clean <p99 0-box Bucket C image (ratio=1.28) got (%q, %.4f), want (%q, (0, 0.19))", bCleanSubP99, rCleanSubP99, TriageBucketP3OK)
+	}
+
+	// 4c. Catastrophic unboxed Bucket C image (e.g. >70% full-part oxidation dropped by max_box_frac,
+	//     max_score=0.40 >= 2.0*0.18) MUST still escalate to P1_SUSPECT.
+	bExtremeUnboxed, _ := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"10": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.40, "boxes": []Box{}, "scalars": map[string]any{"effective_threshold": 0.18}}),
+		"11": snap(map[string]any{"model": ModelOpenCV, "max_score": 0.0, "boxes": []Box{}, "scalars": map[string]any{"box_count": 0, "skipped_empty_boxes": true}}),
+	}, []Box{}, nil, ImageDone)
+	if bExtremeUnboxed != TriageBucketP1Suspect {
+		t.Fatalf("extreme unboxed Bucket C anomaly (ratio=2.22) got %q, want %q", bExtremeUnboxed, TriageBucketP1Suspect)
+	}
+
+	// 5. Pure-black trigger failure frame intercepted at pre_roi -> MUST be isolated in P1_SUSPECT, NEVER P3_OK!
+	blackPreSnap := snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": true, "mean_luma": 1.2}})
+	normalPreSnap := snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false, "mean_luma": 182.5}})
+	if !EvaluateIfElseConditions(map[string]json.RawMessage{"0": blackPreSnap}, nil, steps[1].Params) {
+		t.Fatal("if_black must match is_black_frame=true")
+	}
+	if EvaluateIfElseConditions(map[string]json.RawMessage{"0": normalPreSnap}, nil, steps[1].Params) {
+		t.Fatal("if_black must NOT match is_black_frame=false")
+	}
+	if EvaluateIfElseConditions(map[string]json.RawMessage{}, nil, steps[1].Params) {
+		t.Fatal("if_black must NOT match missing pre_roi snapshot")
+	}
+
+	bBlack, rBlack := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  blackPreSnap,
+		"4":  snap(map[string]any{"model": ModelYOLO, "skipped": true}),
+		"10": snap(map[string]any{"model": ModelDINOv2, "skipped": true}),
+	}, []Box{}, nil, ImageDone)
+	if bBlack != TriageBucketP1Suspect {
+		t.Fatalf("pure-black trigger failure frame got %q, want %q", bBlack, TriageBucketP1Suspect)
+	}
+
+	// Verify monotonic descending score ordering across all 5 tiers!
+	if !(rCConfirm > rCConflict && rCConflict > rBlack && rBlack > rAMidFP && rAMidFP > rAMidOK && rAMidOK > rAHigh && rAHigh > rWhiteFiltered) {
+		t.Fatalf("risk scores not monotonically ordered: P0=%.4f P1_dino=%.4f P1_black=%.4f P2b=%.4f P2a_mid=%.4f P2a_high=%.4f P3=%.4f (P1_drop=%.4f)",
+			rCConfirm, rCConflict, rBlack, rAMidFP, rAMidOK, rAHigh, rWhiteFiltered, rCDropped)
+	}
+}
+
+func TestReadOKSampleBytesFallsBackToStepImagesForPseudoOK(t *testing.T) {
+	st, err := storage.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("storage.New: %v", err)
+	}
+	svc := &Service{storage: st}
+	ctx := context.Background()
+	const (
+		jobID    int64 = 7
+		jobImgID int64 = 101
+	)
+	stepZero := 0
+
+	// 1. Pseudo-OK target image cropped by step 0 lives in step_images/ (no step_ok_images/ entry).
+	stepImgDir := filepath.Join(svc.jobDir(jobID), "step_images")
+	if err := os.MkdirAll(stepImgDir, 0o755); err != nil {
+		t.Fatalf("mkdir step_images: %v", err)
+	}
+	wantCropped := []byte("cropped-cam8-roi-png")
+	if err := os.WriteFile(filepath.Join(stepImgDir, stepOutputImageFileName(stepZero, jobImgID)), wantCropped, 0o644); err != nil {
+		t.Fatalf("write step_images: %v", err)
+	}
+	got, err := svc.readOKSampleBytes(ctx, jobID, jobImgID, 1, 999, &stepZero)
+	if err != nil {
+		t.Fatalf("readOKSampleBytes pseudo-OK fallback: %v", err)
+	}
+	if !bytes.Equal(got, wantCropped) {
+		t.Fatalf("readOKSampleBytes got %q, want %q", got, wantCropped)
+	}
+
+	// 2. When explicit step_ok_images/ exists, it takes precedence over step_images/.
+	okImgDir := filepath.Join(svc.jobDir(jobID), "step_ok_images")
+	if err := os.MkdirAll(okImgDir, 0o755); err != nil {
+		t.Fatalf("mkdir step_ok_images: %v", err)
+	}
+	wantExplicitOK := []byte("explicit-ok-step0-png")
+	if err := os.WriteFile(filepath.Join(okImgDir, stepOKImageFileName(stepZero, jobImgID)), wantExplicitOK, 0o644); err != nil {
+		t.Fatalf("write step_ok_images: %v", err)
+	}
+	gotExplicit, err := svc.readOKSampleBytes(ctx, jobID, jobImgID, 1, 999, &stepZero)
+	if err != nil {
+		t.Fatalf("readOKSampleBytes explicit ok: %v", err)
+	}
+	if !bytes.Equal(gotExplicit, wantExplicitOK) {
+		t.Fatalf("readOKSampleBytes explicit got %q, want %q", gotExplicit, wantExplicitOK)
+	}
+}
+
 func TestPseudoOKRefPoolAndBatchTriageDB(t *testing.T) {
 	db := dbtest.New(t)
 	ctx := context.Background()
@@ -614,7 +839,7 @@ func TestPseudoOKRefPoolAndBatchTriageDB(t *testing.T) {
 		VALUES ('triage_ds', 'triage_ds', 'upload') RETURNING id`).Scan(&dsID); err != nil {
 		t.Fatalf("insert dataset: %v", err)
 	}
-	const numImgs = 7
+	const numImgs = 8
 	imgIDs := make([]int64, numImgs)
 	now := time.Now().UTC()
 	for i := range imgIDs {
@@ -638,6 +863,7 @@ func TestPseudoOKRefPoolAndBatchTriageDB(t *testing.T) {
 	//   Row 3: done, 0 boxes, dinov2 max_score=0.45, position=3 -> ranks 2nd in cam0__c0
 	//   Row 4: done, 0 boxes, dinov2 max_score=0.12, position=4 -> ranks 1st in cam0__c0 (cleanest!)
 	//   Row 5: done, 0 boxes, fallback=skip (max_score=null), position=5 -> ranks 3rd (ahead of rejected-only row 2, after evaluated 0.12 & 0.45!)
+	//   Row 7: done, 0 boxes, pure-black frame (scalars.is_black_frame=true) -> MUST be excluded from pseudo-OK pool & triaged to P1!
 	// cam1__c0:
 	//   Row 6: done, 0 boxes, dinov2 max_score=0.20 -> ranks 1st in cam1__c0
 	rowsSpec := []struct {
@@ -654,6 +880,7 @@ func TestPseudoOKRefPoolAndBatchTriageDB(t *testing.T) {
 		{4, ImageDone, `[]`, `{"1":{"model":"yolo","max_conf":0.0},"5":{"model":"dinov2","max_score":0.12,"boxes":[]}}`, "cam0__c0"},
 		{5, ImageDone, `[]`, `{"1":{"model":"yolo","max_conf":0.0},"5":{"model":"dinov2","max_score":null,"boxes":[]}}`, "cam0__c0"},
 		{6, ImageDone, `[]`, `{"1":{"model":"yolo","max_conf":0.0},"5":{"model":"dinov2","max_score":0.20,"boxes":[]}}`, "cam1__c0"},
+		{7, ImageDone, `[]`, `{"0":{"model":"opencv","boxes":[],"scalars":{"is_black_frame":true}},"1":{"model":"yolo","skipped":true},"5":{"model":"dinov2","skipped":true}}`, "cam0__c0"},
 	}
 	for i, r := range rowsSpec {
 		rel := fmt.Sprintf("cam0/img_%02d.jpg", i)
@@ -672,7 +899,7 @@ func TestPseudoOKRefPoolAndBatchTriageDB(t *testing.T) {
 		t.Fatalf("selectPseudoOKRefCandidates: %v", err)
 	}
 	if len(cands) != 5 {
-		t.Fatalf("expected 5 clean non-failed candidates (excluding failed row 0 & boxed row 1), got %d: %+v", len(cands), cands)
+		t.Fatalf("expected 5 clean non-failed non-black candidates (excluding failed row 0, boxed row 1, black row 7), got %d: %+v", len(cands), cands)
 	}
 	// Interleaved by rn, domain_group: rn=1 -> [cam0:row4(0.12), cam1:row6(0.20)], rn=2 -> [cam0:row3(0.45)], rn=3 -> [cam0:row5(0-box null)], rn=4 -> [cam0:row2(rejected-only null)].
 	wantOrder := []int64{imgIDs[4], imgIDs[6], imgIDs[3], imgIDs[5], imgIDs[2]}
@@ -684,13 +911,14 @@ func TestPseudoOKRefPoolAndBatchTriageDB(t *testing.T) {
 
 	// Verify chunked batch unnest UPDATE in computeTriageForJob.
 	steps := []PipelineStep{
+		{StepIndex: 0, Model: ModelOpenCV},
 		{StepIndex: 1, Model: ModelYOLO, Params: map[string]any{"conf": 0.05}},
 		{StepIndex: 5, Model: ModelDINOv2},
 	}
 	if err := svc.computeTriageForJob(ctx, jobID, steps); err != nil {
 		t.Fatalf("computeTriageForJob: %v", err)
 	}
-	var b0, b1, b4 string
+	var b0, b1, b4, b7 string
 	var s4 float64
 	if err := db.Pool.QueryRow(ctx, `SELECT triage_bucket FROM prelabel_job_images WHERE job_id = $1 AND position = 0`, jobID).Scan(&b0); err != nil {
 		t.Fatalf("scan row 0: %v", err)
@@ -701,7 +929,162 @@ func TestPseudoOKRefPoolAndBatchTriageDB(t *testing.T) {
 	if err := db.Pool.QueryRow(ctx, `SELECT triage_bucket, risk_score FROM prelabel_job_images WHERE job_id = $1 AND position = 4`, jobID).Scan(&b4, &s4); err != nil {
 		t.Fatalf("scan row 4: %v", err)
 	}
-	if b0 != TriageBucketP1Suspect || b1 != TriageBucketP2YoloOK || b4 != TriageBucketP3OK || s4 <= 0 {
-		t.Fatalf("unexpected triage results: row0=%q row1=%q row4=%q (score=%.4f)", b0, b1, b4, s4)
+	if err := db.Pool.QueryRow(ctx, `SELECT triage_bucket FROM prelabel_job_images WHERE job_id = $1 AND position = 7`, jobID).Scan(&b7); err != nil {
+		t.Fatalf("scan row 7: %v", err)
+	}
+	if b0 != TriageBucketP1Suspect || b1 != TriageBucketP2YoloOK || b4 != TriageBucketP3OK || s4 <= 0 || b7 != TriageBucketP1Suspect {
+		t.Fatalf("unexpected triage results: row0=%q row1=%q row4=%q (score=%.4f) row7=%q", b0, b1, b4, s4, b7)
+	}
+}
+
+func TestPlaneMultiModalRoutingAndTriageEndToEndDB(t *testing.T) {
+	db := dbtest.New(t)
+	ctx := context.Background()
+
+	var preset *WorkflowPreset
+	for i := range RecommendedPresets {
+		if RecommendedPresets[i].Key == "yolo_leak_triage_plane" {
+			preset = &RecommendedPresets[i]
+			break
+		}
+	}
+	if preset == nil {
+		t.Fatal("missing yolo_leak_triage_plane preset")
+	}
+	rawSteps := make([]PipelineStep, len(preset.Steps))
+	for i, ps := range preset.Steps {
+		rawSteps[i] = PipelineStep{
+			NodeKey:             ps.NodeKey,
+			Title:               ps.Title,
+			Model:               ps.Model,
+			Params:              ps.Params,
+			ImageSourceStep:     ps.ImageSourceStep,
+			OKSamplesSourceStep: ps.OKSamplesSourceStep,
+			ProcessOKSamples:    ps.ProcessOKSamples,
+			BoxesSourceStep:     ps.BoxesSourceStep,
+			MasksSourceStep:     ps.MasksSourceStep,
+			HeatmapSourceStep:   ps.HeatmapSourceStep,
+			PointsSourceStep:    ps.PointsSourceStep,
+			MergeSourceSteps:    ps.MergeSourceSteps,
+			MergeSourceLabels:   ps.MergeSourceLabels,
+			RouteGuards:         ps.RouteGuards,
+			Disabled:            ps.Disabled,
+		}
+	}
+	steps, err := normalizePipeline(rawSteps)
+	if err != nil {
+		t.Fatalf("normalizePipeline(yolo_leak_triage_plane): %v", err)
+	}
+
+	var dsID int64
+	if err := db.Pool.QueryRow(ctx, `INSERT INTO datasets (name, dir_name, origin)
+		VALUES ('plane_ds', 'plane_ds', 'upload') RETURNING id`).Scan(&dsID); err != nil {
+		t.Fatalf("insert dataset: %v", err)
+	}
+	const numImgs = 8
+	imgIDs := make([]int64, numImgs)
+	now := time.Now().UTC()
+	for i := range imgIDs {
+		rel := fmt.Sprintf("cam8/img_%02d.jpg", i)
+		if err := db.Pool.QueryRow(ctx, `INSERT INTO dataset_images (dataset_id, rel_path, size_bytes, mod_time)
+			VALUES ($1, $2, 100, $3) RETURNING id`,
+			dsID, rel, now).Scan(&imgIDs[i]); err != nil {
+			t.Fatalf("insert dataset_image %d: %v", i, err)
+		}
+	}
+	stepsJSON, _ := json.Marshal(steps)
+	var jobID int64
+	if err := db.Pool.QueryRow(ctx, `INSERT INTO prelabel_jobs (name, status, pipeline)
+		VALUES ('plane_triage_e2e', 'running', $1::jsonb) RETURNING id`, stepsJSON).Scan(&jobID); err != nil {
+		t.Fatalf("insert prelabel_job: %v", err)
+	}
+
+	// 8 archetypes covering every branch of yolo_leak_triage_plane:
+	//   0: pure-black frame -> P1_SUSPECT, excluded from pseudo-OK pool
+	//   1: Bucket A1 (YOLO 0.88 >= 0.65, skips vlm_a) -> P2a_YOLO_OK
+	//   2: Bucket A2 (YOLO 0.45, vlm_a confirms) -> P2a_YOLO_OK
+	//   3: Bucket A2 (YOLO 0.45, vlm_a conflicts) -> P2b_YOLO_FP
+	//   4: Bucket B (YOLO 0.14, vlm_b confirms) -> P0_LEAK
+	//   5: Bucket C (DINOv2 0.30/eff=0.22, cv_white_filter keeps, vlm_c drop_rejected=false rejects) -> P1_SUSPECT
+	//   6: Bucket C (DINOv2 0.34/eff=0.22, cv_white_filter drops to 0) -> P3_OK, eligible as pseudo-OK
+	//   7: Bucket C (DINOv2 0.23/eff=0.18, 0 boxes <p99) -> P3_OK, cleanest pseudo-OK
+	rows := []struct {
+		pos        int
+		boxes      string
+		stepOuts   string
+		wantBucket string
+	}{
+		{
+			0, `[]`,
+			`{"0":{"model":"opencv","boxes":[],"scalars":{"is_black_frame":true}},"4":{"model":"yolo","skipped":true},"10":{"model":"dinov2","skipped":true}}`,
+			TriageBucketP1Suspect,
+		},
+		{
+			1, `[{"x1":10,"y1":10,"x2":50,"y2":50,"label":"KeShang","score":0.88,"source_model":"yolo"}]`,
+			`{"0":{"model":"opencv","boxes":[],"scalars":{"is_black_frame":false}},"4":{"model":"yolo","max_conf":0.88},"12":{"model":"vlm","skipped":true}}`,
+			TriageBucketP2YoloOK,
+		},
+		{
+			2, `[{"x1":10,"y1":10,"x2":50,"y2":50,"label":"KeShang","score":0.45,"review_status":"vlm_labeled","vlm":{"is_defect":true,"confidence":0.87}}]`,
+			`{"0":{"model":"opencv","boxes":[],"scalars":{"is_black_frame":false}},"4":{"model":"yolo","max_conf":0.45}}`,
+			TriageBucketP2YoloOK,
+		},
+		{
+			3, `[{"x1":10,"y1":10,"x2":50,"y2":50,"label":"KeShang","score":0.45,"review_status":"vlm_conflict","vlm":{"is_defect":false,"confidence":0.79,"review_status":"vlm_conflict"}}]`,
+			`{"0":{"model":"opencv","boxes":[],"scalars":{"is_black_frame":false}},"4":{"model":"yolo","max_conf":0.45}}`,
+			TriageBucketP2YoloFP,
+		},
+		{
+			4, `[{"x1":12,"y1":12,"x2":40,"y2":40,"label":"Other","score":0.85,"review_status":"vlm_labeled","vlm":{"is_defect":true,"confidence":0.85}}]`,
+			`{"0":{"model":"opencv","boxes":[],"scalars":{"is_black_frame":false}},"4":{"model":"yolo","max_conf":0.14}}`,
+			TriageBucketP0Leak,
+		},
+		{
+			5, `[{"x1":20,"y1":20,"x2":45,"y2":45,"label":"Other","score":0.68,"source_model":"dinov2","sources":["dinov2","opencv"],"review_status":"vlm_conflict","vlm":{"is_defect":false,"confidence":0.75,"review_status":"vlm_conflict"}}]`,
+			`{"0":{"model":"opencv","boxes":[],"scalars":{"is_black_frame":false}},"4":{"model":"yolo","max_conf":0.0},"10":{"model":"dinov2","max_score":0.30,"boxes":[{"x1":20,"y1":20,"x2":45,"y2":45,"score":0.68}],"scalars":{"effective_threshold":0.22}},"11":{"model":"opencv","max_score":0.68,"boxes":[{"x1":20,"y1":20,"x2":45,"y2":45,"score":0.68}]}}`,
+			TriageBucketP1Suspect,
+		},
+		{
+			6, `[]`,
+			`{"0":{"model":"opencv","boxes":[],"scalars":{"is_black_frame":false}},"4":{"model":"yolo","max_conf":0.0},"10":{"model":"dinov2","max_score":0.34,"boxes":[{"x1":2,"y1":2,"x2":20,"y2":20,"score":0.77}],"scalars":{"effective_threshold":0.22}},"11":{"model":"opencv","max_score":0.0,"boxes":[]}}`,
+			TriageBucketP3OK,
+		},
+		{
+			7, `[]`,
+			`{"0":{"model":"opencv","boxes":[],"scalars":{"is_black_frame":false}},"4":{"model":"yolo","max_conf":0.0},"10":{"model":"dinov2","max_score":0.23,"boxes":[],"scalars":{"effective_threshold":0.18}},"11":{"model":"opencv","max_score":0.0,"boxes":[],"scalars":{"box_count":0,"skipped_empty_boxes":true}}}`,
+			TriageBucketP3OK,
+		},
+	}
+	for i, r := range rows {
+		if _, err := db.Pool.Exec(ctx, `INSERT INTO prelabel_job_images (
+				job_id, dataset_id, image_id, position, rel_path, file_name, role, status, boxes, step_outputs, domain_group
+			) VALUES ($1, $2, $3, $4, $5, $6, 'target', 'done', $7::jsonb, $8::jsonb, 'cam8__c0')`,
+			jobID, dsID, imgIDs[i], r.pos, fmt.Sprintf("cam8/img_%02d.jpg", i), fmt.Sprintf("img_%02d.jpg", i), r.boxes, r.stepOuts); err != nil {
+			t.Fatalf("insert job image %d: %v", i, err)
+		}
+	}
+
+	svc := &Service{db: db.Pool}
+	cands, err := svc.selectPseudoOKRefCandidates(ctx, jobID)
+	if err != nil {
+		t.Fatalf("selectPseudoOKRefCandidates: %v", err)
+	}
+	// Only rows 7 (0.23) and 6 (0.34) qualify; black row 0 and all boxed rows 1..5 are excluded.
+	if len(cands) != 2 || cands[0].imageID != imgIDs[7] || cands[1].imageID != imgIDs[6] {
+		t.Fatalf("unexpected pseudo-OK candidates: %+v (want [%d, %d])", cands, imgIDs[7], imgIDs[6])
+	}
+
+	if err := svc.computeTriageForJob(ctx, jobID, steps); err != nil {
+		t.Fatalf("computeTriageForJob: %v", err)
+	}
+	for _, r := range rows {
+		var gotBucket string
+		if err := db.Pool.QueryRow(ctx, `SELECT triage_bucket FROM prelabel_job_images WHERE job_id = $1 AND position = $2`,
+			jobID, r.pos).Scan(&gotBucket); err != nil {
+			t.Fatalf("scan pos %d: %v", r.pos, err)
+		}
+		if gotBucket != r.wantBucket {
+			t.Errorf("pos %d triage_bucket=%q want %q", r.pos, gotBucket, r.wantBucket)
+		}
 	}
 }

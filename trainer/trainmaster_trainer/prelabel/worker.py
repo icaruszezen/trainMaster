@@ -552,6 +552,40 @@ def _musc_apply_rscin(maps: list[Any], cls_feats: Any | None, *, rscin_k: int = 
     return refined
 
 
+def _linear_percentile(sorted_vals: Sequence[float], q: float) -> float:
+    """Pure-Python linear-interpolated percentile matching numpy.percentile."""
+    n = len(sorted_vals)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(float(n - 1), (float(q) / 100.0) * float(n - 1)))
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - float(lo)
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
+def _compute_musc_fallback_threshold(
+    peaks: Sequence[float],
+    params: Mapping[str, Any] | None = None,
+) -> float:
+    """Compute adaptive MuSc fallback threshold anchored to the batch peak distribution.
+
+    DINOv2-S/14 / ViT-B/14 cosine-distance peaks typically fall in [0.10, 0.35], so a fixed
+    0.35/0.45 floor silently yields 0% recall on small subdomains. With >=2 finite peaks,
+    use max(p80, p50 * 1.25) with a tiny positive safety floor (or explicit musc_min_threshold).
+    """
+    eff = dict(params) if params else {}
+    finite_peaks = sorted(float(p) for p in peaks if math.isfinite(float(p)))
+    if len(finite_peaks) >= 2:
+        p50 = _linear_percentile(finite_peaks, 50.0)
+        p80 = _linear_percentile(finite_peaks, 80.0)
+        min_floor = max(1e-4, _param_float(eff, "musc_min_threshold", 0.0))
+        return max(p80, p50 * 1.25, min_floor)
+    return max(1e-4, _param_float(eff, "score_threshold", 0.45))
+
+
 def musc_score_batch(
     patch_grids: Sequence[Any],
     cls_feats: Any | None = None,
@@ -1304,6 +1338,7 @@ class DINOv2Runner:
             "raw_heatmap_shape": raw_hm_shape,
             "max_score": max_score,
             "aligned": did_align,
+            "scalars": {"effective_threshold": round(float(eff_thr), 6)},
         }
         if nearest_ok_idx is not None:
             res["nearest_ok_index"] = nearest_ok_idx
@@ -1408,7 +1443,7 @@ class DINOv2Runner:
                 errors[idx] = str(exc)
 
         score_maps: dict[int, Any] = {}
-        adaptive_thr = _param_float(eff, "score_threshold", 0.45)
+        adaptive_thr = max(1e-4, _param_float(eff, "score_threshold", 0.45))
         if valid_entries:
             grids = [e[4] for e in valid_entries]
             clss = np.stack([e[5] for e in valid_entries], axis=0)
@@ -1420,11 +1455,7 @@ class DINOv2Runner:
                     m = m * _build_de_reflection_mask(entry[6], m.shape[0])
                 score_maps[entry[0]] = m
                 peaks.append(float(np.max(m)))
-            if len(peaks) >= 4:
-                adaptive_thr = max(
-                    float(np.percentile(peaks, 80)),
-                    _param_float(eff, "score_threshold", 0.35),
-                )
+            adaptive_thr = _compute_musc_fallback_threshold(peaks, eff)
 
         results: list[dict[str, Any]] = []
         valid_by_idx = {e[0]: e for e in valid_entries}
@@ -1468,6 +1499,7 @@ class DINOv2Runner:
                     "raw_heatmap_shape": raw_hm_shape,
                     "max_score": max_score,
                     "fallback": "musc",
+                    "scalars": {"effective_threshold": round(float(adaptive_thr), 6)},
                 }
             )
         return results
@@ -2302,7 +2334,7 @@ class AnomalibRunner:
                 errors[idx] = str(exc)
 
         score_maps: dict[int, Any] = {}
-        adaptive_thr = _param_float(eff, "score_threshold", 0.45)
+        adaptive_thr = max(1e-4, _param_float(eff, "score_threshold", 0.45))
         if valid_entries:
             grids = [e[4] for e in valid_entries]
             clss = np.stack([e[5] for e in valid_entries], axis=0)
@@ -2314,11 +2346,7 @@ class AnomalibRunner:
                     m = m * _build_de_reflection_mask(entry[6], m.shape[0])
                 score_maps[entry[0]] = m
                 peaks.append(float(np.max(m)))
-            if len(peaks) >= 4:
-                adaptive_thr = max(
-                    float(np.percentile(peaks, 80)),
-                    _param_float(eff, "score_threshold", 0.35),
-                )
+            adaptive_thr = _compute_musc_fallback_threshold(peaks, eff)
 
         results: list[dict[str, Any]] = []
         valid_by_idx = {e[0]: e for e in valid_entries}
@@ -2362,6 +2390,7 @@ class AnomalibRunner:
                     "raw_heatmap_shape": raw_hm_shape,
                     "max_score": max_score,
                     "fallback": "musc",
+                    "scalars": {"effective_threshold": round(float(adaptive_thr), 6)},
                 }
             )
         return results
@@ -2596,6 +2625,7 @@ class AnomalibRunner:
             "raw_heatmap_shape": raw_hm_shape,
             "max_score": max_score,
             "aligned": did_align,
+            "scalars": {"effective_threshold": round(float(eff_thr), 6)},
         }
         if nearest_ok_idx is not None:
             res["nearest_ok_index"] = nearest_ok_idx

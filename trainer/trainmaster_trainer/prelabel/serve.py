@@ -900,6 +900,8 @@ class ServedModelInstance:
                 payload["nearest_ok_score"] = out["nearest_ok_score"]
             if out.get("aligned") is not None:
                 payload["aligned"] = bool(out["aligned"])
+            if out.get("scalars") is not None:
+                payload["scalars"] = out["scalars"]
             return HTTPStatus.OK, payload
         except Exception as exc:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"推理执行异常：{exc}"}

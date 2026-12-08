@@ -58,6 +58,23 @@ DEFAULT_IMAGE_TIMEOUT = 300.0
 FLUSH_COUNT = 8
 FLUSH_INTERVAL = 5.0
 # Keep HTTP result batch payloads safely below backend maxPrelabelPayloadBytes (32 MiB).
+
+
+def _as_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("0", "false", "no", "off", ""):
+        return False
+    if s in ("1", "true", "yes", "on"):
+        return True
+    return default
+
+
 MAX_FLUSH_BYTES = 12 * 1024 * 1024
 _INLINE_SPEC_MAX_BYTES = 8192
 
@@ -1186,14 +1203,15 @@ class PrelabelStepTask:
                                 flush_batch()
                             elif use_musc:
                                 active_ok_meta = []
+                                musc_chunk = max(chunk_size, min(64, min_ok))
                                 m_chunks = [
-                                    g_items[offset : offset + chunk_size]
-                                    for offset in range(0, len(g_items), chunk_size)
+                                    g_items[offset : offset + musc_chunk]
+                                    for offset in range(0, len(g_items), musc_chunk)
                                 ]
                                 if (
                                     len(m_chunks) >= 2
                                     and len(m_chunks[-1]) == 1
-                                    and chunk_size >= 3
+                                    and musc_chunk >= 3
                                 ):
                                     m_chunks[-1].insert(0, m_chunks[-2].pop())
                                 for c_i, chunk in enumerate(m_chunks):
@@ -1455,6 +1473,37 @@ class PrelabelStepTask:
                             in_boxes = item.get("boxes") or []
                             in_points = item.get("points") or []
                             input_boxes_total += len(in_boxes)
+                            if (
+                                model_key == "opencv"
+                                and _as_bool(params.get("skip_if_no_boxes"), False)
+                                and not in_boxes
+                            ):
+                                res = {
+                                    "id": item_id,
+                                    "ok": True,
+                                    "boxes": [],
+                                    "max_score": 0.0,
+                                    "scalars": {
+                                        "box_count": 0,
+                                        "skipped_empty_boxes": True,
+                                    },
+                                }
+                                item_bytes = _estimate_item_bytes(res)
+                                if batch and batch_bytes + item_bytes > MAX_FLUSH_BYTES:
+                                    flush_batch()
+                                batch.append(res)
+                                batch_bytes += item_bytes
+                                now = time.monotonic()
+                                if (
+                                    len(batch) >= FLUSH_COUNT
+                                    or batch_bytes >= MAX_FLUSH_BYTES
+                                    or now - last_flush >= FLUSH_INTERVAL
+                                ):
+                                    flush_batch()
+                                if now - last_hb >= self.progress_interval:
+                                    self._heartbeat("inferring")
+                                    last_hb = now
+                                continue
                             aux_files: list[Path] = []
                             local_hm_path: str | None = None
                             local_mask_paths: list[str] | None = None

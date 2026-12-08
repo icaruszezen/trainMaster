@@ -12,7 +12,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 )
 
-const maxPrelabelCompiledSteps = 16
+const maxPrelabelCompiledSteps = 24
 
 // NormalizeGraph returns a defensive copy of g with initialized slices/maps and
 // default handles/outputs populated where omitted.

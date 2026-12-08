@@ -1280,29 +1280,30 @@ export function ModelParamsEditor({
           </div>
           {mode !== "folder" && (
             <>
+              {mode === "folder_and_visual" && (
+                <div className="grid gap-1.5">
+                  <Label className="text-xs">单目录子簇上限 (clusters_per_folder)</Label>
+                  <NumericParamInput
+                    disabled={disabled}
+                    integer
+                    min={1}
+                    max={64}
+                    fallback={3}
+                    value={Number(params.clusters_per_folder ?? 3)}
+                    onChange={(v) => set("clusters_per_folder", v)}
+                  />
+                </div>
+              )}
               <div className="grid gap-1.5">
-                <Label className="text-xs">
-                  {mode === "folder_and_visual" ? "单目录子簇上限" : "全局最大子域数"}
-                </Label>
+                <Label className="text-xs">全局最大子域数 (max_clusters)</Label>
                 <NumericParamInput
                   disabled={disabled}
                   integer
                   min={1}
-                  max={64}
-                  fallback={mode === "folder_and_visual" ? 3 : 24}
-                  value={Number(
-                    mode === "folder_and_visual"
-                      ? (params.clusters_per_folder ?? 3)
-                      : (params.max_clusters ?? 24)
-                  )}
-                  onChange={(v) =>
-                    set(
-                      mode === "folder_and_visual"
-                        ? "clusters_per_folder"
-                        : "max_clusters",
-                      v
-                    )
-                  }
+                  max={256}
+                  fallback={24}
+                  value={Number(params.max_clusters ?? 24)}
+                  onChange={(v) => set("max_clusters", v)}
                 />
               </div>
               <div className="grid gap-1.5">

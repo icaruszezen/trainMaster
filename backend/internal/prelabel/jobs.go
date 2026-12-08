@@ -1940,6 +1940,9 @@ func (s *Service) runServedStep(ctx context.Context, jobID int64, stepIdx int, s
 		if rawHeatmapRel != "" {
 			stepSnapMap["raw_heatmap_path"] = rawHeatmapRel
 		}
+		if len(resp.Scalars) > 0 {
+			stepSnapMap["scalars"] = resp.Scalars
+		}
 		stepSnap, _ := json.Marshal(stepSnapMap)
 		storeW, storeH := resp.Width, resp.Height
 		if needsWarp || usedStepImage {
@@ -2105,7 +2108,7 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	if step.OKSamplesSourceStep != nil && *step.OKSamplesSourceStep >= 0 {
 		okSrcStep = step.OKSamplesSourceStep
 	} else if step.ImageSourceStep != nil && *step.ImageSourceStep >= 0 && *step.ImageSourceStep < len(j.Pipeline) {
-		if j.Pipeline[*step.ImageSourceStep].ProcessOKSamples {
+		if j.Pipeline[*step.ImageSourceStep].ProcessOKSamples || usePseudoOKRef {
 			okSrcStep = step.ImageSourceStep
 		}
 	}
