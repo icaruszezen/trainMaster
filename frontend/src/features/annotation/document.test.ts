@@ -142,6 +142,56 @@ describe("documentReducer", () => {
     expect(state.key).toBe("img")
   })
 
+  it("guards undo by document key and current objects when provided", () => {
+    const start = loaded(box("a"), box("b"))
+    const cleared: EditorObject[] = []
+    const afterClear = documentReducer(start, {
+      type: "change",
+      objects: cleared,
+      select: null,
+    })
+
+    // Wrong document key: ignored.
+    expect(
+      documentReducer(afterClear, {
+        type: "undo",
+        key: "other",
+        whenObjects: cleared,
+      })
+    ).toBe(afterClear)
+
+    // Matching key and objects ref: restores the cleared boxes.
+    const restored = documentReducer(afterClear, {
+      type: "undo",
+      key: "img",
+      whenObjects: cleared,
+    })
+    expect(restored.objects).toBe(start.objects)
+
+    // Clicking the same undo action a second time (after already undone): no-op.
+    expect(
+      documentReducer(restored, {
+        type: "undo",
+        key: "img",
+        whenObjects: cleared,
+      })
+    ).toBe(restored)
+
+    // After a subsequent edit, the stale clear-all undo action does not undo it.
+    const edited = documentReducer(afterClear, {
+      type: "change",
+      objects: [{ ...box("c"), uid: "c" }],
+      select: "c",
+    })
+    expect(
+      documentReducer(edited, {
+        type: "undo",
+        key: "img",
+        whenObjects: cleared,
+      })
+    ).toBe(edited)
+  })
+
   it("selects only existing objects", () => {
     const state = loaded(box("dent"))
     expect(

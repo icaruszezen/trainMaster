@@ -92,6 +92,22 @@ describe("commandForKey", () => {
     })
     expect(commandForKey(key("Delete"), pc)).toEqual({ type: "delete" })
     expect(commandForKey(key("Backspace"), pc)).toEqual({ type: "delete" })
+    expect(commandForKey(key("KeyC", { shiftKey: true }), pc)).toEqual({
+      type: "clearAll",
+    })
+    expect(commandForKey(key("KeyC", { shiftKey: true }), mac)).toEqual({
+      type: "clearAll",
+    })
+    expect(commandForKey(key("KeyC"), pc)).toBeNull()
+    expect(
+      commandForKey(key("KeyC", { ctrlKey: true, shiftKey: true }), pc)
+    ).toBeNull()
+    expect(
+      commandForKey(key("KeyC", { metaKey: true, shiftKey: true }), mac)
+    ).toBeNull()
+    expect(
+      commandForKey(key("KeyC", { altKey: true, shiftKey: true }), pc)
+    ).toBeNull()
   })
 
   it("maps digits to classes, 0 to the tenth", () => {
@@ -263,6 +279,9 @@ describe("commandForKey in the review editor", () => {
       type: "class",
       index: 0,
     })
+    expect(commandForKey(key("KeyC", { shiftKey: true }), review)).toEqual({
+      type: "clearAll",
+    })
   })
 })
 
@@ -274,6 +293,7 @@ describe("allowsRepeat", () => {
       allowsRepeat({ type: "image", direction: 1, unannotated: false })
     ).toBe(false)
     expect(allowsRepeat({ type: "negative" })).toBe(false)
+    expect(allowsRepeat({ type: "clearAll" })).toBe(false)
     expect(allowsRepeat({ type: "review", status: "approved" })).toBe(false)
   })
 })
@@ -645,6 +665,8 @@ describe("shortcutHelp", () => {
     expect(review.get("X")).toContain("需加样")
     expect(review.get("U")).toContain("待审核")
     expect(review.get("Shift+D")).toContain("待审核")
+    expect(review.get("Shift+C")).toContain("清空")
+    expect(review.get("W")).toContain("Alt")
     expect(review.has("N")).toBe(false)
     expect(shortcutHelp(false, { review: true })[0].title).toBe("审核")
 
@@ -652,5 +674,7 @@ describe("shortcutHelp", () => {
     expect(annotate.has("S")).toBe(false)
     expect(annotate.get("N")).toContain("空标注")
     expect(annotate.get("Shift+D")).toContain("未标注")
+    expect(annotate.get("Shift+C")).toContain("清空")
+    expect(annotate.get("W")).toContain("Alt")
   })
 })

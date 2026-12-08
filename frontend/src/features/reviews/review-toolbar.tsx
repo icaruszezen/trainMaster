@@ -21,6 +21,7 @@ import {
   SkipForward,
   Square,
   Tags,
+  Trash2,
   Undo2,
 } from "lucide-react"
 
@@ -49,7 +50,7 @@ import {
 } from "@/components/ui/tooltip"
 import type { SaverState } from "@/features/annotation/autosave"
 import type { ViewOptions } from "@/features/annotation/editor-common"
-import type { Tool } from "@/features/annotation/shortcuts"
+import { focusCanvas, type Tool } from "@/features/annotation/shortcuts"
 import {
   PositionField,
   SaveStatus,
@@ -99,6 +100,8 @@ type ReviewToolbarProps = {
   canRedo: boolean
   onUndo: () => void
   onRedo: () => void
+  canClearAll: boolean
+  onClearAll: () => void
   zoom: number | null
   onZoom: (direction: 1 | -1) => void
   onFit: () => void
@@ -264,6 +267,18 @@ export function ReviewToolbar(props: ReviewToolbarProps) {
           disabled={!props.canRedo}
         >
           <Redo2 />
+        </ToolButton>
+        <ToolButton
+          label="清空当前图所有框"
+          keys={["Shift+C"]}
+          onClick={(event) => {
+            focusCanvas(event.currentTarget)
+            props.onClearAll()
+          }}
+          disabled={!props.canClearAll}
+          className="enabled:hover:text-destructive"
+        >
+          <Trash2 />
         </ToolButton>
         <ToolbarSeparator />
         <ZoomControls

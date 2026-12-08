@@ -39,7 +39,11 @@ export type DocumentAction =
       select?: string | null
     }
   | { type: "select"; uid: string | null }
-  | { type: "undo" }
+  /**
+   * 撤销一步；提供 `key` / `whenObjects` 时仅在仍处于对应的文档与状态时撤销
+   * （如“清空所有框”轻提示里的撤销按钮，切图或继续编辑后不会误撤销）。
+   */
+  | { type: "undo"; key?: string; whenObjects?: EditorObject[] }
   | { type: "redo" }
 
 export const emptyDocument: DocumentState = {
@@ -108,6 +112,15 @@ export function documentReducer(
         selected: keepSelection(state.objects, action.uid),
       }
     case "undo": {
+      if (action.key !== undefined && action.key !== state.key) {
+        return state
+      }
+      if (
+        action.whenObjects !== undefined &&
+        action.whenObjects !== state.objects
+      ) {
+        return state
+      }
       const previous = state.past.at(-1)
       if (!previous) {
         return state

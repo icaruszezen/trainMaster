@@ -65,6 +65,7 @@ type ObjectPanelProps = {
   onHighlight: (uid: string | null) => void
   onChange: (uid: string, patch: Partial<AnnotationObject>) => void
   onDelete: (uid: string) => void
+  onClearAll?: () => void
 }
 
 /** 本图的框：列表（单击选中、悬停突出显示）与选中框的属性、精确坐标。 */
@@ -79,11 +80,30 @@ export function ObjectPanel({
   onHighlight,
   onChange,
   onDelete,
+  onClearAll,
 }: ObjectPanelProps) {
   const selectedObject = objects.find((object) => object.uid === selected)
   return (
     <PanelSection
       title={`本图的框（${formatNumber(objects.length)}）`}
+      action={
+        !readOnly && onClearAll ? (
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={(event) => {
+              focusCanvas(event.currentTarget)
+              onClearAll()
+            }}
+            disabled={objects.length === 0}
+            title="清空当前图上的所有框（Shift+C，可撤销）"
+            className="text-muted-foreground hover:text-destructive"
+          >
+            <Trash2 />
+            清空
+          </Button>
+        ) : undefined
+      }
       className="min-h-0"
     >
       {objects.length === 0 ? (
