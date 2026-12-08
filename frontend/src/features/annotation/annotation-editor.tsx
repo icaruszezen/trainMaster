@@ -916,6 +916,7 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
         onHighlight={setHighlight}
         onChange={(uid, patch) => change(updateObject(doc.objects, uid, patch))}
         onDelete={(uid) => change(removeObject(doc.objects, uid), null)}
+        onClearAll={boxes.clearAll}
       />
       <ImageInfo
         detail={latest ?? current}
@@ -950,6 +951,8 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
         canRedo={editable && doc.future.length > 0}
         onUndo={() => dispatch({ type: "undo" })}
         onRedo={() => dispatch({ type: "redo" })}
+        canClearAll={editable && doc.objects.length > 0}
+        onClearAll={boxes.clearAll}
         zoom={zoom}
         onZoom={(direction) => canvasRef.current?.zoom(direction)}
         onFit={() => canvasRef.current?.fit()}

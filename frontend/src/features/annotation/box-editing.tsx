@@ -208,6 +208,31 @@ export function useBoxEditing(options: BoxEditingOptions) {
     }
   }
 
+  const clearAll = () => {
+    if (!editable) {
+      return
+    }
+    setPicker(null)
+    canvasRef.current?.cancelDrawing()
+    const count = doc.objects.length
+    if (count === 0) {
+      return
+    }
+    const key = doc.key
+    const cleared: EditorObject[] = []
+    change(cleared, null)
+    toast(`已清空 ${formatNumber(count)} 个框`, {
+      duration: 4000,
+      action: {
+        label: "撤销",
+        onClick: (event) => {
+          focusCanvas(event.currentTarget)
+          dispatch({ type: "undo", key, whenObjects: cleared })
+        },
+      },
+    })
+  }
+
   /**
    * 执行框编辑与画面的命令。返回 false 时这次按键交给浏览器（不阻止默认行为），
    * {@link UNHANDLED} 表示不是这里的命令。
@@ -243,6 +268,9 @@ export function useBoxEditing(options: BoxEditingOptions) {
         if (activeObject && editable) {
           change(removeObject(doc.objects, activeObject.uid), null)
         }
+        return
+      case "clearAll":
+        clearAll()
         return
       case "cycle": {
         const uid = cycleSelection(
@@ -407,6 +435,7 @@ export function useBoxEditing(options: BoxEditingOptions) {
     activeObject,
     onCreate,
     paste,
+    clearAll,
     run,
     overlay,
   }

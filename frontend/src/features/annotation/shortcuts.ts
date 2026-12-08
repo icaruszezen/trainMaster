@@ -32,6 +32,8 @@ export type Command =
   | { type: "paste" }
   | { type: "duplicate" }
   | { type: "delete" }
+  /** 清空当前图片上的所有框（可撤销）。 */
+  | { type: "clearAll" }
   /**
    * Tab / Shift+Tab（焦点在画布上时）：依次选中下一个 / 上一个框；到头后取消
    * 选中，焦点照常移出画布。
@@ -195,6 +197,8 @@ export function commandForKey(
       return { type: "image", direction: -1, unannotated: shift }
     case "KeyD":
       return { type: "image", direction: 1, unannotated: shift }
+    case "KeyC":
+      return shift ? { type: "clearAll" } : null
     case "Equal":
     case "NumpadAdd":
       return { type: "zoom", direction: 1 }
@@ -538,7 +542,11 @@ export function shortcutHelp(
     {
       title: "画框与选择",
       items: [
-        { keys: ["W", "R"], label: "画矩形框：拖动，或先后点击两个对角" },
+        {
+          keys: ["W", "R"],
+          label:
+            "画矩形框：空白处拖动或先后点击两个对角；在已有框上可点选 / 拖动，按住 Alt 强制画框",
+        },
         { keys: ["Shift"], label: "画框时按住：画正方形" },
         {
           keys: ["Enter"],
@@ -583,6 +591,7 @@ export function shortcutHelp(
           label: "调整右边 / 下边 1 像素（加 Shift：10 像素）",
         },
         { keys: ["Delete", "Backspace"], label: "删除选中的框" },
+        { keys: ["Shift+C"], label: "清空当前图上的所有框（可撤销）" },
         {
           keys: [`${mod}+C`, `${mod}+V`],
           label:

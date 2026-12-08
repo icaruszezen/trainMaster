@@ -13,6 +13,10 @@ import {
 import { ImageOff } from "lucide-react"
 
 import { Spinner } from "@/components/ui/spinner"
+import {
+  resolveCanvasHover,
+  resolvePrimaryPointerAction,
+} from "@/features/annotation/canvas-interaction"
 import type { EditorObject } from "@/features/annotation/document"
 import {
   boxFromPoints,
@@ -23,10 +27,8 @@ import {
   clamp,
   fitBox,
   fitViewport,
-  handleAt,
   handlePoint,
   hitCandidates,
-  HANDLE_CURSORS,
   moveBox,
   pinchState,
   resizeBox,
@@ -273,6 +275,7 @@ export function AnnotationCanvas({
   const [drag, setDrag] = useState<Drag | null>(null)
   const [hover, setHover] = useState<Point | null>(null)
   const [spaceHeld, setSpaceHeld] = useState(false)
+  const [altHeld, setAltHeld] = useState(false)
   const pointers = useRef(new Map<number, Point>())
 
   // 换成其它工具或变为只读时取消正在画的框（包括两次单击画框中等待第二次
@@ -397,9 +400,19 @@ export function AnnotationCanvas({
     }
   }, [containerRef])
 
-  // 按住空格平移。
+  // 按住空格平移；画框模式下按住 Alt 忽略已有框与手柄，强制画嵌套/重叠框。
   useEffect(() => {
+    const isAltKey = (event: KeyboardEvent) =>
+      event.key === "Alt" ||
+      event.code === "AltLeft" ||
+      event.code === "AltRight"
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isAltKey(event)) {
+        if (!isTypingTarget(event.target) && !event.repeat) {
+          setAltHeld(true)
+        }
+        return
+      }
       if (
         event.code !== "Space" ||
         isTypingTarget(event.target) ||
@@ -419,9 +432,14 @@ export function AnnotationCanvas({
     const onKeyUp = (event: KeyboardEvent) => {
       if (event.code === "Space") {
         setSpaceHeld(false)
+      } else if (isAltKey(event)) {
+        setAltHeld(false)
       }
     }
-    const onBlur = () => setSpaceHeld(false)
+    const onBlur = () => {
+      setSpaceHeld(false)
+      setAltHeld(false)
+    }
     window.addEventListener("keydown", onKeyDown)
     window.addEventListener("keyup", onKeyUp)
     window.addEventListener("blur", onBlur)
@@ -567,88 +585,93 @@ export function AnnotationCanvas({
     }
 
     const point = toImage(viewport, screen)
+    const action = resolvePrimaryPointerAction({
+      viewport,
+      screen,
+      point,
+      objects: hittable(objects),
+      selected,
+      editableSelection,
+      canDraw,
+      awaitingSecondClick: drag?.kind === "draw" && drag.click,
+      altKey: event.altKey,
+      hitTolerance: HIT_TOLERANCE,
+    })
 
-    // 两次单击画框的第二次单击：松开时完成（见 onPointerUp）。按下时就完成的话，
-    // 画好框后弹出的类别选择框刚获得焦点，随后的 mousedown 就把焦点移回画布、
-    // 关掉了它，框也随之丢弃。按下同样取消（触屏与触控笔在上面已经取消，见
-    // cancelsPointerDown）。
-    if (drag?.kind === "draw" && drag.click && canDraw) {
-      event.preventDefault()
-      element.setPointerCapture(event.pointerId)
-      setDrag({
-        ...drag,
-        pointerId: event.pointerId,
-        current: drawPoint(drag.anchor, point, event.shiftKey),
-      })
-      return
-    }
-
-    // 选中框的手柄优先（两种工具都可以直接缩放刚画的框）。
-    if (editableSelection) {
-      const handle = handleAt(viewport, editableSelection, screen)
-      if (handle) {
+    switch (action.kind) {
+      case "finishClickDraw":
+        // 两次单击画框的第二次单击：松开时完成（见 onPointerUp）。按下时就完成的话，
+        // 画好框后弹出的类别选择框刚获得焦点，随后的 mousedown 就把焦点移回画布、
+        // 关掉了它，框也随之丢弃。按下同样取消（触屏与触控笔在上面已经取消，见
+        // cancelsPointerDown）。
+        if (drag?.kind === "draw") {
+          event.preventDefault()
+          element.setPointerCapture(event.pointerId)
+          setDrag({
+            ...drag,
+            pointerId: event.pointerId,
+            current: drawPoint(drag.anchor, point, event.shiftKey),
+          })
+        }
+        return
+      case "resize":
+        if (editableSelection) {
+          element.setPointerCapture(event.pointerId)
+          setDrag({
+            kind: "resize",
+            pointerId: event.pointerId,
+            uid: action.uid,
+            handle: action.handle,
+            offset: resizeGrabOffset(
+              viewport,
+              editableSelection,
+              action.handle,
+              screen
+            ),
+            original: editableSelection,
+            box: editableSelection,
+          })
+        }
+        return
+      case "draw":
         element.setPointerCapture(event.pointerId)
         setDrag({
-          kind: "resize",
+          kind: "draw",
           pointerId: event.pointerId,
-          uid: editableSelection.uid,
-          handle,
-          offset: resizeGrabOffset(viewport, editableSelection, handle, screen),
-          original: editableSelection,
-          box: editableSelection,
+          anchor: point,
+          current: point,
+          startScreen: screen,
+          click: false,
+        })
+        return
+      case "pan":
+        onSelect(null)
+        startPan()
+        return
+      case "move": {
+        if (action.uid !== selected) {
+          onSelect(action.uid)
+        }
+        const object = objects.find((o) => o.uid === action.uid)
+        if (!object) {
+          return
+        }
+        element.setPointerCapture(event.pointerId)
+        setDrag({
+          kind: "move",
+          pointerId: event.pointerId,
+          uid: action.uid,
+          start: point,
+          startScreen: screen,
+          original: object,
+          box: object,
+          moved: false,
+          wasSelected: action.wasSelected,
+          candidates: action.candidates,
         })
         return
       }
     }
-
-    if (canDraw) {
-      element.setPointerCapture(event.pointerId)
-      setDrag({
-        kind: "draw",
-        pointerId: event.pointerId,
-        anchor: point,
-        current: point,
-        startScreen: screen,
-        click: false,
-      })
-      return
-    }
-
-    const candidates = hitCandidates(
-      hittable(objects),
-      point,
-      HIT_TOLERANCE / viewport.scale
-    ).map((index) => objects[index].uid)
-    if (candidates.length === 0) {
-      onSelect(null)
-      startPan()
-      return
-    }
-    // 选中的框在光标下时继续拖动它（大框里套着小框时也能拖动大框）。
-    const target =
-      selected !== null && candidates.includes(selected)
-        ? selected
-        : candidates[0]
-    if (target !== selected) {
-      onSelect(target)
-    }
-    const object = objects.find((o) => o.uid === target)
-    if (!object) {
-      return
-    }
-    element.setPointerCapture(event.pointerId)
-    setDrag({
-      kind: "move",
-      pointerId: event.pointerId,
-      uid: target,
-      start: point,
-      startScreen: screen,
-      original: object,
-      box: object,
-      moved: false,
-      wasSelected: target === selected,
-      candidates,
-    })
   }
 
   const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -658,6 +681,9 @@ export function AnnotationCanvas({
     }
     if (event.pointerType !== "touch") {
       setHover(screen)
+      if (event.altKey !== altHeld) {
+        setAltHeld(event.altKey)
+      }
     }
     if (!drag || !viewport || !imageSize) {
       return
@@ -858,38 +884,19 @@ export function AnnotationCanvas({
   const outlineBox = drawBox ?? pendingBox ?? null
 
   const hoverImage = viewport && hover ? toImage(viewport, hover) : null
-  const hoverHandle =
-    viewport && hover && editableSelection && !drag
-      ? handleAt(viewport, editableSelection, hover)
-      : null
-  const hoverUid =
-    viewport && hoverImage && !drag && tool !== "rect"
-      ? (() => {
-          const [index] = hitCandidates(
-            hittable(shownObjects),
-            hoverImage,
-            HIT_TOLERANCE / viewport.scale
-          )
-          return index === undefined ? null : shownObjects[index].uid
-        })()
-      : null
-
-  const cursor =
-    drag?.kind === "pan" || drag?.kind === "pinch"
-      ? "grabbing"
-      : spaceHeld || tool === "pan"
-        ? "grab"
-        : drag?.kind === "resize"
-          ? HANDLE_CURSORS[drag.handle]
-          : drag?.kind === "move"
-            ? "move"
-            : hoverHandle
-              ? HANDLE_CURSORS[hoverHandle]
-              : tool === "rect" && !readOnly
-                ? "crosshair"
-                : hoverUid
-                  ? "move"
-                  : "default"
+  const { hoverUid, cursor, showCrosshair } = resolveCanvasHover({
+    viewport,
+    hover,
+    hoverImage,
+    objects: hittable(shownObjects),
+    editableSelection,
+    tool,
+    readOnly,
+    drag,
+    spaceHeld,
+    altHeld,
+    hitTolerance: HIT_TOLERANCE,
+  })
 
   const anchor = (box: Box) =>
     viewport ? screenAnchor(viewport, box, container) : null
@@ -913,14 +920,6 @@ export function AnnotationCanvas({
       v.scale >= PIXELATED_SCALE ? ("pixelated" as const) : undefined,
     filter,
   })
-
-  const showCrosshair =
-    tool === "rect" &&
-    !readOnly &&
-    hover !== null &&
-    !spaceHeld &&
-    drag?.kind !== "pan" &&
-    drag?.kind !== "pinch"
 
   const readout = (() => {
     if (outlineBox) {
