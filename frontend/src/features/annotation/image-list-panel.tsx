@@ -1,8 +1,6 @@
-import { useCallback, useRef, useState } from "react"
+import { useRef } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { ChevronLeft, ChevronRight } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
 import {
   Select,
   SelectContent,
@@ -16,6 +14,16 @@ import {
   IMAGE_LIST_PAGE_SIZE,
   imagesPageQuery,
 } from "@/features/annotation/api"
+import {
+  useImageListPage,
+  useImageListScroll,
+} from "@/features/annotation/image-list-navigation"
+import {
+  ACTIVE_IMAGE_ROW_CLASS,
+  IDLE_IMAGE_ROW_CLASS,
+  ImageListPagination,
+  ReturnToCurrentButton,
+} from "@/features/annotation/image-list-pagination"
 import { focusCanvas, preventTypeahead } from "@/features/annotation/shortcuts"
 import { hasFilters } from "@/features/annotation/workspace-params"
 import {
@@ -49,14 +57,20 @@ type ImageListPanelProps = {
   filters: ImageFilters
   onFiltersChange: (changes: Partial<ImageFilters>) => void
   currentId: number
-  /** 当前图片在筛选结果中的位置；不满足筛选条件时为 null。 */
+  /** 当前图片在筛选结果中的位置；未知时为 null。 */
   position: number | null
+  /** 当前图片是否命中当前筛选条件。 */
+  positionMatches: boolean
+  /** 筛选结果总数（来自 neighbors），用于将末尾不命中时的位置收敛到最后一页。 */
+  neighborsTotal: number | null
+  /** neighbors 查询是否仍在加载或展示上一张图/上一组筛选的占位数据。 */
+  positionPending: boolean
   onOpen: (image: DatasetImage) => void
 }
 
 /**
  * 图片列表（按固定顺序分页）：标注状态、文件名，单击打开。默认显示当前图片
- * 所在的一页，切换图片时跟着翻页。
+ * 所在的一页，切换图片时跟着翻页并居中定位。
  */
 export function ImageListPanel({
   dataset,
@@ -64,33 +78,43 @@ export function ImageListPanel({
   onFiltersChange,
   currentId,
   position,
+  positionMatches,
+  neighborsTotal,
+  positionPending,
   onOpen,
 }: ImageListPanelProps) {
-  const followPage =
-    position === null ? 0 : Math.floor(position / IMAGE_LIST_PAGE_SIZE)
   const filtersKey = JSON.stringify([filters.status, filters.label, filters.q])
-  // 手动翻页后停在那一页，直到当前图片换到了别的一页或筛选条件变了。
-  const [manual, setManual] = useState<{
-    follow: number
-    filters: string
-    page: number
-  } | null>(null)
-  const page =
-    manual && manual.follow === followPage && manual.filters === filtersKey
-      ? manual.page
-      : followPage
+  const listRef = useRef<HTMLOListElement>(null)
+  const nav = useImageListPage({
+    currentId,
+    filtersKey,
+    position,
+    neighborsTotal,
+    positionPending,
+    pageSize: IMAGE_LIST_PAGE_SIZE,
+  })
   const query = useQuery(
-    imagesPageQuery(dataset.id, filters, page * IMAGE_LIST_PAGE_SIZE)
+    imagesPageQuery(dataset.id, filters, nav.page * IMAGE_LIST_PAGE_SIZE)
   )
   const labels = useQuery(labelsQuery(dataset.id))
   const total = query.data?.total ?? 0
   const pages = Math.max(1, Math.ceil(total / IMAGE_LIST_PAGE_SIZE))
   // 这一页超出了结果的范围（如图片被删除后）：退到最后一页。占位数据是上一个
   // 查询（可能是别的筛选条件）的结果，不据此判断。
-  const lastPage = query.data && !query.isPlaceholderData ? pages - 1 : Infinity
-  if (page > lastPage) {
-    setManual({ follow: followPage, filters: filtersKey, page: lastPage })
-  }
+  nav.clampTotalPages(query.data && !query.isPlaceholderData ? pages : null)
+  const scroll = useImageListScroll({
+    listRef,
+    currentId,
+    page: nav.page,
+    followPage: nav.followPage,
+    positionMatches,
+    positionPending,
+    filtersKey,
+    items: query.data?.items,
+    itemsPlaceholder: query.isPlaceholderData,
+    locateToken: nav.locateToken,
+    manualPageToken: nav.manualPageToken,
+  })
   const statusOptions = imageStatusOptions(dataset, filters.status)
   const labelItems = labels.data?.items ?? []
   const labelMissing =
@@ -105,16 +129,6 @@ export function ImageListPanel({
       event.preventDefault()
     }
   }
-
-  const goPage = (next: number) =>
-    setManual({ follow: followPage, filters: filtersKey, page: next })
-  // 当前图片换了（或翻到了它所在的一页）时滚动到它。
-  const scrollToCurrent = useCallback(
-    (element: HTMLButtonElement | null) =>
-      element?.scrollIntoView({ block: "nearest" }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 依赖用于触发滚动
-    [currentId, page]
-  )
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
@@ -192,29 +206,43 @@ export function ImageListPanel({
             </SelectContent>
           </Select>
         </div>
-        <div className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
-          <span className="flex items-center gap-1.5">
-            {query.isFetching && <Spinner className="size-3" />}
+        <div className="flex items-center justify-between gap-1 text-xs text-muted-foreground tabular-nums">
+          <span className="flex min-w-0 items-center gap-1.5 truncate">
+            {query.isFetching && <Spinner className="size-3 shrink-0" />}
             {hasFilters(filters)
               ? `筛选出 ${formatNumber(total)} 张`
               : `共 ${formatNumber(total)} 张`}
           </span>
-          {hasFilters(filters) && (
-            <button
-              type="button"
-              className="hover:text-foreground hover:underline"
-              onClick={() =>
-                onFiltersChange({ status: "all", label: "", q: "" })
-              }
-            >
-              清除筛选
-            </button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {scroll.canReturnToCurrent && (
+              <ReturnToCurrentButton
+                followPage={nav.followPage}
+                awayFromCurrentPage={scroll.awayFromCurrentPage}
+                onClick={nav.returnToCurrent}
+              />
+            )}
+            {hasFilters(filters) && (
+              <button
+                type="button"
+                className="shrink-0 hover:text-foreground hover:underline"
+                onClick={() =>
+                  onFiltersChange({ status: "all", label: "", q: "" })
+                }
+              >
+                清除筛选
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
       <ol
-        className="min-h-0 flex-1 scrollbar-auto-hide overflow-y-auto px-1.5"
+        ref={listRef}
+        onScroll={scroll.onListScroll}
+        className={cn(
+          "min-h-0 flex-1 scrollbar-auto-hide space-y-0.5 overflow-y-auto px-1.5 py-0.5 transition-opacity",
+          query.isPlaceholderData && "opacity-65"
+        )}
         aria-label="图片"
       >
         {query.isPending &&
@@ -236,23 +264,33 @@ export function ImageListPanel({
         {query.data?.items.map((image, index) => {
           const current = image.id === currentId
           const count = image.annotation?.object_count ?? 0
+          const rowNumber =
+            scroll.displayPage * IMAGE_LIST_PAGE_SIZE + index + 1
           return (
             <li key={image.id}>
               <button
                 type="button"
-                onClick={() => onOpen(image)}
+                onClick={() => {
+                  scroll.markDirectClick(image.id)
+                  onOpen(image)
+                }}
                 aria-current={current ? "true" : undefined}
                 title={image.path}
-                ref={current ? scrollToCurrent : undefined}
+                ref={current ? scroll.setCurrentRow : undefined}
                 className={cn(
-                  "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
+                  "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
                   current
-                    ? "bg-accent font-medium text-accent-foreground"
-                    : "hover:bg-muted"
+                    ? cn(ACTIVE_IMAGE_ROW_CLASS, "font-semibold")
+                    : IDLE_IMAGE_ROW_CLASS
                 )}
               >
-                <span className="w-9 shrink-0 text-right text-[11px] text-muted-foreground tabular-nums">
-                  {formatNumber(page * IMAGE_LIST_PAGE_SIZE + index + 1)}
+                <span
+                  className={cn(
+                    "w-9 shrink-0 text-right text-[11px] tabular-nums",
+                    current ? "text-foreground/80" : "text-muted-foreground"
+                  )}
+                >
+                  {formatNumber(rowNumber)}
                 </span>
                 <span
                   className={cn(
@@ -276,29 +314,11 @@ export function ImageListPanel({
         })}
       </ol>
 
-      {pages > 1 && (
-        <div className="flex items-center justify-between border-t px-2 py-1.5 text-xs text-muted-foreground tabular-nums">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={() => goPage(page - 1)}
-            disabled={page === 0}
-            aria-label="上一页"
-          >
-            <ChevronLeft />
-          </Button>
-          第 {formatNumber(page + 1)} / {formatNumber(pages)} 页
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={() => goPage(page + 1)}
-            disabled={page >= pages - 1}
-            aria-label="下一页"
-          >
-            <ChevronRight />
-          </Button>
-        </div>
-      )}
+      <ImageListPagination
+        page={nav.page}
+        pages={pages}
+        onPageChange={(next) => nav.goPage(next, pages)}
+      />
       <Legend />
     </div>
   )

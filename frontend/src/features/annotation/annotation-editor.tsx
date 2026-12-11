@@ -886,6 +886,9 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
       onFiltersChange={setFilters}
       currentId={imageId}
       position={neighbors ? neighbors.position : null}
+      positionMatches={neighbors?.matches ?? false}
+      neighborsTotal={neighbors?.total ?? null}
+      positionPending={neighborsQ.isPending || neighborsQ.isPlaceholderData}
       onOpen={(image: DatasetImage) => void navigateTo(image.id)}
     />
   )

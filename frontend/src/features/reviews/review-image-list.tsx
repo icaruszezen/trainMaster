@@ -1,12 +1,6 @@
-import { useCallback, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import {
-  ArrowDownWideNarrow,
-  CheckCheck,
-  ChevronLeft,
-  ChevronRight,
-  ImageOff,
-} from "lucide-react"
+import { ArrowDownWideNarrow, CheckCheck, ImageOff } from "lucide-react"
 import { toast } from "sonner"
 
 import {
@@ -30,6 +24,16 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { Toggle } from "@/components/ui/toggle"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import {
+  useImageListPage,
+  useImageListScroll,
+} from "@/features/annotation/image-list-navigation"
+import {
+  ACTIVE_IMAGE_ROW_CLASS,
+  IDLE_IMAGE_ROW_CLASS,
+  ImageListPagination,
+  ReturnToCurrentButton,
+} from "@/features/annotation/image-list-pagination"
 import { focusCanvas, preventTypeahead } from "@/features/annotation/shortcuts"
 import { ImageSearch } from "@/features/datasets/dataset-images"
 import { isBrowserNativeImage } from "@/features/datasets/files"
@@ -78,8 +82,14 @@ type ReviewImageListProps = {
   filters: ReviewImageFilters
   onFiltersChange: (changes: Partial<ReviewImageFilters>) => void
   currentId: number
-  /** 当前图片在筛选结果中的位置；不满足筛选条件时为 null。 */
+  /** 当前图片在筛选结果中的位置；未知时为 null。 */
   position: number | null
+  /** 当前图片是否命中当前筛选条件。 */
+  positionMatches: boolean
+  /** 筛选结果总数（来自 neighbors），用于将末尾不命中时的位置收敛到最后一页。 */
+  neighborsTotal: number | null
+  /** neighbors 查询是否仍在加载或展示上一张图/上一组筛选的占位数据。 */
+  positionPending: boolean
   onOpen: (image: ReviewImage) => void
 }
 
@@ -87,7 +97,7 @@ type ReviewImageListProps = {
  * 审图的图片列表（按审图任务中的顺序分页）：筛选（审核状态，各状态的图片数来自
  * 任务的统计；数据集、类别、已修改、无框、识别失败，文件名），每张图片的缩略图、
  * 审核状态的色条、框数与“已修改”。单击打开；默认显示当前图片所在的一页，切换
- * 图片时跟着翻页。
+ * 图片时跟着翻页并居中定位。
  */
 export function ReviewImageList({
   source,
@@ -96,33 +106,43 @@ export function ReviewImageList({
   onFiltersChange,
   currentId,
   position,
+  positionMatches,
+  neighborsTotal,
+  positionPending,
   onOpen,
 }: ReviewImageListProps) {
-  const followPage =
-    position === null ? 0 : Math.floor(position / REVIEW_IMAGE_PAGE_SIZE)
   const filtersKey = JSON.stringify(filters)
-  // 手动翻页后停在那一页，直到当前图片换到了别的一页或筛选条件变了。
-  const [manual, setManual] = useState<{
-    follow: number
-    filters: string
-    page: number
-  } | null>(null)
-  const page =
-    manual && manual.follow === followPage && manual.filters === filtersKey
-      ? manual.page
-      : followPage
+  const listRef = useRef<HTMLOListElement>(null)
+  const nav = useImageListPage({
+    currentId,
+    filtersKey,
+    position,
+    neighborsTotal,
+    positionPending,
+    pageSize: REVIEW_IMAGE_PAGE_SIZE,
+  })
   const query = useQuery(
-    reviewImagesPageQuery(source, filters, page * REVIEW_IMAGE_PAGE_SIZE)
+    reviewImagesPageQuery(source, filters, nav.page * REVIEW_IMAGE_PAGE_SIZE)
   )
   const labels = useQuery(reviewLabelsQuery(source))
   const total = query.data?.total ?? 0
   const pages = Math.max(1, Math.ceil(total / REVIEW_IMAGE_PAGE_SIZE))
   // 这一页超出了结果的范围（如标记后图片不再符合筛选条件）：退到最后一页。占位
   // 数据是上一个查询（可能是别的筛选条件）的结果，不据此判断。
-  const lastPage = query.data && !query.isPlaceholderData ? pages - 1 : Infinity
-  if (page > lastPage) {
-    setManual({ follow: followPage, filters: filtersKey, page: lastPage })
-  }
+  nav.clampTotalPages(query.data && !query.isPlaceholderData ? pages : null)
+  const scroll = useImageListScroll({
+    listRef,
+    currentId,
+    page: nav.page,
+    followPage: nav.followPage,
+    positionMatches,
+    positionPending,
+    filtersKey,
+    items: query.data?.items,
+    itemsPlaceholder: query.isPlaceholderData,
+    locateToken: nav.locateToken,
+    manualPageToken: nav.manualPageToken,
+  })
   const labelItems = labels.data?.items ?? []
   const labelMissing =
     filters.label !== "" && !labelItems.some((l) => l.name === filters.label)
@@ -145,12 +165,16 @@ export function ReviewImageList({
         status: "approved",
         ai_bucket: "p3_ok",
         current_status: "pending",
-        ...(filters.datasetId !== null ? { dataset_id: filters.datasetId } : {}),
+        ...(filters.datasetId !== null
+          ? { dataset_id: filters.datasetId }
+          : {}),
       }),
     onSuccess: (res) => {
       setConfirmBatchP3(false)
       if (res.updated > 0) {
-        toast.success(`已批量通过 ${formatNumber(res.updated)} 张 P3 高置信 OK 图片`)
+        toast.success(
+          `已批量通过 ${formatNumber(res.updated)} 张 P3 高置信 OK 图片`
+        )
       } else {
         toast.info("当前范围下没有待审核的 P3 高置信 OK 图片")
       }
@@ -169,16 +193,6 @@ export function ReviewImageList({
       event.preventDefault()
     }
   }
-
-  const goPage = (next: number) =>
-    setManual({ follow: followPage, filters: filtersKey, page: next })
-  // 当前图片换了（或翻到了它所在的一页）时滚动到它。
-  const scrollToCurrent = useCallback(
-    (element: HTMLButtonElement | null) =>
-      element?.scrollIntoView({ block: "nearest" }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 依赖用于触发滚动
-    [currentId, page]
-  )
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
@@ -367,7 +381,11 @@ export function ReviewImageList({
                 </button>
               )}
             </div>
-            <div className="flex flex-wrap gap-1" role="group" aria-label="AI 优先级分桶筛选">
+            <div
+              className="flex flex-wrap gap-1"
+              role="group"
+              aria-label="AI 优先级分桶筛选"
+            >
               <button
                 type="button"
                 onClick={() => onFiltersChange({ aiBucket: "all" })}
@@ -396,7 +414,9 @@ export function ReviewImageList({
                     }
                     className={cn(
                       "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] tabular-nums transition",
-                      active ? meta.pillActive : `${meta.badge} hover:opacity-85`
+                      active
+                        ? meta.pillActive
+                        : `${meta.badge} hover:opacity-85`
                     )}
                   >
                     <span>{meta.shortLabel}</span>
@@ -407,33 +427,47 @@ export function ReviewImageList({
             </div>
           </div>
         )}
-        <div className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
-          <span className="flex items-center gap-1.5">
-            {query.isFetching && <Spinner className="size-3" />}
+        <div className="flex items-center justify-between gap-1 text-xs text-muted-foreground tabular-nums">
+          <span className="flex min-w-0 items-center gap-1.5 truncate">
+            {query.isFetching && <Spinner className="size-3 shrink-0" />}
             {filtered
               ? `筛选出 ${formatNumber(total)} 张`
               : `共 ${formatNumber(total)} 张`}
           </span>
-          {filtered && (
-            <button
-              type="button"
-              className="hover:text-foreground hover:underline"
-              onClick={() =>
-                onFiltersChange({
-                  ...ALL_REVIEW_IMAGES,
-                  aiBucket: "all",
-                  sort: "position",
-                })
-              }
-            >
-              清除筛选
-            </button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {scroll.canReturnToCurrent && (
+              <ReturnToCurrentButton
+                followPage={nav.followPage}
+                awayFromCurrentPage={scroll.awayFromCurrentPage}
+                onClick={nav.returnToCurrent}
+              />
+            )}
+            {filtered && (
+              <button
+                type="button"
+                className="shrink-0 hover:text-foreground hover:underline"
+                onClick={() =>
+                  onFiltersChange({
+                    ...ALL_REVIEW_IMAGES,
+                    aiBucket: "all",
+                    sort: "position",
+                  })
+                }
+              >
+                清除筛选
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
       <ol
-        className="min-h-0 flex-1 scrollbar-auto-hide overflow-y-auto px-1.5"
+        ref={listRef}
+        onScroll={scroll.onListScroll}
+        className={cn(
+          "min-h-0 flex-1 scrollbar-auto-hide space-y-0.5 overflow-y-auto px-1.5 py-0.5 transition-opacity",
+          query.isPlaceholderData && "opacity-65"
+        )}
         aria-label="图片"
       >
         {query.isPending &&
@@ -453,42 +487,33 @@ export function ReviewImageList({
             没有符合条件的图片
           </li>
         )}
-        {query.data?.items.map((image) => (
-          <li key={image.id}>
-            <ImageRow
-              source={source}
-              image={image}
-              current={image.id === currentId}
-              rowRef={image.id === currentId ? scrollToCurrent : undefined}
-              onOpen={() => onOpen(image)}
-            />
-          </li>
-        ))}
+        {query.data?.items.map((image, index) => {
+          const current = image.id === currentId
+          const rowNumber =
+            scroll.displayPage * REVIEW_IMAGE_PAGE_SIZE + index + 1
+          return (
+            <li key={image.id}>
+              <ImageRow
+                source={source}
+                image={image}
+                rowNumber={rowNumber}
+                current={current}
+                rowRef={current ? scroll.setCurrentRow : undefined}
+                onOpen={() => {
+                  scroll.markDirectClick(image.id)
+                  onOpen(image)
+                }}
+              />
+            </li>
+          )
+        })}
       </ol>
 
-      {pages > 1 && (
-        <div className="flex items-center justify-between border-t px-2 py-1.5 text-xs text-muted-foreground tabular-nums">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={() => goPage(page - 1)}
-            disabled={page === 0}
-            aria-label="上一页"
-          >
-            <ChevronLeft />
-          </Button>
-          第 {formatNumber(page + 1)} / {formatNumber(pages)} 页
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={() => goPage(page + 1)}
-            disabled={page >= pages - 1}
-            aria-label="下一页"
-          >
-            <ChevronRight />
-          </Button>
-        </div>
-      )}
+      <ImageListPagination
+        page={nav.page}
+        pages={pages}
+        onPageChange={(next) => nav.goPage(next, pages)}
+      />
       <Legend />
       <AlertDialog open={confirmBatchP3} onOpenChange={setConfirmBatchP3}>
         <AlertDialogContent>
@@ -496,7 +521,8 @@ export function ReviewImageList({
             <AlertDialogTitle>批量通过 P3 高置信 OK 图片？</AlertDialogTitle>
             <AlertDialogDescription>
               将把当前范围内所有处于“待审核”状态的 P3 高置信 OK 图片（当前分桶共{" "}
-              {formatNumber(p3Count)} 张）统一标记为“已审核”。已标为“需加样”或“已审核”的图片不会被覆盖。
+              {formatNumber(p3Count)}{" "}
+              张）统一标记为“已审核”。已标为“需加样”或“已审核”的图片不会被覆盖。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -545,12 +571,14 @@ function FilterToggle({
 function ImageRow({
   source,
   image,
+  rowNumber,
   current,
   rowRef,
   onOpen,
 }: {
   source: ReviewSource
   image: ReviewImage
+  rowNumber: number
   current: boolean
   rowRef?: (element: HTMLButtonElement | null) => void
   onOpen: () => void
@@ -568,12 +596,12 @@ function ImageRow({
       type="button"
       onClick={onOpen}
       aria-current={current ? "true" : undefined}
-      aria-label={`${image.file_name}，${status}，${meta}${image.edited ? "，已修改" : ""}`}
+      aria-label={`第 ${formatNumber(rowNumber)} 张，${image.file_name}，${status}，${meta}${image.edited ? "，已修改" : ""}`}
       title={image.path}
       ref={rowRef}
       className={cn(
-        "relative flex w-full items-center gap-2.5 rounded-md py-1.5 pr-2 pl-3 text-left text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
-        current ? "bg-accent text-accent-foreground" : "hover:bg-muted"
+        "relative flex w-full items-center gap-2.5 rounded-md py-1.5 pr-2 pl-3 text-left text-sm transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
+        current ? ACTIVE_IMAGE_ROW_CLASS : IDLE_IMAGE_ROW_CLASS
       )}
     >
       <span
@@ -589,10 +617,18 @@ function ImageRow({
         className="size-10 shrink-0 rounded-md"
       />
       <span className="grid min-w-0 flex-1 gap-0.5">
-        <span className={cn("truncate leading-5", current && "font-medium")}>
+        <span className={cn("truncate leading-5", current && "font-semibold")}>
           {image.file_name}
         </span>
-        <span className="flex items-center gap-1.5 text-[11px] leading-4 text-muted-foreground tabular-nums">
+        <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-4 text-muted-foreground tabular-nums">
+          <span
+            className={cn(
+              "font-medium",
+              current ? "text-foreground/80" : "text-muted-foreground/80"
+            )}
+          >
+            #{formatNumber(rowNumber)}
+          </span>
           <span
             className={cn(
               image.inference_error && "text-destructive",
@@ -615,7 +651,8 @@ function ImageRow({
               title={AI_BUCKET_META[image.ai_bucket].label}
             >
               {AI_BUCKET_META[image.ai_bucket].shortLabel}
-              {typeof image.ai_risk_score === "number" && image.ai_risk_score > 0
+              {typeof image.ai_risk_score === "number" &&
+              image.ai_risk_score > 0
                 ? ` ${formatRiskScore(image.ai_risk_score)}`
                 : ""}
             </span>
