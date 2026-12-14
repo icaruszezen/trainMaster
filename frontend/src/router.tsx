@@ -6,6 +6,9 @@ import { AnnotationEditorPage } from "@/features/annotation/annotation-editor-pa
 import { AnnotationTasksPage } from "@/features/annotation/annotation-tasks-page"
 import { AnnotationWorkspacePage } from "@/features/annotation/annotation-workspace-page"
 import { LabelsPage } from "@/features/annotation/labels-page"
+import { CICDDetailPage } from "@/features/cicd/cicd-detail-page"
+import { CICDPage } from "@/features/cicd/cicd-page"
+import { NewCICDPage } from "@/features/cicd/new-cicd-page"
 import { DashboardPage } from "@/features/dashboard/dashboard-page"
 import { DataVersionDetailPage } from "@/features/data-versions/data-version-detail-page"
 import { DataVersionsPage } from "@/features/data-versions/data-versions-page"
@@ -67,6 +70,7 @@ export const pages: Record<ModuleId, ComponentType> = {
   labels: LabelsPage,
   prelabel: PrelabelPage,
   "ai-pipelines": PipelinesPage,
+  "model-cicd": CICDPage,
   "ai-config": AiConfigPage,
   "training-jobs": TrainingJobsPage,
   "training-templates": TrainingTemplatesPage,
@@ -148,6 +152,8 @@ export const routes: RouteObject[] = [
             Component: PipelineEditorPage,
             handle: { fullBleed: true } satisfies RouteHandle,
           },
+          { path: "/ai/cicd/new", Component: NewCICDPage },
+          { path: "/ai/cicd/:cicdId", Component: CICDDetailPage },
           // 兼容历史 /annotation/prelabel* 地址，自动跳转至新版 /ai/* 路径。
           { path: "/annotation/prelabel", Component: LegacyPrelabelRedirect },
           {

@@ -1,0 +1,408 @@
+import { useEffect, useState } from "react"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { RefreshCw, Save, Sparkles } from "lucide-react"
+import { toast } from "sonner"
+
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { Spinner } from "@/components/ui/spinner"
+import { Textarea } from "@/components/ui/textarea"
+import { classColor } from "@/features/annotation/classes"
+import { prelabelVLMPresetsQuery } from "@/features/prelabel/api"
+import {
+  autoGenerateProjectClassProfiles,
+  projectClassProfilesQuery,
+  projectKeys,
+  upsertProjectClassProfiles,
+  type ProjectClassProfile,
+  type UpsertClassProfileInput,
+} from "@/features/projects/api"
+import { formatNumber } from "@/lib/format"
+
+type DraftProfile = {
+  display_name: string
+  visual_description: string
+  distinguishing_tips: string
+}
+
+type ProjectClassProfilesCardProps = {
+  projectId: number
+  /** 可选：限制只展示/编辑已勾选的类别（用于新建 CI/CD 页）。 */
+  filterClassNames?: string[]
+  /** 可选：外部已选择的 VLM 预设 ID（留空时允许组件内挑选或用默认预设）。 */
+  vlmPresetId?: number | null
+  /** 可选：外部已输入的工件场景描述，传给 VLM 总结更精准。 */
+  objectContext?: string
+  compact?: boolean
+}
+
+export function ProjectClassProfilesCard({
+  projectId,
+  filterClassNames,
+  vlmPresetId,
+  objectContext,
+  compact = false,
+}: ProjectClassProfilesCardProps) {
+  const qc = useQueryClient()
+  const profilesQuery = useQuery({
+    ...projectClassProfilesQuery(projectId),
+    enabled: projectId > 0,
+  })
+  const vlmPresetsQuery = useQuery(prelabelVLMPresetsQuery())
+
+  const [selectedPresetId, setSelectedPresetId] = useState<string>("default")
+  const [samplesPerClass, setSamplesPerClass] = useState<string>("4")
+  const [drafts, setDrafts] = useState<Record<string, DraftProfile>>({})
+  const [dirty, setDirty] = useState(false)
+  const [singleBusyClass, setSingleBusyClass] = useState<string | null>(null)
+
+  const profiles = profilesQuery.data?.items ?? []
+  const visibleProfiles =
+    filterClassNames && filterClassNames.length > 0
+      ? profiles.filter((p) => filterClassNames.includes(p.class_name))
+      : profiles
+
+  useEffect(() => {
+    if (!profilesQuery.data) return
+    const next: Record<string, DraftProfile> = {}
+    for (const p of profilesQuery.data.items) {
+      next[p.class_name] = {
+        display_name: p.display_name,
+        visual_description: p.visual_description,
+        distinguishing_tips: p.distinguishing_tips,
+      }
+    }
+    setDrafts(next)
+    setDirty(false)
+  }, [profilesQuery.data])
+
+  const effectivePresetId =
+    vlmPresetId !== undefined
+      ? vlmPresetId
+      : selectedPresetId === "default"
+        ? null
+        : Number(selectedPresetId) || null
+
+  const saveMutation = useMutation({
+    mutationFn: (items: UpsertClassProfileInput[]) =>
+      upsertProjectClassProfiles(projectId, items),
+    onSuccess: (res) => {
+      qc.setQueryData(projectKeys.classProfiles(projectId), res)
+      setDirty(false)
+      toast.success("类别视觉档案已保存")
+    },
+    onError: (err) => {
+      toast.error("保存类别视觉档案失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    },
+  })
+
+  const autoGenMutation = useMutation({
+    mutationFn: (opts: { classNames?: string[]; onlyMissing?: boolean }) =>
+      autoGenerateProjectClassProfiles(projectId, {
+        class_names: opts.classNames,
+        vlm_preset_id: effectivePresetId,
+        samples_per_class: Number(samplesPerClass) || 4,
+        object_context: objectContext,
+        only_missing: opts.onlyMissing,
+        disable_thinking: true,
+      }),
+    onSuccess: (res) => {
+      qc.setQueryData(projectKeys.classProfiles(projectId), {
+        items: res.profiles,
+        total: res.profiles.length,
+      })
+      const parts: string[] = []
+      if (res.generated_classes.length > 0) {
+        parts.push(`成功总结 ${res.generated_classes.length} 类`)
+      }
+      if (res.skipped_no_samples.length > 0) {
+        parts.push(
+          `${res.skipped_no_samples.length} 类本地暂无标注样本（已保留手填回退）`
+        )
+      }
+      const failedCount = Object.keys(res.failed_classes ?? {}).length
+      if (failedCount > 0) {
+        parts.push(`${failedCount} 类调用失败`)
+      }
+      toast.success("VLM 类别特征总结完成", {
+        description: parts.join("；") || "所有选中类别均已有视觉档案。",
+      })
+    },
+    onError: (err) => {
+      toast.error("VLM 自动总结失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    },
+    onSettled: () => setSingleBusyClass(null),
+  })
+
+  const updateDraft = (
+    className: string,
+    field: keyof DraftProfile,
+    value: string
+  ) => {
+    setDrafts((prev) => ({
+      ...prev,
+      [className]: {
+        display_name: prev[className]?.display_name ?? "",
+        visual_description: prev[className]?.visual_description ?? "",
+        distinguishing_tips: prev[className]?.distinguishing_tips ?? "",
+        [field]: value,
+      },
+    }))
+    setDirty(true)
+  }
+
+  const handleSave = () => {
+    const items: UpsertClassProfileInput[] = visibleProfiles.map((p) => {
+      const d = drafts[p.class_name] ?? {
+        display_name: p.display_name,
+        visual_description: p.visual_description,
+        distinguishing_tips: p.distinguishing_tips,
+      }
+      return {
+        class_name: p.class_name,
+        display_name: d.display_name,
+        visual_description: d.visual_description,
+        distinguishing_tips: d.distinguishing_tips,
+      }
+    })
+    saveMutation.mutate(items)
+  }
+
+  if (profilesQuery.isPending) {
+    return (
+      <Card>
+        <CardContent className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+          <Spinner />
+          正在加载项目类别视觉档案…
+        </CardContent>
+      </Card>
+    )
+  }
+
+  if (visibleProfiles.length === 0) {
+    return null
+  }
+
+  const labeledCount = visibleProfiles.filter(
+    (p) => p.labeled_object_count > 0
+  ).length
+  const vlmPresets = vlmPresetsQuery.data?.items ?? []
+
+  return (
+    <Card className={compact ? "border-dashed bg-muted/20" : undefined}>
+      <CardHeader className={compact ? "pb-3" : undefined}>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <Sparkles className="size-4 text-amber-500" />
+          类别视觉档案（VLM 真实标签识别提示）
+        </CardTitle>
+        <CardDescription>
+          自动从项目已标注数据集中按类别抽样真实缺陷裁剪图，交由 VLM
+          总结中文定义、外观特征与区分要点；本地暂无标注样本的类别可直接手填中文说明作为回退。
+        </CardDescription>
+        <CardAction className="flex flex-wrap items-center gap-2">
+          {vlmPresetId === undefined && vlmPresets.length > 0 && (
+            <Select
+              value={selectedPresetId}
+              onValueChange={setSelectedPresetId}
+            >
+              <SelectTrigger className="h-8 w-44 text-xs">
+                <SelectValue placeholder="默认 VLM 预设" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="default">默认 VLM 预设</SelectItem>
+                {vlmPresets.map((pr) => (
+                  <SelectItem key={pr.id} value={String(pr.id)}>
+                    {pr.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+          <Select value={samplesPerClass} onValueChange={setSamplesPerClass}>
+            <SelectTrigger className="h-8 w-28 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="3">每类 3 图</SelectItem>
+              <SelectItem value="4">每类 4 图</SelectItem>
+              <SelectItem value="6">每类 6 图</SelectItem>
+            </SelectContent>
+          </Select>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={autoGenMutation.isPending || labeledCount === 0}
+            onClick={() =>
+              autoGenMutation.mutate({
+                classNames: visibleProfiles.map((p) => p.class_name),
+                onlyMissing: false,
+              })
+            }
+          >
+            {autoGenMutation.isPending && !singleBusyClass ? (
+              <Spinner />
+            ) : (
+              <Sparkles className="size-3.5" />
+            )}
+            AI 总结全部有标注类别
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={dirty ? "default" : "outline"}
+            disabled={saveMutation.isPending || !dirty}
+            onClick={handleSave}
+          >
+            {saveMutation.isPending ? (
+              <Spinner />
+            ) : (
+              <Save className="size-3.5" />
+            )}
+            保存档案
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {visibleProfiles.map((p: ProjectClassProfile) => {
+          const d = drafts[p.class_name] ?? {
+            display_name: p.display_name,
+            visual_description: p.visual_description,
+            distinguishing_tips: p.distinguishing_tips,
+          }
+          const isSingleBusy =
+            autoGenMutation.isPending && singleBusyClass === p.class_name
+          return (
+            <div
+              key={p.class_name}
+              className="rounded-lg border bg-background p-3 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className="size-2.5 rounded-full shrink-0"
+                    style={{
+                      backgroundColor: classColor({
+                        name: p.class_name,
+                        color: p.color,
+                      }),
+                    }}
+                  />
+                  <span className="font-mono text-sm font-semibold">
+                    {p.class_name}
+                  </span>
+                  {p.has_profile ? (
+                    <Badge
+                      variant={
+                        p.source === "vlm_auto" ? "secondary" : "outline"
+                      }
+                      className="text-[11px]"
+                    >
+                      {p.source === "vlm_auto"
+                        ? `VLM 自动总结（${p.sample_count} 样本）`
+                        : "手动定义"}
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="text-[11px] text-amber-600 border-amber-300">
+                      待补充特征
+                    </Badge>
+                  )}
+                  <span className="text-xs text-muted-foreground">
+                    {p.labeled_object_count > 0
+                      ? `本地已标 ${formatNumber(p.labeled_object_count)} 框 / ${formatNumber(p.labeled_image_count)} 图`
+                      : "本地暂无标注样本（手填中文定义回退）"}
+                  </span>
+                </div>
+                {p.labeled_object_count > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={autoGenMutation.isPending}
+                    onClick={() => {
+                      setSingleBusyClass(p.class_name)
+                      autoGenMutation.mutate({
+                        classNames: [p.class_name],
+                        onlyMissing: false,
+                      })
+                    }}
+                  >
+                    {isSingleBusy ? (
+                      <Spinner className="size-3" />
+                    ) : (
+                      <RefreshCw className="size-3" />
+                    )}
+                    重新 AI 总结
+                  </Button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-12">
+                <div className="md:col-span-3">
+                  <Input
+                    value={d.display_name}
+                    onChange={(e) =>
+                      updateDraft(p.class_name, "display_name", e.target.value)
+                    }
+                    placeholder="中文名称（如 磕伤/边缘崩缺）"
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="md:col-span-5">
+                  <Textarea
+                    rows={compact ? 1 : 2}
+                    value={d.visual_description}
+                    onChange={(e) =>
+                      updateDraft(
+                        p.class_name,
+                        "visual_description",
+                        e.target.value
+                      )
+                    }
+                    placeholder="外观形态、颜色明暗、位置等视觉特征描述…"
+                    className="min-h-8 resize-y text-xs"
+                  />
+                </div>
+                <div className="md:col-span-4">
+                  <Textarea
+                    rows={compact ? 1 : 2}
+                    value={d.distinguishing_tips}
+                    onChange={(e) =>
+                      updateDraft(
+                        p.class_name,
+                        "distinguishing_tips",
+                        e.target.value
+                      )
+                    }
+                    placeholder="与反光、正常纹理或其他易混淆缺陷的区分要点…"
+                    className="min-h-8 resize-y text-xs"
+                  />
+                </div>
+              </div>
+            </div>
+          )
+        })}
+      </CardContent>
+    </Card>
+  )
+}

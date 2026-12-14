@@ -332,6 +332,7 @@ type Evaluation struct {
 	Stage             string          `json:"stage"`
 	QueuePosition     *int            `json:"queue_position"`
 	WorkersOnline     int             `json:"workers_online"`
+	TargetNodeID      *int64          `json:"target_node_id,omitempty"`
 	Node              *NodeRef        `json:"node"`
 	Attempts          int             `json:"attempts"`
 	ProgressDone      int             `json:"progress_done"`
@@ -481,8 +482,9 @@ type CreateInput struct {
 	ModelIDs    []int64      `json:"model_ids"`
 	Name        string       `json:"name"`
 	Description string       `json:"description"`
-	Source      SourceInput  `json:"source"`
-	Options     OptionsInput `json:"options"`
+	Source       SourceInput  `json:"source"`
+	Options      OptionsInput `json:"options"`
+	TargetNodeID *int64       `json:"target_node_id,omitempty"`
 }
 
 // UpdateInput is PATCH /api/v1/evaluations/{id}.

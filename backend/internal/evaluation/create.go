@@ -57,6 +57,12 @@ func (s *Service) Create(ctx context.Context, in CreateInput) ([]Evaluation, err
 		sampleGTRaw[i] = b
 	}
 
+	var targetNodeID *int64
+	if in.TargetNodeID != nil && *in.TargetNodeID > 0 {
+		nid := *in.TargetNodeID
+		targetNodeID = &nid
+	}
+
 	colorCache := map[int64]map[string]string{}
 	createdIDs := make([]int64, 0, len(models))
 
@@ -94,12 +100,12 @@ func (s *Service) Create(ctx context.Context, in CreateInput) ([]Evaluation, err
 			err := tx.QueryRow(ctx, `INSERT INTO evaluations (
 					project_id, model_id, model_ref, name, description,
 					source_type, source_fingerprint, data_version_id, source_ref,
-					options, classes, status, stage, progress_done, progress_total
-				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, '', 0, $13)
+					options, classes, status, stage, progress_done, progress_total, target_node_id
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, '', 0, $13, $14)
 				RETURNING id`,
 				m.ProjectID, m.ID, modelRefJSON, name, desc,
 				src.SourceRef.Type, src.Fingerprint, src.DataVersionID, sourceRefJSON,
-				optsJSON, classesJSON, StatusQueued, len(src.Samples),
+				optsJSON, classesJSON, StatusQueued, len(src.Samples), targetNodeID,
 			).Scan(&evalID)
 			if err != nil {
 				return fmt.Errorf("insert evaluation: %w", err)
@@ -165,6 +171,7 @@ const evalSelectColumns = `e.id, e.project_id, coalesce(p.name, e.model_ref->>'p
 	e.name, e.description, e.source_type, e.source_fingerprint,
 	e.data_version_id, (dv.id IS NOT NULL AND dv.deleted_at IS NULL), e.source_ref,
 	e.options, e.classes, e.status, e.stage,
+	e.target_node_id,
 	e.node_id, cn.name, cn.hostname,
 	e.attempts, e.progress_done, e.progress_total, e.eta_seconds,
 	e.summary, e.error, e.error_detail, e.result,
@@ -195,6 +202,7 @@ func scanEvaluation(row pgx.Row, workers int) (Evaluation, error) {
 		&ev.Name, &ev.Description, &ev.SourceType, &ev.SourceFingerprint,
 		&ev.DataVersionID, &ev.DataVersionLive, &sourceRefRaw,
 		&optsRaw, &classesRaw, &ev.Status, &ev.Stage,
+		&ev.TargetNodeID,
 		&nodeID, &nodeName, &nodeHost,
 		&ev.Attempts, &ev.ProgressDone, &ev.ProgressTotal, &ev.ETASeconds,
 		&summaryRaw, &ev.Error, &ev.ErrorDetail, &resultRaw,

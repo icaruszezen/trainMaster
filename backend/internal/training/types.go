@@ -156,6 +156,7 @@ type Job struct {
 	Stage           string              `json:"stage"`
 	QueuePosition   *int                `json:"queue_position"`
 	WorkersOnline   int                 `json:"workers_online"`
+	TargetNodeID    *int64              `json:"target_node_id,omitempty"`
 	Node            *NodeRef            `json:"node"`
 	Attempts        int                 `json:"attempts"`
 	CurrentEpoch    int                 `json:"current_epoch"`
@@ -191,6 +192,7 @@ type CreateInput struct {
 	TemplateID    *int64         `json:"template_id"`
 	Params        map[string]any `json:"params"`
 	AutoRegister  *bool          `json:"auto_register"`
+	TargetNodeID  *int64         `json:"target_node_id,omitempty"`
 }
 
 // ParamTemplate is a reusable global preset of normalized Ultralytics YOLO

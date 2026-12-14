@@ -311,6 +311,74 @@ export const aiChapters: GuideChapter[] = [
     ],
   },
   {
+    id: "model-cicd",
+    groupId: "ai",
+    title: "模型 CI/CD：基于 AI 流水线的自动迭代训练",
+    shortTitle: "模型 CI/CD",
+    summary:
+      "位于侧边栏「AI → 模型 CI/CD」，复用现有含 YOLO 节点的 AI 流水线（如 YOLO 漏检挖掘），自动完成 P0 目标的 VLM 二次真标签识别、项目类别视觉特征总结、非破坏性累积数据版本构建、YOLO 自动训练、可选固定集防退化评估与 ONNX 导出，并自动替换模型反复迭代。",
+    moduleId: "model-cicd",
+    targetPath: "/ai/cicd",
+    targetLabel: "打开模型 CI/CD",
+    keywords: [
+      "模型 CI/CD",
+      "CI/CD",
+      "自动迭代",
+      "漏检挖掘",
+      "P0 真实标签",
+      "类别视觉档案",
+      "防退化门控",
+      "持续训练",
+    ],
+    sections: [
+      {
+        id: "model-cicd-overview",
+        title: "端到端自动迭代闭环与类别视觉档案",
+        summary:
+          "将 AI 流水线产出自动接入「VLM 真标签二次分类 → 审图版本沉淀 → 冻结 DataVersion → YOLO 再训练 → 评估门控 → 替换模型复跑」多轮循环。",
+        figures: [
+          {
+            id: "fig-model-cicd-entry",
+            src: aiPipelinesLibraryImg,
+            alt: "从 AI 流水线模板库或侧边栏模型 CI/CD 发起自动迭代闭环",
+            caption:
+              "兼容 YOLO 节点的 AI 流水线模板（如 YOLO 通用漏检挖掘）可直接点击「CI/CD」发起多轮自动迭代闭环",
+            width: 1440,
+            height: 940,
+            callouts: [
+              {
+                index: 1,
+                label: "复用已有 AI 流水线模板",
+                description:
+                  "在 AI 流水线模板库或新建模型 CI/CD 页面中选中任意含 YOLO 节点的流水线模板，每轮自动将最新晋级模型写入 YOLO 节点复跑。",
+                x: 59.0,
+                y: 66.0,
+                box: { x: 46.0, y: 43.2, width: 25.8, height: 47.0 },
+              },
+            ],
+          },
+        ],
+        steps: [
+          {
+            title: "项目级类别视觉档案（VLM 自动从已标注图总结）",
+            description:
+              "在「项目详情 → 类别」或新建 CI/CD 页面点击「AI 总结全部有标注类别」，系统会从项目已标注数据集中按类别抽样 3–6 张上下文裁剪图交由 VLM 总结中文定义与区分要点；本地暂无样本的类别自动回退为手填中文说明。",
+          },
+          {
+            title: "P0 漏检目标二次真标签识别与双模式门禁",
+            description:
+              "每轮 AI 流水线输出五桶结果后，系统仅对 P0 漏检桶（可选扩展至 P1）调用独立 VLM 预设做项目闭集分类，并按置信度阈值过滤噪声；支持全自动无人值守与人工审核门禁（暂停于审图工作台确认后再训练）双模式。",
+          },
+          {
+            title: "基线底池 + 跨轮累积版本、评估门控与自动续跑",
+            description:
+              "每轮新增有效样本以非破坏性审图版本叠加到基线底池构建冻结 DataVersion，自动训练并入库 best.pt；可选绑定固定评估集拦截退化、自动导出 ONNX，并在任务完结后随时追加新数据集继续再跑 N 轮。",
+          },
+        ],
+      },
+    ],
+  },
+  {
     id: "ai-config",
     groupId: "ai",
     title: "AI配置中心：在线服务、权重与 LLM 接入",

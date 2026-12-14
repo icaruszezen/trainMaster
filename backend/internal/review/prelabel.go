@@ -381,3 +381,105 @@ func (s *Service) ReadReviewBoxes(ctx context.Context, reviewID int64) (map[int6
 	}
 	return out, nil
 }
+
+// PrelabelImageUpdate replaces the boxes and optional AI metadata of one image
+// inside an existing prelabel-generated review task (used when CI/CD VLM
+// true-label re-classification updates P0 boxes before human review gate).
+type PrelabelImageUpdate struct {
+	ImageID    int64
+	Boxes      []ResultBox
+	AIMetadata json.RawMessage
+}
+
+// ApplyPrelabelImageUpdates updates the VOC annotation files and cached
+// predictions/labels/AI metadata for a subset of images in reviewID.
+func (s *Service) ApplyPrelabelImageUpdates(ctx context.Context, reviewID int64, updates []PrelabelImageUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	if err := s.reviewExists(ctx, s.db, reviewID); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(s.reviewDir(reviewID))
+	if err != nil {
+		return fmt.Errorf("open review folder: %w", err)
+	}
+	defer root.Close()
+
+	newClasses := map[string]bool{}
+	for _, u := range updates {
+		var (
+			riID           int64
+			relPath        string
+			annotationPath string
+			width, height  *int
+		)
+		err := s.db.QueryRow(ctx, `SELECT id, rel_path, annotation_path, width, height
+			FROM review_images WHERE review_id = $1 AND image_id = $2`,
+			reviewID, u.ImageID).Scan(&riID, &relPath, &annotationPath, &width, &height)
+		if err != nil {
+			continue
+		}
+		unlock, lerr := s.lockImage(ctx, riID)
+		if lerr != nil {
+			return lerr
+		}
+		w, h := 0, 0
+		if width != nil && height != nil {
+			w, h = *width, *height
+		}
+		preds := sanitizeBoxes(u.Boxes, w, h)
+		objects := reviewfile.PredictionObjects(preds)
+		for _, o := range objects {
+			if c := cleanLabel(o.Name, maxLabelRunes); c != "" {
+				newClasses[c] = true
+			}
+		}
+		data := reviewfile.EncodeAnnotation(relPath, width, height, objects)
+		werr := reviewfile.WriteFile(root, annotationPath, data)
+		if werr != nil {
+			unlock()
+			return fmt.Errorf("write updated review annotation: %w", werr)
+		}
+		labels := reviewfile.LabelCounts(objects)
+		annVersion := reviewfile.AnnotationVersion(data)
+		var aiMeta any
+		if len(u.AIMetadata) > 0 && string(u.AIMetadata) != "null" {
+			aiMeta = []byte(u.AIMetadata)
+		}
+		_, uerr := s.db.Exec(ctx, `UPDATE review_images
+			SET predictions = $2, object_count = $3, labels = $4,
+				annotation_version = $5,
+				ai_metadata = coalesce($6::jsonb, ai_metadata),
+				revision = revision + 1, updated_at = now()
+			WHERE id = $1`,
+			riID, preds, len(objects), labels, annVersion, aiMeta)
+		unlock()
+		if uerr != nil {
+			return uerr
+		}
+	}
+
+	if len(newClasses) > 0 {
+		var ref ModelRef
+		if err := s.db.QueryRow(ctx, `SELECT model_ref FROM reviews WHERE id = $1`, reviewID).Scan(&ref); err == nil {
+			seen := map[string]bool{}
+			for _, c := range ref.ClassNames {
+				seen[c] = true
+			}
+			added := false
+			for c := range newClasses {
+				if !seen[c] {
+					ref.ClassNames = append(ref.ClassNames, c)
+					seen[c] = true
+					added = true
+				}
+			}
+			if added {
+				slices.Sort(ref.ClassNames)
+				_, _ = s.db.Exec(ctx, `UPDATE reviews SET model_ref = $2, updated_at = now() WHERE id = $1`, reviewID, ref)
+			}
+		}
+	}
+	return nil
+}

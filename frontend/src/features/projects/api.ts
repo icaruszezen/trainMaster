@@ -111,6 +111,8 @@ export const projectKeys = {
   datasets: (id: number) => [...projectKeys.detail(id), "datasets"] as const,
   labels: (id: number) => [...projectKeys.detail(id), "labels"] as const,
   classes: (id: number) => [...projectKeys.detail(id), "classes"] as const,
+  classProfiles: (id: number) =>
+    [...projectKeys.detail(id), "class-profiles"] as const,
 }
 
 /** 项目列表（`q` 按名称 / 描述筛选），按更新时间倒序。 */
@@ -321,4 +323,90 @@ export function refreshMembership() {
   })
   // 数据集所属的项目变了，标注时的候选类别（来自这些项目）也随之变化。
   invalidateDatasetClasses()
+}
+
+// ---- 项目级类别视觉档案（供 VLM 真标签识别与模型 CI/CD 复用） ----
+
+export type ProjectClassProfileSampleRef = {
+  dataset_id: number
+  dataset_name: string
+  image_id: number
+  file_name: string
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+}
+
+export type ProjectClassProfile = {
+  class_name: string
+  color: string
+  display_name: string
+  visual_description: string
+  distinguishing_tips: string
+  source: "manual" | "vlm_auto"
+  sample_count: number
+  sample_refs: ProjectClassProfileSampleRef[]
+  vlm_preset_id?: number | null
+  labeled_object_count: number
+  labeled_image_count: number
+  has_profile: boolean
+  updated_at?: string | null
+}
+
+export type UpsertClassProfileInput = {
+  class_name: string
+  display_name: string
+  visual_description: string
+  distinguishing_tips: string
+}
+
+export type AutoGenerateClassProfilesInput = {
+  class_names?: string[]
+  vlm_preset_id?: number | null
+  samples_per_class?: number
+  object_context?: string
+  only_missing?: boolean
+  disable_thinking?: boolean
+}
+
+export type AutoGenerateClassProfilesResult = {
+  profiles: ProjectClassProfile[]
+  generated_classes: string[]
+  skipped_no_samples: string[]
+  skipped_existing: string[]
+  failed_classes: Record<string, string>
+}
+
+export function projectClassProfilesQuery(projectId: number) {
+  return queryOptions({
+    queryKey: projectKeys.classProfiles(projectId),
+    queryFn: ({ signal }) =>
+      apiGet<ListResponse<ProjectClassProfile>>(
+        `${projectPath(projectId)}/class-profiles`,
+        { signal }
+      ),
+  })
+}
+
+export function upsertProjectClassProfiles(
+  projectId: number,
+  items: UpsertClassProfileInput[]
+) {
+  return apiSend<ListResponse<ProjectClassProfile>>(
+    "PUT",
+    `${projectPath(projectId)}/class-profiles`,
+    { items }
+  )
+}
+
+export function autoGenerateProjectClassProfiles(
+  projectId: number,
+  input: AutoGenerateClassProfilesInput = {}
+) {
+  return apiSend<AutoGenerateClassProfilesResult>(
+    "POST",
+    `${projectPath(projectId)}/class-profiles/auto-generate`,
+    input
+  )
 }

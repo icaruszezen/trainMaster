@@ -1,0 +1,751 @@
+package prelabel
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"image"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+)
+
+// ClassSemanticDef carries one project defect class along with its optional
+// Chinese display name, visual description, and distinguishing tips for VLM
+// closed-set true-label classification.
+type ClassSemanticDef struct {
+	ClassName          string `json:"class_name"`
+	DisplayName        string `json:"display_name,omitempty"`
+	VisualDescription  string `json:"visual_description,omitempty"`
+	DistinguishingTips string `json:"distinguishing_tips,omitempty"`
+}
+
+// ClassifyJobTargetsInput configures a targeted second-pass VLM true-label
+// classification over a subset of images (e.g. P0 leak bucket) from a
+// completed prelabel job.
+type ClassifyJobTargetsInput struct {
+	JobID              int64
+	TargetBuckets      []string           // e.g. ["p0_leak"]; empty or non-triage falls back to all active-box targets
+	Classes            []ClassSemanticDef // closed defect vocabulary (required, non-empty)
+	VLMPresetID        *int64
+	CloudPresetID      *int64
+	CloudMode          string // off | low | all
+	CloudConfThreshold float64
+	MinConfidence      float64 // default 0.60; boxes below threshold or is_defect=false are rejected
+	Votes              int     // default 1
+	Workers            int     // default 4
+	CropExpand         float64 // default 3.0
+	MinCropPx          int     // default 140
+	ObjectContext      string
+	DisableThinking    bool
+	PanelPrefix        string // optional filename prefix for saved 3-image audit panels
+}
+
+// ClassifiedImageResult holds the VLM true-label classification outcome for
+// one target image.
+type ClassifiedImageResult struct {
+	PrelabelImageID int64          `json:"prelabel_image_id"`
+	DatasetID       int64          `json:"dataset_id"`
+	ImageID         int64          `json:"image_id"`
+	RelPath         string         `json:"rel_path"`
+	FileName        string         `json:"file_name"`
+	Width           *int           `json:"width,omitempty"`
+	Height          *int           `json:"height,omitempty"`
+	SourceBucket    string         `json:"source_bucket"`
+	RiskScore       float64        `json:"risk_score"`
+	InputBoxes      []Box          `json:"input_boxes"`
+	ClassifiedBoxes []Box          `json:"classified_boxes"`
+	VLMRecords      []VLMBoxRecord `json:"vlm_records"`
+	AcceptedCount   int            `json:"accepted_count"`
+	RejectedCount   int            `json:"rejected_count"`
+	Error           string         `json:"error,omitempty"`
+}
+
+// ClassifyJobTargetsResult summarizes a targeted VLM true-label pass.
+type ClassifyJobTargetsResult struct {
+	Items          []ClassifiedImageResult `json:"items"`
+	TargetImages   int                     `json:"target_images"`
+	InputBoxes     int                     `json:"input_boxes"`
+	AcceptedBoxes  int                     `json:"accepted_boxes"`
+	RejectedBoxes  int                     `json:"rejected_boxes"`
+	AcceptedImages int                     `json:"accepted_images"`
+	FailedImages   int                     `json:"failed_images"`
+	ClassCounts    map[string]int          `json:"class_counts"`
+}
+
+// JobBucketImageSnapshot summarizes one target image of a completed prelabel
+// job for CI/CD triage statistics and optional P2a / P3_OK inclusion.
+type JobBucketImageSnapshot struct {
+	PrelabelImageID int64
+	DatasetID       int64
+	ImageID         int64
+	RelPath         string
+	FileName        string
+	Width           *int
+	Height          *int
+	TriageBucket    string
+	RiskScore       float64
+	Boxes           []Box
+}
+
+// ListJobTargetSnapshots returns every target image of a completed prelabel job
+// along with its triage bucket, risk score, and final boxes.
+func (s *Service) ListJobTargetSnapshots(ctx context.Context, jobID int64) ([]JobBucketImageSnapshot, error) {
+	rows, err := s.db.Query(ctx, `SELECT id, dataset_id, image_id, rel_path, file_name,
+			width, height, triage_bucket, risk_score, boxes
+		FROM prelabel_job_images
+		WHERE job_id = $1 AND role = 'target'
+		ORDER BY position`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []JobBucketImageSnapshot{}
+	for rows.Next() {
+		var it JobBucketImageSnapshot
+		if scanErr := rows.Scan(
+			&it.PrelabelImageID, &it.DatasetID, &it.ImageID, &it.RelPath, &it.FileName,
+			&it.Width, &it.Height, &it.TriageBucket, &it.RiskScore, &it.Boxes,
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		if it.Boxes == nil {
+			it.Boxes = []Box{}
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// BuildTrueLabelSystemPrompt builds the industrial closed-set classification
+// system prompt with optional workpiece background context.
+func BuildTrueLabelSystemPrompt(objectContext string) string {
+	base := `你是工业表面缺陷质检与精细分类专家。给你三张独立图片，每张左上角都有文字标签，请以标签为准：
+IMAGE 1 = 正常 OK 参考图在同一相对位置的局部上下文裁剪（用于对照正常表面、倒角与反光）；
+IMAGE 2 = 待检原图全图，绿框标出了候选目标的位置；
+IMAGE 3 = 从 IMAGE 2 候选框中心按约 3 倍扩边裁出的局部上下文放大图，红框标出了待分类的缺陷目标，红框外保留了周围正常纹理/边缘参照。
+
+核心任务：结合 IMAGE 3 红框内外上下文并对照 IMAGE 1 正常同位区域，完成两步判断：
+1) 再次核验红框处是否为真实表面/边缘缺陷：若仅为正常纹理、高光反光、固定倒角阴影、台面背景或夹具，则必须判为 is_defect=false；
+2) 若确认为真实缺陷（is_defect=true），必须结合下方「项目缺陷类别定义表」中的外观特征与区分要点，严格从给定的「类别代码」中选择最贴切的一项填入 type 字段（必须原样输出类别代码，不得自造类别）。
+
+只依据画面可见证据，并用简明中文写出判断与分类理由。`
+	if ctx := strings.TrimSpace(objectContext); ctx != "" {
+		return base + "\n工件场景说明：" + ctx
+	}
+	return base
+}
+
+// BuildTrueLabelUserPrompt constructs the per-box user prompt injecting every
+// candidate project class's code, Chinese display name, visual description, and
+// distinguishing tips.
+func BuildTrueLabelUserPrompt(classes []ClassSemanticDef) string {
+	var sb strings.Builder
+	sb.WriteString("项目缺陷类别定义表（type 字段必须严格填写以下「类别代码」之一）：\n")
+	codes := make([]string, 0, len(classes))
+	for _, c := range classes {
+		code := strings.TrimSpace(c.ClassName)
+		if code == "" {
+			continue
+		}
+		codes = append(codes, code)
+		sb.WriteString("- 类别代码：`")
+		sb.WriteString(code)
+		sb.WriteString("`")
+		if dn := strings.TrimSpace(c.DisplayName); dn != "" && !strings.EqualFold(dn, code) {
+			sb.WriteString("（")
+			sb.WriteString(dn)
+			sb.WriteString("）")
+		}
+		if vd := strings.TrimSpace(c.VisualDescription); vd != "" {
+			sb.WriteString(" — 外观特征：")
+			sb.WriteString(vd)
+		}
+		if dt := strings.TrimSpace(c.DistinguishingTips); dt != "" {
+			sb.WriteString("；区分要点：")
+			sb.WriteString(dt)
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n允许输出的类别代码集合：[")
+	sb.WriteString(strings.Join(codes, ", "))
+	sb.WriteString("]\n")
+	sb.WriteString(`请严格输出 JSON（不得包含额外说明）：
+{"is_defect": true 或 false, "type": "上述类别代码之一（非缺陷填空）", "reason": "一句话中文依据", "confidence": 0 到 1}`)
+	return sb.String()
+}
+
+// ResolveProjectClassLabel maps a raw VLM `type` string back to an authoritative
+// project ClassName using exact code match, case-insensitive match, display
+// name match, or synonym substring match. Returns "" when no class matches.
+func ResolveProjectClassLabel(rawType string, classes []ClassSemanticDef) string {
+	clean := strings.TrimSpace(strings.Trim(rawType, "`\"' "))
+	if clean == "" {
+		return ""
+	}
+	lowerClean := strings.ToLower(clean)
+
+	// 1. Exact class code match.
+	for _, c := range classes {
+		if strings.EqualFold(strings.TrimSpace(c.ClassName), clean) {
+			return strings.TrimSpace(c.ClassName)
+		}
+	}
+	// 2. Exact display name match.
+	for _, c := range classes {
+		if dn := strings.TrimSpace(c.DisplayName); dn != "" && strings.EqualFold(dn, clean) {
+			return strings.TrimSpace(c.ClassName)
+		}
+	}
+	// 3. Raw output contains a class code (e.g. "KeShang（磕伤）").
+	for _, c := range classes {
+		code := strings.TrimSpace(c.ClassName)
+		lc := strings.ToLower(code)
+		if len([]rune(lc)) >= 2 && strings.Contains(lowerClean, lc) {
+			return code
+		}
+	}
+	// 4. Display name or slash-separated synonym match.
+	cleanLen := len([]rune(lowerClean))
+	for _, c := range classes {
+		dn := strings.TrimSpace(c.DisplayName)
+		if dn == "" {
+			continue
+		}
+		ldn := strings.ToLower(dn)
+		if (len([]rune(ldn)) >= 2 && strings.Contains(lowerClean, ldn)) || (cleanLen >= 2 && strings.Contains(ldn, lowerClean)) {
+			return strings.TrimSpace(c.ClassName)
+		}
+		parts := strings.FieldsFunc(dn, func(r rune) bool {
+			return r == '/' || r == '／' || r == '、' || r == ',' || r == '，' || r == '(' || r == ')' || r == '（' || r == '）'
+		})
+		for _, p := range parts {
+			lp := strings.ToLower(strings.TrimSpace(p))
+			if len([]rune(lp)) >= 2 && (strings.Contains(lowerClean, lp) || (cleanLen >= 2 && strings.Contains(lp, lowerClean))) {
+				return strings.TrimSpace(c.ClassName)
+			}
+		}
+	}
+	return ""
+}
+
+// ClassifyJobTargets runs a targeted second-pass VLM closed-set true-label
+// classification on the selected triage buckets of a completed prelabel job.
+func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsInput) (ClassifyJobTargetsResult, error) {
+	if in.JobID <= 0 {
+		return ClassifyJobTargetsResult{}, &Error{Kind: ErrInvalid, Message: "预标注任务 ID 无效"}
+	}
+	cleanClasses := make([]ClassSemanticDef, 0, len(in.Classes))
+	seenClass := map[string]bool{}
+	for _, c := range in.Classes {
+		cn := strings.TrimSpace(c.ClassName)
+		if cn == "" || seenClass[strings.ToLower(cn)] {
+			continue
+		}
+		seenClass[strings.ToLower(cn)] = true
+		c.ClassName = cn
+		cleanClasses = append(cleanClasses, c)
+	}
+	if len(cleanClasses) == 0 {
+		return ClassifyJobTargetsResult{}, &Error{Kind: ErrInvalid, Message: "请至少选择一个项目缺陷类别用于 VLM 真实标签识别"}
+	}
+
+	vlmParams := map[string]any{}
+	if in.VLMPresetID != nil && *in.VLMPresetID > 0 {
+		vlmParams["preset_id"] = *in.VLMPresetID
+	}
+	primaryCfg, err := s.resolveVLMConfig(ctx, vlmParams)
+	if err != nil {
+		return ClassifyJobTargetsResult{}, err
+	}
+	cloudMode := strings.ToLower(strings.TrimSpace(in.CloudMode))
+	if cloudMode == "" {
+		cloudMode = "off"
+	}
+	var cloudCfg *VLMRuntimeConfig
+	if in.CloudPresetID != nil && *in.CloudPresetID > 0 {
+		cc, cerr := s.resolveVLMConfig(ctx, map[string]any{"preset_id": *in.CloudPresetID})
+		if cerr != nil {
+			return ClassifyJobTargetsResult{}, cerr
+		}
+		cloudCfg = &cc
+	} else if cloudMode == "all" {
+		return ClassifyJobTargetsResult{}, &Error{Kind: ErrInvalid, Message: "cloud_mode=all 时必须指定云端 VLM 预设"}
+	}
+	cloudConfThr := in.CloudConfThreshold
+	if cloudConfThr <= 0 {
+		cloudConfThr = 0.70
+	}
+	minConf := in.MinConfidence
+	if minConf <= 0 {
+		minConf = 0.60
+	}
+	minConf = clampFloat(minConf, 0.05, 0.99)
+	votes := in.Votes
+	if votes <= 0 {
+		votes = 1
+	}
+	if votes > 5 {
+		votes = 5
+	}
+	workers := in.Workers
+	if workers <= 0 {
+		workers = 4
+	}
+	if workers > 16 {
+		workers = 16
+	}
+	cropExpand := in.CropExpand
+	if cropExpand <= 0 {
+		cropExpand = defaultCropExpand
+	}
+	minCropPx := in.MinCropPx
+	if minCropPx <= 0 {
+		minCropPx = defaultMinCropPx
+	}
+
+	// Determine whether this job produced triage buckets.
+	var hasTriageBuckets bool
+	_ = s.db.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM prelabel_job_images
+		WHERE job_id = $1 AND role = 'target' AND triage_bucket <> ''
+	)`, in.JobID).Scan(&hasTriageBuckets)
+
+	buckets := make([]string, 0, len(in.TargetBuckets))
+	for _, b := range in.TargetBuckets {
+		tb := strings.TrimSpace(b)
+		if tb != "" && !slices.Contains(buckets, tb) {
+			buckets = append(buckets, tb)
+		}
+	}
+	if len(buckets) == 0 && hasTriageBuckets {
+		buckets = []string{TriageBucketP0Leak}
+	}
+
+	type targetRow struct {
+		id, datasetID, imageID int64
+		relPath, fileName      string
+		width, height          *int
+		boxes                  []Box
+		nearestOKDatasetID     *int64
+		nearestOKImageID       *int64
+		domainGroup            string
+		triageBucket           string
+		riskScore              float64
+	}
+
+	var rowsQuery string
+	var queryArgs []any
+	if hasTriageBuckets && len(buckets) > 0 {
+		rowsQuery = `SELECT id, dataset_id, image_id, rel_path, file_name, width, height, boxes,
+				nearest_ok_dataset_id, nearest_ok_image_id, domain_group, triage_bucket, risk_score
+			FROM prelabel_job_images
+			WHERE job_id = $1 AND role = 'target' AND triage_bucket = ANY($2)
+			ORDER BY risk_score DESC, position`
+		queryArgs = []any{in.JobID, buckets}
+	} else {
+		rowsQuery = `SELECT id, dataset_id, image_id, rel_path, file_name, width, height, boxes,
+				nearest_ok_dataset_id, nearest_ok_image_id, domain_group, triage_bucket, risk_score
+			FROM prelabel_job_images
+			WHERE job_id = $1 AND role = 'target'
+			ORDER BY position`
+		queryArgs = []any{in.JobID}
+	}
+
+	rows, err := s.db.Query(ctx, rowsQuery, queryArgs...)
+	if err != nil {
+		return ClassifyJobTargetsResult{}, err
+	}
+	targets := []targetRow{}
+	for rows.Next() {
+		var t targetRow
+		if scanErr := rows.Scan(
+			&t.id, &t.datasetID, &t.imageID, &t.relPath, &t.fileName,
+			&t.width, &t.height, &t.boxes,
+			&t.nearestOKDatasetID, &t.nearestOKImageID, &t.domainGroup, &t.triageBucket, &t.riskScore,
+		); scanErr != nil {
+			rows.Close()
+			return ClassifyJobTargetsResult{}, scanErr
+		}
+		active := make([]Box, 0, len(t.boxes))
+		for _, b := range t.boxes {
+			if !b.Rejected {
+				active = append(active, b)
+			}
+		}
+		if len(active) == 0 {
+			continue
+		}
+		t.boxes = active
+		targets = append(targets, t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return ClassifyJobTargetsResult{}, err
+	}
+
+	out := ClassifyJobTargetsResult{
+		Items:       make([]ClassifiedImageResult, len(targets)),
+		ClassCounts: map[string]int{},
+	}
+	if len(targets) == 0 {
+		return out, nil
+	}
+
+	// Load OK reference pool (explicit OK samples + pseudo-OK fallback from same-domain P3_OK / 0-box targets).
+	okPool := s.loadOKRefPool(ctx, in.JobID, nil)
+	if len(okPool) == 0 {
+		okPool = s.loadPseudoOKRefPool(ctx, in.JobID, nil)
+	}
+	panelsDir := filepath.Join(s.jobDir(in.JobID), "review_panels")
+	_ = os.MkdirAll(panelsDir, 0o755)
+	panelPrefix := strings.TrimSpace(in.PanelPrefix)
+	if panelPrefix == "" {
+		panelPrefix = "cicd_cls"
+	}
+
+	sysPrompt := BuildTrueLabelSystemPrompt(in.ObjectContext)
+	userPrompt := BuildTrueLabelUserPrompt(cleanClasses)
+
+	type indexedTarget struct {
+		idx int
+		row targetRow
+	}
+	workCh := make(chan indexedTarget)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+
+	workerFn := func() {
+		defer wg.Done()
+		for item := range workCh {
+			if ctx.Err() != nil {
+				return
+			}
+			t := item.row
+			resItem := ClassifiedImageResult{
+				PrelabelImageID: t.id,
+				DatasetID:       t.datasetID,
+				ImageID:         t.imageID,
+				RelPath:         t.relPath,
+				FileName:        t.fileName,
+				Width:           t.width,
+				Height:          t.height,
+				SourceBucket:    t.triageBucket,
+				RiskScore:       t.riskScore,
+				InputBoxes:      t.boxes,
+				ClassifiedBoxes: make([]Box, 0, len(t.boxes)),
+				VLMRecords:      make([]VLMBoxRecord, 0, len(t.boxes)),
+			}
+
+			rawBytes, rerr := s.readDatasetImageBytes(ctx, t.datasetID, t.imageID)
+			if rerr != nil {
+				resItem.Error = "读取目标图片失败：" + rerr.Error()
+				mu.Lock()
+				out.Items[item.idx] = resItem
+				out.TargetImages++
+				out.FailedImages++
+				mu.Unlock()
+				continue
+			}
+			targetImg, derr := decodeImageBytes(rawBytes)
+			if derr != nil {
+				resItem.Error = "解码目标图片失败：" + derr.Error()
+				mu.Lock()
+				out.Items[item.idx] = resItem
+				out.TargetImages++
+				out.FailedImages++
+				mu.Unlock()
+				continue
+			}
+
+			var chosenRef image.Image
+			var chosenRefFile string
+			if len(okPool) > 0 || t.nearestOKImageID != nil {
+				chosenRef, chosenRefFile, _, _, _ = s.resolveNearestOKForTargetInDomain(
+					ctx, in.JobID, nil, okPool, targetImg,
+					t.nearestOKDatasetID, t.nearestOKImageID, t.domainGroup, t.datasetID, t.imageID,
+				)
+			}
+
+			localClassCounts := map[string]int{}
+			for bi, b := range t.boxes {
+				if ctx.Err() != nil {
+					return
+				}
+				boxNo := bi + 1
+				verdict, rec, panelJPG := s.classifyOneBoxTrueLabel(
+					ctx, primaryCfg, cloudCfg, cloudMode, cloudConfThr,
+					sysPrompt, userPrompt, cleanClasses,
+					targetImg, chosenRef, chosenRefFile,
+					b, boxNo, cropExpand, minCropPx, votes, in.DisableThinking,
+				)
+				if len(panelJPG) > 0 {
+					fname := fmt.Sprintf("%s_img_%d_b%d.jpg", panelPrefix, t.id, boxNo)
+					if os.WriteFile(filepath.Join(panelsDir, fname), panelJPG, 0o644) == nil {
+						rec.Panel = fname
+						verdict.Panel = fname
+					}
+				}
+				nb := b
+				vcp := verdict
+				if rec.Error != "" {
+					nb.Rejected = true
+					nb.ReviewStatus = ReviewStatusNeedsReview
+					vcp.ReviewStatus = ReviewStatusNeedsReview
+					rec.Status = ReviewStatusNeedsReview
+					resItem.RejectedCount++
+				} else if !verdict.IsDefect {
+					nb.Rejected = true
+					nb.ReviewStatus = ReviewStatusVLMDropped
+					vcp.ReviewStatus = ReviewStatusVLMDropped
+					rec.Status = ReviewStatusVLMDropped
+					resItem.RejectedCount++
+				} else if verdict.Type == "" {
+					nb.Rejected = true
+					nb.ReviewStatus = ReviewStatusVLMDropped
+					vcp.ReviewStatus = ReviewStatusVLMDropped
+					vcp.Reason = strings.TrimSpace("未命中项目缺陷类别：" + vcp.Reason)
+					rec.Status = ReviewStatusVLMDropped
+					rec.Reason = vcp.Reason
+					resItem.RejectedCount++
+				} else if verdict.Confidence < minConf {
+					nb.Rejected = true
+					nb.ReviewStatus = ReviewStatusVLMDropped
+					vcp.ReviewStatus = ReviewStatusVLMDropped
+					vcp.Reason = fmt.Sprintf("VLM 分类置信度 %.2f 低于阈值 %.2f：%s", verdict.Confidence, minConf, vcp.Reason)
+					rec.Status = ReviewStatusVLMDropped
+					rec.Reason = vcp.Reason
+					resItem.RejectedCount++
+				} else {
+					nb.Rejected = false
+					nb.Label = verdict.Type
+					nb.Score = verdict.Confidence
+					nb.ReviewStatus = ReviewStatusVLMLabeled
+					vcp.ReviewStatus = ReviewStatusVLMLabeled
+					rec.Status = ReviewStatusVLMLabeled
+					resItem.AcceptedCount++
+					localClassCounts[verdict.Type]++
+				}
+				nb.VLM = &vcp
+				resItem.ClassifiedBoxes = append(resItem.ClassifiedBoxes, nb)
+				resItem.VLMRecords = append(resItem.VLMRecords, rec)
+			}
+
+			mu.Lock()
+			out.Items[item.idx] = resItem
+			out.TargetImages++
+			out.InputBoxes += len(t.boxes)
+			out.AcceptedBoxes += resItem.AcceptedCount
+			out.RejectedBoxes += resItem.RejectedCount
+			if resItem.AcceptedCount > 0 {
+				out.AcceptedImages++
+			}
+			for k, v := range localClassCounts {
+				out.ClassCounts[k] += v
+			}
+			mu.Unlock()
+		}
+	}
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go workerFn()
+	}
+sendLoop:
+	for i, row := range targets {
+		select {
+		case <-ctx.Done():
+			break sendLoop
+		case workCh <- indexedTarget{idx: i, row: row}:
+		}
+	}
+	close(workCh)
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return out, ctx.Err()
+	}
+	return out, nil
+}
+
+func (s *Service) classifyOneBoxTrueLabel(
+	ctx context.Context,
+	primaryCfg VLMRuntimeConfig,
+	cloudCfg *VLMRuntimeConfig,
+	cloudMode string,
+	cloudConfThr float64,
+	sysPrompt, userPrompt string,
+	classes []ClassSemanticDef,
+	targetImg, refImg image.Image,
+	refFile string,
+	box Box,
+	boxNo int,
+	cropExpand float64,
+	minCropPx int,
+	votes int,
+	disableThinking bool,
+) (VLMBoxVerdict, VLMBoxRecord, []byte) {
+	rec := VLMBoxRecord{
+		BoxID:     boxNo,
+		BBox:      [4]float64{box.X1, box.Y1, max(0, box.X2-box.X1), max(0, box.Y2-box.Y1)},
+		OKRefFile: refFile,
+		Votes:     votes,
+	}
+	three, err := BuildContextThreeImages(targetImg, refImg, box, cropExpand, minCropPx)
+	if err != nil {
+		rec.Error = err.Error()
+		rec.Status = ReviewStatusNeedsReview
+		return VLMBoxVerdict{Reason: err.Error(), ReviewStatus: ReviewStatusNeedsReview}, rec, nil
+	}
+
+	imagesB64 := make([]string, 0, 3)
+	if len(three.Image1OKRef) > 0 {
+		imagesB64 = append(imagesB64, base64.StdEncoding.EncodeToString(three.Image1OKRef))
+	}
+	imagesB64 = append(imagesB64,
+		base64.StdEncoding.EncodeToString(three.Image2TestBox),
+		base64.StdEncoding.EncodeToString(three.Image3CropOnly),
+	)
+
+	runOnce := func(cfg VLMRuntimeConfig) (strictVLMRawAnswer, error) {
+		reply, cerr := s.callVLMAPIWithSystem(ctx, cfg, sysPrompt, userPrompt, imagesB64, 500, disableThinking)
+		if cerr != nil {
+			return strictVLMRawAnswer{}, cerr
+		}
+		return ParseStrictVLMJSON(reply)
+	}
+
+	useCloudDirect := cloudMode == "all" && cloudCfg != nil
+	activeCfg := primaryCfg
+	if useCloudDirect {
+		activeCfg = *cloudCfg
+		rec.UsedCloud = true
+	}
+
+	yesVotes := 0
+	noVotes := 0
+	typeVotes := map[string]int{}
+	typeConfSum := map[string]float64{}
+	var lastRawType string
+	var lastReason string
+	var lastReply string
+	var lastErr error
+	var confSum float64
+	var parsedCount int
+
+	for v := 0; v < votes; v++ {
+		ans, aerr := runOnce(activeCfg)
+		if aerr != nil {
+			lastErr = aerr
+			continue
+		}
+		parsedCount++
+		lastReply = ans.RawText
+		if ans.Reason != "" {
+			lastReason = ans.Reason
+		}
+		if ans.Type != "" {
+			lastRawType = ans.Type
+		}
+		if ans.IsDefect {
+			resolved := ResolveProjectClassLabel(ans.Type, classes)
+			if resolved != "" {
+				yesVotes++
+				typeVotes[resolved]++
+				typeConfSum[resolved] += ans.Confidence
+				confSum += ans.Confidence
+			} else {
+				noVotes++
+			}
+		} else {
+			noVotes++
+		}
+	}
+
+	if parsedCount == 0 {
+		msg := "VLM 分类调用失败"
+		if lastErr != nil {
+			msg = lastErr.Error()
+		}
+		rec.Error = msg
+		rec.Status = ReviewStatusNeedsReview
+		return VLMBoxVerdict{Reason: msg, ReviewStatus: ReviewStatusNeedsReview, UsedCloud: rec.UsedCloud}, rec, three.ReviewPanelJPG
+	}
+
+	isDefect := yesVotes > noVotes
+	bestType := ""
+	bestTypeVotes := 0
+	bestTypeAvgConf := 0.0
+	for tName, cnt := range typeVotes {
+		avg := typeConfSum[tName] / float64(cnt)
+		if cnt > bestTypeVotes || (cnt == bestTypeVotes && avg > bestTypeAvgConf) {
+			bestType = tName
+			bestTypeVotes = cnt
+			bestTypeAvgConf = avg
+		}
+	}
+	conf := bestTypeAvgConf
+	consistency := 1.0
+	if parsedCount > 0 {
+		if isDefect {
+			consistency = float64(bestTypeVotes) / float64(parsedCount)
+		} else {
+			consistency = float64(noVotes) / float64(parsedCount)
+		}
+	}
+	if !isDefect {
+		bestType = ""
+		if parsedCount > 0 {
+			conf = 1.0 - confSum/float64(parsedCount)
+		}
+	}
+
+	// Optional cloud fallback on low confidence.
+	if cloudMode == "low" && cloudCfg != nil && !rec.UsedCloud && (!isDefect || conf < cloudConfThr) {
+		if ans, cerr := runOnce(*cloudCfg); cerr == nil {
+			rec.UsedCloud = true
+			lastReply = ans.RawText
+			if ans.Reason != "" {
+				lastReason = ans.Reason
+			}
+			if ans.Type != "" {
+				lastRawType = ans.Type
+			}
+			if ans.IsDefect {
+				if resolved := ResolveProjectClassLabel(ans.Type, classes); resolved != "" {
+					isDefect = true
+					bestType = resolved
+					conf = ans.Confidence
+				} else {
+					isDefect = false
+					bestType = ""
+					conf = ans.Confidence
+				}
+			} else {
+				isDefect = false
+				bestType = ""
+				conf = ans.Confidence
+			}
+		}
+	}
+
+	verdict := VLMBoxVerdict{
+		IsDefect:    isDefect,
+		Type:        bestType,
+		TypeRaw:     lastRawType,
+		Reason:      lastReason,
+		Confidence:  clampFloat(conf, 0, 1),
+		Consistency: clampFloat(consistency, 0, 1),
+		Votes:       parsedCount,
+		UsedCloud:   rec.UsedCloud,
+	}
+	rec.IsDefect = verdict.IsDefect
+	rec.Type = verdict.Type
+	rec.Reason = verdict.Reason
+	rec.Confidence = verdict.Confidence
+	rec.RawReply = truncateString(lastReply, 600)
+	return verdict, rec, three.ReviewPanelJPG
+}

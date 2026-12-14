@@ -98,6 +98,12 @@ describe("navigation config", () => {
       path: "/ai/pipelines",
       apiPath: "/api/v1/pipelines",
     })
+    expect(getNavItem("model-cicd")).toMatchObject({
+      status: "ready",
+      title: "模型 CI/CD",
+      path: "/ai/cicd",
+      apiPath: "/api/v1/cicd",
+    })
     expect(getNavItem("ai-config")).toMatchObject({
       status: "ready",
       title: "AI配置中心",
@@ -115,6 +121,7 @@ describe("navigation config", () => {
     expect(aiGroup?.items.map((item) => item.id)).toEqual([
       "prelabel",
       "ai-pipelines",
+      "model-cicd",
       "ai-config",
     ])
     expect(findActiveNavItem("/ai/prelabel")).toMatchObject({
@@ -145,6 +152,21 @@ describe("navigation config", () => {
     expect(findActiveNavItem("/ai/pipelines/7")).toMatchObject({
       group: { id: "ai", title: "AI" },
       item: { id: "ai-pipelines" },
+      exact: false,
+    })
+    expect(findActiveNavItem("/ai/cicd")).toMatchObject({
+      group: { id: "ai", title: "AI" },
+      item: { id: "model-cicd" },
+      exact: true,
+    })
+    expect(findActiveNavItem("/ai/cicd/new")).toMatchObject({
+      group: { id: "ai", title: "AI" },
+      item: { id: "model-cicd" },
+      exact: false,
+    })
+    expect(findActiveNavItem("/ai/cicd/9")).toMatchObject({
+      group: { id: "ai", title: "AI" },
+      item: { id: "model-cicd" },
       exact: false,
     })
     expect(findActiveNavItem("/ai/config")).toMatchObject({
