@@ -17,6 +17,7 @@ import {
   LayoutDashboard,
   ListChecks,
   PenTool,
+  RefreshCw,
   Rocket,
   ScanEye,
   ScanSearch,
@@ -41,6 +42,7 @@ export type ModuleId =
   | "labels"
   | "prelabel"
   | "ai-pipelines"
+  | "model-cicd"
   | "ai-config"
   | "training-jobs"
   | "training-templates"
@@ -260,6 +262,22 @@ export const navGroups: NavGroup[] = [
           "强类型输入输出变量映射：连线时按端口类型智能绑定上游输出，支持在右侧面板精细选择任意可达上游字段并开关本节点输出产物",
           "实时 DAG 结构与端口类型校验，随时保存草稿，支持系统内置起始模板复制与 JSON 导入导出",
           "与「智能预标注」双向联动：兼容的流水线模板可直接发起批量预标注，预标注编排也可一键另存为流水线模板",
+        ],
+      },
+      {
+        id: "model-cicd",
+        title: "模型 CI/CD",
+        path: "/ai/cicd",
+        icon: RefreshCw,
+        description:
+          "基于现有 AI 流水线（如 YOLO 漏检挖掘）编排自动迭代闭环：跑流水线 → VLM 复识 P0 真实标签 → 沉淀数据版本 → YOLO 自动训练 → 可选评估门控与 ONNX 导出 → 替换模型反复迭代。",
+        status: "ready",
+        apiPath: "/api/v1/cicd",
+        features: [
+          "支持项目级类别视觉档案：一键由 VLM 从已标注数据集自动总结各缺陷类中文外观特征，无标注类回退手填",
+          "P0 漏检目标二次 VLM 真标签闭集分类与置信度过滤，支持全自动无人值守与人工审核门禁双模式",
+          "基线底池 + 挖掘池跨轮累积审图版本与冻结 DataVersion 构建，不破坏原始标注",
+          "自动 YOLO 训练、可选固定评估集与防退化门控、可选自动导出 ONNX，支持多卡 GPU 统一绑定与断点续跑",
         ],
       },
       {

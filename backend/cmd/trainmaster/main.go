@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/buildinfo"
+	"github.com/icaruszezen/trainmaster/backend/internal/cicd"
 	"github.com/icaruszezen/trainmaster/backend/internal/compute"
 	"github.com/icaruszezen/trainmaster/backend/internal/config"
 	"github.com/icaruszezen/trainmaster/backend/internal/database"
@@ -135,6 +136,12 @@ func run() error {
 	})
 	trainingJobs := training.NewService(training.Options{DB: db.Pool, Storage: store,
 		StorageNodes: storageNodes, Logger: log, Projects: projects, DataVersions: dataVersions, Models: models})
+	cicdSvc := cicd.NewService(cicd.Options{
+		DB: db.Pool, Logger: log,
+		Projects: projects, Datasets: datasets, Models: models, Reviews: reviews,
+		Prelabel: prelabelSvc, Pipelines: pipelineSvc, DataVersions: dataVersions,
+		Training: trainingJobs, Evaluations: evaluations,
+	})
 	models.Start(ctx)
 	defer models.Stop()
 	if err := evaluations.Start(ctx); err != nil {
@@ -160,6 +167,10 @@ func run() error {
 		return interrupted(ctx, log, err)
 	}
 	defer trainingJobs.Stop()
+	if err := cicdSvc.Start(ctx); err != nil {
+		return interrupted(ctx, log, err)
+	}
+	defer cicdSvc.Stop()
 
 	// CPU utilization of this machine for the compute page, sampled in the
 	// background until shutdown.
@@ -186,6 +197,7 @@ func run() error {
 		Reviews:           reviews,
 		Prelabel:          prelabelSvc,
 		Pipelines:         pipelineSvc,
+		CICD:              cicdSvc,
 		DataVersions:      dataVersions,
 		Training:          trainingJobs,
 		Evaluations:       evaluations,

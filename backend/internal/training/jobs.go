@@ -308,16 +308,29 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
 		}
 	}
 
+	var targetNodeID *int64
+	if in.TargetNodeID != nil && *in.TargetNodeID > 0 {
+		var exists bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM compute_nodes WHERE id = $1)`, *in.TargetNodeID).Scan(&exists); err != nil {
+			return Job{}, err
+		}
+		if !exists {
+			return Job{}, newError(ErrInvalid, "指定的计算节点 #%d 不存在", *in.TargetNodeID)
+		}
+		nid := *in.TargetNodeID
+		targetNodeID = &nid
+	}
+
 	var jobID int64
 	err = s.db.QueryRow(ctx, `INSERT INTO training_jobs (
 			project_id, data_version_id, data_version_ref, name, description,
 			init_mode, yolo_version, model_scale, task, base_model_id, base_model_ref,
-			template_id, template_name, params, auto_register, status, total_epochs
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'detect', $9, $10, $11, $12, $13, $14, 'queued', $15)
+			template_id, template_name, params, auto_register, status, total_epochs, target_node_id
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'detect', $9, $10, $11, $12, $13, $14, 'queued', $15, $16)
 		RETURNING id`,
 		in.ProjectID, dv.ID, dvRefJSON, name, desc,
 		initMode, yoloVersion, modelScale, baseID, baseRefJSON,
-		templateID, templateName, paramsJSON, autoRegister, totalEpochs).Scan(&jobID)
+		templateID, templateName, paramsJSON, autoRegister, totalEpochs, targetNodeID).Scan(&jobID)
 	if err != nil {
 		return Job{}, fmt.Errorf("insert training job: %w", err)
 	}
@@ -334,6 +347,7 @@ const jobSelectCols = `
 	j.status, j.stage, j.attempts, j.current_epoch, j.total_epochs, j.batch_done, j.batch_total, j.eta_seconds,
 	j.metrics, j.artifacts, j.error, j.error_detail, j.result,
 	j.queued_at, j.started_at, j.finished_at, j.created_at, j.updated_at,
+	j.target_node_id,
 	cn.id, cn.name, cn.hostname,
 	bm.id, bm.version, bm.yolo_version,
 	lm.id, lm.version, lm.yolo_version`
@@ -372,6 +386,7 @@ func scanJobRow(row pgx.Row) (Job, error) {
 		&j.Status, &j.Stage, &j.Attempts, &j.CurrentEpoch, &j.TotalEpochs, &j.BatchDone, &j.BatchTotal, &j.ETASeconds,
 		&metricsRaw, &artRaw, &j.Error, &j.ErrorDetail, &resultRaw,
 		&j.QueuedAt, &j.StartedAt, &j.FinishedAt, &j.CreatedAt, &j.UpdatedAt,
+		&j.TargetNodeID,
 		&nodeID, &nodeName, &nodeHost,
 		&bestID, &bestVer, &bestYOLO,
 		&lastID, &lastVer, &lastYOLO,

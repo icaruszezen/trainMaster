@@ -86,6 +86,7 @@ describe("guide paths and contextual help mapping", () => {
     expect(guideChapterForModule("reviews")).toBe("reviews")
     expect(guideChapterForModule("prelabel")).toBe("prelabel")
     expect(guideChapterForModule("ai-pipelines")).toBe("ai-pipelines")
+    expect(guideChapterForModule("model-cicd")).toBe("model-cicd")
     expect(guideChapterForModule("ai-config")).toBe("ai-config")
   })
 })
@@ -113,6 +114,9 @@ describe("searchGuideChapters", () => {
     expect(
       searchGuideChapters(guideChapters, "AI流水线").map((m) => m.chapter.id)
     ).toContain("ai-pipelines")
+    expect(
+      searchGuideChapters(guideChapters, "模型 CI/CD").map((m) => m.chapter.id)
+    ).toContain("model-cicd")
     expect(
       searchGuideChapters(guideChapters, "AI配置中心").map((m) => m.chapter.id)
     ).toContain("ai-config")

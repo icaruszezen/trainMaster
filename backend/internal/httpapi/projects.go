@@ -27,6 +27,11 @@ func (s *server) projectRoutes(r chi.Router) {
 		r.Get("/classes", s.listProjectClasses)
 		r.Put("/classes", s.setProjectClasses)
 		r.Post("/classes", s.addProjectClass)
+		r.Get("/class-profiles", s.listProjectClassProfiles)
+		r.Put("/class-profiles", s.upsertProjectClassProfiles)
+		if s.prelabel != nil {
+			r.Post("/class-profiles/auto-generate", s.autoGenerateProjectClassProfiles)
+		}
 		r.Get("/datasets", s.listProjectDatasets)
 		r.Post("/datasets", s.addProjectDatasets)
 		r.Delete("/datasets/{datasetID}", s.removeProjectDataset)

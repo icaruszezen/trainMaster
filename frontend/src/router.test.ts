@@ -3,6 +3,9 @@ import { describe, expect, it } from "vitest"
 
 import { navItems } from "@/config/navigation"
 import { DataVersionDetailPage } from "@/features/data-versions/data-version-detail-page"
+import { CICDDetailPage } from "@/features/cicd/cicd-detail-page"
+import { CICDPage } from "@/features/cicd/cicd-page"
+import { NewCICDPage } from "@/features/cicd/new-cicd-page"
 import { DataVersionsPage } from "@/features/data-versions/data-versions-page"
 import { NewDataVersionPage } from "@/features/data-versions/new-data-version-page"
 import { DatasetDetailPage } from "@/features/datasets/dataset-detail-page"
@@ -151,6 +154,10 @@ describe("routes", () => {
     expect(leafComponent("/ai/pipelines/new")).toBe(PipelineEditorPage)
     expect(leafComponent("/ai/pipelines/7")).toBe(PipelineEditorPage)
     expect(leafComponent("/ai/pipelines/7/extra")).toBe(NotFoundPage)
+    expect(leafComponent("/ai/cicd")).toBe(CICDPage)
+    expect(leafComponent("/ai/cicd/new")).toBe(NewCICDPage)
+    expect(leafComponent("/ai/cicd/12")).toBe(CICDDetailPage)
+    expect(leafComponent("/ai/cicd/12/extra")).toBe(NotFoundPage)
     expect(leaf("/ai/pipelines/new")?.handle).toEqual({ fullBleed: true })
     expect(leaf("/ai/pipelines/7")?.handle).toEqual({ fullBleed: true })
     expect(leafComponent("/annotation/prelabel")).toBe(LegacyPrelabelRedirect)

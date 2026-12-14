@@ -38,6 +38,7 @@ import {
   ClassEditorDialog,
   isListConflict,
 } from "@/features/projects/class-editor-dialog"
+import { ProjectClassProfilesCard } from "@/features/projects/class-profiles-card"
 import type { ListResponse } from "@/lib/api"
 import { formatNumber, formatPercent, percentOf } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -237,6 +238,10 @@ export function ProjectClasses({
             </ol>
           </CardContent>
         </Card>
+      )}
+
+      {list.items.length > 0 && (
+        <ProjectClassProfilesCard projectId={projectId} />
       )}
 
       {labels.error && labels.data === undefined && (

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http"
 
+	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
 )
 
@@ -104,4 +105,72 @@ func (s *server) listDatasetClasses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+func (s *server) listProjectClassProfiles(w http.ResponseWriter, r *http.Request) {
+	id, ok := projectID(w, r)
+	if !ok {
+		return
+	}
+	items, err := s.projects.ListClassProfiles(r.Context(), id)
+	if err != nil {
+		s.projectError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+type upsertClassProfilesRequest struct {
+	Items []project.UpsertClassProfileInput `json:"items"`
+}
+
+func (s *server) upsertProjectClassProfiles(w http.ResponseWriter, r *http.Request) {
+	id, ok := projectID(w, r)
+	if !ok {
+		return
+	}
+	var req upsertClassProfilesRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	items, err := s.projects.UpsertClassProfiles(r.Context(), id, req.Items)
+	if err != nil {
+		s.projectError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+}
+
+type autoGenerateClassProfilesRequest struct {
+	ClassNames      []string `json:"class_names,omitempty"`
+	VLMPresetID     *int64   `json:"vlm_preset_id,omitempty"`
+	SamplesPerClass int      `json:"samples_per_class,omitempty"`
+	ObjectContext   string   `json:"object_context,omitempty"`
+	OnlyMissing     bool     `json:"only_missing,omitempty"`
+	DisableThinking *bool    `json:"disable_thinking,omitempty"`
+}
+
+func (s *server) autoGenerateProjectClassProfiles(w http.ResponseWriter, r *http.Request) {
+	id, ok := projectID(w, r)
+	if !ok {
+		return
+	}
+	var req autoGenerateClassProfilesRequest
+	if !decodeOptionalJSON(w, r, &req) {
+		return
+	}
+	res, err := s.prelabel.SummarizeProjectClassProfiles(r.Context(), prelabel.SummarizeClassProfilesInput{
+		ProjectID:       id,
+		ClassNames:      req.ClassNames,
+		VLMPresetID:     req.VLMPresetID,
+		SamplesPerClass: req.SamplesPerClass,
+		ObjectContext:   req.ObjectContext,
+		OnlyMissing:     req.OnlyMissing,
+		DisableThinking: req.DisableThinking,
+	})
+	if err != nil {
+		s.prelabelError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }

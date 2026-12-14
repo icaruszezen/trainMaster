@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/icaruszezen/trainmaster/backend/internal/cicd"
 	"github.com/icaruszezen/trainmaster/backend/internal/compute"
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
 	"github.com/icaruszezen/trainmaster/backend/internal/dataversion"
@@ -91,6 +92,9 @@ type Options struct {
 	// Pipelines serves /api/v1/pipelines (visual node-based AI workflow templates).
 	// If nil, those routes are not mounted.
 	Pipelines *pipeline.Service
+	// CICD serves /api/v1/cicd (automated Model CI/CD iteration loops).
+	// If nil, those routes are not mounted.
+	CICD *cicd.Service
 	// ReviewerTool is the path of the bundled local reviewer for Windows
 	// (TM_REVIEWER_TOOL), served by GET /api/v1/reviews/tool/download.
 	// Empty, or a file that is not there: none is bundled.
@@ -132,6 +136,7 @@ type server struct {
 	reviews      *review.Service
 	prelabel     *prelabel.Service
 	pipelines    *pipeline.Service
+	cicd         *cicd.Service
 	training     *training.Service
 	evaluations  *evaluation.Service
 	host         *hostinfo.Host
@@ -151,7 +156,7 @@ type server struct {
 func NewHandler(o Options) http.Handler {
 	s := &server{log: o.Logger, db: o.DB, storage: o.Storage, storageNodes: o.StorageNodes,
 		datasets: o.Datasets, compute: o.Compute,
-		models: o.Models, reviews: o.Reviews, prelabel: o.Prelabel, pipelines: o.Pipelines, training: o.Training, evaluations: o.Evaluations,
+		models: o.Models, reviews: o.Reviews, prelabel: o.Prelabel, pipelines: o.Pipelines, cicd: o.CICD, training: o.Training, evaluations: o.Evaluations,
 		reviewerTool: o.ReviewerTool, host: o.Host,
 		nodeToken: o.NodeToken, localTrainerMode: o.LocalTrainerMode, startedAt: o.StartedAt,
 		trainerPackage: trainerpkg.New(o.TrainerPackageDir), dataVersions: o.DataVersions}
@@ -204,6 +209,9 @@ func NewHandler(o Options) http.Handler {
 			}
 			if s.pipelines != nil {
 				r.Route("/pipelines", s.pipelineRoutes)
+			}
+			if s.cicd != nil {
+				r.Route("/cicd", s.cicdRoutes)
 			}
 			if s.dataVersions != nil {
 				r.Route("/data-versions", s.dataVersionRoutes)

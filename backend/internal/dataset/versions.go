@@ -708,3 +708,127 @@ func (s *Service) PreviewExport(ctx context.Context, datasetID int64, sel Versio
 	}
 	return p, nil
 }
+
+// ReadyReviewVersionInput creates a complete, numbered review version for one
+// dataset in a single transaction (used by Model CI/CD to persist mined and
+// VLM-verified labels without touching the dataset's base VOC files).
+type ReadyReviewVersionInput struct {
+	DatasetID int64
+	ReviewID  *int64
+	Note      string
+	Source    VersionSource
+	Images    []VersionImage
+}
+
+// CreateReadyReviewVersion atomically inserts a ready review version (审图1.x)
+// and all of its image annotations for DatasetID.
+func (s *Service) CreateReadyReviewVersion(ctx context.Context, in ReadyReviewVersionInput) (VersionRef, error) {
+	note, err := NormalizeVersionNote(in.Note)
+	if err != nil {
+		return VersionRef{}, err
+	}
+	if len(in.Images) == 0 {
+		return VersionRef{}, &Error{Kind: ErrInvalid, Message: "没有可写入审图版本的图片"}
+	}
+	src := in.Source
+	if src.Statuses == nil {
+		src.Statuses = []string{}
+	}
+
+	var ref VersionRef
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var minor int
+		if err := tx.QueryRow(ctx, `UPDATE datasets SET review_version_seq = review_version_seq + 1, updated_at = now()
+			WHERE id = $1 AND deleted_at IS NULL RETURNING review_version_seq - 1`, in.DatasetID).Scan(&minor); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errVersionDatasetGone
+			}
+			return err
+		}
+		var versionID int64
+		if err := tx.QueryRow(ctx, `INSERT INTO dataset_versions (
+				dataset_id, kind, major, minor, note, status, review_id, merge_id, source, finished_at
+			) VALUES ($1, 'review', $2, $3, $4, 'ready', $5, NULL, $6, now())
+			RETURNING id`,
+			in.DatasetID, reviewVersionMajor, minor, note, in.ReviewID, src).Scan(&versionID); err != nil {
+			return err
+		}
+
+		// Deduplicate images by rel_path (last entry wins) while preserving order.
+		seen := map[string]int{}
+		ordered := make([]VersionImage, 0, len(in.Images))
+		for _, img := range in.Images {
+			if idx, ok := seen[img.Path]; ok {
+				ordered[idx] = img
+			} else {
+				seen[img.Path] = len(ordered)
+				ordered = append(ordered, img)
+			}
+		}
+
+		inserted := 0
+		for _, img := range ordered {
+			objects := img.Objects
+			if objects == nil {
+				objects = []AnnotationObject{}
+			}
+			labels := map[string]int{}
+			for _, o := range objects {
+				labels[o.Name]++
+			}
+			status := img.ReviewStatus
+			if status != "pending" && status != "approved" && status != "needs_sample" {
+				status = "needs_sample"
+			}
+			tag, err := tx.Exec(ctx, `INSERT INTO dataset_version_images (
+					version_id, rel_path, image_size, image_mod_time,
+					review_status, width, height, objects, object_count, labels
+				)
+				SELECT $1, di.rel_path, di.size_bytes, di.mod_time,
+					$3, coalesce($4, di.width), coalesce($5, di.height), $6, $7, $8
+				FROM dataset_images di
+				WHERE di.dataset_id = $2 AND di.rel_path = $9
+				ON CONFLICT (version_id, rel_path) DO UPDATE
+				SET review_status = EXCLUDED.review_status,
+					width = EXCLUDED.width,
+					height = EXCLUDED.height,
+					objects = EXCLUDED.objects,
+					object_count = EXCLUDED.object_count,
+					labels = EXCLUDED.labels`,
+				versionID, in.DatasetID, status, img.Width, img.Height, objects, len(objects), labels, img.Path)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() > 0 {
+				inserted++
+			}
+		}
+		if inserted == 0 {
+			return errVersionImageGone
+		}
+
+		ref = VersionRef{
+			ID:        versionID,
+			DatasetID: in.DatasetID,
+			Name:      VersionName(reviewVersionMajor, minor),
+			Status:    VersionReady,
+		}
+		return tx.QueryRow(ctx, `UPDATE dataset_versions v SET
+				image_count = c.images,
+				needs_sample_count = c.needs_sample,
+				approved_count = c.approved,
+				object_count = c.objects,
+				updated_at = now()
+			FROM (SELECT count(*) AS images,
+					count(*) FILTER (WHERE review_status = 'needs_sample') AS needs_sample,
+					count(*) FILTER (WHERE review_status = 'approved') AS approved,
+					coalesce(sum(object_count), 0) AS objects
+				FROM dataset_version_images WHERE version_id = $1) c
+			WHERE v.id = $1 RETURNING v.image_count`, versionID).Scan(&ref.ImageCount)
+	})
+	if err != nil {
+		return VersionRef{}, err
+	}
+	s.log.Info("dataset review version created directly", "dataset_id", in.DatasetID, "version_id", ref.ID, "name", ref.Name, "images", ref.ImageCount)
+	return ref, nil
+}

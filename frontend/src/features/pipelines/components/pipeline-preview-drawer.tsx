@@ -10,6 +10,7 @@ import {
   GitBranch,
   Pencil,
   Play,
+  RefreshCw,
   Sparkles,
   Star,
   Trash2,
@@ -26,6 +27,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet"
+import { newCICDFromPipelinePath } from "@/features/cicd/paths"
 import {
   getNodeAccent,
   getNodeIcon,
@@ -423,6 +425,15 @@ export function PipelinePreviewDrawer({
               </Link>
             </Button>
           )}
+          {template.prelabel_compatible &&
+            template.model_keys.includes("yolo") && (
+              <Button size="sm" variant="secondary" className="gap-1.5" asChild>
+                <Link to={newCICDFromPipelinePath(template.id)}>
+                  <RefreshCw className="size-3.5" />
+                  发起模型 CI/CD
+                </Link>
+              </Button>
+            )}
           <Button
             size="sm"
             variant={template.prelabel_compatible ? "outline" : "default"}

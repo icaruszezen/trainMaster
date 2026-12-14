@@ -68,9 +68,9 @@ func (s *Service) claimOne(ctx context.Context, nodeID int64) (task *Task, skipp
 				j.base_model_id, j.base_model_ref, j.params
 			FROM training_jobs j
 			JOIN projects p ON p.id = j.project_id AND p.deleted_at IS NULL
-			WHERE j.status = 'queued'
+			WHERE j.status = 'queued' AND (j.target_node_id IS NULL OR j.target_node_id = $1)
 			ORDER BY j.queued_at, j.id
-			FOR UPDATE OF j SKIP LOCKED LIMIT 1`).Scan(
+			FOR UPDATE OF j SKIP LOCKED LIMIT 1`, nodeID).Scan(
 			&id, &projectID, &dvID, &dvRefRaw,
 			&initMode, &yoloVersion, &modelScale, &jobTask,
 			&baseModelID, &baseRefRaw, &paramsRaw,

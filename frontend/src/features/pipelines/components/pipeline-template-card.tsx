@@ -9,6 +9,7 @@ import {
   GitBranch,
   Pencil,
   Play,
+  RefreshCw,
   Sparkles,
   Star,
   Trash2,
@@ -23,6 +24,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { newCICDFromPipelinePath } from "@/features/cicd/paths"
 import { PipelineFlowPills } from "@/features/pipelines/components/pipeline-flow-pills"
 import {
   newPrelabelFromPipelinePath,
@@ -376,6 +378,20 @@ export function PipelineTemplateCard({
                   发起预标注
                 </Link>
               </Button>
+              {template.model_keys.includes("yolo") && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="h-7.5 gap-1 text-xs"
+                  asChild
+                  title="基于此 AI 流水线发起自动迭代训练闭环"
+                >
+                  <Link to={newCICDFromPipelinePath(template.id)}>
+                    <RefreshCw className="size-3" />
+                    CI/CD
+                  </Link>
+                </Button>
+              )}
               <Button
                 size="sm"
                 variant="outline"

@@ -16,6 +16,7 @@ export type GuideChapterId =
   | "annotation"
   | "prelabel"
   | "ai-pipelines"
+  | "model-cicd"
   | "ai-config"
   | "reviews"
   | "data-versions"
