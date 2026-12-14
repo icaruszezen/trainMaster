@@ -113,6 +113,10 @@ export function CICDDetailPage() {
       invalidate()
       toast.success("已暂停迭代调度")
     },
+    onError: (err) =>
+      toast.error("暂停失败", {
+        description: err instanceof Error ? err.message : String(err),
+      }),
   })
 
   const resumeMut = useMutation({
@@ -121,6 +125,10 @@ export function CICDDetailPage() {
       invalidate()
       toast.success("已恢复迭代调度")
     },
+    onError: (err) =>
+      toast.error("恢复失败", {
+        description: err instanceof Error ? err.message : String(err),
+      }),
   })
 
   const stopMut = useMutation({
@@ -129,6 +137,10 @@ export function CICDDetailPage() {
       invalidate()
       toast.success("已停止 CI/CD 任务")
     },
+    onError: (err) =>
+      toast.error("停止失败", {
+        description: err instanceof Error ? err.message : String(err),
+      }),
   })
 
   const approveMut = useMutation({
@@ -176,6 +188,27 @@ export function CICDDetailPage() {
     )
   }
 
+  if (detailQ.isError && !detailQ.data) {
+    return (
+      <div className="py-16 text-center space-y-3">
+        <p className="text-sm text-rose-600">
+          加载模型 CI/CD 看板失败：
+          {detailQ.error instanceof Error
+            ? detailQ.error.message
+            : String(detailQ.error)}
+        </p>
+        <div className="flex items-center justify-center gap-2">
+          <Button variant="outline" onClick={() => void detailQ.refetch()}>
+            重试
+          </Button>
+          <Button variant="ghost" asChild>
+            <Link to={CICD_LIST_PATH}>返回列表</Link>
+          </Button>
+        </div>
+      </div>
+    )
+  }
+
   const data = detailQ.data
   if (!data) {
     return (
@@ -193,9 +226,18 @@ export function CICDDetailPage() {
   const rounds = data.rounds ?? []
   const latestRound = rounds[rounds.length - 1]
   const waitingRound = rounds.find((r) => r.status === "waiting_review")
-  const failedRound = rounds.find(
-    (r) => r.status === "failed" || r.status === "canceled"
-  )
+  const retryableRound =
+    latestRound &&
+    (latestRound.status === "failed" || latestRound.status === "canceled")
+      ? latestRound
+      : undefined
+  const latestReachedStage = latestRound
+    ? latestRound.status === "skipped_converged"
+      ? latestRound.vlm_label_summary.target_images > 0
+        ? ("vlm_labeling" as const)
+        : ("prelabeling" as const)
+      : latestRound.stage
+    : undefined
 
   const firstP0 = rounds.find((r) => r.triage_summary.total_images > 0)
     ?.triage_summary.p0_leak
@@ -283,16 +325,18 @@ export function CICDDetailPage() {
               停止
             </Button>
           )}
-          {failedRound && data.status !== "running" && (
-            <Button
-              variant="default"
-              disabled={retryMut.isPending}
-              onClick={() => retryMut.mutate(failedRound.round_no)}
-            >
-              <RotateCcw className="size-4" />
-              从第 {failedRound.round_no} 轮断点重试
-            </Button>
-          )}
+          {retryableRound &&
+            data.status !== "running" &&
+            data.status !== "waiting_review" && (
+              <Button
+                variant="default"
+                disabled={retryMut.isPending}
+                onClick={() => retryMut.mutate(retryableRound.round_no)}
+              >
+                <RotateCcw className="size-4" />
+                从第 {retryableRound.round_no} 轮断点重试
+              </Button>
+            )}
           {(data.status === "completed" ||
             data.status === "stopped" ||
             data.status === "paused") && (
@@ -384,6 +428,7 @@ export function CICDDetailPage() {
               status={latestRound.status}
               evalEnabled={data.evaluation_config.enabled}
               onnxEnabled={data.delivery_config.auto_export_onnx}
+              reachedStage={latestReachedStage}
             />
           </CardContent>
         </Card>
@@ -411,14 +456,22 @@ export function CICDDetailPage() {
               {data.best_model ? `v${data.best_model.version}` : "—"}
             </CardTitle>
           </CardHeader>
-          <CardContent className="pb-3 text-xs text-muted-foreground">
+          <CardContent className="pb-3 text-xs text-muted-foreground space-y-0.5">
             {data.best_model ? (
-              <Link
-                to={`/models/${data.best_model.id}`}
-                className="text-primary hover:underline"
-              >
-                查看当前最佳模型
-              </Link>
+              <div>
+                <Link
+                  to={`/models/${data.best_model.id}`}
+                  className="text-primary hover:underline"
+                >
+                  查看当前最佳模型
+                </Link>
+                {data.current_model &&
+                  data.current_model.id !== data.best_model.id && (
+                    <span className="ml-2 font-mono">
+                      （活跃：v{data.current_model.version}）
+                    </span>
+                  )}
+              </div>
             ) : (
               "等待产出"
             )}
@@ -531,7 +584,9 @@ export function CICDDetailPage() {
                         </Button>
                       )}
                       {r.output_model_id &&
-                        r.output_model_id !== data.current_model_id && (
+                        r.output_model_id !== data.current_model_id &&
+                        data.status !== "running" &&
+                        data.status !== "waiting_review" && (
                           <Button
                             size="xs"
                             variant="outline"
@@ -542,8 +597,11 @@ export function CICDDetailPage() {
                             设为当前活跃模型
                           </Button>
                         )}
-                      {(r.status === "failed" || r.status === "canceled") &&
-                        data.status !== "running" && (
+                      {latestRound &&
+                        r.round_no === latestRound.round_no &&
+                        (r.status === "failed" || r.status === "canceled") &&
+                        data.status !== "running" &&
+                        data.status !== "waiting_review" && (
                           <Button
                             size="xs"
                             variant="default"
@@ -672,6 +730,15 @@ export function CICDDetailPage() {
                         <ExternalLink className="size-3" />
                       </Link>
                     )}
+                    {r.export_id && r.output_model_id && (
+                      <Link
+                        to={`/models/${r.output_model_id}`}
+                        className="inline-flex items-center gap-1 text-primary hover:underline"
+                      >
+                        ONNX 导出 #{r.export_id}
+                        <ExternalLink className="size-3" />
+                      </Link>
+                    )}
                     {r.started_at && (
                       <span className="ml-auto text-[11px] text-muted-foreground">
                         开始于 {formatDateTime(r.started_at)}
@@ -699,6 +766,7 @@ export function CICDDetailPage() {
 
       {/* VLM Round Inspection Dialog */}
       <RoundVLMItemsDialog
+        key={vlmInspectRound ?? "closed"}
         open={vlmInspectRound !== null}
         onOpenChange={(o) => !o && setVlmInspectRound(null)}
         cicdId={id}

@@ -188,11 +188,14 @@ export function RoundStageStepper({
   status,
   evalEnabled,
   onnxEnabled,
+  reachedStage,
 }: {
   stage: CICDRoundStage
   status: CICDRoundStatus
   evalEnabled: boolean
   onnxEnabled: boolean
+  /** Optional last stage actually executed (for skipped_converged rounds so skipped steps aren't marked green). */
+  reachedStage?: CICDRoundStage
 }) {
   const steps = ORDERED_STAGES.filter((s) => {
     if (s === "evaluating" && !evalEnabled) return false
@@ -200,23 +203,42 @@ export function RoundStageStepper({
     return true
   })
 
+  const effectiveStage: CICDRoundStage =
+    status === "skipped_converged" && reachedStage ? reachedStage : stage
+
   const normalizedStage: CICDRoundStage =
-    stage === "baseline_eval"
+    effectiveStage === "baseline_eval"
       ? "class_profiling"
-      : stage === "waiting_review"
+      : effectiveStage === "waiting_review"
         ? "vlm_labeling"
-        : stage
+        : effectiveStage
   const currentIdx =
-    stage === "completed" ? steps.length : steps.indexOf(normalizedStage)
+    status === "skipped_converged"
+      ? steps.indexOf(normalizedStage)
+      : effectiveStage === "completed"
+        ? steps.length
+        : steps.indexOf(normalizedStage)
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {steps.map((st, idx) => {
-        const done = currentIdx > idx || status === "succeeded"
+        const convergedDone =
+          status === "skipped_converged" && currentIdx >= 0 && idx <= currentIdx
+        const done =
+          status === "succeeded" ||
+          convergedDone ||
+          (status !== "skipped_converged" && currentIdx > idx)
         const active =
           currentIdx === idx &&
           (status === "running" || status === "waiting_review")
         const failed = currentIdx === idx && status === "failed"
+        const canceled = currentIdx === idx && status === "canceled"
+        const label =
+          st === "class_profiling" && stage === "baseline_eval"
+            ? "基线 M0 锚点评估"
+            : st === "vlm_labeling" && stage === "waiting_review"
+              ? "等待人工审核门禁"
+              : STAGE_LABELS[st]
         return (
           <div
             key={st}
@@ -228,18 +250,17 @@ export function RoundStageStepper({
                 "border-sky-400 bg-sky-500/15 font-medium text-sky-800 dark:text-sky-200",
               failed &&
                 "border-rose-400 bg-rose-500/15 font-medium text-rose-800 dark:text-rose-200",
+              canceled &&
+                "border-orange-400 bg-orange-500/15 font-medium text-orange-800 dark:text-orange-200",
               !done &&
                 !active &&
                 !failed &&
+                !canceled &&
                 "border-border/70 bg-muted/30 text-muted-foreground"
             )}
           >
             <span className="font-mono text-[10px] opacity-70">{idx + 1}</span>
-            <span>
-              {st === "vlm_labeling" && stage === "waiting_review"
-                ? "等待人工审核门禁"
-                : STAGE_LABELS[st]}
-            </span>
+            <span>{label}</span>
           </div>
         )
       })}

@@ -255,6 +255,18 @@ export function CICDPage() {
           <Spinner />
           加载模型 CI/CD 列表…
         </div>
+      ) : pipelines.isError && !pipelines.data ? (
+        <div className="rounded-lg border border-rose-200 bg-rose-500/5 py-12 text-center space-y-3">
+          <p className="text-sm text-rose-600">
+            加载模型 CI/CD 列表失败：
+            {pipelines.error instanceof Error
+              ? pipelines.error.message
+              : String(pipelines.error)}
+          </p>
+          <Button variant="outline" size="sm" onClick={() => void pipelines.refetch()}>
+            重新加载
+          </Button>
+        </div>
       ) : items.length === 0 ? (
         <Empty className="border py-14">
           <EmptyHeader className="max-w-lg">

@@ -32,6 +32,19 @@ func NormalizeDeviceForPrelabel(raw string) string {
 	return ""
 }
 
+// NormalizeDeviceForEvaluation converts user device specs ("cuda:0", "0", "0,2",
+// "cpu", "mps") into a single-device spec suitable for Ultralytics predict/eval.
+func NormalizeDeviceForEvaluation(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if s == "cpu" || s == "mps" {
+		return s
+	}
+	return NormalizeDeviceForPrelabel(s)
+}
+
 // NormalizeDeviceForTrainer converts user device specs ("cuda:0", "0", "0,2", "cpu")
 // into Ultralytics YOLO device format ("0", "0,2", "cpu", or "").
 func NormalizeDeviceForTrainer(raw string) string {
@@ -50,8 +63,8 @@ func NormalizeDeviceForTrainer(raw string) string {
 		if p == "" {
 			continue
 		}
-		if _, err := strconv.Atoi(p); err == nil {
-			cleaned = append(cleaned, p)
+		if n, err := strconv.Atoi(p); err == nil && n >= 0 {
+			cleaned = append(cleaned, strconv.Itoa(n))
 		}
 	}
 	return strings.Join(cleaned, ",")

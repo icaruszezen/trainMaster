@@ -113,8 +113,8 @@ type VLMClassOverride struct {
 
 // VLMRelabelConfig configures the post-triage VLM true-label classification step.
 type VLMRelabelConfig struct {
-	TargetBuckets         []string                    `json:"target_buckets"`          // default ["p0_leak"]
-	EnabledClasses        []string                    `json:"enabled_classes"`         // project defect classes to classify into
+	TargetBuckets         []string                    `json:"target_buckets"`  // default ["p0_leak"]
+	EnabledClasses        []string                    `json:"enabled_classes"` // project defect classes to classify into
 	ClassOverrides        map[string]VLMClassOverride `json:"class_overrides,omitempty"`
 	AutoSummarizeProfiles bool                        `json:"auto_summarize_profiles"` // default true: auto-generate missing profiles from labeled project data
 	SamplesPerClass       int                         `json:"samples_per_class"`       // default 4 (1..6)
@@ -158,20 +158,20 @@ type TrainingConfig struct {
 
 // RegressionGateConfig controls optional anti-regression rejection after evaluation.
 type RegressionGateConfig struct {
-	Enabled           bool    `json:"enabled"`
-	PrimaryMetric     string  `json:"primary_metric"`      // map50 | map50_95 | f1
-	MaxDrop           float64 `json:"max_drop"`            // e.g. 0.01 allows up to 1% drop before rejecting
-	MaxOverkillDelta  float64 `json:"max_overkill_delta"`  // 0 = disabled; e.g. 0.02 rejects if overkill increases > 2%
-	MaxEscapeDelta    float64 `json:"max_escape_delta"`    // 0 = disabled
-	MinImproveDelta   float64 `json:"min_improve_delta"`   // e.g. 0.002 for patience streak
+	Enabled          bool    `json:"enabled"`
+	PrimaryMetric    string  `json:"primary_metric"`     // map50 | map50_95 | f1
+	MaxDrop          float64 `json:"max_drop"`           // e.g. 0.01 allows up to 1% drop before rejecting
+	MaxOverkillDelta float64 `json:"max_overkill_delta"` // 0 = disabled; e.g. 0.02 rejects if overkill increases > 2%
+	MaxEscapeDelta   float64 `json:"max_escape_delta"`   // 0 = disabled
+	MinImproveDelta  float64 `json:"min_improve_delta"`  // e.g. 0.002 for patience streak
 }
 
 // EvaluationConfig configures optional golden evaluation & regression gating.
 type EvaluationConfig struct {
-	Enabled bool                     `json:"enabled"`
-	Source  evaluation.SourceInput   `json:"source"`
-	Options evaluation.OptionsInput  `json:"options"`
-	Gate    RegressionGateConfig     `json:"gate"`
+	Enabled bool                    `json:"enabled"`
+	Source  evaluation.SourceInput  `json:"source"`
+	Options evaluation.OptionsInput `json:"options"`
+	Gate    RegressionGateConfig    `json:"gate"`
 }
 
 // DeliveryConfig configures optional automatic ONNX delivery for promoted models.
@@ -233,15 +233,15 @@ type VLMLabelSummary struct {
 }
 
 type DatasetSummary struct {
-	MergedImages      int   `json:"merged_images"`
-	P0MergedImages    int   `json:"p0_merged_images"`
-	P2aMergedImages   int   `json:"p2a_merged_images"`
-	P3OKMergedImages  int   `json:"p3_ok_merged_images"`
-	TotalImages       int   `json:"total_images"`
-	TrainCount        int   `json:"train_count"`
-	ValCount          int   `json:"val_count"`
-	TestCount         int   `json:"test_count"`
-	DataVersionNumber int   `json:"data_version_number"`
+	MergedImages      int `json:"merged_images"`
+	P0MergedImages    int `json:"p0_merged_images"`
+	P2aMergedImages   int `json:"p2a_merged_images"`
+	P3OKMergedImages  int `json:"p3_ok_merged_images"`
+	TotalImages       int `json:"total_images"`
+	TrainCount        int `json:"train_count"`
+	ValCount          int `json:"val_count"`
+	TestCount         int `json:"test_count"`
+	DataVersionNumber int `json:"data_version_number"`
 }
 
 type TrainingSummary struct {
@@ -281,35 +281,35 @@ type DatasetRef struct {
 
 // Round is one executed iteration of a Model CI/CD pipeline.
 type Round struct {
-	ID                int64            `json:"id"`
-	CICDID            int64            `json:"cicd_id"`
-	RoundNo           int              `json:"round_no"`
-	Status            string           `json:"status"`
-	Stage             string           `json:"stage"`
-	InputModelID      *int64           `json:"input_model_id,omitempty"`
-	InputModel        *ModelRef        `json:"input_model,omitempty"`
-	PrelabelJobID     *int64           `json:"prelabel_job_id,omitempty"`
-	ReviewID          *int64           `json:"review_id,omitempty"`
-	DatasetVersionIDs map[int64]int64  `json:"dataset_version_ids"`
-	DataVersionID     *int64           `json:"data_version_id,omitempty"`
-	TrainingJobID     *int64           `json:"training_job_id,omitempty"`
-	OutputModelID     *int64           `json:"output_model_id,omitempty"`
-	OutputModel       *ModelRef        `json:"output_model,omitempty"`
-	EvaluationID      *int64           `json:"evaluation_id,omitempty"`
-	ExportID          *int64           `json:"export_id,omitempty"`
-	TriageSummary     TriageSummary    `json:"triage_summary"`
-	VLMLabelSummary   VLMLabelSummary  `json:"vlm_label_summary"`
-	DatasetSummary    DatasetSummary   `json:"dataset_summary"`
-	TrainingSummary   TrainingSummary  `json:"training_summary"`
-	EvalSummary       EvalSummary      `json:"eval_summary"`
-	PromotionStatus   string           `json:"promotion_status"`
-	PromotionReason   string           `json:"promotion_reason"`
-	Error             string           `json:"error"`
-	ErrorDetail       string           `json:"error_detail"`
-	CreatedAt         time.Time        `json:"created_at"`
-	UpdatedAt         time.Time        `json:"updated_at"`
-	StartedAt         *time.Time       `json:"started_at,omitempty"`
-	FinishedAt        *time.Time       `json:"finished_at,omitempty"`
+	ID                int64           `json:"id"`
+	CICDID            int64           `json:"cicd_id"`
+	RoundNo           int             `json:"round_no"`
+	Status            string          `json:"status"`
+	Stage             string          `json:"stage"`
+	InputModelID      *int64          `json:"input_model_id,omitempty"`
+	InputModel        *ModelRef       `json:"input_model,omitempty"`
+	PrelabelJobID     *int64          `json:"prelabel_job_id,omitempty"`
+	ReviewID          *int64          `json:"review_id,omitempty"`
+	DatasetVersionIDs map[int64]int64 `json:"dataset_version_ids"`
+	DataVersionID     *int64          `json:"data_version_id,omitempty"`
+	TrainingJobID     *int64          `json:"training_job_id,omitempty"`
+	OutputModelID     *int64          `json:"output_model_id,omitempty"`
+	OutputModel       *ModelRef       `json:"output_model,omitempty"`
+	EvaluationID      *int64          `json:"evaluation_id,omitempty"`
+	ExportID          *int64          `json:"export_id,omitempty"`
+	TriageSummary     TriageSummary   `json:"triage_summary"`
+	VLMLabelSummary   VLMLabelSummary `json:"vlm_label_summary"`
+	DatasetSummary    DatasetSummary  `json:"dataset_summary"`
+	TrainingSummary   TrainingSummary `json:"training_summary"`
+	EvalSummary       EvalSummary     `json:"eval_summary"`
+	PromotionStatus   string          `json:"promotion_status"`
+	PromotionReason   string          `json:"promotion_reason"`
+	Error             string          `json:"error"`
+	ErrorDetail       string          `json:"error_detail"`
+	CreatedAt         time.Time       `json:"created_at"`
+	UpdatedAt         time.Time       `json:"updated_at"`
+	StartedAt         *time.Time      `json:"started_at,omitempty"`
+	FinishedAt        *time.Time      `json:"finished_at,omitempty"`
 }
 
 // TrendPoint powers cross-round convergence & model quality charts in the UI.
@@ -431,18 +431,18 @@ type CreateInput struct {
 }
 
 type UpdateInput struct {
-	Name                *string            `json:"name,omitempty"`
-	Description         *string            `json:"description,omitempty"`
-	MiningDatasetIDs    []int64            `json:"mining_dataset_ids,omitempty"`
-	AppendDatasetIDs    []int64            `json:"append_dataset_ids,omitempty"`
-	OKSelection         *OKSelectionConfig `json:"ok_selection,omitempty"`
-	VLMRelabelConfig    *VLMRelabelConfig  `json:"vlm_relabel_config,omitempty"`
-	DataConfig          *DataConfig        `json:"data_config,omitempty"`
-	TrainingConfig      *TrainingConfig    `json:"training_config,omitempty"`
-	EvaluationConfig    *EvaluationConfig  `json:"evaluation_config,omitempty"`
-	DeliveryConfig      *DeliveryConfig    `json:"delivery_config,omitempty"`
-	LoopConfig          *LoopConfig        `json:"loop_config,omitempty"`
-	ComputeConfig       *ComputeConfig     `json:"compute_config,omitempty"`
+	Name             *string            `json:"name,omitempty"`
+	Description      *string            `json:"description,omitempty"`
+	MiningDatasetIDs []int64            `json:"mining_dataset_ids,omitempty"`
+	AppendDatasetIDs []int64            `json:"append_dataset_ids,omitempty"`
+	OKSelection      *OKSelectionConfig `json:"ok_selection,omitempty"`
+	VLMRelabelConfig *VLMRelabelConfig  `json:"vlm_relabel_config,omitempty"`
+	DataConfig       *DataConfig        `json:"data_config,omitempty"`
+	TrainingConfig   *TrainingConfig    `json:"training_config,omitempty"`
+	EvaluationConfig *EvaluationConfig  `json:"evaluation_config,omitempty"`
+	DeliveryConfig   *DeliveryConfig    `json:"delivery_config,omitempty"`
+	LoopConfig       *LoopConfig        `json:"loop_config,omitempty"`
+	ComputeConfig    *ComputeConfig     `json:"compute_config,omitempty"`
 }
 
 type StartInput struct {

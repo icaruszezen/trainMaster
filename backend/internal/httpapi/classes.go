@@ -156,10 +156,8 @@ func (s *server) autoGenerateProjectClassProfiles(w http.ResponseWriter, r *http
 		return
 	}
 	var req autoGenerateClassProfilesRequest
-	if r.ContentLength > 0 {
-		if !decodeJSON(w, r, &req) {
-			return
-		}
+	if !decodeOptionalJSON(w, r, &req) {
+		return
 	}
 	res, err := s.prelabel.SummarizeProjectClassProfiles(r.Context(), prelabel.SummarizeClassProfilesInput{
 		ProjectID:       id,

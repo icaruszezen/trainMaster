@@ -63,11 +63,12 @@ type Service struct {
 	training     *training.Service
 	evaluations  *evaluation.Service
 
-	mu       sync.Mutex
-	inFlight map[int64]bool
-	wakeCh   chan struct{}
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	mu        sync.Mutex
+	inFlight  map[int64]bool
+	runCancel map[int64]context.CancelFunc
+	wakeCh    chan struct{}
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
 }
 
 // NewService creates a Model CI/CD service. Call Start before serving traffic.
@@ -89,6 +90,7 @@ func NewService(o Options) *Service {
 		training:     o.Training,
 		evaluations:  o.Evaluations,
 		inFlight:     map[int64]bool{},
+		runCancel:    map[int64]context.CancelFunc{},
 		wakeCh:       make(chan struct{}, 1),
 	}
 }
@@ -123,6 +125,22 @@ func (s *Service) wake() {
 	case s.wakeCh <- struct{}{}:
 	default:
 	}
+}
+
+func (s *Service) cancelInFlight(id int64) {
+	s.mu.Lock()
+	cancel := s.runCancel[id]
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Service) isInFlight(id int64) bool {
+	s.mu.Lock()
+	busy := s.inFlight[id]
+	s.mu.Unlock()
+	return busy
 }
 
 // Create validates and creates a new Model CI/CD pipeline (optionally starting
@@ -169,13 +187,20 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (PipelineDetail, e
 		}
 		return PipelineDetail{}, err
 	}
+	if initModel.FileMissing {
+		return PipelineDetail{}, newError(ErrConflict, "所选初始模型的权重文件缺失，无法用于迭代训练")
+	}
+	if initModel.Task != "" && initModel.Task != "detect" {
+		return PipelineDetail{}, newError(ErrInvalid, "当前模型 CI/CD 仅支持目标检测（detect）模型，所选模型任务类型为 %s", initModel.Task)
+	}
 
 	// Verify target YOLO node(s) exist in the template and compile cleanly with initial model.
 	swappedGraph, swappedNodeIDs, err := SwapYOLOModelInGraph(tmpl.Graph, in.YOLONodeIDs, initModel.ID, fmt.Sprintf("v%d · %s", initModel.Version, initModel.FileName))
 	if err != nil {
 		return PipelineDetail{}, err
 	}
-	if val := pipeline.ValidateGraph(swappedGraph); !val.Valid || !val.PrelabelCompatible {
+	val := pipeline.ValidateGraph(swappedGraph)
+	if !val.Valid || !val.PrelabelCompatible {
 		msg := "所选 AI 流水线模板绑定模型后无法编译为预标注流程"
 		if len(val.Prelabel.Reasons) > 0 {
 			msg = val.Prelabel.Reasons[0]
@@ -183,6 +208,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (PipelineDetail, e
 			msg = val.Errors[0].Message
 		}
 		return PipelineDetail{}, newError(ErrInvalid, "%s", msg)
+	}
+	if val.Prelabel.NeedsOKSamples && !hasOKSelection(in.OKSelection) {
+		return PipelineDetail{}, newError(ErrInvalid, "所选 AI 流水线模板需要提供正常 OK 正样本数据集或图片，请在 ok_selection 中指定 OK 样本")
 	}
 
 	miningIDs, err := s.normalizeDatasetIDs(ctx, in.MiningDatasetIDs)
@@ -217,12 +245,12 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (PipelineDetail, e
 	if err != nil {
 		return PipelineDetail{}, err
 	}
-	evalCfg, err := s.normalizeEvaluationConfig(in.EvaluationConfig)
+	evalCfg, err := s.normalizeEvaluationConfig(ctx, in.EvaluationConfig)
 	if err != nil {
 		return PipelineDetail{}, err
 	}
 	loopCfg := normalizeLoopConfig(in.LoopConfig)
-	computeCfg, err := normalizeComputeConfig(in.ComputeConfig)
+	computeCfg, err := s.normalizeComputeConfig(ctx, in.ComputeConfig)
 	if err != nil {
 		return PipelineDetail{}, err
 	}
@@ -304,9 +332,8 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]Pipeline, erro
 		where = append(where, "c.status = "+addArg(st))
 	}
 	if q := strings.TrimSpace(filter.Search); q != "" {
-		pat := "%" + q + "%"
-		ph := addArg(pat)
-		where = append(where, fmt.Sprintf("(c.name ILIKE %s OR c.description ILIKE %s OR p.name ILIKE %s)", ph, ph, ph))
+		ph := addArg(q)
+		where = append(where, fmt.Sprintf("(strpos(lower(c.name), lower(%s)) > 0 OR strpos(lower(c.description), lower(%s)) > 0 OR strpos(lower(p.name), lower(%s)) > 0)", ph, ph, ph))
 	}
 
 	rows, err := s.db.Query(ctx, `SELECT `+pipelineSelectCols+`
@@ -453,7 +480,7 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		p.TrainingConfig = tc
 	}
 	if in.EvaluationConfig != nil {
-		ec, err := s.normalizeEvaluationConfig(*in.EvaluationConfig)
+		ec, err := s.normalizeEvaluationConfig(ctx, *in.EvaluationConfig)
 		if err != nil {
 			return PipelineDetail{}, err
 		}
@@ -464,12 +491,12 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 	}
 	if in.LoopConfig != nil {
 		p.LoopConfig = normalizeLoopConfig(*in.LoopConfig)
-		if p.TargetMaxRounds < p.CurrentRound+p.LoopConfig.MaxRounds && p.Status == StatusDraft {
+		if p.Status == StatusDraft {
 			p.TargetMaxRounds = p.LoopConfig.MaxRounds
 		}
 	}
 	if in.ComputeConfig != nil {
-		cc, err := normalizeComputeConfig(*in.ComputeConfig)
+		cc, err := s.normalizeComputeConfig(ctx, *in.ComputeConfig)
 		if err != nil {
 			return PipelineDetail{}, err
 		}
@@ -486,15 +513,19 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 	loopJSON, _ := json.Marshal(p.LoopConfig)
 	computeJSON, _ := json.Marshal(p.ComputeConfig)
 
-	if _, err := s.db.Exec(ctx, `UPDATE cicd_pipelines SET
+	tag, err := s.db.Exec(ctx, `UPDATE cicd_pipelines SET
 			name = $2, description = $3, mining_dataset_ids = $4::jsonb, ok_selection = $5::jsonb,
 			vlm_relabel_config = $6::jsonb, data_config = $7::jsonb, training_config = $8::jsonb,
 			evaluation_config = $9::jsonb, delivery_config = $10::jsonb, loop_config = $11::jsonb,
 			compute_config = $12::jsonb, target_max_rounds = $13, updated_at = now()
-		WHERE id = $1`,
+		WHERE id = $1 AND status <> 'running'`,
 		id, p.Name, p.Description, miningJSON, okSelJSON,
-		vlmJSON, dataJSON, trainJSON, evalJSON, delivJSON, loopJSON, computeJSON, p.TargetMaxRounds); err != nil {
+		vlmJSON, dataJSON, trainJSON, evalJSON, delivJSON, loopJSON, computeJSON, p.TargetMaxRounds)
+	if err != nil {
 		return PipelineDetail{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return PipelineDetail{}, newError(ErrConflict, "任务正在运行中，请先暂停后再修改配置")
 	}
 	return s.Get(ctx, id)
 }
@@ -502,6 +533,9 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 // Delete removes a non-running Model CI/CD pipeline (historical models, data
 // versions, and training jobs remain intact).
 func (s *Service) Delete(ctx context.Context, id int64) error {
+	if s.isInFlight(id) {
+		return newError(ErrConflict, "该任务当前仍有后台步骤正在收尾，请稍候片刻再删除")
+	}
 	var status string
 	err := s.db.QueryRow(ctx, `SELECT status FROM cicd_pipelines WHERE id = $1`, id).Scan(&status)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -513,8 +547,14 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 	if status == StatusRunning {
 		return newError(ErrConflict, "正在运行中的 CI/CD 任务无法删除，请先停止任务")
 	}
-	_, err = s.db.Exec(ctx, `DELETE FROM cicd_pipelines WHERE id = $1`, id)
-	return err
+	tag, err := s.db.Exec(ctx, `DELETE FROM cicd_pipelines WHERE id = $1 AND status <> 'running'`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return newError(ErrConflict, "正在运行中的 CI/CD 任务无法删除，请先停止任务")
+	}
+	return nil
 }
 
 // StartRun starts a draft pipeline or extends a completed/stopped/paused
@@ -550,20 +590,30 @@ func (s *Service) StartRun(ctx context.Context, id int64, in StartInput) (Pipeli
 	targetMax := p.TargetMaxRounds
 	if in.AdditionalRounds > 0 {
 		add := min(50, in.AdditionalRounds)
-		targetMax = p.CurrentRound + add
+		switch p.Status {
+		case StatusPaused:
+			targetMax = max(p.TargetMaxRounds, p.CurrentRound) + add
+		case StatusDraft:
+			targetMax = add
+		default:
+			targetMax = p.CurrentRound + add
+		}
 	} else if p.CurrentRound >= targetMax {
 		add := max(1, p.LoopConfig.MaxRounds)
 		targetMax = p.CurrentRound + add
 	}
 
 	miningJSON, _ := json.Marshal(p.MiningDatasetIDs)
-	_, err = s.db.Exec(ctx, `UPDATE cicd_pipelines
+	tag, err := s.db.Exec(ctx, `UPDATE cicd_pipelines
 		SET status = 'running', mining_dataset_ids = $2::jsonb, target_max_rounds = $3,
 			no_improve_streak = 0, stop_reason = '', error = '', error_detail = '',
 			started_at = coalesce(started_at, now()), finished_at = NULL, updated_at = now()
-		WHERE id = $1`, id, miningJSON, targetMax)
+		WHERE id = $1 AND status NOT IN ('running', 'waiting_review')`, id, miningJSON, targetMax)
 	if err != nil {
 		return PipelineDetail{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return PipelineDetail{}, newError(ErrConflict, "任务当前状态已变更，请刷新后重试")
 	}
 	s.wake()
 	return s.Get(ctx, id)
@@ -610,6 +660,19 @@ func (s *Service) StopRun(ctx context.Context, id int64) (PipelineDetail, error)
 	if p.Status != StatusRunning && p.Status != StatusWaitingReview && p.Status != StatusPaused {
 		return PipelineDetail{}, newError(ErrConflict, "当前状态（%s）不支持停止操作", p.Status)
 	}
+	// Cancel any in-flight orchestrator step immediately so background VLM/profile
+	// calls stop promptly and cannot race against the stopped status.
+	s.cancelInFlight(id)
+
+	clearBaselineEval := false
+	if p.BaselineEvaluationID != nil && !p.BaselineEvalSummary.HasData {
+		if s.evaluations != nil {
+			_, _ = s.evaluations.Cancel(ctx, *p.BaselineEvaluationID)
+		}
+		clearBaselineEval = true
+	}
+
+	activeRoundIDs := []int64{}
 	for _, r := range detail.Rounds {
 		if r.Status == RoundQueued || r.Status == RoundRunning || r.Status == RoundWaitingReview {
 			if r.PrelabelJobID != nil && s.prelabel != nil {
@@ -621,15 +684,30 @@ func (s *Service) StopRun(ctx context.Context, id int64) (PipelineDetail, error)
 			if r.EvaluationID != nil && s.evaluations != nil {
 				_, _ = s.evaluations.Cancel(ctx, *r.EvaluationID)
 			}
-			_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds
-				SET status = 'canceled', finished_at = now(), updated_at = now()
-				WHERE id = $1`, r.ID)
+			activeRoundIDs = append(activeRoundIDs, r.ID)
 		}
 	}
-	_, err = s.db.Exec(ctx, `UPDATE cicd_pipelines
-		SET status = 'stopped', stop_reason = '用户手动停止迭代', finished_at = now(), updated_at = now()
-		WHERE id = $1`, id)
-	if err != nil {
+	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if len(activeRoundIDs) > 0 {
+			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds
+				SET status = 'canceled', finished_at = now(), updated_at = now()
+				WHERE id = ANY($1) AND status IN ('queued', 'running', 'waiting_review')`, activeRoundIDs); err != nil {
+				return err
+			}
+		}
+		tag, err := tx.Exec(ctx, `UPDATE cicd_pipelines
+			SET status = 'stopped', stop_reason = '用户手动停止迭代',
+				baseline_evaluation_id = CASE WHEN $2 THEN NULL ELSE baseline_evaluation_id END,
+				finished_at = now(), updated_at = now()
+			WHERE id = $1 AND status IN ('running', 'waiting_review', 'paused')`, id, clearBaselineEval)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return newError(ErrConflict, "任务当前状态已变更，无法执行停止操作")
+		}
+		return nil
+	}); err != nil {
 		return PipelineDetail{}, err
 	}
 	return s.Get(ctx, id)
@@ -652,15 +730,25 @@ func (s *Service) ApproveRound(ctx context.Context, cicdID int64, roundNo int) (
 		return PipelineDetail{}, newError(ErrConflict, "该轮次当前未处于等待人工审核状态")
 	}
 	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE cicd_rounds
+		rtag, err := tx.Exec(ctx, `UPDATE cicd_rounds
 			SET status = 'running', stage = 'merging_dataset', error = '', error_detail = '', updated_at = now()
-			WHERE id = $1`, roundID); err != nil {
+			WHERE id = $1 AND status = 'waiting_review'`, roundID)
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE cicd_pipelines
+		if rtag.RowsAffected() == 0 {
+			return newError(ErrConflict, "该轮次当前未处于等待人工审核状态")
+		}
+		ptag, err := tx.Exec(ctx, `UPDATE cicd_pipelines
 			SET status = 'running', error = '', error_detail = '', updated_at = now()
-			WHERE id = $1`, cicdID)
-		return err
+			WHERE id = $1 AND status = 'waiting_review'`, cicdID)
+		if err != nil {
+			return err
+		}
+		if ptag.RowsAffected() == 0 {
+			return newError(ErrConflict, "CI/CD 任务当前未处于等待人工审核状态")
+		}
+		return nil
 	}); err != nil {
 		return PipelineDetail{}, err
 	}
@@ -668,24 +756,46 @@ func (s *Service) ApproveRound(ctx context.Context, cicdID int64, roundNo int) (
 	return s.Get(ctx, cicdID)
 }
 
-// RetryRound resumes a failed or canceled round directly from its failed stage,
-// preserving all completed upstream artifacts (prelabel, VLM labels, versions).
+// RetryRound resumes the latest failed or canceled round directly from its
+// failed stage, preserving all completed upstream artifacts (prelabel, VLM
+// labels, versions).
 func (s *Service) RetryRound(ctx context.Context, cicdID int64, roundNo int) (PipelineDetail, error) {
-	var r Round
-	var status, stage string
-	err := s.db.QueryRow(ctx, `SELECT id, status, stage FROM cicd_rounds WHERE cicd_id = $1 AND round_no = $2`,
-		cicdID, roundNo).Scan(&r.ID, &status, &stage)
+	var (
+		roundID        int64
+		status, stage  string
+		pipelineStatus string
+		maxRoundNo     int
+	)
+	err := s.db.QueryRow(ctx, `SELECT r.id, r.status, r.stage, c.status,
+			(SELECT coalesce(max(r2.round_no), 0) FROM cicd_rounds r2 WHERE r2.cicd_id = c.id)
+		FROM cicd_rounds r
+		JOIN cicd_pipelines c ON c.id = r.cicd_id
+		WHERE r.cicd_id = $1 AND r.round_no = $2`,
+		cicdID, roundNo).Scan(&roundID, &status, &stage, &pipelineStatus, &maxRoundNo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PipelineDetail{}, newError(ErrNotFound, "指定的迭代轮次不存在")
 	}
 	if err != nil {
 		return PipelineDetail{}, err
 	}
+	if pipelineStatus == StatusRunning || pipelineStatus == StatusWaitingReview {
+		return PipelineDetail{}, newError(ErrConflict, "当前 CI/CD 任务处于活动状态，无法执行断点重试")
+	}
+	if roundNo != maxRoundNo {
+		return PipelineDetail{}, newError(ErrConflict, "仅最新一轮（第 %d 轮）支持从断点重试", maxRoundNo)
+	}
 	if status != RoundFailed && status != RoundCanceled {
 		return PipelineDetail{}, newError(ErrConflict, "仅失败或已取消的轮次支持从断点重试")
 	}
 	if stage == "" {
 		stage = StageClassProfiling
+	}
+
+	nextRoundStatus := RoundRunning
+	nextPipelineStatus := StatusRunning
+	if stage == StageWaitingReview {
+		nextRoundStatus = RoundWaitingReview
+		nextPipelineStatus = StatusWaitingReview
 	}
 
 	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
@@ -695,39 +805,55 @@ func (s *Service) RetryRound(ctx context.Context, cicdID int64, roundNo int) (Pi
 				return err
 			}
 		case StagePrelabeling:
-			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds SET prelabel_job_id = NULL, review_id = NULL WHERE id = $1`, r.ID); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds SET prelabel_job_id = NULL, review_id = NULL WHERE id = $1`, roundID); err != nil {
+				return err
+			}
+		case StageVLMLabeling:
+			if _, err := tx.Exec(ctx, `DELETE FROM cicd_round_vlm_items WHERE round_id = $1`, roundID); err != nil {
 				return err
 			}
 		case StageBuildingDataVersion:
-			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds SET data_version_id = NULL WHERE id = $1`, r.ID); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds SET data_version_id = NULL WHERE id = $1`, roundID); err != nil {
 				return err
 			}
 		case StageTraining:
-			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds SET training_job_id = NULL, output_model_id = NULL WHERE id = $1`, r.ID); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds SET training_job_id = NULL, output_model_id = NULL WHERE id = $1`, roundID); err != nil {
 				return err
 			}
 		case StageEvaluating:
-			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds SET evaluation_id = NULL WHERE id = $1`, r.ID); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds SET evaluation_id = NULL WHERE id = $1`, roundID); err != nil {
 				return err
 			}
 		case StageExporting:
-			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds SET export_id = NULL WHERE id = $1`, r.ID); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE cicd_rounds SET export_id = NULL WHERE id = $1`, roundID); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE cicd_rounds
-			SET status = 'running', stage = $2, error = '', error_detail = '', finished_at = NULL, updated_at = now()
-			WHERE id = $1`, r.ID, stage); err != nil {
+		rtag, err := tx.Exec(ctx, `UPDATE cicd_rounds
+			SET status = $2, stage = $3, error = '', error_detail = '', finished_at = NULL, updated_at = now()
+			WHERE id = $1 AND status IN ('failed', 'canceled')`, roundID, nextRoundStatus, stage)
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE cicd_pipelines
-			SET status = 'running', stop_reason = '', error = '', error_detail = '', finished_at = NULL, updated_at = now()
-			WHERE id = $1`, cicdID)
-		return err
+		if rtag.RowsAffected() == 0 {
+			return newError(ErrConflict, "该轮次状态已变更，无法执行断点重试")
+		}
+		ptag, err := tx.Exec(ctx, `UPDATE cicd_pipelines
+			SET status = $2, stop_reason = '', error = '', error_detail = '', finished_at = NULL, updated_at = now()
+			WHERE id = $1 AND status NOT IN ('running', 'waiting_review')`, cicdID, nextPipelineStatus)
+		if err != nil {
+			return err
+		}
+		if ptag.RowsAffected() == 0 {
+			return newError(ErrConflict, "CI/CD 任务当前状态已变更，无法执行断点重试")
+		}
+		return nil
 	}); err != nil {
 		return PipelineDetail{}, err
 	}
-	s.wake()
+	if nextPipelineStatus == StatusRunning {
+		s.wake()
+	}
 	return s.Get(ctx, cicdID)
 }
 
@@ -735,18 +861,39 @@ func (s *Service) RetryRound(ctx context.Context, cicdID int64, roundNo int) (Pi
 // and best active model (supporting manual override of regression rejections
 // or rollback to an earlier round's model).
 func (s *Service) PromoteRound(ctx context.Context, cicdID int64, roundNo int) (PipelineDetail, error) {
-	var roundID int64
-	var outModelID *int64
-	err := s.db.QueryRow(ctx, `SELECT id, output_model_id FROM cicd_rounds WHERE cicd_id = $1 AND round_no = $2`,
-		cicdID, roundNo).Scan(&roundID, &outModelID)
+	var (
+		roundID        int64
+		outModelID     *int64
+		pipelineStatus string
+	)
+	err := s.db.QueryRow(ctx, `SELECT r.id, r.output_model_id, c.status
+		FROM cicd_rounds r
+		JOIN cicd_pipelines c ON c.id = r.cicd_id
+		WHERE r.cicd_id = $1 AND r.round_no = $2`,
+		cicdID, roundNo).Scan(&roundID, &outModelID, &pipelineStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PipelineDetail{}, newError(ErrNotFound, "指定的迭代轮次不存在")
 	}
 	if err != nil {
 		return PipelineDetail{}, err
 	}
+	if pipelineStatus == StatusRunning || pipelineStatus == StatusWaitingReview {
+		return PipelineDetail{}, newError(ErrConflict, "任务运行或等待审核期间无法切换活跃模型，请先暂停或停止任务")
+	}
 	if outModelID == nil || *outModelID <= 0 {
 		return PipelineDetail{}, newError(ErrConflict, "该轮次尚未产出注册模型，无法设为活跃模型")
+	}
+	if s.models != nil {
+		m, merr := s.models.GetModel(ctx, *outModelID)
+		if merr != nil {
+			if errors.Is(merr, model.ErrNotFound) {
+				return PipelineDetail{}, newError(ErrConflict, "该轮次产出的模型已被删除，无法设为活跃模型")
+			}
+			return PipelineDetail{}, merr
+		}
+		if m.FileMissing {
+			return PipelineDetail{}, newError(ErrConflict, "该轮次产出的模型权重文件缺失，无法设为活跃模型")
+		}
 	}
 	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE cicd_rounds
@@ -754,10 +901,16 @@ func (s *Service) PromoteRound(ctx context.Context, cicdID int64, roundNo int) (
 			WHERE id = $1`, roundID); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE cicd_pipelines
-			SET current_model_id = $2, best_model_id = $2, updated_at = now()
-			WHERE id = $1`, cicdID, *outModelID)
-		return err
+		ptag, err := tx.Exec(ctx, `UPDATE cicd_pipelines
+			SET current_model_id = $2, best_model_id = $2, no_improve_streak = 0, updated_at = now()
+			WHERE id = $1 AND status NOT IN ('running', 'waiting_review')`, cicdID, *outModelID)
+		if err != nil {
+			return err
+		}
+		if ptag.RowsAffected() == 0 {
+			return newError(ErrConflict, "任务运行或等待审核期间无法切换活跃模型")
+		}
+		return nil
 	}); err != nil {
 		return PipelineDetail{}, err
 	}
@@ -795,8 +948,8 @@ func (s *Service) ListRoundVLMItems(ctx context.Context, cicdID int64, roundNo i
 		where = append(where, "accepted_count > 0")
 	}
 	if q := strings.TrimSpace(f.Search); q != "" {
-		ph := addArg("%" + q + "%")
-		where = append(where, fmt.Sprintf("(file_name ILIKE %s OR rel_path ILIKE %s)", ph, ph))
+		ph := addArg(q)
+		where = append(where, fmt.Sprintf("(strpos(lower(file_name), lower(%s)) > 0 OR strpos(lower(rel_path), lower(%s)) > 0)", ph, ph))
 	}
 	whereSQL := strings.Join(where, " AND ")
 
@@ -845,6 +998,58 @@ func (s *Service) ListRoundVLMItems(ctx context.Context, cicdID int64, roundNo i
 		items = append(items, it)
 	}
 	return RoundVLMItemList{Items: items, Total: total}, rows.Err()
+}
+
+// listAllRoundVLMItems returns every VLM classification item of roundID without
+// the HTTP pagination cap (used internally by StageMergingDataset).
+func (s *Service) listAllRoundVLMItems(ctx context.Context, roundID int64) ([]RoundVLMItem, error) {
+	rows, err := s.db.Query(ctx, `SELECT id, round_id, dataset_id, image_id, prelabel_image_id,
+			rel_path, file_name, source_bucket, risk_score,
+			input_boxes, classified_boxes, vlm_records,
+			accepted_count, rejected_count, status, error
+		FROM cicd_round_vlm_items
+		WHERE round_id = $1
+		ORDER BY id`, roundID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := []RoundVLMItem{}
+	for rows.Next() {
+		var it RoundVLMItem
+		if scanErr := rows.Scan(
+			&it.ID, &it.RoundID, &it.DatasetID, &it.ImageID, &it.PrelabelImageID,
+			&it.RelPath, &it.FileName, &it.SourceBucket, &it.RiskScore,
+			&it.InputBoxes, &it.ClassifiedBoxes, &it.VLMRecords,
+			&it.AcceptedCount, &it.RejectedCount, &it.Status, &it.Error,
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		if it.InputBoxes == nil {
+			it.InputBoxes = []prelabel.Box{}
+		}
+		if it.ClassifiedBoxes == nil {
+			it.ClassifiedBoxes = []prelabel.Box{}
+		}
+		if it.VLMRecords == nil {
+			it.VLMRecords = []prelabel.VLMBoxRecord{}
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+func hasOKSelection(sel OKSelectionConfig) bool {
+	if len(sel.OKDatasetIDs) > 0 || len(sel.OKImageIDs) > 0 || (sel.ReferenceImageID != nil && *sel.ReferenceImageID > 0) {
+		return true
+	}
+	for _, p := range sel.OKPrefixes {
+		if p.DatasetID > 0 && strings.TrimSpace(p.Prefix) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- Normalization & query helpers ----
@@ -911,9 +1116,31 @@ func (s *Service) ensureProjectDatasets(ctx context.Context, projectID int64, da
 
 func (s *Service) normalizeVLMRelabelConfig(ctx context.Context, in VLMRelabelConfig, projClasses []project.Class) (VLMRelabelConfig, error) {
 	out := in
-	if len(out.TargetBuckets) == 0 {
-		out.TargetBuckets = []string{prelabel.TriageBucketP0Leak}
+	validBuckets := []string{
+		prelabel.TriageBucketP0Leak,
+		prelabel.TriageBucketP1Suspect,
+		prelabel.TriageBucketP2YoloFP,
+		prelabel.TriageBucketP2YoloOK,
+		prelabel.TriageBucketP3OK,
 	}
+	cleanBuckets := make([]string, 0, len(out.TargetBuckets))
+	for _, b := range out.TargetBuckets {
+		tb := strings.TrimSpace(b)
+		if tb == "" {
+			continue
+		}
+		if !slices.Contains(validBuckets, tb) {
+			return VLMRelabelConfig{}, newError(ErrInvalid, "无效的目标分桶：%s", tb)
+		}
+		if !slices.Contains(cleanBuckets, tb) {
+			cleanBuckets = append(cleanBuckets, tb)
+		}
+	}
+	if len(cleanBuckets) == 0 {
+		cleanBuckets = []string{prelabel.TriageBucketP0Leak}
+	}
+	out.TargetBuckets = cleanBuckets
+
 	validClassSet := map[string]bool{}
 	for _, c := range projClasses {
 		validClassSet[c.Name] = true
@@ -943,6 +1170,30 @@ func (s *Service) normalizeVLMRelabelConfig(ctx context.Context, in VLMRelabelCo
 		}
 		out.EnabledClasses = clean
 	}
+	if out.VLMPresetID != nil && *out.VLMPresetID <= 0 {
+		out.VLMPresetID = nil
+	}
+	if out.CloudPresetID != nil && *out.CloudPresetID <= 0 {
+		out.CloudPresetID = nil
+	}
+	if out.VLMPresetID != nil && s.db != nil {
+		var exists bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM prelabel_vlm_presets WHERE id = $1)`, *out.VLMPresetID).Scan(&exists); err != nil {
+			return VLMRelabelConfig{}, err
+		}
+		if !exists {
+			return VLMRelabelConfig{}, newError(ErrInvalid, "所选 VLM 预设 #%d 不存在", *out.VLMPresetID)
+		}
+	}
+	if out.CloudPresetID != nil && s.db != nil {
+		var exists bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM prelabel_vlm_presets WHERE id = $1)`, *out.CloudPresetID).Scan(&exists); err != nil {
+			return VLMRelabelConfig{}, err
+		}
+		if !exists {
+			return VLMRelabelConfig{}, newError(ErrInvalid, "所选云端 VLM 预设 #%d 不存在", *out.CloudPresetID)
+		}
+	}
 	if out.SamplesPerClass <= 0 {
 		out.SamplesPerClass = 4
 	}
@@ -955,11 +1206,15 @@ func (s *Service) normalizeVLMRelabelConfig(ctx context.Context, in VLMRelabelCo
 	if out.MinConfidence < 0.05 || out.MinConfidence > 0.99 {
 		return VLMRelabelConfig{}, newError(ErrInvalid, "VLM 置信度阈值必须在 0.05 到 0.99 之间")
 	}
+	out.CloudMode = strings.ToLower(strings.TrimSpace(out.CloudMode))
 	if out.CloudMode == "" {
 		out.CloudMode = "off"
 	}
 	if out.CloudMode != "off" && out.CloudMode != "low" && out.CloudMode != "all" {
 		return VLMRelabelConfig{}, newError(ErrInvalid, "VLM cloud_mode 只能是 off、low 或 all")
+	}
+	if out.CloudMode == "all" && out.CloudPresetID == nil {
+		return VLMRelabelConfig{}, newError(ErrInvalid, "VLM cloud_mode=all 时必须指定云端 VLM 预设")
 	}
 	if out.CloudConfThreshold <= 0 {
 		out.CloudConfThreshold = 0.70
@@ -1032,7 +1287,7 @@ func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in D
 			out.Augmentation = &aug
 		}
 	}
-	if out.Split.Train+out.Split.Val+out.Split.Test == 0 {
+	if out.Split.Train == 0 && out.Split.Val == 0 && out.Split.Test == 0 {
 		out.Split = dataversion.SplitConfig{
 			Train:   80,
 			Val:     20,
@@ -1041,14 +1296,23 @@ func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in D
 			GroupBy: dataversion.GroupByStem,
 		}
 	}
-	if out.Split.Train < 1 || out.Split.Val < 1 || out.Split.Train+out.Split.Val+out.Split.Test != 100 {
-		return DataConfig{}, newError(ErrInvalid, "数据划分比例无效（训练集与验证集均需 ≥ 1%%，且三者之和必须等于 100%%）")
+	if out.Split.Train < 1 || out.Split.Val < 1 || out.Split.Test < 0 || out.Split.Train+out.Split.Val+out.Split.Test != 100 {
+		return DataConfig{}, newError(ErrInvalid, "数据划分比例无效（训练集与验证集均需 ≥ 1%%，测试集 ≥ 0%%，且三者之和必须等于 100%%）")
+	}
+	if out.Split.Seed < 0 {
+		return DataConfig{}, newError(ErrInvalid, "数据划分随机种子不能为负数")
 	}
 	if out.Split.GroupBy == "" {
 		out.Split.GroupBy = dataversion.GroupByStem
 	}
+	if out.Split.GroupBy != dataversion.GroupByStem && out.Split.GroupBy != dataversion.GroupByFolder {
+		return DataConfig{}, newError(ErrInvalid, "数据划分分组方式必须是 stem 或 folder")
+	}
 	if out.Scope == "" {
 		out.Scope = dataversion.ScopeAnnotated
+	}
+	if !slices.Contains(dataversion.Scopes, out.Scope) {
+		return DataConfig{}, newError(ErrInvalid, "数据范围 scope 无效，应为 annotated、background 或 all")
 	}
 	if out.MergeIoUThreshold <= 0 || out.MergeIoUThreshold > 1 {
 		out.MergeIoUThreshold = 0.50
@@ -1067,6 +1331,7 @@ func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in D
 
 func (s *Service) normalizeTrainingConfig(ctx context.Context, in TrainingConfig, initModel model.Model) (TrainingConfig, error) {
 	out := in
+	initMode := training.InitFinetune
 	switch strings.TrimSpace(out.InitStrategy) {
 	case "", InitStrategyBaseFinetune:
 		out.InitStrategy = InitStrategyBaseFinetune
@@ -1074,27 +1339,54 @@ func (s *Service) normalizeTrainingConfig(ctx context.Context, in TrainingConfig
 		out.InitStrategy = InitStrategyChainFinetune
 	case InitStrategyScratch:
 		out.InitStrategy = InitStrategyScratch
+		initMode = training.InitScratch
 		if strings.TrimSpace(out.YOLOVersion) == "" {
 			out.YOLOVersion = initModel.YOLOVersion
 		}
 		if strings.TrimSpace(out.ModelScale) == "" {
 			out.ModelScale = initModel.Info.Scale
 		}
+		if strings.TrimSpace(out.YOLOVersion) != "" {
+			scale := strings.TrimSpace(out.ModelScale)
+			if scale == "" {
+				scale = training.DefaultScale(out.YOLOVersion)
+				out.ModelScale = scale
+			}
+			if _, err := training.ArchYAML(out.YOLOVersion, scale); err != nil {
+				return TrainingConfig{}, newError(ErrInvalid, "%s", err.Error())
+			}
+		}
 	default:
 		return TrainingConfig{}, newError(ErrInvalid, "训练权重策略必须是 base_finetune、chain_finetune 或 scratch")
 	}
+	if out.TemplateID != nil && *out.TemplateID <= 0 {
+		out.TemplateID = nil
+	}
+	mergedParams := map[string]any{}
 	if out.TemplateID != nil && *out.TemplateID > 0 && s.training != nil {
-		if _, err := s.training.GetTemplate(ctx, *out.TemplateID); err != nil {
+		tpl, err := s.training.GetTemplate(ctx, *out.TemplateID)
+		if err != nil {
 			return TrainingConfig{}, newError(ErrInvalid, "所选训练参数模板不存在")
+		}
+		for k, v := range tpl.Params {
+			mergedParams[k] = v
 		}
 	}
 	if out.ParamsOverride == nil {
 		out.ParamsOverride = map[string]any{}
 	}
+	for k, v := range out.ParamsOverride {
+		mergedParams[k] = v
+	}
+	if len(out.ParamsOverride) > 0 {
+		if _, err := training.NormalizeParams(mergedParams, initMode); err != nil {
+			return TrainingConfig{}, newError(ErrInvalid, "训练覆盖参数无效：%s", err.Error())
+		}
+	}
 	return out, nil
 }
 
-func (s *Service) normalizeEvaluationConfig(in EvaluationConfig) (EvaluationConfig, error) {
+func (s *Service) normalizeEvaluationConfig(ctx context.Context, in EvaluationConfig) (EvaluationConfig, error) {
 	out := in
 	if !out.Enabled {
 		return out, nil
@@ -1102,17 +1394,47 @@ func (s *Service) normalizeEvaluationConfig(in EvaluationConfig) (EvaluationConf
 	if out.Source.Type != evaluation.SourceDataVersion && out.Source.Type != evaluation.SourceDatasets {
 		return EvaluationConfig{}, newError(ErrInvalid, "固定评估集数据源类型必须是 data_version 或 datasets")
 	}
-	if out.Source.Type == evaluation.SourceDataVersion && out.Source.DataVersionID <= 0 {
-		return EvaluationConfig{}, newError(ErrInvalid, "请选择用于固定评估的数据版本")
+	if out.Source.Type == evaluation.SourceDataVersion {
+		if out.Source.DataVersionID <= 0 {
+			return EvaluationConfig{}, newError(ErrInvalid, "请选择用于固定评估的数据版本")
+		}
+		if s.dataVersions != nil {
+			dv, err := s.dataVersions.Get(ctx, out.Source.DataVersionID)
+			if err != nil {
+				if errors.Is(err, dataversion.ErrNotFound) {
+					return EvaluationConfig{}, newError(ErrInvalid, "所选固定评估数据版本不存在或已被删除")
+				}
+				return EvaluationConfig{}, err
+			}
+			if dv.Status != dataversion.StatusReady {
+				return EvaluationConfig{}, newError(ErrInvalid, "所选固定评估数据版本尚未生成就绪")
+			}
+			if slices.Contains(out.Source.Splits, "test") && dv.TestCount == 0 {
+				return EvaluationConfig{}, newError(ErrInvalid, "所选固定评估数据版本没有测试集（test），请改选验证集（val）")
+			}
+		}
 	}
 	if out.Source.Type == evaluation.SourceDatasets && len(out.Source.Datasets) == 0 {
 		return EvaluationConfig{}, newError(ErrInvalid, "请至少选择一个用于固定评估的已标注数据集")
 	}
+	if _, err := evaluation.NormalizeOptions(out.Options); err != nil {
+		return EvaluationConfig{}, newError(ErrInvalid, "固定评估参数无效：%s", err.Error())
+	}
+	out.Gate.PrimaryMetric = strings.ToLower(strings.TrimSpace(out.Gate.PrimaryMetric))
 	if out.Gate.PrimaryMetric == "" {
 		out.Gate.PrimaryMetric = "map50"
 	}
+	if out.Gate.PrimaryMetric != "map50" && out.Gate.PrimaryMetric != "map50_95" && out.Gate.PrimaryMetric != "f1" {
+		return EvaluationConfig{}, newError(ErrInvalid, "防退化门控主监控指标必须是 map50、map50_95 或 f1")
+	}
 	if out.Gate.MaxDrop < 0 {
 		out.Gate.MaxDrop = 0
+	}
+	if out.Gate.MaxOverkillDelta < 0 {
+		out.Gate.MaxOverkillDelta = 0
+	}
+	if out.Gate.MaxEscapeDelta < 0 {
+		out.Gate.MaxEscapeDelta = 0
 	}
 	if out.Gate.MinImproveDelta < 0 {
 		out.Gate.MinImproveDelta = 0
@@ -1140,10 +1462,19 @@ func normalizeLoopConfig(in LoopConfig) LoopConfig {
 	return out
 }
 
-func normalizeComputeConfig(in ComputeConfig) (ComputeConfig, error) {
+func (s *Service) normalizeComputeConfig(ctx context.Context, in ComputeConfig) (ComputeConfig, error) {
 	out := in
 	if out.TargetNodeID != nil && *out.TargetNodeID <= 0 {
 		out.TargetNodeID = nil
+	}
+	if out.TargetNodeID != nil && s.db != nil {
+		var exists bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM compute_nodes WHERE id = $1)`, *out.TargetNodeID).Scan(&exists); err != nil {
+			return ComputeConfig{}, err
+		}
+		if !exists {
+			return ComputeConfig{}, newError(ErrInvalid, "指定的计算节点 #%d 不存在", *out.TargetNodeID)
+		}
 	}
 	out.TargetDevice = strings.TrimSpace(out.TargetDevice)
 	if out.TargetDevice != "" {
@@ -1170,9 +1501,9 @@ const pipelineSelectCols = `
 
 func scanPipeline(row pgx.Row) (Pipeline, error) {
 	var (
-		p                                                                        Pipeline
-		graphRaw, yoloRaw, miningRaw, okRaw, baseEvalRaw                         []byte
-		vlmRaw, dataRaw, trainRaw, evalRaw, delivRaw, loopRaw, computeRaw        []byte
+		p                                                                 Pipeline
+		graphRaw, yoloRaw, miningRaw, okRaw, baseEvalRaw                  []byte
+		vlmRaw, dataRaw, trainRaw, evalRaw, delivRaw, loopRaw, computeRaw []byte
 	)
 	err := row.Scan(
 		&p.ID, &p.ProjectID, &p.ProjectName, &p.Name, &p.Description, &p.Status,
@@ -1233,8 +1564,8 @@ const roundSelectCols = `
 
 func scanRound(row pgx.Row) (Round, error) {
 	var (
-		r                                                           Round
-		dvIDsRaw, triageRaw, vlmRaw, dsRaw, trainRaw, evalRaw       []byte
+		r                                                     Round
+		dvIDsRaw, triageRaw, vlmRaw, dsRaw, trainRaw, evalRaw []byte
 	)
 	err := row.Scan(
 		&r.ID, &r.CICDID, &r.RoundNo, &r.Status, &r.Stage,

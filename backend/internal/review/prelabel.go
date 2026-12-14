@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -418,7 +419,10 @@ func (s *Service) ApplyPrelabelImageUpdates(ctx context.Context, reviewID int64,
 			FROM review_images WHERE review_id = $1 AND image_id = $2`,
 			reviewID, u.ImageID).Scan(&riID, &relPath, &annotationPath, &width, &height)
 		if err != nil {
-			continue
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			return err
 		}
 		unlock, lerr := s.lockImage(ctx, riID)
 		if lerr != nil {
@@ -450,7 +454,11 @@ func (s *Service) ApplyPrelabelImageUpdates(ctx context.Context, reviewID int64,
 		_, uerr := s.db.Exec(ctx, `UPDATE review_images
 			SET predictions = $2, object_count = $3, labels = $4,
 				annotation_version = $5,
-				ai_metadata = coalesce($6::jsonb, ai_metadata),
+				ai_metadata = CASE
+					WHEN $6::jsonb IS NULL THEN ai_metadata
+					WHEN ai_metadata IS NULL OR jsonb_typeof(ai_metadata) <> 'object' THEN $6::jsonb
+					ELSE ai_metadata || $6::jsonb
+				END,
 				revision = revision + 1, updated_at = now()
 			WHERE id = $1`,
 			riID, preds, len(objects), labels, annVersion, aiMeta)

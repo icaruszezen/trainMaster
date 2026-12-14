@@ -479,9 +479,9 @@ type PreviewResult struct {
 
 // CreateInput is POST /api/v1/evaluations.
 type CreateInput struct {
-	ModelIDs    []int64      `json:"model_ids"`
-	Name        string       `json:"name"`
-	Description string       `json:"description"`
+	ModelIDs     []int64      `json:"model_ids"`
+	Name         string       `json:"name"`
+	Description  string       `json:"description"`
 	Source       SourceInput  `json:"source"`
 	Options      OptionsInput `json:"options"`
 	TargetNodeID *int64       `json:"target_node_id,omitempty"`

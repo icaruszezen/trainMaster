@@ -59,6 +59,13 @@ func (s *Service) Create(ctx context.Context, in CreateInput) ([]Evaluation, err
 
 	var targetNodeID *int64
 	if in.TargetNodeID != nil && *in.TargetNodeID > 0 {
+		var exists bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM compute_nodes WHERE id = $1)`, *in.TargetNodeID).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, newError(ErrInvalid, "指定的计算节点 #%d 不存在", *in.TargetNodeID)
+		}
 		nid := *in.TargetNodeID
 		targetNodeID = &nid
 	}

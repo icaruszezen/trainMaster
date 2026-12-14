@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -79,7 +80,7 @@ func (s *Service) SummarizeProjectClassProfiles(ctx context.Context, in Summariz
 
 	profiles, err := s.projects.ListClassProfiles(ctx, in.ProjectID)
 	if err != nil {
-		return SummarizeClassProfilesResult{}, err
+		return SummarizeClassProfilesResult{}, mapProjectError(err)
 	}
 	if len(profiles) == 0 {
 		return SummarizeClassProfilesResult{
@@ -101,10 +102,17 @@ func (s *Service) SummarizeProjectClassProfiles(ctx context.Context, in Summariz
 		seen := map[string]bool{}
 		for _, raw := range in.ClassNames {
 			cn := strings.TrimSpace(raw)
-			if cn != "" && !seen[cn] {
-				seen[cn] = true
-				targetClasses = append(targetClasses, cn)
+			if cn == "" || seen[cn] {
+				continue
 			}
+			if _, exists := existingByName[cn]; !exists {
+				continue
+			}
+			seen[cn] = true
+			targetClasses = append(targetClasses, cn)
+		}
+		if len(targetClasses) == 0 {
+			return SummarizeClassProfilesResult{}, &Error{Kind: ErrInvalid, Message: "指定的类别均不在当前项目的类别列表中"}
 		}
 	} else {
 		for _, p := range profiles {
@@ -161,7 +169,10 @@ func (s *Service) SummarizeProjectClassProfiles(ctx context.Context, in Summariz
 		return SummarizeClassProfilesResult{}, err
 	}
 	var usedPresetID *int64
-	if in.VLMPresetID != nil && *in.VLMPresetID > 0 {
+	if vlmCfg.PresetID > 0 {
+		v := vlmCfg.PresetID
+		usedPresetID = &v
+	} else if in.VLMPresetID != nil && *in.VLMPresetID > 0 {
 		v := *in.VLMPresetID
 		usedPresetID = &v
 	}
@@ -215,7 +226,7 @@ func (s *Service) SummarizeProjectClassProfiles(ctx context.Context, in Summariz
 			})
 		}
 		if len(imgsB64) == 0 {
-			res.SkippedNoSamples = append(res.SkippedNoSamples, className)
+			res.FailedClasses[className] = "读取或解码已标注样本图片失败，无法生成视觉特征"
 			continue
 		}
 
@@ -249,11 +260,29 @@ func (s *Service) SummarizeProjectClassProfiles(ctx context.Context, in Summariz
 	if len(upserts) > 0 {
 		updated, uerr := s.projects.UpsertClassProfiles(ctx, in.ProjectID, upserts)
 		if uerr != nil {
-			return res, uerr
+			return res, mapProjectError(uerr)
 		}
 		res.Profiles = updated
 	}
 	return res, nil
+}
+
+func mapProjectError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pe *project.Error
+	if errors.As(err, &pe) {
+		switch pe.Kind {
+		case project.ErrNotFound:
+			return &Error{Kind: ErrNotFound, Message: pe.Message}
+		case project.ErrInvalid:
+			return &Error{Kind: ErrInvalid, Message: pe.Message}
+		case project.ErrConflict:
+			return &Error{Kind: ErrConflict, Message: pe.Message}
+		}
+	}
+	return err
 }
 
 // sampleLabeledBoxesForProjectClass collects up to limit diverse labeled boxes
@@ -272,6 +301,7 @@ func (s *Service) sampleLabeledBoxesForProjectClass(ctx context.Context, project
 		WHERE pd.project_id = $1
 			AND di.annotation_state = 'annotated'
 			AND di.label_counts ? $2
+			AND (di.label_counts->>$2)::int > 0
 		ORDER BY (di.id % 97), di.dataset_id, di.id
 		LIMIT $3`, projectID, className, poolLimit)
 	if err != nil {
@@ -333,19 +363,28 @@ func (s *Service) sampleLabeledBoxesForProjectClass(ctx context.Context, project
 	// Fallback to ready dataset review versions if base VOC files have fewer than limit samples.
 	if len(collected) < limit {
 		seenImg := map[int64]bool{}
+		seenIDs := make([]int64, 0, len(collected))
 		for _, b := range collected {
-			seenImg[b.ImageID] = true
+			if !seenImg[b.ImageID] {
+				seenImg[b.ImageID] = true
+				seenIDs = append(seenIDs, b.ImageID)
+			}
 		}
-		vrows, verr := s.db.Query(ctx, `SELECT DISTINCT ON (di.id)
-				di.dataset_id, d.name, di.id, di.rel_path, vi.objects
-			FROM project_datasets pd
-			JOIN datasets d ON d.id = pd.dataset_id AND d.deleted_at IS NULL
-			JOIN dataset_versions dv ON dv.dataset_id = d.id AND dv.status = 'ready' AND dv.deleted_at IS NULL
-			JOIN dataset_version_images vi ON vi.version_id = dv.id AND vi.labels ? $2
-			JOIN dataset_images di ON di.dataset_id = d.id AND di.rel_path = vi.rel_path
-			WHERE pd.project_id = $1
-			ORDER BY di.id, dv.major DESC, dv.minor DESC
-			LIMIT $3`, projectID, className, poolLimit)
+		vrows, verr := s.db.Query(ctx, `WITH latest_ver AS (
+				SELECT DISTINCT ON (di.id)
+					di.dataset_id, d.name, di.id, di.rel_path, vi.objects
+				FROM project_datasets pd
+				JOIN datasets d ON d.id = pd.dataset_id AND d.deleted_at IS NULL
+				JOIN dataset_versions dv ON dv.dataset_id = d.id AND dv.status = 'ready' AND dv.deleted_at IS NULL
+				JOIN dataset_version_images vi ON vi.version_id = dv.id AND vi.labels ? $2 AND (vi.labels->>$2)::int > 0
+				JOIN dataset_images di ON di.dataset_id = d.id AND di.rel_path = vi.rel_path
+				WHERE pd.project_id = $1 AND NOT (di.id = ANY($4::bigint[]))
+				ORDER BY di.id, dv.major DESC, dv.minor DESC, dv.id DESC
+			)
+			SELECT dataset_id, name, id, rel_path, objects
+			FROM latest_ver
+			ORDER BY (id % 97), dataset_id, id
+			LIMIT $3`, projectID, className, poolLimit, seenIDs)
 		if verr == nil {
 			for vrows.Next() {
 				var (

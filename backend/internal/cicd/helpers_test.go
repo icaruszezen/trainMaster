@@ -31,6 +31,21 @@ func TestDeviceNormalization(t *testing.T) {
 	if got := NormalizeDeviceForTrainer("cpu"); got != "cpu" {
 		t.Fatalf("trainer(cpu) = %q, want cpu", got)
 	}
+	if got := NormalizeDeviceForTrainer("-1"); got != "" {
+		t.Fatalf("trainer(-1) = %q, want empty", got)
+	}
+	if got := NormalizeDeviceForEvaluation("0,2"); got != "cuda:0" {
+		t.Fatalf("eval(0,2) = %q, want cuda:0", got)
+	}
+	if got := NormalizeDeviceForEvaluation("2"); got != "cuda:2" {
+		t.Fatalf("eval(2) = %q, want cuda:2", got)
+	}
+	if got := NormalizeDeviceForEvaluation("cpu"); got != "cpu" {
+		t.Fatalf("eval(cpu) = %q, want cpu", got)
+	}
+	if got := NormalizeDeviceForEvaluation("mps"); got != "mps" {
+		t.Fatalf("eval(mps) = %q, want mps", got)
+	}
 }
 
 func TestSwapYOLOModelInBuiltinTriageTemplates(t *testing.T) {
@@ -73,7 +88,7 @@ func TestSwapYOLOModelInBuiltinTriageTemplates(t *testing.T) {
 
 func TestMergeBoxesIoU(t *testing.T) {
 	prev := []dataset.AnnotationObject{
-		{Name: "Other", Xmin: 10, Ymin: 10, Xmax: 110, Ymax: 110},   // overlaps incoming
+		{Name: "Other", Xmin: 10, Ymin: 10, Xmax: 110, Ymax: 110},    // overlaps incoming
 		{Name: "LieWen", Xmin: 300, Ymin: 300, Xmax: 360, Ymax: 360}, // distinct prior defect
 	}
 	incoming := []dataset.AnnotationObject{
@@ -133,5 +148,47 @@ func TestEvaluateRegressionGate(t *testing.T) {
 	}
 	if ok, reason := EvaluateRegressionGate(best, EvalSummary{HasData: true, MAP50: 0.86, OverkillRate: 0.07}, gate); ok {
 		t.Fatalf("expected overkill spike to be rejected, got ok with %q", reason)
+	}
+}
+
+func TestBestEvalSummarySoFarHonorsManualRollback(t *testing.T) {
+	m0 := int64(10)
+	m1 := int64(11)
+	m2 := int64(12)
+	p := Pipeline{
+		InitialModelID: &m0,
+		BestModelID:    &m1, // user rolled back to Round 1's model
+		BaselineEvalSummary: EvalSummary{
+			HasData: true,
+			MAP50:   0.80,
+		},
+		EvaluationConfig: EvaluationConfig{
+			Gate: RegressionGateConfig{PrimaryMetric: "map50"},
+		},
+	}
+	rounds := []Round{
+		{RoundNo: 1, OutputModelID: &m1, PromotionStatus: PromotionPromoted, EvalSummary: EvalSummary{HasData: true, MAP50: 0.84}},
+		{RoundNo: 2, OutputModelID: &m2, PromotionStatus: PromotionPromoted, EvalSummary: EvalSummary{HasData: true, MAP50: 0.90}},
+	}
+	got := bestEvalSummarySoFar(p, rounds, 3)
+	if !got.HasData || got.MAP50 != 0.84 {
+		t.Fatalf("expected rolled-back best model (Round 1 mAP50=0.84), got %+v", got)
+	}
+}
+
+func TestIsEmptyDeviceParamAndValidVOCFilter(t *testing.T) {
+	if !isEmptyDeviceParam(nil) || !isEmptyDeviceParam("") || !isEmptyDeviceParam("   ") {
+		t.Fatalf("expected nil/empty device param to be empty")
+	}
+	if isEmptyDeviceParam("0") || isEmptyDeviceParam(0) {
+		t.Fatalf("expected non-empty device param to be non-empty")
+	}
+	filtered := filterValidVOCBoxes([]dataset.AnnotationObject{
+		{Name: "KeShang", Xmin: 10, Ymin: 10, Xmax: 20, Ymax: 20},
+		{Name: "", Xmin: 10, Ymin: 10, Xmax: 20, Ymax: 20},
+		{Name: "Zang", Xmin: 20, Ymin: 10, Xmax: 20, Ymax: 20},
+	})
+	if len(filtered) != 1 || filtered[0].Name != "KeShang" {
+		t.Fatalf("unexpected filtered VOC boxes: %+v", filtered)
 	}
 }

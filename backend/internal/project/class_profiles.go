@@ -79,25 +79,34 @@ func (s *Service) ListClassProfiles(ctx context.Context, projectID int64) ([]Cla
 		labelByName[lb.Name] = lb
 	}
 
-	// Also count objects stored in ready dataset review versions so projects
-	// whose annotations live mainly in review versions report accurate counts.
-	verRows, err := s.db.Query(ctx, `SELECT lc.key, sum(lc.value::int)::int, count(*)::int
-		FROM project_datasets pd
-		JOIN datasets d ON d.id = pd.dataset_id AND d.deleted_at IS NULL
-		JOIN dataset_versions dv ON dv.dataset_id = d.id AND dv.status = 'ready' AND dv.deleted_at IS NULL
-		JOIN dataset_version_images vi ON vi.version_id = dv.id
-		CROSS JOIN LATERAL jsonb_each_text(vi.labels) AS lc
-		WHERE pd.project_id = $1
+	// Also count objects stored in the latest ready review version per
+	// (dataset_id, rel_path) so projects whose annotations live mainly in review
+	// versions report accurate, deduplicated counts (without multiplying across
+	// cumulative CI/CD review versions).
+	verRows, err := s.db.Query(ctx, `WITH latest_ver_imgs AS (
+			SELECT DISTINCT ON (d.id, vi.rel_path) vi.labels
+			FROM project_datasets pd
+			JOIN datasets d ON d.id = pd.dataset_id AND d.deleted_at IS NULL
+			JOIN dataset_versions dv ON dv.dataset_id = d.id AND dv.status = 'ready' AND dv.deleted_at IS NULL
+			JOIN dataset_version_images vi ON vi.version_id = dv.id
+			WHERE pd.project_id = $1
+			ORDER BY d.id, vi.rel_path, dv.major DESC, dv.minor DESC, dv.id DESC
+		)
+		SELECT lc.key, sum(lc.value::bigint)::bigint, count(*)::int
+		FROM latest_ver_imgs lvi
+		CROSS JOIN LATERAL jsonb_each_text(lvi.labels) AS lc
+		WHERE lc.value::bigint > 0
 		GROUP BY lc.key`, projectID)
 	if err == nil {
 		for verRows.Next() {
 			var k string
-			var objs, imgs int
+			var objs int64
+			var imgs int
 			if verRows.Scan(&k, &objs, &imgs) == nil {
 				cur := labelByName[k]
 				if cur.ObjectCount == 0 {
 					cur.Name = k
-					cur.ObjectCount = objs
+					cur.ObjectCount = int(objs)
 					cur.ImageCount = imgs
 					labelByName[k] = cur
 				}
@@ -126,9 +135,9 @@ func (s *Service) ListClassProfiles(ctx context.Context, projectID int64) ([]Cla
 	persisted := make(map[string]persistedRow)
 	for rows.Next() {
 		var (
-			name       string
-			r          persistedRow
-			sampleRaw  []byte
+			name      string
+			r         persistedRow
+			sampleRaw []byte
 		)
 		if scanErr := rows.Scan(
 			&name, &r.displayName, &r.visualDesc, &r.tips,
@@ -183,18 +192,26 @@ func (s *Service) ListClassProfiles(ctx context.Context, projectID int64) ([]Cla
 // UpsertClassProfiles saves or updates one or more class visual profiles for a
 // project and returns the refreshed full profile list.
 func (s *Service) UpsertClassProfiles(ctx context.Context, projectID int64, items []UpsertClassProfileInput) ([]ClassProfile, error) {
-	if err := s.Exists(ctx, projectID); err != nil {
+	cl, err := s.ListClasses(ctx, projectID)
+	if err != nil {
 		return nil, err
 	}
 	if len(items) == 0 {
 		return s.ListClassProfiles(ctx, projectID)
 	}
+	validClasses := make(map[string]bool, len(cl.Classes))
+	for _, c := range cl.Classes {
+		validClasses[c.Name] = true
+	}
 
-	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		for _, in := range items {
 			name := strings.TrimSpace(in.ClassName)
 			if name == "" {
 				return newError(ErrInvalid, "类别名称不能为空")
+			}
+			if !validClasses[name] {
+				return newError(ErrInvalid, "类别「%s」不在当前项目的类别列表中", name)
 			}
 			display := strings.TrimSpace(in.DisplayName)
 			if utf8.RuneCountInString(display) > maxProfileDisplayRunes {

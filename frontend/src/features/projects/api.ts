@@ -213,6 +213,9 @@ export function cacheProjectClasses(id: number, list: ProjectClassList) {
   queryClient.setQueryData(projectKeys.classes(id), list)
   invalidateDatasetClasses()
   void queryClient.invalidateQueries({
+    queryKey: projectKeys.classProfiles(id),
+  })
+  void queryClient.invalidateQueries({
     queryKey: projectKeys.detail(id),
     exact: true,
   })

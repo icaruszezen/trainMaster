@@ -70,8 +70,10 @@ type ClassifyJobTargetsResult struct {
 	InputBoxes     int                     `json:"input_boxes"`
 	AcceptedBoxes  int                     `json:"accepted_boxes"`
 	RejectedBoxes  int                     `json:"rejected_boxes"`
+	ErrorBoxes     int                     `json:"error_boxes"`
 	AcceptedImages int                     `json:"accepted_images"`
 	FailedImages   int                     `json:"failed_images"`
+	FirstError     string                  `json:"first_error,omitempty"`
 	ClassCounts    map[string]int          `json:"class_counts"`
 }
 
@@ -121,9 +123,18 @@ func (s *Service) ListJobTargetSnapshots(ctx context.Context, jobID int64) ([]Jo
 }
 
 // BuildTrueLabelSystemPrompt builds the industrial closed-set classification
-// system prompt with optional workpiece background context.
+// system prompt with optional workpiece background context (3-image variant with OK ref).
 func BuildTrueLabelSystemPrompt(objectContext string) string {
-	base := `你是工业表面缺陷质检与精细分类专家。给你三张独立图片，每张左上角都有文字标签，请以标签为准：
+	return BuildTrueLabelSystemPromptForImages(objectContext, true)
+}
+
+// BuildTrueLabelSystemPromptForImages builds the 3-image (with OK ref) or
+// 2-image (without OK ref) system prompt so VLM instructions strictly match
+// the attached images.
+func BuildTrueLabelSystemPromptForImages(objectContext string, hasOKRef bool) string {
+	var base string
+	if hasOKRef {
+		base = `你是工业表面缺陷质检与精细分类专家。给你三张独立图片，每张左上角都有文字标签，请以标签为准：
 IMAGE 1 = 正常 OK 参考图在同一相对位置的局部上下文裁剪（用于对照正常表面、倒角与反光）；
 IMAGE 2 = 待检原图全图，绿框标出了候选目标的位置；
 IMAGE 3 = 从 IMAGE 2 候选框中心按约 3 倍扩边裁出的局部上下文放大图，红框标出了待分类的缺陷目标，红框外保留了周围正常纹理/边缘参照。
@@ -133,6 +144,17 @@ IMAGE 3 = 从 IMAGE 2 候选框中心按约 3 倍扩边裁出的局部上下文�
 2) 若确认为真实缺陷（is_defect=true），必须结合下方「项目缺陷类别定义表」中的外观特征与区分要点，严格从给定的「类别代码」中选择最贴切的一项填入 type 字段（必须原样输出类别代码，不得自造类别）。
 
 只依据画面可见证据，并用简明中文写出判断与分类理由。`
+	} else {
+		base = `你是工业表面缺陷质检与精细分类专家。给你两张独立图片，每张左上角都有文字标签，请以标签为准：
+IMAGE 2 = 待检原图全图，绿框标出了候选目标的位置；
+IMAGE 3 = 从 IMAGE 2 候选框中心按约 3 倍扩边裁出的局部上下文放大图，红框标出了待分类的缺陷目标，红框外保留了周围正常纹理/边缘参照。
+
+核心任务：结合 IMAGE 3 红框内外上下文并参考 IMAGE 2 整图位置，完成两步判断：
+1) 再次核验红框处是否为真实表面/边缘缺陷：若仅为正常纹理、高光反光、固定倒角阴影、台面背景或夹具，则必须判为 is_defect=false；
+2) 若确认为真实缺陷（is_defect=true），必须结合下方「项目缺陷类别定义表」中的外观特征与区分要点，严格从给定的「类别代码」中选择最贴切的一项填入 type 字段（必须原样输出类别代码，不得自造类别）。
+
+只依据画面可见证据，并用简明中文写出判断与分类理由。`
+	}
 	if ctx := strings.TrimSpace(objectContext); ctx != "" {
 		return base + "\n工件场景说明：" + ctx
 	}
@@ -179,8 +201,9 @@ func BuildTrueLabelUserPrompt(classes []ClassSemanticDef) string {
 }
 
 // ResolveProjectClassLabel maps a raw VLM `type` string back to an authoritative
-// project ClassName using exact code match, case-insensitive match, display
-// name match, or synonym substring match. Returns "" when no class matches.
+// project ClassName using exact code match, exact display-name/synonym match,
+// bounded longest code match, or unambiguous longest synonym substring match.
+// Returns "" when no class matches unambiguously.
 func ResolveProjectClassLabel(rawType string, classes []ClassSemanticDef) string {
 	clean := strings.TrimSpace(strings.Trim(rawType, "`\"' "))
 	if clean == "" {
@@ -188,46 +211,142 @@ func ResolveProjectClassLabel(rawType string, classes []ClassSemanticDef) string
 	}
 	lowerClean := strings.ToLower(clean)
 
+	splitSynonyms := func(dn string) []string {
+		return strings.FieldsFunc(dn, func(r rune) bool {
+			return r == '/' || r == '／' || r == '、' || r == ',' || r == '，' || r == '(' || r == ')' || r == '（' || r == '）'
+		})
+	}
+	isASCIIWordChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+	}
+	isPureASCII := func(s string) bool {
+		for i := 0; i < len(s); i++ {
+			if s[i] >= 128 {
+				return false
+			}
+		}
+		return true
+	}
+	containsBounded := func(haystack, needle string) bool {
+		if !isPureASCII(needle) {
+			return strings.Contains(haystack, needle)
+		}
+		offset := 0
+		for {
+			idx := strings.Index(haystack[offset:], needle)
+			if idx < 0 {
+				return false
+			}
+			pos := offset + idx
+			end := pos + len(needle)
+			leftOK := pos == 0 || !isASCIIWordChar(haystack[pos-1])
+			rightOK := end == len(haystack) || !isASCIIWordChar(haystack[end])
+			if leftOK && rightOK {
+				return true
+			}
+			offset = pos + 1
+		}
+	}
+
 	// 1. Exact class code match.
 	for _, c := range classes {
 		if strings.EqualFold(strings.TrimSpace(c.ClassName), clean) {
 			return strings.TrimSpace(c.ClassName)
 		}
 	}
-	// 2. Exact display name match.
-	for _, c := range classes {
-		if dn := strings.TrimSpace(c.DisplayName); dn != "" && strings.EqualFold(dn, clean) {
-			return strings.TrimSpace(c.ClassName)
-		}
-	}
-	// 3. Raw output contains a class code (e.g. "KeShang（磕伤）").
+	// 2. Exact display name or exact synonym token match (unambiguous).
+	exactMatches := map[string]bool{}
 	for _, c := range classes {
 		code := strings.TrimSpace(c.ClassName)
-		lc := strings.ToLower(code)
-		if len([]rune(lc)) >= 2 && strings.Contains(lowerClean, lc) {
+		dn := strings.TrimSpace(c.DisplayName)
+		if dn == "" {
+			continue
+		}
+		if strings.EqualFold(dn, clean) {
+			exactMatches[code] = true
+			continue
+		}
+		for _, p := range splitSynonyms(dn) {
+			if strings.EqualFold(strings.TrimSpace(p), clean) {
+				exactMatches[code] = true
+				break
+			}
+		}
+	}
+	if len(exactMatches) == 1 {
+		for code := range exactMatches {
 			return code
 		}
 	}
-	// 4. Display name or slash-separated synonym match.
-	cleanLen := len([]rune(lowerClean))
+	if len(exactMatches) > 1 {
+		return ""
+	}
+
+	// 3. Raw output contains a class code (e.g. "KeShang（磕伤）"): pick longest unambiguous match.
+	bestCode := ""
+	bestCodeLen := 0
+	codeAmbiguous := false
 	for _, c := range classes {
+		code := strings.TrimSpace(c.ClassName)
+		lc := strings.ToLower(code)
+		n := len([]rune(lc))
+		if n < 2 || !containsBounded(lowerClean, lc) {
+			continue
+		}
+		if n > bestCodeLen {
+			bestCode = code
+			bestCodeLen = n
+			codeAmbiguous = false
+		} else if n == bestCodeLen && code != bestCode {
+			codeAmbiguous = true
+		}
+	}
+	if bestCode != "" && !codeAmbiguous {
+		return bestCode
+	}
+
+	// 4. Display name or slash-separated synonym match: pick longest unambiguous match.
+	cleanLen := len([]rune(lowerClean))
+	bestSynCode := ""
+	bestSynLen := 0
+	synAmbiguous := false
+	recordSyn := func(code string, matchLen int) {
+		if matchLen > bestSynLen {
+			bestSynCode = code
+			bestSynLen = matchLen
+			synAmbiguous = false
+		} else if matchLen == bestSynLen && code != bestSynCode {
+			synAmbiguous = true
+		}
+	}
+	for _, c := range classes {
+		code := strings.TrimSpace(c.ClassName)
 		dn := strings.TrimSpace(c.DisplayName)
 		if dn == "" {
 			continue
 		}
 		ldn := strings.ToLower(dn)
-		if (len([]rune(ldn)) >= 2 && strings.Contains(lowerClean, ldn)) || (cleanLen >= 2 && strings.Contains(ldn, lowerClean)) {
-			return strings.TrimSpace(c.ClassName)
+		dnLen := len([]rune(ldn))
+		if dnLen >= 2 && strings.Contains(lowerClean, ldn) {
+			recordSyn(code, dnLen)
+		} else if cleanLen >= 2 && strings.Contains(ldn, lowerClean) {
+			recordSyn(code, cleanLen)
 		}
-		parts := strings.FieldsFunc(dn, func(r rune) bool {
-			return r == '/' || r == '／' || r == '、' || r == ',' || r == '，' || r == '(' || r == ')' || r == '（' || r == '）'
-		})
-		for _, p := range parts {
+		for _, p := range splitSynonyms(dn) {
 			lp := strings.ToLower(strings.TrimSpace(p))
-			if len([]rune(lp)) >= 2 && (strings.Contains(lowerClean, lp) || (cleanLen >= 2 && strings.Contains(lp, lowerClean))) {
-				return strings.TrimSpace(c.ClassName)
+			pLen := len([]rune(lp))
+			if pLen < 2 {
+				continue
+			}
+			if strings.Contains(lowerClean, lp) {
+				recordSyn(code, pLen)
+			} else if cleanLen >= 2 && strings.Contains(lp, lowerClean) {
+				recordSyn(code, cleanLen)
 			}
 		}
+	}
+	if bestSynCode != "" && !synAmbiguous {
+		return bestSynCode
 	}
 	return ""
 }
@@ -407,7 +526,8 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 		panelPrefix = "cicd_cls"
 	}
 
-	sysPrompt := BuildTrueLabelSystemPrompt(in.ObjectContext)
+	sysPrompt3Img := BuildTrueLabelSystemPromptForImages(in.ObjectContext, true)
+	sysPrompt2Img := BuildTrueLabelSystemPromptForImages(in.ObjectContext, false)
 	userPrompt := BuildTrueLabelUserPrompt(cleanClasses)
 
 	type indexedTarget struct {
@@ -446,7 +566,12 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 				mu.Lock()
 				out.Items[item.idx] = resItem
 				out.TargetImages++
+				out.InputBoxes += len(t.boxes)
+				out.ErrorBoxes += len(t.boxes)
 				out.FailedImages++
+				if out.FirstError == "" {
+					out.FirstError = resItem.Error
+				}
 				mu.Unlock()
 				continue
 			}
@@ -456,7 +581,12 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 				mu.Lock()
 				out.Items[item.idx] = resItem
 				out.TargetImages++
+				out.InputBoxes += len(t.boxes)
+				out.ErrorBoxes += len(t.boxes)
 				out.FailedImages++
+				if out.FirstError == "" {
+					out.FirstError = resItem.Error
+				}
 				mu.Unlock()
 				continue
 			}
@@ -471,6 +601,8 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 			}
 
 			localClassCounts := map[string]int{}
+			imgErrBoxes := 0
+			firstImgErr := ""
 			for bi, b := range t.boxes {
 				if ctx.Err() != nil {
 					return
@@ -478,7 +610,7 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 				boxNo := bi + 1
 				verdict, rec, panelJPG := s.classifyOneBoxTrueLabel(
 					ctx, primaryCfg, cloudCfg, cloudMode, cloudConfThr,
-					sysPrompt, userPrompt, cleanClasses,
+					sysPrompt3Img, sysPrompt2Img, userPrompt, cleanClasses,
 					targetImg, chosenRef, chosenRefFile,
 					b, boxNo, cropExpand, minCropPx, votes, in.DisableThinking,
 				)
@@ -497,6 +629,10 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 					vcp.ReviewStatus = ReviewStatusNeedsReview
 					rec.Status = ReviewStatusNeedsReview
 					resItem.RejectedCount++
+					imgErrBoxes++
+					if firstImgErr == "" {
+						firstImgErr = rec.Error
+					}
 				} else if !verdict.IsDefect {
 					nb.Rejected = true
 					nb.ReviewStatus = ReviewStatusVLMDropped
@@ -507,7 +643,11 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 					nb.Rejected = true
 					nb.ReviewStatus = ReviewStatusVLMDropped
 					vcp.ReviewStatus = ReviewStatusVLMDropped
-					vcp.Reason = strings.TrimSpace("未命中项目缺陷类别：" + vcp.Reason)
+					prefix := "未命中项目缺陷类别"
+					if strings.TrimSpace(vcp.TypeRaw) != "" {
+						prefix = fmt.Sprintf("未命中项目缺陷类别（VLM 输出：%s）", strings.TrimSpace(vcp.TypeRaw))
+					}
+					vcp.Reason = strings.TrimSpace(prefix + "：" + vcp.Reason)
 					rec.Status = ReviewStatusVLMDropped
 					rec.Reason = vcp.Reason
 					resItem.RejectedCount++
@@ -533,6 +673,9 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 				resItem.ClassifiedBoxes = append(resItem.ClassifiedBoxes, nb)
 				resItem.VLMRecords = append(resItem.VLMRecords, rec)
 			}
+			if imgErrBoxes == len(t.boxes) && firstImgErr != "" {
+				resItem.Error = firstImgErr
+			}
 
 			mu.Lock()
 			out.Items[item.idx] = resItem
@@ -540,8 +683,15 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 			out.InputBoxes += len(t.boxes)
 			out.AcceptedBoxes += resItem.AcceptedCount
 			out.RejectedBoxes += resItem.RejectedCount
+			out.ErrorBoxes += imgErrBoxes
 			if resItem.AcceptedCount > 0 {
 				out.AcceptedImages++
+			}
+			if imgErrBoxes == len(t.boxes) {
+				out.FailedImages++
+			}
+			if out.FirstError == "" && firstImgErr != "" {
+				out.FirstError = firstImgErr
 			}
 			for k, v := range localClassCounts {
 				out.ClassCounts[k] += v
@@ -577,7 +727,7 @@ func (s *Service) classifyOneBoxTrueLabel(
 	cloudCfg *VLMRuntimeConfig,
 	cloudMode string,
 	cloudConfThr float64,
-	sysPrompt, userPrompt string,
+	sysPrompt3Img, sysPrompt2Img, userPrompt string,
 	classes []ClassSemanticDef,
 	targetImg, refImg image.Image,
 	refFile string,
@@ -602,7 +752,9 @@ func (s *Service) classifyOneBoxTrueLabel(
 	}
 
 	imagesB64 := make([]string, 0, 3)
+	sysPrompt := sysPrompt2Img
 	if len(three.Image1OKRef) > 0 {
+		sysPrompt = sysPrompt3Img
 		imagesB64 = append(imagesB64, base64.StdEncoding.EncodeToString(three.Image1OKRef))
 	}
 	imagesB64 = append(imagesB64,
@@ -610,128 +762,199 @@ func (s *Service) classifyOneBoxTrueLabel(
 		base64.StdEncoding.EncodeToString(three.Image3CropOnly),
 	)
 
-	runOnce := func(cfg VLMRuntimeConfig) (strictVLMRawAnswer, error) {
-		reply, cerr := s.callVLMAPIWithSystem(ctx, cfg, sysPrompt, userPrompt, imagesB64, 500, disableThinking)
-		if cerr != nil {
-			return strictVLMRawAnswer{}, cerr
+	runOnceWithRetry := func(cfg VLMRuntimeConfig) (strictVLMRawAnswer, error) {
+		var lastAns strictVLMRawAnswer
+		var lastErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			if ctx.Err() != nil {
+				return lastAns, ctx.Err()
+			}
+			reply, cerr := s.callVLMAPIWithSystem(ctx, cfg, sysPrompt, userPrompt, imagesB64, 500, disableThinking)
+			if cerr != nil {
+				lastErr = cerr
+				continue
+			}
+			lastAns.RawText = reply
+			parsed, perr := ParseStrictVLMJSON(reply)
+			if perr != nil {
+				lastErr = perr
+				continue
+			}
+			return parsed, nil
 		}
-		return ParseStrictVLMJSON(reply)
+		return lastAns, lastErr
+	}
+
+	runVoting := func(cfg VLMRuntimeConfig) ([]strictVLMRawAnswer, string, error) {
+		var answers []strictVLMRawAnswer
+		var lastRaw string
+		var lastErr error
+		for v := 0; v < votes; v++ {
+			if ctx.Err() != nil {
+				break
+			}
+			ans, aerr := runOnceWithRetry(cfg)
+			if ans.RawText != "" {
+				lastRaw = ans.RawText
+			}
+			if aerr != nil {
+				lastErr = aerr
+				continue
+			}
+			answers = append(answers, ans)
+		}
+		if len(answers) == 0 {
+			return nil, lastRaw, lastErr
+		}
+		return answers, lastRaw, nil
 	}
 
 	useCloudDirect := cloudMode == "all" && cloudCfg != nil
-	activeCfg := primaryCfg
-	if useCloudDirect {
-		activeCfg = *cloudCfg
-		rec.UsedCloud = true
-	}
-
-	yesVotes := 0
-	noVotes := 0
-	typeVotes := map[string]int{}
-	typeConfSum := map[string]float64{}
-	var lastRawType string
-	var lastReason string
+	var answers []strictVLMRawAnswer
 	var lastReply string
 	var lastErr error
-	var confSum float64
-	var parsedCount int
+	if useCloudDirect {
+		rec.UsedCloud = true
+		answers, lastReply, lastErr = runVoting(*cloudCfg)
+	} else {
+		answers, lastReply, lastErr = runVoting(primaryCfg)
+	}
 
-	for v := 0; v < votes; v++ {
-		ans, aerr := runOnce(activeCfg)
-		if aerr != nil {
-			lastErr = aerr
-			continue
-		}
-		parsedCount++
-		lastReply = ans.RawText
-		if ans.Reason != "" {
-			lastReason = ans.Reason
-		}
-		if ans.Type != "" {
-			lastRawType = ans.Type
-		}
-		if ans.IsDefect {
-			resolved := ResolveProjectClassLabel(ans.Type, classes)
-			if resolved != "" {
-				yesVotes++
-				typeVotes[resolved]++
-				typeConfSum[resolved] += ans.Confidence
-				confSum += ans.Confidence
-			} else {
-				noVotes++
+	aggregate := func(list []strictVLMRawAnswer) (isDefect bool, bestType, rawType, reason string, conf, consistency float64, unmapped bool) {
+		defVotes := 0
+		for _, a := range list {
+			if a.IsDefect {
+				defVotes++
 			}
+		}
+		if len(list) == 2 {
+			isDefect = defVotes == 2
 		} else {
-			noVotes++
+			isDefect = defVotes > len(list)/2
+		}
+
+		if !isDefect {
+			agreed := 0
+			confSum := 0.0
+			bestConf := -1.0
+			for _, a := range list {
+				if !a.IsDefect {
+					agreed++
+					confSum += a.Confidence
+					if a.Confidence > bestConf {
+						bestConf = a.Confidence
+						reason = a.Reason
+						rawType = a.Type
+					}
+				}
+			}
+			if agreed > 0 {
+				conf = confSum / float64(agreed)
+			}
+			consistency = float64(agreed) / float64(max(1, len(list)))
+			return
+		}
+
+		type typeStat struct {
+			count   int
+			confSum float64
+			maxConf float64
+			bestAns strictVLMRawAnswer
+		}
+		stats := map[string]*typeStat{}
+		var bestUnmapped *strictVLMRawAnswer
+		for _, a := range list {
+			if !a.IsDefect {
+				continue
+			}
+			resolved := ResolveProjectClassLabel(a.Type, classes)
+			if resolved == "" {
+				if bestUnmapped == nil || a.Confidence > bestUnmapped.Confidence {
+					cp := a
+					bestUnmapped = &cp
+				}
+				continue
+			}
+			st := stats[resolved]
+			if st == nil {
+				st = &typeStat{maxConf: -1}
+				stats[resolved] = st
+			}
+			st.count++
+			st.confSum += a.Confidence
+			if a.Confidence > st.maxConf {
+				st.maxConf = a.Confidence
+				st.bestAns = a
+			}
+		}
+
+		if len(stats) == 0 {
+			unmapped = true
+			consistency = float64(defVotes) / float64(max(1, len(list)))
+			if bestUnmapped != nil {
+				rawType = bestUnmapped.Type
+				reason = bestUnmapped.Reason
+				conf = bestUnmapped.Confidence
+			}
+			return
+		}
+
+		var bestStat *typeStat
+		for tName, st := range stats {
+			avg := st.confSum / float64(st.count)
+			if bestStat == nil {
+				bestType = tName
+				bestStat = st
+				continue
+			}
+			bestAvg := bestStat.confSum / float64(bestStat.count)
+			if st.count > bestStat.count ||
+				(st.count == bestStat.count && avg > bestAvg) ||
+				(st.count == bestStat.count && avg == bestAvg && tName < bestType) {
+				bestType = tName
+				bestStat = st
+			}
+		}
+		conf = bestStat.confSum / float64(bestStat.count)
+		consistency = float64(bestStat.count) / float64(max(1, len(list)))
+		rawType = bestStat.bestAns.Type
+		reason = bestStat.bestAns.Reason
+		return
+	}
+
+	// Optional cloud fallback on primary failure, low confidence, vote disagreement, or unmapped defect type.
+	if cloudMode == "low" && cloudCfg != nil && !rec.UsedCloud && ctx.Err() == nil {
+		shouldEscalate := len(answers) == 0
+		if !shouldEscalate {
+			_, _, _, _, avgConf, cons, unmapped := aggregate(answers)
+			if avgConf < cloudConfThr || cons < 1.0 || unmapped {
+				shouldEscalate = true
+			}
+		}
+		if shouldEscalate {
+			if cloudAns, cloudRaw, cerr := runVoting(*cloudCfg); cerr == nil && len(cloudAns) > 0 {
+				rec.UsedCloud = true
+				answers = cloudAns
+				if cloudRaw != "" {
+					lastReply = cloudRaw
+				}
+				lastErr = nil
+			}
 		}
 	}
 
-	if parsedCount == 0 {
+	if len(answers) == 0 {
 		msg := "VLM 分类调用失败"
 		if lastErr != nil {
 			msg = lastErr.Error()
 		}
 		rec.Error = msg
 		rec.Status = ReviewStatusNeedsReview
+		rec.RawReply = truncateString(lastReply, 600)
 		return VLMBoxVerdict{Reason: msg, ReviewStatus: ReviewStatusNeedsReview, UsedCloud: rec.UsedCloud}, rec, three.ReviewPanelJPG
 	}
 
-	isDefect := yesVotes > noVotes
-	bestType := ""
-	bestTypeVotes := 0
-	bestTypeAvgConf := 0.0
-	for tName, cnt := range typeVotes {
-		avg := typeConfSum[tName] / float64(cnt)
-		if cnt > bestTypeVotes || (cnt == bestTypeVotes && avg > bestTypeAvgConf) {
-			bestType = tName
-			bestTypeVotes = cnt
-			bestTypeAvgConf = avg
-		}
-	}
-	conf := bestTypeAvgConf
-	consistency := 1.0
-	if parsedCount > 0 {
-		if isDefect {
-			consistency = float64(bestTypeVotes) / float64(parsedCount)
-		} else {
-			consistency = float64(noVotes) / float64(parsedCount)
-		}
-	}
-	if !isDefect {
-		bestType = ""
-		if parsedCount > 0 {
-			conf = 1.0 - confSum/float64(parsedCount)
-		}
-	}
-
-	// Optional cloud fallback on low confidence.
-	if cloudMode == "low" && cloudCfg != nil && !rec.UsedCloud && (!isDefect || conf < cloudConfThr) {
-		if ans, cerr := runOnce(*cloudCfg); cerr == nil {
-			rec.UsedCloud = true
-			lastReply = ans.RawText
-			if ans.Reason != "" {
-				lastReason = ans.Reason
-			}
-			if ans.Type != "" {
-				lastRawType = ans.Type
-			}
-			if ans.IsDefect {
-				if resolved := ResolveProjectClassLabel(ans.Type, classes); resolved != "" {
-					isDefect = true
-					bestType = resolved
-					conf = ans.Confidence
-				} else {
-					isDefect = false
-					bestType = ""
-					conf = ans.Confidence
-				}
-			} else {
-				isDefect = false
-				bestType = ""
-				conf = ans.Confidence
-			}
-		}
-	}
-
+	isDefect, bestType, lastRawType, lastReason, conf, consistency, _ := aggregate(answers)
 	verdict := VLMBoxVerdict{
 		IsDefect:    isDefect,
 		Type:        bestType,
@@ -739,13 +962,14 @@ func (s *Service) classifyOneBoxTrueLabel(
 		Reason:      lastReason,
 		Confidence:  clampFloat(conf, 0, 1),
 		Consistency: clampFloat(consistency, 0, 1),
-		Votes:       parsedCount,
+		Votes:       len(answers),
 		UsedCloud:   rec.UsedCloud,
 	}
 	rec.IsDefect = verdict.IsDefect
 	rec.Type = verdict.Type
 	rec.Reason = verdict.Reason
 	rec.Confidence = verdict.Confidence
+	rec.Votes = len(answers)
 	rec.RawReply = truncateString(lastReply, 600)
 	return verdict, rec, three.ReviewPanelJPG
 }

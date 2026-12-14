@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCw, Save, Sparkles } from "lucide-react"
 import { toast } from "sonner"
@@ -68,29 +68,51 @@ export function ProjectClassProfilesCard({
 
   const [selectedPresetId, setSelectedPresetId] = useState<string>("default")
   const [samplesPerClass, setSamplesPerClass] = useState<string>("4")
-  const [drafts, setDrafts] = useState<Record<string, DraftProfile>>({})
-  const [dirty, setDirty] = useState(false)
+  const [draftState, setDraftState] = useState<{
+    projectId: number
+    overrides: Record<string, DraftProfile>
+  }>({ projectId, overrides: {} })
   const [singleBusyClass, setSingleBusyClass] = useState<string | null>(null)
 
-  const profiles = profilesQuery.data?.items ?? []
-  const visibleProfiles =
-    filterClassNames && filterClassNames.length > 0
-      ? profiles.filter((p) => filterClassNames.includes(p.class_name))
-      : profiles
+  const profiles = useMemo(
+    () => profilesQuery.data?.items ?? [],
+    [profilesQuery.data]
+  )
+  const visibleProfiles = useMemo(
+    () =>
+      filterClassNames && filterClassNames.length > 0
+        ? profiles.filter((p) => filterClassNames.includes(p.class_name))
+        : profiles,
+    [profiles, filterClassNames]
+  )
 
-  useEffect(() => {
-    if (!profilesQuery.data) return
-    const next: Record<string, DraftProfile> = {}
-    for (const p of profilesQuery.data.items) {
-      next[p.class_name] = {
-        display_name: p.display_name,
-        visual_description: p.visual_description,
-        distinguishing_tips: p.distinguishing_tips,
+  const activeOverrides = useMemo(
+    () => (draftState.projectId === projectId ? draftState.overrides : {}),
+    [draftState, projectId]
+  )
+
+  const dirtyItems = useMemo<UpsertClassProfileInput[]>(() => {
+    const out: UpsertClassProfileInput[] = []
+    for (const p of visibleProfiles) {
+      const ov = activeOverrides[p.class_name]
+      if (!ov) continue
+      if (
+        ov.display_name.trim() !== p.display_name.trim() ||
+        ov.visual_description.trim() !== p.visual_description.trim() ||
+        ov.distinguishing_tips.trim() !== p.distinguishing_tips.trim()
+      ) {
+        out.push({
+          class_name: p.class_name,
+          display_name: ov.display_name,
+          visual_description: ov.visual_description,
+          distinguishing_tips: ov.distinguishing_tips,
+        })
       }
     }
-    setDrafts(next)
-    setDirty(false)
-  }, [profilesQuery.data])
+    return out
+  }, [visibleProfiles, activeOverrides])
+
+  const dirty = dirtyItems.length > 0
 
   const effectivePresetId =
     vlmPresetId !== undefined
@@ -102,9 +124,16 @@ export function ProjectClassProfilesCard({
   const saveMutation = useMutation({
     mutationFn: (items: UpsertClassProfileInput[]) =>
       upsertProjectClassProfiles(projectId, items),
-    onSuccess: (res) => {
+    onSuccess: (res, savedItems) => {
       qc.setQueryData(projectKeys.classProfiles(projectId), res)
-      setDirty(false)
+      setDraftState((prev) => {
+        if (prev.projectId !== projectId) return prev
+        const next = { ...prev.overrides }
+        for (const it of savedItems) {
+          delete next[it.class_name]
+        }
+        return { projectId, overrides: next }
+      })
       toast.success("类别视觉档案已保存")
     },
     onError: (err) => {
@@ -129,6 +158,16 @@ export function ProjectClassProfilesCard({
         items: res.profiles,
         total: res.profiles.length,
       })
+      if (res.generated_classes.length > 0) {
+        setDraftState((prev) => {
+          if (prev.projectId !== projectId) return prev
+          const next = { ...prev.overrides }
+          for (const cls of res.generated_classes) {
+            delete next[cls]
+          }
+          return { projectId, overrides: next }
+        })
+      }
       const parts: string[] = []
       if (res.generated_classes.length > 0) {
         parts.push(`成功总结 ${res.generated_classes.length} 类`)
@@ -138,13 +177,24 @@ export function ProjectClassProfilesCard({
           `${res.skipped_no_samples.length} 类本地暂无标注样本（已保留手填回退）`
         )
       }
-      const failedCount = Object.keys(res.failed_classes ?? {}).length
+      const failedEntries = Object.entries(res.failed_classes ?? {})
+      const failedCount = failedEntries.length
       if (failedCount > 0) {
         parts.push(`${failedCount} 类调用失败`)
       }
-      toast.success("VLM 类别特征总结完成", {
-        description: parts.join("；") || "所有选中类别均已有视觉档案。",
-      })
+      if (res.generated_classes.length === 0 && failedCount > 0) {
+        toast.error("VLM 类别特征总结失败", {
+          description: failedEntries[0]?.[1] || parts.join("；"),
+        })
+      } else if (failedCount > 0) {
+        toast.warning("VLM 类别特征部分完成", {
+          description: parts.join("；"),
+        })
+      } else {
+        toast.success("VLM 类别特征总结完成", {
+          description: parts.join("；") || "所有选中类别均已有视觉档案。",
+        })
+      }
     },
     onError: (err) => {
       toast.error("VLM 自动总结失败", {
@@ -155,37 +205,33 @@ export function ProjectClassProfilesCard({
   })
 
   const updateDraft = (
-    className: string,
+    p: ProjectClassProfile,
     field: keyof DraftProfile,
     value: string
   ) => {
-    setDrafts((prev) => ({
-      ...prev,
-      [className]: {
-        display_name: prev[className]?.display_name ?? "",
-        visual_description: prev[className]?.visual_description ?? "",
-        distinguishing_tips: prev[className]?.distinguishing_tips ?? "",
-        [field]: value,
-      },
-    }))
-    setDirty(true)
-  }
-
-  const handleSave = () => {
-    const items: UpsertClassProfileInput[] = visibleProfiles.map((p) => {
-      const d = drafts[p.class_name] ?? {
+    setDraftState((prev) => {
+      const baseOverrides = prev.projectId === projectId ? prev.overrides : {}
+      const cur = baseOverrides[p.class_name] ?? {
         display_name: p.display_name,
         visual_description: p.visual_description,
         distinguishing_tips: p.distinguishing_tips,
       }
       return {
-        class_name: p.class_name,
-        display_name: d.display_name,
-        visual_description: d.visual_description,
-        distinguishing_tips: d.distinguishing_tips,
+        projectId,
+        overrides: {
+          ...baseOverrides,
+          [p.class_name]: {
+            ...cur,
+            [field]: value,
+          },
+        },
       }
     })
-    saveMutation.mutate(items)
+  }
+
+  const handleSave = () => {
+    if (dirtyItems.length === 0) return
+    saveMutation.mutate(dirtyItems)
   }
 
   if (profilesQuery.isPending) {
@@ -285,7 +331,7 @@ export function ProjectClassProfilesCard({
       </CardHeader>
       <CardContent className="space-y-3">
         {visibleProfiles.map((p: ProjectClassProfile) => {
-          const d = drafts[p.class_name] ?? {
+          const d = activeOverrides[p.class_name] ?? {
             display_name: p.display_name,
             visual_description: p.visual_description,
             distinguishing_tips: p.distinguishing_tips,
@@ -362,7 +408,7 @@ export function ProjectClassProfilesCard({
                   <Input
                     value={d.display_name}
                     onChange={(e) =>
-                      updateDraft(p.class_name, "display_name", e.target.value)
+                      updateDraft(p, "display_name", e.target.value)
                     }
                     placeholder="中文名称（如 磕伤/边缘崩缺）"
                     className="h-8 text-xs"
@@ -373,11 +419,7 @@ export function ProjectClassProfilesCard({
                     rows={compact ? 1 : 2}
                     value={d.visual_description}
                     onChange={(e) =>
-                      updateDraft(
-                        p.class_name,
-                        "visual_description",
-                        e.target.value
-                      )
+                      updateDraft(p, "visual_description", e.target.value)
                     }
                     placeholder="外观形态、颜色明暗、位置等视觉特征描述…"
                     className="min-h-8 resize-y text-xs"
@@ -388,11 +430,7 @@ export function ProjectClassProfilesCard({
                     rows={compact ? 1 : 2}
                     value={d.distinguishing_tips}
                     onChange={(e) =>
-                      updateDraft(
-                        p.class_name,
-                        "distinguishing_tips",
-                        e.target.value
-                      )
+                      updateDraft(p, "distinguishing_tips", e.target.value)
                     }
                     placeholder="与反光、正常纹理或其他易混淆缺陷的区分要点…"
                     className="min-h-8 resize-y text-xs"

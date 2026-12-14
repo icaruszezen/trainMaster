@@ -24,11 +24,13 @@ function MiniLineChart({
   series,
   yFormat,
   fixedMax,
+  minMax,
 }: {
   points: CICDTrendPoint[]
   series: SeriesDef[]
   yFormat: (v: number) => string
   fixedMax?: number
+  minMax?: number
 }) {
   const validValues: number[] = []
   for (const pt of points) {
@@ -58,7 +60,9 @@ function MiniLineChart({
   const plotH = height - padT - padB
 
   const rawMax = Math.max(...validValues, 0.001)
-  const yMax = fixedMax !== undefined ? Math.max(fixedMax, rawMax) : rawMax * 1.15
+  const scaledMax =
+    fixedMax !== undefined ? Math.max(fixedMax, rawMax) : rawMax * 1.15
+  const yMax = minMax !== undefined ? Math.max(minMax, scaledMax) : scaledMax
   const yMin = 0
 
   const xOf = (idx: number) =>
@@ -247,12 +251,13 @@ export function CICDTrendCharts({
             漏检挖掘收敛趋势
           </CardTitle>
           <CardDescription>
-            追踪每轮全量复跑 AI 流水线后 P0 漏检数下降与 P2a 高信命中数变化
+            追踪每轮全量复跑 AI 流水线后 P0 漏检图、P1 存疑图与 VLM 确认入训框变化
           </CardDescription>
         </CardHeader>
         <CardContent>
           <MiniLineChart
             points={triagePoints}
+            minMax={4}
             yFormat={(v) => String(Math.round(v))}
             series={[
               {

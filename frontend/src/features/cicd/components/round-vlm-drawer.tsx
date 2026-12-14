@@ -157,7 +157,11 @@ export function RoundVLMItemsDialog({
                             )}
                           </span>
                           <span className="text-[10px] text-muted-foreground">
-                            置信 {(b.score * 100).toFixed(0)}%
+                            置信{" "}
+                            {(
+                              (b.vlm ? b.vlm.confidence : b.score) * 100
+                            ).toFixed(0)}
+                            %
                           </span>
                         </div>
                         {b.vlm?.reason && (

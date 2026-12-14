@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
@@ -156,10 +157,8 @@ func (s *server) startCICDPipeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req cicd.StartInput
-	if r.ContentLength > 0 {
-		if !decodeJSON(w, r, &req) {
-			return
-		}
+	if !decodeOptionalJSON(w, r, &req) {
+		return
 	}
 	detail, err := s.cicd.StartRun(r.Context(), id, req)
 	if err != nil {
@@ -272,9 +271,14 @@ func (s *server) listCICDRoundVLMItems(w http.ResponseWriter, r *http.Request) {
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	acceptedOnly := q.Get("accepted_only") == "true" || q.Get("accepted_only") == "1"
+	search := strings.TrimSpace(q.Get("search"))
+	if !utf8.ValidString(search) || strings.ContainsRune(search, 0) {
+		badRequest(w, "参数 search 无效：搜索内容包含无效字符")
+		return
+	}
 	res, err := s.cicd.ListRoundVLMItems(r.Context(), id, roundNo, cicd.VLMItemFilter{
 		AcceptedOnly: acceptedOnly,
-		Search:       strings.TrimSpace(q.Get("search")),
+		Search:       search,
 		Offset:       offset,
 		Limit:        limit,
 	})

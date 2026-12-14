@@ -3,12 +3,16 @@ package cicd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
 	"github.com/icaruszezen/trainmaster/backend/internal/dataversion"
@@ -61,20 +65,38 @@ func (s *Service) pollRunningPipelines(ctx context.Context) {
 			s.mu.Unlock()
 			continue
 		}
+		stepCtx, stepCancel := context.WithCancel(ctx)
 		s.inFlight[id] = true
+		s.runCancel[id] = stepCancel
 		s.mu.Unlock()
 
 		s.wg.Add(1)
-		go func(cicdID int64) {
+		go func(cicdID int64, runCtx context.Context, cancel context.CancelFunc) {
 			defer s.wg.Done()
 			defer func() {
+				cancel()
 				s.mu.Lock()
+				delete(s.runCancel, cicdID)
 				delete(s.inFlight, cicdID)
 				s.mu.Unlock()
 			}()
-			s.stepPipeline(ctx, cicdID)
-		}(id)
+			s.stepPipeline(runCtx, cicdID)
+		}(id, stepCtx, stepCancel)
 	}
+}
+
+func (s *Service) isStillRunning(ctx context.Context, cicdID, roundID int64) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var ok bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1
+		FROM cicd_pipelines c
+		JOIN cicd_rounds r ON r.cicd_id = c.id
+		WHERE c.id = $1 AND c.status = 'running' AND r.id = $2 AND r.status = 'running'
+	)`, cicdID, roundID).Scan(&ok)
+	return err == nil && ok
 }
 
 func (s *Service) stepPipeline(ctx context.Context, cicdID int64) {
@@ -100,6 +122,9 @@ func (s *Service) stepPipeline(ctx context.Context, cicdID int64) {
 		}
 		nr, err := s.openNextRound(ctx, p)
 		if err != nil {
+			if errors.Is(err, ErrConflict) || ctx.Err() != nil {
+				return
+			}
 			s.failPipelineOnly(ctx, p.ID, "创建新一轮迭代记录失败："+err.Error(), "")
 			return
 		}
@@ -133,20 +158,42 @@ func (s *Service) stepPipeline(ctx context.Context, cicdID int64) {
 }
 
 func (s *Service) openNextRound(ctx context.Context, p Pipeline) (Round, error) {
-	nextNo := p.CurrentRound + 1
-	inputModel := p.CurrentModelID
-	if inputModel == nil {
-		inputModel = p.InitialModelID
-	}
 	var roundID int64
-	err := s.db.QueryRow(ctx, `INSERT INTO cicd_rounds (
-			cicd_id, round_no, status, stage, input_model_id, started_at
-		) VALUES ($1, $2, 'running', $3, $4, now()) RETURNING id`,
-		p.ID, nextNo, StageClassProfiling, inputModel).Scan(&roundID)
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var (
+			status       string
+			currentRound int
+			curModelID   *int64
+			initModelID  *int64
+		)
+		if err := tx.QueryRow(ctx, `SELECT status, current_round, current_model_id, initial_model_id
+			FROM cicd_pipelines WHERE id = $1 FOR UPDATE`, p.ID).Scan(&status, &currentRound, &curModelID, &initModelID); err != nil {
+			return err
+		}
+		if status != StatusRunning {
+			return newError(ErrConflict, "CI/CD 任务已不在运行态")
+		}
+		var maxRound int
+		if err := tx.QueryRow(ctx, `SELECT coalesce(max(round_no), 0) FROM cicd_rounds WHERE cicd_id = $1`, p.ID).Scan(&maxRound); err != nil {
+			return err
+		}
+		nextNo := max(currentRound, maxRound) + 1
+		inputModel := curModelID
+		if inputModel == nil {
+			inputModel = initModelID
+		}
+		if err := tx.QueryRow(ctx, `INSERT INTO cicd_rounds (
+				cicd_id, round_no, status, stage, input_model_id, started_at
+			) VALUES ($1, $2, 'running', $3, $4, now()) RETURNING id`,
+			p.ID, nextNo, StageClassProfiling, inputModel).Scan(&roundID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE cicd_pipelines SET current_round = $2, updated_at = now() WHERE id = $1`, p.ID, nextNo)
+		return err
+	})
 	if err != nil {
 		return Round{}, err
 	}
-	_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines SET current_round = $2, updated_at = now() WHERE id = $1`, p.ID, nextNo)
 	row := s.db.QueryRow(ctx, `SELECT `+roundSelectCols+` FROM cicd_rounds r WHERE r.id = $1`, roundID)
 	return scanRound(row)
 }
@@ -191,24 +238,30 @@ func (s *Service) execClassProfiling(ctx context.Context, p Pipeline, r Round) {
 		}
 	}
 
+	if !s.isStillRunning(ctx, p.ID, r.ID) {
+		return
+	}
+
 	nextStage := StagePrelabeling
-	if p.EvaluationConfig.Enabled && p.BaselineEvaluationID == nil && p.InitialModelID != nil {
+	if p.EvaluationConfig.Enabled && !p.BaselineEvalSummary.HasData && p.InitialModelID != nil {
 		nextStage = StageBaselineEval
 	}
-	s.setRoundStage(ctx, r.ID, nextStage)
-	s.wake()
+	if s.setRoundStage(ctx, p.ID, r.ID, nextStage) {
+		s.wake()
+	}
 }
 
 func (s *Service) execBaselineEval(ctx context.Context, p Pipeline, r Round) {
-	if !p.EvaluationConfig.Enabled || p.InitialModelID == nil {
-		s.setRoundStage(ctx, r.ID, StagePrelabeling)
-		s.wake()
+	if !p.EvaluationConfig.Enabled || p.InitialModelID == nil || p.BaselineEvalSummary.HasData {
+		if s.setRoundStage(ctx, p.ID, r.ID, StagePrelabeling) {
+			s.wake()
+		}
 		return
 	}
 	if p.BaselineEvaluationID == nil {
 		opts := p.EvaluationConfig.Options
 		if (opts.Device == nil || strings.TrimSpace(*opts.Device) == "") && p.ComputeConfig.TargetDevice != "" {
-			dev := NormalizeDeviceForTrainer(p.ComputeConfig.TargetDevice)
+			dev := NormalizeDeviceForEvaluation(p.ComputeConfig.TargetDevice)
 			if dev != "" {
 				opts.Device = &dev
 			}
@@ -222,6 +275,9 @@ func (s *Service) execBaselineEval(ctx context.Context, p Pipeline, r Round) {
 			TargetNodeID: p.ComputeConfig.TargetNodeID,
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.failRound(ctx, p.ID, r.ID, StageBaselineEval, "创建基线模型评估任务失败："+err.Error(), "")
 			return
 		}
@@ -229,12 +285,15 @@ func (s *Service) execBaselineEval(ctx context.Context, p Pipeline, r Round) {
 			s.failRound(ctx, p.ID, r.ID, StageBaselineEval, "创建基线模型评估任务未返回评估记录", "")
 			return
 		}
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines SET baseline_evaluation_id = $2, updated_at = now() WHERE id = $1`, p.ID, evals[0].ID)
+		_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines SET baseline_evaluation_id = $2, updated_at = now() WHERE id = $1 AND status = 'running'`, p.ID, evals[0].ID)
 		return
 	}
 
 	ev, err := s.evaluations.Get(ctx, *p.BaselineEvaluationID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.failRound(ctx, p.ID, r.ID, StageBaselineEval, "查询基线模型评估状态失败："+err.Error(), "")
 		return
 	}
@@ -245,11 +304,15 @@ func (s *Service) execBaselineEval(ctx context.Context, p Pipeline, r Round) {
 		s.failRound(ctx, p.ID, r.ID, StageBaselineEval, "基线模型评估失败："+ev.Error, ev.ErrorDetail)
 		return
 	case evaluation.StatusSucceeded:
+		if !s.isStillRunning(ctx, p.ID, r.ID) {
+			return
+		}
 		sum := evalSummaryFromEvaluation(ev)
 		sumJSON, _ := json.Marshal(sum)
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines SET baseline_eval_summary = $2::jsonb, updated_at = now() WHERE id = $1`, p.ID, sumJSON)
-		s.setRoundStage(ctx, r.ID, StagePrelabeling)
-		s.wake()
+		_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines SET baseline_eval_summary = $2::jsonb, updated_at = now() WHERE id = $1 AND status = 'running'`, p.ID, sumJSON)
+		if s.setRoundStage(ctx, p.ID, r.ID, StagePrelabeling) {
+			s.wake()
+		}
 	}
 }
 
@@ -305,15 +368,21 @@ func (s *Service) execPrelabeling(ctx context.Context, p Pipeline, r Round) {
 			PreferService:        &preferSvc,
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.failRound(ctx, p.ID, r.ID, StagePrelabeling, "启动本轮 AI 流水线预标注失败："+err.Error(), "")
 			return
 		}
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET prelabel_job_id = $2, updated_at = now() WHERE id = $1`, r.ID, job.ID)
+		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET prelabel_job_id = $2, updated_at = now() WHERE id = $1 AND status = 'running'`, r.ID, job.ID)
 		return
 	}
 
 	job, err := s.prelabel.GetJob(ctx, *r.PrelabelJobID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.failRound(ctx, p.ID, r.ID, StagePrelabeling, "查询预标注任务状态失败："+err.Error(), "")
 		return
 	}
@@ -324,8 +393,14 @@ func (s *Service) execPrelabeling(ctx context.Context, p Pipeline, r Round) {
 		s.failRound(ctx, p.ID, r.ID, StagePrelabeling, "AI 流水线预标注失败："+job.Error, job.ErrorDetail)
 		return
 	case prelabel.StatusSucceeded:
+		if !s.isStillRunning(ctx, p.ID, r.ID) {
+			return
+		}
 		snaps, serr := s.prelabel.ListJobTargetSnapshots(ctx, job.ID)
 		if serr != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.failRound(ctx, p.ID, r.ID, StagePrelabeling, "读取预标注分桶结果失败："+serr.Error(), "")
 			return
 		}
@@ -334,7 +409,7 @@ func (s *Service) execPrelabeling(ctx context.Context, p Pipeline, r Round) {
 		revID := job.GeneratedReviewIDPtr()
 		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds
 			SET triage_summary = $2::jsonb, review_id = coalesce($3, review_id), updated_at = now()
-			WHERE id = $1`, r.ID, triageJSON, revID)
+			WHERE id = $1 AND status = 'running'`, r.ID, triageJSON, revID)
 
 		// Check if any candidate images match target buckets with active boxes.
 		targetCount := countTargetCandidates(snaps, p.VLMRelabelConfig.TargetBuckets)
@@ -342,8 +417,9 @@ func (s *Service) execPrelabeling(ctx context.Context, p Pipeline, r Round) {
 			s.markRoundConverged(ctx, p.ID, r.ID, fmt.Sprintf("第 %d 轮 AI 流水线未挖掘出新的目标漏检框（P0=0），迭代自动收敛", r.RoundNo))
 			return
 		}
-		s.setRoundStage(ctx, r.ID, StageVLMLabeling)
-		s.wake()
+		if s.setRoundStage(ctx, p.ID, r.ID, StageVLMLabeling) {
+			s.wake()
+		}
 	}
 }
 
@@ -405,7 +481,25 @@ func (s *Service) execVLMLabeling(ctx context.Context, p Pipeline, r Round) {
 		PanelPrefix:        fmt.Sprintf("cicd_%d_r%d", p.ID, r.RoundNo),
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.failRound(ctx, p.ID, r.ID, StageVLMLabeling, "VLM 真实标签二次识别失败："+err.Error(), "")
+		return
+	}
+	if !s.isStillRunning(ctx, p.ID, r.ID) {
+		return
+	}
+
+	// Detect total VLM service outage (100% call/read failures) so it fails the
+	// round instead of masquerading as "converged with 0 accepted P0 images".
+	if clsRes.TargetImages > 0 && clsRes.AcceptedBoxes == 0 &&
+		(clsRes.FailedImages == clsRes.TargetImages || (clsRes.InputBoxes > 0 && clsRes.ErrorBoxes == clsRes.InputBoxes)) {
+		errMsg := "VLM 服务调用全部失败"
+		if strings.TrimSpace(clsRes.FirstError) != "" {
+			errMsg = "VLM 服务调用全部失败：" + strings.TrimSpace(clsRes.FirstError)
+		}
+		s.failRound(ctx, p.ID, r.ID, StageVLMLabeling, errMsg, "")
 		return
 	}
 
@@ -452,6 +546,9 @@ func (s *Service) execVLMLabeling(ctx context.Context, p Pipeline, r Round) {
 			r.ID, it.DatasetID, it.ImageID, it.PrelabelImageID, it.RelPath, it.FileName,
 			it.SourceBucket, it.RiskScore, inJSON, clsJSON, recJSON,
 			it.AcceptedCount, it.RejectedCount, status, it.Error); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.failRound(ctx, p.ID, r.ID, StageVLMLabeling, "保存 VLM 二次识别结果失败："+err.Error(), "")
 			return
 		}
@@ -460,7 +557,34 @@ func (s *Service) execVLMLabeling(ctx context.Context, p Pipeline, r Round) {
 		}
 		if r.ReviewID != nil {
 			rBoxes := make([]review.ResultBox, 0, it.AcceptedCount)
+			aiBoxes := make([]map[string]any, 0, len(it.ClassifiedBoxes))
 			for _, b := range it.ClassifiedBoxes {
+				aiBox := map[string]any{
+					"x1":            b.X1,
+					"y1":            b.Y1,
+					"x2":            b.X2,
+					"y2":            b.Y2,
+					"label":         b.Label,
+					"score":         b.Score,
+					"source_model":  b.SourceModel,
+					"review_status": b.ReviewStatus,
+					"rejected":      b.Rejected,
+				}
+				if b.VLM != nil {
+					aiBox["vlm"] = b.VLM
+					if b.VLM.Panel != "" && r.PrelabelJobID != nil {
+						aiBox["review_panel_url"] = fmt.Sprintf("/api/v1/prelabel/jobs/%d/artifacts/review_panels/%s", *r.PrelabelJobID, path.Base(b.VLM.Panel))
+					}
+				}
+				if b.MaskPath != "" && r.PrelabelJobID != nil {
+					aiBox["mask_url"] = fmt.Sprintf("/api/v1/prelabel/jobs/%d/artifacts/masks/%s", *r.PrelabelJobID, path.Base(b.MaskPath))
+					aiBox["mask_area"] = b.MaskArea
+					aiBox["mask_score"] = b.MaskScore
+				}
+				if b.HeatStats != nil {
+					aiBox["heat_stats"] = b.HeatStats
+				}
+				aiBoxes = append(aiBoxes, aiBox)
 				if b.Rejected {
 					continue
 				}
@@ -473,6 +597,7 @@ func (s *Service) execVLMLabeling(ctx context.Context, p Pipeline, r Round) {
 			aiMeta, _ := json.Marshal(map[string]any{
 				"cicd_id":     p.ID,
 				"cicd_round":  r.RoundNo,
+				"boxes":       aiBoxes,
 				"vlm_records": it.VLMRecords,
 			})
 			reviewUpdates = append(reviewUpdates, review.PrelabelImageUpdate{
@@ -481,6 +606,10 @@ func (s *Service) execVLMLabeling(ctx context.Context, p Pipeline, r Round) {
 				AIMetadata: aiMeta,
 			})
 		}
+	}
+
+	if !s.isStillRunning(ctx, p.ID, r.ID) {
+		return
 	}
 
 	if r.ReviewID != nil && len(reviewUpdates) > 0 && s.reviews != nil {
@@ -500,30 +629,45 @@ func (s *Service) execVLMLabeling(ctx context.Context, p Pipeline, r Round) {
 		ClassCounts:    clsRes.ClassCounts,
 	}
 	vlmSumJSON, _ := json.Marshal(vlmSummary)
-	_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET vlm_label_summary = $2::jsonb, updated_at = now() WHERE id = $1`, r.ID, vlmSumJSON)
+	_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET vlm_label_summary = $2::jsonb, updated_at = now() WHERE id = $1 AND status = 'running'`, r.ID, vlmSumJSON)
 
 	if p.LoopConfig.AutomationMode == AutomationHumanGate {
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET status = 'waiting_review', stage = 'waiting_review', updated_at = now() WHERE id = $1`, r.ID)
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines SET status = 'waiting_review', updated_at = now() WHERE id = $1`, p.ID)
+		_ = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+			ptag, err := tx.Exec(ctx, `UPDATE cicd_pipelines SET status = 'waiting_review', updated_at = now() WHERE id = $1 AND status = 'running'`, p.ID)
+			if err != nil || ptag.RowsAffected() == 0 {
+				return err
+			}
+			_, err = tx.Exec(ctx, `UPDATE cicd_rounds SET status = 'waiting_review', stage = 'waiting_review', updated_at = now() WHERE id = $1 AND status = 'running'`, r.ID)
+			return err
+		})
 		return
 	}
 
 	minP0 := p.LoopConfig.MinNewP0Images
-	if vlmSummary.AcceptedImages == 0 || (minP0 > 0 && vlmSummary.AcceptedImages < minP0) {
+	if vlmSummary.AcceptedImages == 0 {
+		reason := fmt.Sprintf("第 %d 轮 VLM 复核后无有效新增 P0 缺陷样本，自动收敛停止", r.RoundNo)
+		s.markRoundConverged(ctx, p.ID, r.ID, reason)
+		return
+	}
+	if minP0 > 0 && vlmSummary.AcceptedImages < minP0 {
 		reason := fmt.Sprintf("第 %d 轮通过 VLM 真标签过滤的有效 P0 图共 %d 张（低于收敛阈值 %d 张），自动收敛停止",
 			r.RoundNo, vlmSummary.AcceptedImages, minP0)
 		s.markRoundConverged(ctx, p.ID, r.ID, reason)
 		return
 	}
 
-	s.setRoundStage(ctx, r.ID, StageMergingDataset)
-	s.wake()
+	if s.setRoundStage(ctx, p.ID, r.ID, StageMergingDataset) {
+		s.wake()
+	}
 }
 
 func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds []Round, r Round) {
-	// Load classified items from this round.
-	vlmList, err := s.ListRoundVLMItems(ctx, p.ID, r.RoundNo, VLMItemFilter{Limit: 100000})
+	// Load ALL classified items from this round (unbounded, unlike paginated HTTP API).
+	vlmItems, err := s.listAllRoundVLMItems(ctx, r.ID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.failRound(ctx, p.ID, r.ID, StageMergingDataset, "读取本轮 VLM 识别明细失败："+err.Error(), "")
 		return
 	}
@@ -531,9 +675,15 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 	// When human review gate ran, honor the latest human-edited VOC boxes from the review task.
 	var reviewBoxMap map[int64][]dataset.AnnotationObject
 	if p.LoopConfig.AutomationMode == AutomationHumanGate && r.ReviewID != nil && s.reviews != nil {
-		if rm, rerr := s.reviews.ReadReviewBoxes(ctx, *r.ReviewID); rerr == nil {
-			reviewBoxMap = rm
+		rm, rerr := s.reviews.ReadReviewBoxes(ctx, *r.ReviewID)
+		if rerr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.failRound(ctx, p.ID, r.ID, StageMergingDataset, "读取人工审图确认后的标注框失败："+rerr.Error(), "")
+			return
 		}
+		reviewBoxMap = rm
 	}
 
 	// Collect per-dataset images to merge.
@@ -553,16 +703,18 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 	}
 
 	p0Count, p2aCount, p3okCount := 0, 0, 0
-	for _, it := range vlmList.Items {
+	for _, it := range vlmItems {
 		var objs []dataset.AnnotationObject
 		if reviewBoxMap != nil {
-			objs = reviewBoxMap[it.ImageID]
+			objs = filterValidVOCBoxes(reviewBoxMap[it.ImageID])
 		} else {
 			for _, b := range it.ClassifiedBoxes {
 				if b.Rejected {
 					continue
 				}
-				objs = append(objs, prelabelBoxToVOC(b))
+				if voc, ok := prelabelBoxToVOC(b); ok {
+					objs = append(objs, voc)
+				}
 			}
 		}
 		if len(objs) == 0 {
@@ -586,10 +738,19 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 					}
 				}
 				if p.DataConfig.IncludeP2YoloOK && sn.TriageBucket == prelabel.TriageBucketP2YoloOK {
-					objs := make([]dataset.AnnotationObject, 0, len(sn.Boxes))
-					for _, b := range sn.Boxes {
-						if !b.Rejected && strings.TrimSpace(b.Label) != "" {
-							objs = append(objs, prelabelBoxToVOC(b))
+					var objs []dataset.AnnotationObject
+					if reviewBoxMap != nil {
+						if reviewed, ok := reviewBoxMap[sn.ImageID]; ok {
+							objs = filterValidVOCBoxes(reviewed)
+						}
+					} else {
+						objs = make([]dataset.AnnotationObject, 0, len(sn.Boxes))
+						for _, b := range sn.Boxes {
+							if !b.Rejected {
+								if voc, ok := prelabelBoxToVOC(b); ok {
+									objs = append(objs, voc)
+								}
+							}
 						}
 					}
 					if len(objs) > 0 {
@@ -616,12 +777,71 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 		baselineByDataset[bs.DatasetID] = bs
 	}
 
+	// Build optional VersionModel metadata for dataset review versions.
+	var srcModel dataset.VersionModel
+	if r.InputModelID != nil && *r.InputModelID > 0 && s.models != nil {
+		if m, merr := s.models.GetModel(ctx, *r.InputModelID); merr == nil {
+			srcModel = dataset.VersionModel{
+				ID:          m.ID,
+				ProjectID:   m.Project.ID,
+				ProjectName: m.Project.Name,
+				Version:     m.Version,
+				YOLOVersion: m.YOLOVersion,
+				Task:        m.Task,
+				FileName:    m.FileName,
+			}
+		}
+	}
+
+	// Preserve any already-created ready review versions from a partial prior attempt.
 	createdVersionIDs := map[string]int64{}
+	for did, vid := range r.DatasetVersionIDs {
+		if vid > 0 {
+			var ready bool
+			if err := s.db.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM dataset_versions WHERE id = $1 AND dataset_id = $2 AND status = 'ready' AND deleted_at IS NULL
+			)`, vid, did).Scan(&ready); err == nil && ready {
+				createdVersionIDs[strconv.FormatInt(did, 10)] = vid
+			}
+		}
+	}
+
+	datasetIDs := make([]int64, 0, len(byDataset))
+	for did := range byDataset {
+		datasetIDs = append(datasetIDs, did)
+	}
+	slices.Sort(datasetIDs)
+
 	mergedTotal := 0
-	for did, entries := range byDataset {
+	actualP0, actualP2a, actualP3ok := 0, 0, 0
+	for _, did := range datasetIDs {
+		if !s.isStillRunning(ctx, p.ID, r.ID) {
+			return
+		}
+		entries := byDataset[did]
 		if len(entries) == 0 {
 			continue
 		}
+		dsKey := strconv.FormatInt(did, 10)
+		if existingVID, ok := createdVersionIDs[dsKey]; ok && existingVID > 0 {
+			var imgCnt int
+			if err := s.db.QueryRow(ctx, `SELECT image_count FROM dataset_versions WHERE id = $1`, existingVID).Scan(&imgCnt); err == nil && imgCnt > 0 {
+				mergedTotal += imgCnt
+				for _, e := range entries {
+					switch e.kind {
+					case "p0":
+						actualP0++
+					case "p2a":
+						actualP2a++
+					case "p3ok":
+						actualP3ok++
+					}
+				}
+				continue
+			}
+			delete(createdVersionIDs, dsKey)
+		}
+
 		targetPaths := make([]string, 0, len(entries))
 		for rel := range entries {
 			targetPaths = append(targetPaths, rel)
@@ -630,9 +850,15 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 		prevBoxesByPath := s.loadPriorAnnotationsForDataset(ctx, did, targetPaths, prevVersionsByDataset[did], baselineByDataset[did])
 
 		vImages := make([]dataset.VersionImage, 0, len(entries))
+		dsP0, dsP2a, dsP3ok := 0, 0, 0
 		for _, e := range entries {
+			prev := prevBoxesByPath[e.relPath]
+			// Never overwrite an image that already has defect boxes with an empty P3_OK negative!
+			if e.kind == "p3ok" && len(prev) > 0 {
+				continue
+			}
 			finalObjs := e.objects
-			if prev, ok := prevBoxesByPath[e.relPath]; ok && len(prev) > 0 && len(e.objects) > 0 {
+			if len(prev) > 0 && len(e.objects) > 0 {
 				finalObjs = MergeBoxesIoU(prev, e.objects, p.DataConfig.MergeIoUThreshold)
 			}
 			vImages = append(vImages, dataset.VersionImage{
@@ -642,13 +868,25 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 				Height:       e.height,
 				Objects:      finalObjs,
 			})
+			switch e.kind {
+			case "p0":
+				dsP0++
+			case "p2a":
+				dsP2a++
+			case "p3ok":
+				dsP3ok++
+			}
+		}
+		if len(vImages) == 0 {
+			continue
 		}
 
 		note := fmt.Sprintf("[CI/CD #%d · 第%d轮] 自动沉淀 %d 张样本（P0:%d / P2a:%d / P3_OK:%d）",
-			p.ID, r.RoundNo, len(vImages), p0Count, p2aCount, p3okCount)
+			p.ID, r.RoundNo, len(vImages), dsP0, dsP2a, dsP3ok)
 		src := dataset.VersionSource{
 			ReviewName: fmt.Sprintf("CI/CD #%d · 第%d轮", p.ID, r.RoundNo),
 			Statuses:   []string{"needs_sample"},
+			Model:      srcModel,
 		}
 		if r.ReviewID != nil {
 			src.ReviewID = *r.ReviewID
@@ -661,37 +899,74 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 			Images:    vImages,
 		})
 		if cerr != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.failRound(ctx, p.ID, r.ID, StageMergingDataset, "沉淀数据集审图版本失败："+cerr.Error(), "")
 			return
 		}
-		createdVersionIDs[strconv.FormatInt(did, 10)] = ref.ID
+		createdVersionIDs[dsKey] = ref.ID
 		mergedTotal += ref.ImageCount
+		actualP0 += dsP0
+		actualP2a += dsP2a
+		actualP3ok += dsP3ok
+		// Persist created version IDs incrementally so partial failures don't orphan versions on retry.
+		if partJSON, merr := json.Marshal(createdVersionIDs); merr == nil {
+			_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET dataset_version_ids = $2::jsonb, updated_at = now() WHERE id = $1 AND status = 'running'`, r.ID, partJSON)
+		}
+	}
+
+	if mergedTotal == 0 {
+		s.markRoundConverged(ctx, p.ID, r.ID, fmt.Sprintf("第 %d 轮去重后没有可沉淀入训的新增有效样本，迭代收敛结束", r.RoundNo))
+		return
 	}
 
 	dvIDsJSON, _ := json.Marshal(createdVersionIDs)
 	dsSum := DatasetSummary{
 		MergedImages:     mergedTotal,
-		P0MergedImages:   p0Count,
-		P2aMergedImages:  p2aCount,
-		P3OKMergedImages: p3okCount,
+		P0MergedImages:   actualP0,
+		P2aMergedImages:  actualP2a,
+		P3OKMergedImages: actualP3ok,
 	}
 	dsSumJSON, _ := json.Marshal(dsSum)
-	_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds
+	tag, _ := s.db.Exec(ctx, `UPDATE cicd_rounds
 		SET dataset_version_ids = $2::jsonb, dataset_summary = $3::jsonb, stage = $4, updated_at = now()
-		WHERE id = $1`, r.ID, dvIDsJSON, dsSumJSON, StageBuildingDataVersion)
-	s.wake()
+		WHERE id = $1 AND status = 'running' AND EXISTS (SELECT 1 FROM cicd_pipelines WHERE id = $5 AND status = 'running')`,
+		r.ID, dvIDsJSON, dsSumJSON, StageBuildingDataVersion, p.ID)
+	if tag.RowsAffected() > 0 {
+		s.wake()
+	}
 }
 
 func (s *Service) execBuildingDataVersion(ctx context.Context, p Pipeline, allRounds []Round, r Round) {
 	if r.DataVersionID == nil {
 		if err := s.ensureProjectDatasets(ctx, p.ProjectID, p.MiningDatasetIDs); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.failRound(ctx, p.ID, r.ID, StageBuildingDataVersion, "关联项目数据集失败："+err.Error(), "")
 			return
 		}
 		cl, err := s.projects.ListClasses(ctx, p.ProjectID)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.failRound(ctx, p.ID, r.ID, StageBuildingDataVersion, "读取项目类别失败："+err.Error(), "")
 			return
+		}
+
+		// Filter IgnoreLabels against the current project class list so newly added
+		// classes don't conflict with inherited baseline IgnoreLabels.
+		classSet := make(map[string]bool, len(cl.Classes))
+		for _, c := range cl.Classes {
+			classSet[c.Name] = true
+		}
+		ignoreLabels := make([]string, 0, len(p.DataConfig.IgnoreLabels))
+		for _, lb := range p.DataConfig.IgnoreLabels {
+			if !classSet[lb] {
+				ignoreLabels = append(ignoreLabels, lb)
+			}
 		}
 
 		// Collect cumulative CI/CD review versions for rounds 1..r.RoundNo (newest first).
@@ -709,19 +984,25 @@ func (s *Service) execBuildingDataVersion(ctx context.Context, p Pipeline, allRo
 			Split:        p.DataConfig.Split,
 			Scope:        p.DataConfig.Scope,
 			IncludeEmpty: p.DataConfig.IncludeEmpty || p.DataConfig.IncludeP3OKNegatives,
-			IgnoreLabels: p.DataConfig.IgnoreLabels,
+			IgnoreLabels: ignoreLabels,
 			Augmentation: p.DataConfig.Augmentation,
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.failRound(ctx, p.ID, r.ID, StageBuildingDataVersion, "创建冻结数据版本失败："+err.Error(), "")
 			return
 		}
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET data_version_id = $2, updated_at = now() WHERE id = $1`, r.ID, dv.ID)
+		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET data_version_id = $2, updated_at = now() WHERE id = $1 AND status = 'running'`, r.ID, dv.ID)
 		return
 	}
 
 	dv, err := s.dataVersions.Get(ctx, *r.DataVersionID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.failRound(ctx, p.ID, r.ID, StageBuildingDataVersion, "查询数据版本构建状态失败："+err.Error(), "")
 		return
 	}
@@ -739,9 +1020,12 @@ func (s *Service) execBuildingDataVersion(ctx context.Context, p Pipeline, allRo
 		dsSum.TestCount = dv.TestCount
 		dsSum.DataVersionNumber = dv.Version
 		dsSumJSON, _ := json.Marshal(dsSum)
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET dataset_summary = $2::jsonb, stage = $3, updated_at = now() WHERE id = $1`,
-			r.ID, dsSumJSON, StageTraining)
-		s.wake()
+		tag, _ := s.db.Exec(ctx, `UPDATE cicd_rounds SET dataset_summary = $2::jsonb, stage = $3, updated_at = now()
+			WHERE id = $1 AND status = 'running' AND EXISTS (SELECT 1 FROM cicd_pipelines WHERE id = $4 AND status = 'running')`,
+			r.ID, dsSumJSON, StageTraining, p.ID)
+		if tag.RowsAffected() > 0 {
+			s.wake()
+		}
 	}
 }
 
@@ -761,10 +1045,16 @@ func (s *Service) execTraining(ctx context.Context, p Pipeline, r Round) {
 				}
 			}
 		}
+		overrideHasDevice := false
 		for k, v := range p.TrainingConfig.ParamsOverride {
 			params[k] = v
+			if k == "device" && !isEmptyDeviceParam(v) {
+				overrideHasDevice = true
+			}
 		}
-		if _, hasDev := params["device"]; !hasDev && p.ComputeConfig.TargetDevice != "" {
+		// Template params contain "device": nil when unspecified; apply ComputeConfig.TargetDevice
+		// whenever ParamsOverride did not explicitly specify a non-empty device and current device is empty.
+		if !overrideHasDevice && isEmptyDeviceParam(params["device"]) && p.ComputeConfig.TargetDevice != "" {
 			if dev := NormalizeDeviceForTrainer(p.ComputeConfig.TargetDevice); dev != "" {
 				params["device"] = dev
 			}
@@ -801,15 +1091,21 @@ func (s *Service) execTraining(ctx context.Context, p Pipeline, r Round) {
 			TargetNodeID:  p.ComputeConfig.TargetNodeID,
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.failRound(ctx, p.ID, r.ID, StageTraining, "创建 YOLO 自动训练任务失败："+err.Error(), "")
 			return
 		}
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET training_job_id = $2, updated_at = now() WHERE id = $1`, r.ID, job.ID)
+		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET training_job_id = $2, updated_at = now() WHERE id = $1 AND status = 'running'`, r.ID, job.ID)
 		return
 	}
 
 	job, err := s.training.Get(ctx, *r.TrainingJobID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.failRound(ctx, p.ID, r.ID, StageTraining, "查询训练任务状态失败："+err.Error(), "")
 		return
 	}
@@ -820,6 +1116,9 @@ func (s *Service) execTraining(ctx context.Context, p Pipeline, r Round) {
 		s.failRound(ctx, p.ID, r.ID, StageTraining, "YOLO 自动训练失败："+job.Error, job.ErrorDetail)
 		return
 	case training.StatusSucceeded:
+		if !s.isStillRunning(ctx, p.ID, r.ID) {
+			return
+		}
 		tSum := TrainingSummary{
 			BestEpoch:   job.Metrics.BestEpoch,
 			MAP50:       firstFloatPtr(job.Metrics.BestMAP50, job.Metrics.MAP50),
@@ -841,6 +1140,9 @@ func (s *Service) execTraining(ctx context.Context, p Pipeline, r Round) {
 				Description: fmt.Sprintf("模型 CI/CD #%d 第 %d 轮自动训练产出", p.ID, r.RoundNo),
 			})
 			if rerr != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				s.failRound(ctx, p.ID, r.ID, StageTraining, "自动注册最佳权重入模型仓库失败："+rerr.Error(), "")
 				return
 			}
@@ -855,22 +1157,41 @@ func (s *Service) execTraining(ctx context.Context, p Pipeline, r Round) {
 		}
 
 		if p.EvaluationConfig.Enabled {
-			_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds
+			tag, _ := s.db.Exec(ctx, `UPDATE cicd_rounds
 				SET training_summary = $2::jsonb, output_model_id = $3, stage = $4, updated_at = now()
-				WHERE id = $1`, r.ID, tSumJSON, *outModelID, StageEvaluating)
+				WHERE id = $1 AND status = 'running' AND EXISTS (SELECT 1 FROM cicd_pipelines WHERE id = $5 AND status = 'running')`,
+				r.ID, tSumJSON, *outModelID, StageEvaluating, p.ID)
+			if tag.RowsAffected() > 0 {
+				s.wake()
+			}
 		} else {
 			nextStage := StageCompleted
 			if p.DeliveryConfig.AutoExportONNX {
 				nextStage = StageExporting
 			}
-			_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds
-				SET training_summary = $2::jsonb, output_model_id = $3,
-					promotion_status = 'promoted', promotion_reason = '训练完成自动晋级（未绑定固定评估集）',
-					stage = $4, updated_at = now()
-				WHERE id = $1`, r.ID, tSumJSON, *outModelID, nextStage)
-			s.promotePipelineModel(ctx, p, *outModelID, true)
+			promoted := false
+			_ = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+				rtag, err := tx.Exec(ctx, `UPDATE cicd_rounds
+					SET training_summary = $2::jsonb, output_model_id = $3,
+						promotion_status = 'promoted', promotion_reason = '训练完成自动晋级（未绑定固定评估集）',
+						stage = $4, updated_at = now()
+					WHERE id = $1 AND status = 'running' AND EXISTS (SELECT 1 FROM cicd_pipelines WHERE id = $5 AND status = 'running')`,
+					r.ID, tSumJSON, *outModelID, nextStage, p.ID)
+				if err != nil || rtag.RowsAffected() == 0 {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `UPDATE cicd_pipelines
+					SET current_model_id = $2, best_model_id = $2, no_improve_streak = 0, updated_at = now()
+					WHERE id = $1 AND status = 'running'`, p.ID, *outModelID); err != nil {
+					return err
+				}
+				promoted = true
+				return nil
+			})
+			if promoted {
+				s.wake()
+			}
 		}
-		s.wake()
 	}
 }
 
@@ -882,7 +1203,7 @@ func (s *Service) execEvaluating(ctx context.Context, p Pipeline, allRounds []Ro
 	if r.EvaluationID == nil {
 		opts := p.EvaluationConfig.Options
 		if (opts.Device == nil || strings.TrimSpace(*opts.Device) == "") && p.ComputeConfig.TargetDevice != "" {
-			dev := NormalizeDeviceForTrainer(p.ComputeConfig.TargetDevice)
+			dev := NormalizeDeviceForEvaluation(p.ComputeConfig.TargetDevice)
 			if dev != "" {
 				opts.Device = &dev
 			}
@@ -896,6 +1217,9 @@ func (s *Service) execEvaluating(ctx context.Context, p Pipeline, allRounds []Ro
 			TargetNodeID: p.ComputeConfig.TargetNodeID,
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.failRound(ctx, p.ID, r.ID, StageEvaluating, "创建固定集模型评估失败："+err.Error(), "")
 			return
 		}
@@ -903,12 +1227,15 @@ func (s *Service) execEvaluating(ctx context.Context, p Pipeline, allRounds []Ro
 			s.failRound(ctx, p.ID, r.ID, StageEvaluating, "创建模型评估未返回评估记录", "")
 			return
 		}
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET evaluation_id = $2, updated_at = now() WHERE id = $1`, r.ID, evals[0].ID)
+		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET evaluation_id = $2, updated_at = now() WHERE id = $1 AND status = 'running'`, r.ID, evals[0].ID)
 		return
 	}
 
 	ev, err := s.evaluations.Get(ctx, *r.EvaluationID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.failRound(ctx, p.ID, r.ID, StageEvaluating, "查询模型评估状态失败："+err.Error(), "")
 		return
 	}
@@ -919,79 +1246,142 @@ func (s *Service) execEvaluating(ctx context.Context, p Pipeline, allRounds []Ro
 		s.failRound(ctx, p.ID, r.ID, StageEvaluating, "固定集模型评估失败："+ev.Error, ev.ErrorDetail)
 		return
 	case evaluation.StatusSucceeded:
+		if !s.isStillRunning(ctx, p.ID, r.ID) {
+			return
+		}
 		cand := evalSummaryFromEvaluation(ev)
 		best := bestEvalSummarySoFar(p, allRounds, r.RoundNo)
 		promoted, reason := EvaluateRegressionGate(best, cand, p.EvaluationConfig.Gate)
 		evalJSON, _ := json.Marshal(cand)
 
 		if !promoted {
-			_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds
-				SET eval_summary = $2::jsonb, promotion_status = 'rejected_regression', promotion_reason = $3,
-					status = 'succeeded', stage = 'completed', finished_at = now(), updated_at = now()
-				WHERE id = $1`, r.ID, evalJSON, reason)
-			_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines
-				SET status = 'stopped', completed_rounds = completed_rounds + 1,
-					stop_reason = $2, finished_at = now(), updated_at = now()
-				WHERE id = $1`, p.ID, "防退化门控拦截："+reason)
+			_ = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+				rtag, err := tx.Exec(ctx, `UPDATE cicd_rounds
+					SET eval_summary = $2::jsonb, promotion_status = 'rejected_regression', promotion_reason = $3,
+						status = 'succeeded', stage = 'completed', finished_at = now(), updated_at = now()
+					WHERE id = $1 AND status = 'running'`, r.ID, evalJSON, reason)
+				if err != nil || rtag.RowsAffected() == 0 {
+					return err
+				}
+				_, err = tx.Exec(ctx, `UPDATE cicd_pipelines
+					SET status = 'stopped', completed_rounds = completed_rounds + 1,
+						stop_reason = $2, finished_at = now(), updated_at = now()
+					WHERE id = $1 AND status = 'running'`, p.ID, "防退化门控拦截："+reason)
+				return err
+			})
 			return
 		}
 
 		_, candVal := PrimaryEvalMetric(cand, p.EvaluationConfig.Gate.PrimaryMetric)
 		_, bestVal := PrimaryEvalMetric(best, p.EvaluationConfig.Gate.PrimaryMetric)
-		improved := !best.HasData || candVal-bestVal > p.EvaluationConfig.Gate.MinImproveDelta
+		isNewBest := !best.HasData || candVal > bestVal+1e-9
+		meaningfulImprove := !best.HasData || candVal-bestVal > p.EvaluationConfig.Gate.MinImproveDelta+1e-9
 
 		nextStage := StageCompleted
 		if p.DeliveryConfig.AutoExportONNX {
 			nextStage = StageExporting
 		}
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds
-			SET eval_summary = $2::jsonb, promotion_status = 'promoted', promotion_reason = $3,
-				stage = $4, updated_at = now()
-			WHERE id = $1`, r.ID, evalJSON, reason, nextStage)
-		s.promotePipelineModel(ctx, p, *r.OutputModelID, improved)
-		s.wake()
+		advanced := false
+		_ = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+			rtag, err := tx.Exec(ctx, `UPDATE cicd_rounds
+				SET eval_summary = $2::jsonb, promotion_status = 'promoted', promotion_reason = $3,
+					stage = $4, updated_at = now()
+				WHERE id = $1 AND status = 'running' AND EXISTS (SELECT 1 FROM cicd_pipelines WHERE id = $5 AND status = 'running')`,
+				r.ID, evalJSON, reason, nextStage, p.ID)
+			if err != nil || rtag.RowsAffected() == 0 {
+				return err
+			}
+			if isNewBest && meaningfulImprove {
+				_, err = tx.Exec(ctx, `UPDATE cicd_pipelines
+					SET current_model_id = $2, best_model_id = $2, no_improve_streak = 0, updated_at = now()
+					WHERE id = $1 AND status = 'running'`, p.ID, *r.OutputModelID)
+			} else if isNewBest {
+				_, err = tx.Exec(ctx, `UPDATE cicd_pipelines
+					SET current_model_id = $2, best_model_id = $2, no_improve_streak = no_improve_streak + 1, updated_at = now()
+					WHERE id = $1 AND status = 'running'`, p.ID, *r.OutputModelID)
+			} else {
+				_, err = tx.Exec(ctx, `UPDATE cicd_pipelines
+					SET current_model_id = $2, no_improve_streak = no_improve_streak + 1, updated_at = now()
+					WHERE id = $1 AND status = 'running'`, p.ID, *r.OutputModelID)
+			}
+			if err != nil {
+				return err
+			}
+			advanced = true
+			return nil
+		})
+		if advanced {
+			s.wake()
+		}
 	}
 }
 
 func (s *Service) execExporting(ctx context.Context, p Pipeline, r Round) {
 	if !p.DeliveryConfig.AutoExportONNX || r.OutputModelID == nil {
-		s.setRoundStage(ctx, r.ID, StageCompleted)
-		s.wake()
+		if s.setRoundStage(ctx, p.ID, r.ID, StageCompleted) {
+			s.wake()
+		}
 		return
 	}
 	if r.ExportID == nil {
 		exp, _, err := s.models.RequestExport(ctx, *r.OutputModelID, p.DeliveryConfig.ONNXRequest())
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.log.Warn("cicd auto onnx export request failed (non-fatal)", "cicd_id", p.ID, "round", r.RoundNo, "err", err)
-			s.setRoundStage(ctx, r.ID, StageCompleted)
-			s.wake()
+			if s.setRoundStage(ctx, p.ID, r.ID, StageCompleted) {
+				s.wake()
+			}
 			return
 		}
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET export_id = $2, updated_at = now() WHERE id = $1`, r.ID, exp.ID)
+		_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET export_id = $2, updated_at = now() WHERE id = $1 AND status = 'running'`, r.ID, exp.ID)
 		return
 	}
 	exp, err := s.models.GetExport(ctx, *r.OutputModelID, *r.ExportID)
 	if err != nil {
-		s.setRoundStage(ctx, r.ID, StageCompleted)
-		s.wake()
+		if ctx.Err() != nil {
+			return
+		}
+		s.log.Warn("cicd auto onnx export status check failed (non-fatal)", "cicd_id", p.ID, "round", r.RoundNo, "export_id", *r.ExportID, "err", err)
+		if s.setRoundStage(ctx, p.ID, r.ID, StageCompleted) {
+			s.wake()
+		}
 		return
 	}
 	if exp.Status == model.ExportQueued || exp.Status == model.ExportRunning {
 		return
 	}
-	s.setRoundStage(ctx, r.ID, StageCompleted)
-	s.wake()
+	if exp.Status != model.ExportSucceeded {
+		s.log.Warn("cicd auto onnx export did not succeed (non-fatal)", "cicd_id", p.ID, "round", r.RoundNo, "export_id", exp.ID, "status", exp.Status, "err", exp.Error)
+	}
+	if s.setRoundStage(ctx, p.ID, r.ID, StageCompleted) {
+		s.wake()
+	}
 }
 
 func (s *Service) finishRoundAndCheckLoop(ctx context.Context, p Pipeline, r Round) {
-	_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds
-		SET status = 'succeeded', stage = 'completed', finished_at = coalesce(finished_at, now()), updated_at = now()
-		WHERE id = $1`, r.ID)
 	var completed, streak int
-	_ = s.db.QueryRow(ctx, `UPDATE cicd_pipelines
-		SET completed_rounds = completed_rounds + 1, updated_at = now()
-		WHERE id = $1
-		RETURNING completed_rounds, no_improve_streak`, p.ID).Scan(&completed, &streak)
+	finished := false
+	_ = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		rtag, err := tx.Exec(ctx, `UPDATE cicd_rounds
+			SET status = 'succeeded', stage = 'completed', finished_at = coalesce(finished_at, now()), updated_at = now()
+			WHERE id = $1 AND status = 'running'`, r.ID)
+		if err != nil || rtag.RowsAffected() == 0 {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `UPDATE cicd_pipelines
+			SET completed_rounds = completed_rounds + 1, updated_at = now()
+			WHERE id = $1 AND status = 'running'
+			RETURNING completed_rounds, no_improve_streak`, p.ID).Scan(&completed, &streak); err != nil {
+			return err
+		}
+		finished = true
+		return nil
+	})
+	if !finished {
+		return
+	}
 
 	if p.LoopConfig.PatienceRounds > 0 && streak >= p.LoopConfig.PatienceRounds {
 		s.completePipeline(ctx, p.ID, fmt.Sprintf("连续 %d 轮核心指标无提升，触发早停", streak))
@@ -1004,47 +1394,54 @@ func (s *Service) finishRoundAndCheckLoop(ctx context.Context, p Pipeline, r Rou
 	s.wake()
 }
 
-func (s *Service) promotePipelineModel(ctx context.Context, p Pipeline, newModelID int64, improved bool) {
-	if improved {
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines
-			SET current_model_id = $2, best_model_id = $2, no_improve_streak = 0, updated_at = now()
-			WHERE id = $1`, p.ID, newModelID)
-	} else {
-		_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines
-			SET current_model_id = $2, no_improve_streak = no_improve_streak + 1, updated_at = now()
-			WHERE id = $1`, p.ID, newModelID)
-	}
-}
-
-func (s *Service) setRoundStage(ctx context.Context, roundID int64, stage string) {
-	_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET stage = $2, updated_at = now() WHERE id = $1`, roundID, stage)
+func (s *Service) setRoundStage(ctx context.Context, cicdID, roundID int64, stage string) bool {
+	tag, err := s.db.Exec(ctx, `UPDATE cicd_rounds SET stage = $2, updated_at = now()
+		WHERE id = $1 AND status = 'running' AND EXISTS (SELECT 1 FROM cicd_pipelines WHERE id = $3 AND status = 'running')`,
+		roundID, stage, cicdID)
+	return err == nil && tag.RowsAffected() > 0
 }
 
 func (s *Service) markRoundConverged(ctx context.Context, cicdID, roundID int64, reason string) {
-	_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds
-		SET status = 'skipped_converged', stage = 'completed', promotion_status = 'skipped',
-			promotion_reason = $2, finished_at = now(), updated_at = now()
-		WHERE id = $1`, roundID, reason)
-	s.completePipeline(ctx, cicdID, reason)
+	_ = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		rtag, err := tx.Exec(ctx, `UPDATE cicd_rounds
+			SET status = 'skipped_converged', stage = 'completed', promotion_status = 'skipped',
+				promotion_reason = $2, finished_at = now(), updated_at = now()
+			WHERE id = $1 AND status = 'running'`, roundID, reason)
+		if err != nil || rtag.RowsAffected() == 0 {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE cicd_pipelines
+			SET status = 'completed', stop_reason = $2, finished_at = now(), updated_at = now()
+			WHERE id = $1 AND status = 'running'`, cicdID, reason)
+		return err
+	})
 }
 
 func (s *Service) completePipeline(ctx context.Context, cicdID int64, reason string) {
 	_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines
 		SET status = 'completed', stop_reason = $2, finished_at = now(), updated_at = now()
-		WHERE id = $1`, cicdID, reason)
+		WHERE id = $1 AND status = 'running'`, cicdID, reason)
 }
 
 func (s *Service) failRound(ctx context.Context, cicdID, roundID int64, stage, msg, detail string) {
-	_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds
-		SET status = 'failed', stage = $2, error = $3, error_detail = $4, finished_at = now(), updated_at = now()
-		WHERE id = $1`, roundID, stage, msg, detail)
-	s.failPipelineOnly(ctx, cicdID, msg, detail)
+	_ = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		rtag, err := tx.Exec(ctx, `UPDATE cicd_rounds
+			SET status = 'failed', stage = $2, error = $3, error_detail = $4, finished_at = now(), updated_at = now()
+			WHERE id = $1 AND status = 'running'`, roundID, stage, msg, detail)
+		if err != nil || rtag.RowsAffected() == 0 {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE cicd_pipelines
+			SET status = 'failed', error = $2, error_detail = $3, finished_at = now(), updated_at = now()
+			WHERE id = $1 AND status = 'running'`, cicdID, msg, detail)
+		return err
+	})
 }
 
 func (s *Service) failPipelineOnly(ctx context.Context, cicdID int64, msg, detail string) {
 	_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines
 		SET status = 'failed', error = $2, error_detail = $3, finished_at = now(), updated_at = now()
-		WHERE id = $1`, cicdID, msg, detail)
+		WHERE id = $1 AND status = 'running'`, cicdID, msg, detail)
 }
 
 // ---- Orchestrator data & metric helpers ----
@@ -1093,14 +1490,47 @@ func countTargetCandidates(snaps []prelabel.JobBucketImageSnapshot, targetBucket
 	return cnt
 }
 
-func prelabelBoxToVOC(b prelabel.Box) dataset.AnnotationObject {
-	return dataset.AnnotationObject{
-		Name: strings.TrimSpace(b.Label),
-		Xmin: int(math.Round(b.X1)),
-		Ymin: int(math.Round(b.Y1)),
-		Xmax: int(math.Round(b.X2)),
-		Ymax: int(math.Round(b.Y2)),
+func prelabelBoxToVOC(b prelabel.Box) (dataset.AnnotationObject, bool) {
+	name := strings.TrimSpace(b.Label)
+	xmin := int(math.Round(b.X1))
+	ymin := int(math.Round(b.Y1))
+	xmax := int(math.Round(b.X2))
+	ymax := int(math.Round(b.Y2))
+	if name == "" || xmax <= xmin || ymax <= ymin {
+		return dataset.AnnotationObject{}, false
 	}
+	return dataset.AnnotationObject{
+		Name: name,
+		Xmin: xmin,
+		Ymin: ymin,
+		Xmax: xmax,
+		Ymax: ymax,
+	}, true
+}
+
+func filterValidVOCBoxes(raw []dataset.AnnotationObject) []dataset.AnnotationObject {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]dataset.AnnotationObject, 0, len(raw))
+	for _, b := range raw {
+		b.Name = strings.TrimSpace(b.Name)
+		if b.Name == "" || b.Xmax <= b.Xmin || b.Ymax <= b.Ymin {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+func isEmptyDeviceParam(v any) bool {
+	if v == nil {
+		return true
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s) == ""
+	}
+	return false
 }
 
 func collectPriorRoundVersions(rounds []Round, beforeRoundNo int) map[int64][]int64 {
@@ -1152,12 +1582,12 @@ func (s *Service) loadPriorAnnotationsForDataset(
 		return out
 	}
 
-	// Read prior review version boxes (newest version wins per rel_path).
-	if len(vers) > 0 {
+	// Read prior review version boxes (newest version wins per rel_path, filtered to targetPaths).
+	if len(vers) > 0 && len(targetPaths) > 0 {
 		rows, err := s.db.Query(ctx, `SELECT DISTINCT ON (vi.rel_path) vi.rel_path, vi.objects
 			FROM dataset_version_images vi
-			WHERE vi.version_id = ANY($1::bigint[])
-			ORDER BY vi.rel_path, array_position($1::bigint[], vi.version_id)`, vers)
+			WHERE vi.version_id = ANY($1::bigint[]) AND vi.rel_path = ANY($2::text[])
+			ORDER BY vi.rel_path, array_position($1::bigint[], vi.version_id)`, vers, targetPaths)
 		if err == nil {
 			for rows.Next() {
 				var rel string
@@ -1221,6 +1651,24 @@ func evalSummaryFromEvaluation(ev evaluation.Evaluation) EvalSummary {
 }
 
 func bestEvalSummarySoFar(p Pipeline, rounds []Round, beforeRoundNo int) EvalSummary {
+	// If best_model_id explicitly matches a prior round's output model (e.g. after
+	// manual rollback via PromoteRound) or the initial baseline model, anchor the
+	// regression gate directly to that active best model's evaluation summary.
+	if p.BestModelID != nil && *p.BestModelID > 0 {
+		for i := len(rounds) - 1; i >= 0; i-- {
+			r := rounds[i]
+			if r.RoundNo >= beforeRoundNo || r.OutputModelID == nil || *r.OutputModelID != *p.BestModelID {
+				continue
+			}
+			if r.EvalSummary.HasData {
+				return r.EvalSummary
+			}
+		}
+		if p.InitialModelID != nil && *p.BestModelID == *p.InitialModelID && p.BaselineEvalSummary.HasData {
+			return p.BaselineEvalSummary
+		}
+	}
+
 	best := p.BaselineEvalSummary
 	_, bestVal := PrimaryEvalMetric(best, p.EvaluationConfig.Gate.PrimaryMetric)
 	for _, r := range rounds {

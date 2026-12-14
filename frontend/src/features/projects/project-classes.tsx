@@ -308,10 +308,6 @@ export function ProjectClasses({
         </Card>
       )}
 
-      {list.items.length > 0 && (
-        <ProjectClassProfilesCard projectId={projectId} />
-      )}
-
       <ClassEditorDialog
         projectId={projectId}
         classes={list}

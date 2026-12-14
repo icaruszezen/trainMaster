@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useNavigate, useSearchParams } from "react-router"
 import {
@@ -52,6 +52,13 @@ import { cicdKeys, createCICDPipeline } from "./api"
 import { CICD_LIST_PATH, cicdDetailPath } from "./paths"
 import type { AutomationMode, InitStrategy } from "./types"
 
+function parseNumOr(raw: string, fallback: number): number {
+  const t = raw.trim()
+  if (t === "") return fallback
+  const n = Number(t)
+  return Number.isFinite(n) ? n : fallback
+}
+
 export function NewCICDPage() {
   const navigate = useNavigate()
   const qc = useQueryClient()
@@ -71,9 +78,11 @@ export function NewCICDPage() {
   const [name, setName] = useState("")
   const [description, setDescription] = useState("")
   const [projectId, setProjectId] = useState<number>(presetProjectParam)
-  const [templateId, setTemplateId] = useState<number>(presetTemplateParam)
-  const [initialModelId, setInitialModelId] = useState<number>(0)
+  const [chosenTemplateId, setChosenTemplateId] =
+    useState<number>(presetTemplateParam)
+  const [chosenModelId, setChosenModelId] = useState<number | null>(null)
   const [miningDatasetIds, setMiningDatasetIds] = useState<number[]>([])
+  const [okDatasetIds, setOkDatasetIds] = useState<number[]>([])
 
   // Project-scoped queries
   const modelsQ = useQuery({
@@ -91,7 +100,7 @@ export function NewCICDPage() {
 
   // Step 2: VLM P0 true-label config
   const [includeP1Target, setIncludeP1Target] = useState(false)
-  const [enabledClasses, setEnabledClasses] = useState<string[]>([])
+  const [chosenClasses, setChosenClasses] = useState<string[] | null>(null)
   const [autoSummarizeProfiles, setAutoSummarizeProfiles] = useState(true)
   const [vlmPresetId, setVlmPresetId] = useState<string>("default")
   const [minConfidence, setMinConfidence] = useState("0.60")
@@ -100,7 +109,9 @@ export function NewCICDPage() {
   const [objectContext, setObjectContext] = useState("")
 
   // Step 3: Data loop, training & compute
-  const [baselineDvId, setBaselineDvId] = useState<string>("none")
+  const [chosenBaselineDvId, setChosenBaselineDvId] = useState<string | null>(
+    null
+  )
   const [includeP2a, setIncludeP2a] = useState(false)
   const [includeP3OK, setIncludeP3OK] = useState(false)
   const [p3OKMax, setP3OKMax] = useState("200")
@@ -122,7 +133,7 @@ export function NewCICDPage() {
   const [minNewP0, setMinNewP0] = useState("5")
   const [patienceRounds, setPatienceRounds] = useState("2")
   const [evalEnabled, setEvalEnabled] = useState(false)
-  const [evalDvId, setEvalDvId] = useState<string>("")
+  const [chosenEvalDvId, setChosenEvalDvId] = useState<string | null>(null)
   const [evalSplit, setEvalSplit] = useState<string>("val")
   const [gateEnabled, setGateEnabled] = useState(true)
   const [gateMetric, setGateMetric] = useState<"map50" | "map50_95" | "f1">(
@@ -138,58 +149,96 @@ export function NewCICDPage() {
     return all.filter((t) => t.model_keys.includes("yolo"))
   }, [templatesQ.data])
 
-  // Auto-select first YOLO template if none selected.
-  useEffect(() => {
-    if (templateId > 0 || yoloTemplates.length === 0) return
+  const defaultTemplateId = useMemo(() => {
     const preferred =
       yoloTemplates.find((t) => t.builtin_key === "builtin_yolo_leak_triage") ??
       yoloTemplates[0]
-    if (preferred) setTemplateId(preferred.id)
-  }, [templateId, yoloTemplates])
+    return preferred?.id ?? 0
+  }, [yoloTemplates])
 
-  // Sync project classes when project changes.
-  useEffect(() => {
-    const list = classesQ.data?.items ?? []
-    if (list.length === 0) {
-      setEnabledClasses([])
-      return
+  const templateId = chosenTemplateId > 0 ? chosenTemplateId : defaultTemplateId
+
+  const projectModels = useMemo(
+    () => modelsQ.data?.items ?? [],
+    [modelsQ.data]
+  )
+  const initialModelId = useMemo(() => {
+    if (
+      chosenModelId !== null &&
+      projectModels.some((m) => m.id === chosenModelId)
+    ) {
+      return chosenModelId
     }
+    return projectModels[0]?.id ?? 0
+  }, [chosenModelId, projectModels])
+
+  const defaultEnabledClasses = useMemo(() => {
+    const list = classesQ.data?.items ?? []
+    if (list.length === 0) return []
     const defaults = list
       .map((c) => c.name)
       .filter((n) => n.trim().toLowerCase() !== "ok")
-    setEnabledClasses(defaults.length > 0 ? defaults : list.map((c) => c.name))
-  }, [classesQ.data, projectId])
+    return defaults.length > 0 ? defaults : list.map((c) => c.name)
+  }, [classesQ.data])
 
-  // Auto-select latest model when project models load.
-  useEffect(() => {
-    const ms = modelsQ.data?.items ?? []
-    if (ms.length > 0) {
-      setInitialModelId(ms[0].id)
-    } else {
-      setInitialModelId(0)
-    }
-  }, [modelsQ.data, projectId])
+  const enabledClasses = useMemo(() => {
+    if (chosenClasses === null) return defaultEnabledClasses
+    const valid = new Set((classesQ.data?.items ?? []).map((c) => c.name))
+    if (valid.size === 0) return chosenClasses
+    return chosenClasses.filter((c) => valid.has(c))
+  }, [chosenClasses, defaultEnabledClasses, classesQ.data])
 
-  // Auto-select latest ready DataVersion as baseline pool when available.
   const readyDataVersions = useMemo(
     () =>
       (dataVersionsQ.data?.items ?? []).filter((dv) => dv.status === "ready"),
     [dataVersionsQ.data]
   )
-  useEffect(() => {
-    if (readyDataVersions.length > 0) {
-      setBaselineDvId(String(readyDataVersions[0].id))
-      setEvalDvId(String(readyDataVersions[0].id))
-    } else {
-      setBaselineDvId("none")
-      setEvalDvId("")
+
+  const baselineDvId = useMemo(() => {
+    if (chosenBaselineDvId !== null) {
+      if (
+        chosenBaselineDvId === "none" ||
+        readyDataVersions.some((dv) => String(dv.id) === chosenBaselineDvId)
+      ) {
+        return chosenBaselineDvId
+      }
     }
-  }, [readyDataVersions, projectId])
+    return readyDataVersions.length > 0 ? String(readyDataVersions[0].id) : "none"
+  }, [chosenBaselineDvId, readyDataVersions])
+
+  const evalDvId = useMemo(() => {
+    if (
+      chosenEvalDvId !== null &&
+      readyDataVersions.some((dv) => String(dv.id) === chosenEvalDvId)
+    ) {
+      return chosenEvalDvId
+    }
+    return readyDataVersions.length > 0 ? String(readyDataVersions[0].id) : ""
+  }, [chosenEvalDvId, readyDataVersions])
+
+  const selectedEvalDv = readyDataVersions.find(
+    (dv) => String(dv.id) === evalDvId
+  )
+  const effectiveEvalSplit =
+    evalSplit === "test" && selectedEvalDv && selectedEvalDv.test_count === 0
+      ? "val"
+      : evalSplit
 
   const selectedTemplate = yoloTemplates.find((t) => t.id === templateId)
+  const needsOKSamples = Boolean(
+    selectedTemplate?.validation?.prelabel?.needs_ok_samples
+  )
   const selectedNode = (nodesQ.data?.items ?? []).find(
     (n) => String(n.id) === targetNodeId
   )
+
+  const handleProjectChange = (nextProjectId: number) => {
+    setProjectId(nextProjectId)
+    setChosenModelId(null)
+    setChosenClasses(null)
+    setChosenBaselineDvId(null)
+    setChosenEvalDvId(null)
+  }
 
   const toggleMiningDataset = (id: number) => {
     setMiningDatasetIds((prev) =>
@@ -197,9 +246,17 @@ export function NewCICDPage() {
     )
   }
 
+  const toggleOKDataset = (id: number) => {
+    setOkDatasetIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    )
+  }
+
   const toggleDefectClass = (cls: string) => {
-    setEnabledClasses((prev) =>
-      prev.includes(cls) ? prev.filter((x) => x !== cls) : [...prev, cls]
+    setChosenClasses(() =>
+      enabledClasses.includes(cls)
+        ? enabledClasses.filter((x) => x !== cls)
+        : [...enabledClasses, cls]
     )
   }
 
@@ -210,18 +267,31 @@ export function NewCICDPage() {
       if (initialModelId <= 0) throw new Error("请选择初始基线 YOLO 模型")
       if (miningDatasetIds.length === 0)
         throw new Error("请至少选择一个待挖掘数据集")
+      if (needsOKSamples && okDatasetIds.length === 0)
+        throw new Error("所选 AI 流水线模板需要正常 OK 参考样本，请至少选择一个 OK 数据集")
       if (enabledClasses.length === 0)
         throw new Error("请至少勾选一个缺陷类别用于 VLM 真标签识别")
       if (evalEnabled && !evalDvId)
         throw new Error("开启固定集评估时请选择一个就绪的数据版本")
 
-      const tr = Number(splitTrain) || 80
-      const va = Number(splitVal) || 20
+      const tr = parseNumOr(splitTrain, 80)
+      const va = parseNumOr(splitVal, 20)
+      if (!Number.isInteger(tr) || !Number.isInteger(va) || tr < 1 || va < 1 || tr + va > 100) {
+        throw new Error("训练与验证比例必须为正整数且两者之和不能超过 100%")
+      }
       const paramsOverride: Record<string, unknown> = {}
-      if (overrideEpochs.trim()) paramsOverride.epochs = Number(overrideEpochs)
-      if (overrideImgsz.trim()) paramsOverride.imgsz = Number(overrideImgsz)
-      if (overrideBatch.trim()) paramsOverride.batch = Number(overrideBatch)
-      if (overrideLr0.trim()) paramsOverride.lr0 = Number(overrideLr0)
+      const addNumOverride = (key: string, raw: string) => {
+        if (!raw.trim()) return
+        const n = Number(raw)
+        if (!Number.isFinite(n)) {
+          throw new Error(`训练参数 ${key} 不是有效数字`)
+        }
+        paramsOverride[key] = n
+      }
+      addNumOverride("epochs", overrideEpochs)
+      addNumOverride("imgsz", overrideImgsz)
+      addNumOverride("batch", overrideBatch)
+      addNumOverride("lr0", overrideLr0)
 
       const targetBuckets = includeP1Target
         ? ["p0_leak", "p1_suspect"]
@@ -235,7 +305,7 @@ export function NewCICDPage() {
         description: description.trim(),
         pipeline_template_id: templateId,
         mining_dataset_ids: miningDatasetIds,
-        ok_selection: {},
+        ok_selection: needsOKSamples ? { ok_dataset_ids: okDatasetIds } : {},
         initial_model_id: initialModelId,
         vlm_relabel_config: {
           target_buckets: targetBuckets,
@@ -245,9 +315,9 @@ export function NewCICDPage() {
           vlm_preset_id: vlmPresetId === "default" ? null : Number(vlmPresetId),
           cloud_mode: "off",
           cloud_conf_threshold: 0.7,
-          min_confidence: Number(minConfidence) || 0.6,
-          votes: Number(vlmVotes) || 1,
-          workers: Number(vlmWorkers) || 4,
+          min_confidence: parseNumOr(minConfidence, 0.6),
+          votes: parseNumOr(vlmVotes, 1),
+          workers: parseNumOr(vlmWorkers, 4),
           crop_expand: 3.0,
           min_crop_px: 140,
           object_context: objectContext.trim(),
@@ -258,12 +328,12 @@ export function NewCICDPage() {
             baselineDvId === "none" ? null : Number(baselineDvId),
           include_p2_yolo_ok: includeP2a,
           include_p3_ok_negatives: includeP3OK,
-          p3_ok_max_per_round: Number(p3OKMax) || 200,
+          p3_ok_max_per_round: parseNumOr(p3OKMax, 200),
           merge_iou_threshold: 0.5,
           split: {
             train: tr,
             val: va,
-            test: Math.max(0, 100 - tr - va),
+            test: 100 - tr - va,
             seed: 42,
             use_folders: false,
             group_by: "stem",
@@ -283,15 +353,15 @@ export function NewCICDPage() {
             ? {
                 type: "data_version",
                 data_version_id: Number(evalDvId),
-                splits: [evalSplit],
+                splits: [effectiveEvalSplit],
               }
             : { type: "" },
           options: { conf: 0.25, iou: 0.5 },
           gate: {
             enabled: evalEnabled && gateEnabled,
             primary_metric: gateMetric,
-            max_drop: Number(gateMaxDrop) || 0.01,
-            max_overkill_delta: Number(gateMaxOverkill) || 0,
+            max_drop: parseNumOr(gateMaxDrop, 0.01),
+            max_overkill_delta: parseNumOr(gateMaxOverkill, 0),
             max_escape_delta: 0,
             min_improve_delta: 0.002,
           },
@@ -301,9 +371,9 @@ export function NewCICDPage() {
         },
         loop_config: {
           automation_mode: automationMode,
-          max_rounds: Number(maxRounds) || 5,
-          min_new_p0_images: Number(minNewP0) || 0,
-          patience_rounds: Number(patienceRounds) || 0,
+          max_rounds: parseNumOr(maxRounds, 5),
+          min_new_p0_images: parseNumOr(minNewP0, 0),
+          patience_rounds: parseNumOr(patienceRounds, 0),
         },
         compute_config: {
           target_node_id:
@@ -390,7 +460,7 @@ export function NewCICDPage() {
               <Label>所属项目 *</Label>
               <Select
                 value={projectId ? String(projectId) : ""}
-                onValueChange={(v) => setProjectId(Number(v))}
+                onValueChange={(v) => handleProjectChange(Number(v))}
               >
                 <SelectTrigger>
                   <SelectValue placeholder="请选择项目" />
@@ -411,7 +481,7 @@ export function NewCICDPage() {
               <Label>AI 流水线模板（需包含 YOLO 节点）*</Label>
               <Select
                 value={templateId ? String(templateId) : ""}
-                onValueChange={(v) => setTemplateId(Number(v))}
+                onValueChange={(v) => setChosenTemplateId(Number(v))}
               >
                 <SelectTrigger>
                   <SelectValue placeholder="请选择 AI 流水线模板" />
@@ -429,7 +499,7 @@ export function NewCICDPage() {
               <Label>初始基线 YOLO 模型 (M0) *</Label>
               <Select
                 value={initialModelId ? String(initialModelId) : ""}
-                onValueChange={(v) => setInitialModelId(Number(v))}
+                onValueChange={(v) => setChosenModelId(Number(v))}
                 disabled={projectId <= 0}
               >
                 <SelectTrigger>
@@ -475,6 +545,36 @@ export function NewCICDPage() {
               })}
             </div>
           </div>
+
+          {needsOKSamples && (
+            <div className="space-y-2 rounded-lg border border-amber-300/70 bg-amber-500/5 p-3">
+              <Label className="text-xs font-medium">
+                正常 OK 参考样本数据集（所选 AI 流水线模板需要 OK 正样本）*
+              </Label>
+              <div className="grid max-h-40 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2">
+                {(datasetsQ.data?.items ?? []).map((ds) => {
+                  const checked = okDatasetIds.includes(ds.id)
+                  return (
+                    <label
+                      key={ds.id}
+                      className="flex items-center gap-2.5 rounded-md border bg-background px-2.5 py-1.5 text-xs cursor-pointer hover:bg-muted/40"
+                    >
+                      <Checkbox
+                        checked={checked}
+                        onCheckedChange={() => toggleOKDataset(ds.id)}
+                      />
+                      <span className="truncate font-medium flex-1">
+                        {ds.name}
+                      </span>
+                      <Badge variant="secondary" className="text-[10px] shrink-0">
+                        {ds.image_count.toLocaleString()} 图
+                      </Badge>
+                    </label>
+                  )
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="space-y-1.5">
             <Label>备注说明（可选）</Label>
@@ -643,7 +743,7 @@ export function NewCICDPage() {
               <Label>基线底池数据版本（强烈推荐选择，防灾难性遗忘）</Label>
               <Select
                 value={baselineDvId}
-                onValueChange={setBaselineDvId}
+                onValueChange={setChosenBaselineDvId}
                 disabled={projectId <= 0}
               >
                 <SelectTrigger>
@@ -928,7 +1028,10 @@ export function NewCICDPage() {
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                   <div className="space-y-1 md:col-span-2">
                     <Label className="text-xs">固定评估集（冻结数据版本）</Label>
-                    <Select value={evalDvId} onValueChange={setEvalDvId}>
+                    <Select
+                      value={evalDvId}
+                      onValueChange={setChosenEvalDvId}
+                    >
                       <SelectTrigger className="h-9">
                         <SelectValue placeholder="请选择数据版本" />
                       </SelectTrigger>
@@ -944,13 +1047,27 @@ export function NewCICDPage() {
                   </div>
                   <div className="space-y-1">
                     <Label className="text-xs">评估划分</Label>
-                    <Select value={evalSplit} onValueChange={setEvalSplit}>
+                    <Select
+                      value={effectiveEvalSplit}
+                      onValueChange={setEvalSplit}
+                    >
                       <SelectTrigger className="h-9">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="val">验证集 (val)</SelectItem>
-                        <SelectItem value="test">测试集 (test)</SelectItem>
+                        <SelectItem
+                          value="test"
+                          disabled={
+                            selectedEvalDv !== undefined &&
+                            selectedEvalDv.test_count === 0
+                          }
+                        >
+                          测试集 (test)
+                          {selectedEvalDv && selectedEvalDv.test_count === 0
+                            ? "（无样本）"
+                            : ""}
+                        </SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
