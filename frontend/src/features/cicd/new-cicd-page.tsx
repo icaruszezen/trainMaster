@@ -52,6 +52,17 @@ import { cicdKeys, createCICDPipeline } from "./api"
 import { CICD_LIST_PATH, cicdDetailPath } from "./paths"
 import type { AutomationMode, InitStrategy } from "./types"
 
+const INIT_STRATEGY_LABELS: Record<InitStrategy, string> = {
+  base_finetune: "基线微调（始终从 M0 + 累积完整数据微调，稳健防漂移）",
+  chain_finetune: "链式微调（上一轮最佳权重 → 新一轮持续微调，收敛更快）",
+  scratch: "从头训练（按同架构每轮重头训练）",
+}
+
+const AUTOMATION_MODE_LABELS: Record<AutomationMode, string> = {
+  auto: "全自动无人值守",
+  human_gate: "人工审核门禁（VLM 标完暂停复核）",
+}
+
 function parseNumOr(raw: string, fallback: number): number {
   const t = raw.trim()
   if (t === "") return fallback
@@ -224,13 +235,54 @@ export function NewCICDPage() {
       ? "val"
       : evalSplit
 
+  const selectedProject = (projectsQ.data?.items ?? []).find(
+    (p) => p.id === projectId
+  )
   const selectedTemplate = yoloTemplates.find((t) => t.id === templateId)
+  const selectedModel = projectModels.find((m) => m.id === initialModelId)
+  const selectedModelLabel = selectedModel
+    ? `v${selectedModel.version} · ${selectedModel.yolo_version} · ${selectedModel.file_name}`
+    : undefined
+  const selectedVlmPreset = (vlmPresetsQ.data?.items ?? []).find(
+    (pr) => String(pr.id) === vlmPresetId
+  )
+  const selectedVlmPresetLabel =
+    vlmPresetId === "default"
+      ? "使用平台默认 VLM 预设"
+      : selectedVlmPreset
+        ? `${selectedVlmPreset.name}（${selectedVlmPreset.model}）`
+        : undefined
+  const selectedBaselineDv = readyDataVersions.find(
+    (dv) => String(dv.id) === baselineDvId
+  )
+  const selectedBaselineDvLabel =
+    baselineDvId === "none"
+      ? "不挂接额外底池（仅使用挖掘池累积版本）"
+      : selectedBaselineDv
+        ? `v${selectedBaselineDv.version} · ${selectedBaselineDv.image_count.toLocaleString()} 图${selectedBaselineDv.note ? `（${selectedBaselineDv.note}）` : ""}`
+        : undefined
+  const selectedTrainTemplate = (trainTemplatesQ.data?.items ?? []).find(
+    (tpl) => String(tpl.id) === trainTemplateId
+  )
+  const selectedTrainTemplateLabel =
+    trainTemplateId === "default"
+      ? "Ultralytics 默认参数"
+      : selectedTrainTemplate?.name
   const needsOKSamples = Boolean(
     selectedTemplate?.validation?.prelabel?.needs_ok_samples
   )
   const selectedNode = (nodesQ.data?.items ?? []).find(
     (n) => String(n.id) === targetNodeId
   )
+  const selectedNodeLabel =
+    targetNodeId === "auto"
+      ? "自动调度在线计算节点"
+      : selectedNode
+        ? `${selectedNode.name}（${selectedNode.status === "online" ? "在线" : "离线"} · ${selectedNode.hardware.gpus.length} GPU）`
+        : undefined
+  const selectedEvalDvLabel = selectedEvalDv
+    ? `v${selectedEvalDv.version} · val ${selectedEvalDv.val_count} / test ${selectedEvalDv.test_count} 图`
+    : undefined
 
   const handleProjectChange = (nextProjectId: number) => {
     setProjectId(nextProjectId)
@@ -448,7 +500,7 @@ export function NewCICDPage() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>任务名称</Label>
               <Input
                 value={name}
@@ -456,13 +508,13 @@ export function NewCICDPage() {
                 placeholder="留空则按所选 AI 流水线自动命名"
               />
             </div>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>所属项目 *</Label>
               <Select
                 value={projectId ? String(projectId) : ""}
                 onValueChange={(v) => handleProjectChange(Number(v))}
               >
-                <SelectTrigger>
+                <SelectTrigger className="w-full" title={selectedProject?.name}>
                   <SelectValue placeholder="请选择项目" />
                 </SelectTrigger>
                 <SelectContent>
@@ -477,13 +529,16 @@ export function NewCICDPage() {
           </div>
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>AI 流水线模板（需包含 YOLO 节点）*</Label>
               <Select
                 value={templateId ? String(templateId) : ""}
                 onValueChange={(v) => setChosenTemplateId(Number(v))}
               >
-                <SelectTrigger>
+                <SelectTrigger
+                  className="w-full"
+                  title={selectedTemplate?.name}
+                >
                   <SelectValue placeholder="请选择 AI 流水线模板" />
                 </SelectTrigger>
                 <SelectContent>
@@ -495,14 +550,14 @@ export function NewCICDPage() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>初始基线 YOLO 模型 (M0) *</Label>
               <Select
                 value={initialModelId ? String(initialModelId) : ""}
                 onValueChange={(v) => setChosenModelId(Number(v))}
                 disabled={projectId <= 0}
               >
-                <SelectTrigger>
+                <SelectTrigger className="w-full" title={selectedModelLabel}>
                   <SelectValue
                     placeholder={
                       projectId <= 0 ? "请先选择项目" : "请选择初始模型"
@@ -528,13 +583,16 @@ export function NewCICDPage() {
                 return (
                   <label
                     key={ds.id}
-                    className="flex items-center gap-2.5 rounded-md border px-2.5 py-2 text-xs cursor-pointer hover:bg-muted/40"
+                    className="flex min-w-0 items-center gap-2.5 rounded-md border px-2.5 py-2 text-xs cursor-pointer hover:bg-muted/40"
                   >
                     <Checkbox
                       checked={checked}
                       onCheckedChange={() => toggleMiningDataset(ds.id)}
                     />
-                    <span className="truncate font-medium flex-1">
+                    <span
+                      className="truncate font-medium flex-1"
+                      title={ds.name}
+                    >
                       {ds.name}
                     </span>
                     <Badge variant="secondary" className="text-[10px] shrink-0">
@@ -557,13 +615,16 @@ export function NewCICDPage() {
                   return (
                     <label
                       key={ds.id}
-                      className="flex items-center gap-2.5 rounded-md border bg-background px-2.5 py-1.5 text-xs cursor-pointer hover:bg-muted/40"
+                      className="flex min-w-0 items-center gap-2.5 rounded-md border bg-background px-2.5 py-1.5 text-xs cursor-pointer hover:bg-muted/40"
                     >
                       <Checkbox
                         checked={checked}
                         onCheckedChange={() => toggleOKDataset(ds.id)}
                       />
-                      <span className="truncate font-medium flex-1">
+                      <span
+                        className="truncate font-medium flex-1"
+                        title={ds.name}
+                      >
                         {ds.name}
                       </span>
                       <Badge variant="secondary" className="text-[10px] shrink-0">
@@ -601,10 +662,13 @@ export function NewCICDPage() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
-            <div className="space-y-1.5 md:col-span-2">
+            <div className="min-w-0 space-y-1.5 md:col-span-2">
               <Label>二阶段真标签 VLM 预设</Label>
               <Select value={vlmPresetId} onValueChange={setVlmPresetId}>
-                <SelectTrigger>
+                <SelectTrigger
+                  className="w-full"
+                  title={selectedVlmPresetLabel}
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -617,7 +681,7 @@ export function NewCICDPage() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>最低入训置信度</Label>
               <Input
                 type="number"
@@ -628,7 +692,7 @@ export function NewCICDPage() {
                 onChange={(e) => setMinConfidence(e.target.value)}
               />
             </div>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>投票次数 / 并发数</Label>
               <div className="grid grid-cols-2 gap-2">
                 <Input
@@ -739,14 +803,17 @@ export function NewCICDPage() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <div className="space-y-1.5 md:col-span-2">
+            <div className="min-w-0 space-y-1.5 md:col-span-2">
               <Label>基线底池数据版本（强烈推荐选择，防灾难性遗忘）</Label>
               <Select
                 value={baselineDvId}
                 onValueChange={setChosenBaselineDvId}
                 disabled={projectId <= 0}
               >
-                <SelectTrigger>
+                <SelectTrigger
+                  className="w-full"
+                  title={selectedBaselineDvLabel}
+                >
                   <SelectValue placeholder="可选：继承已有冻结数据版本" />
                 </SelectTrigger>
                 <SelectContent>
@@ -762,7 +829,7 @@ export function NewCICDPage() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>新 DataVersion 训练 / 验证占比 (%)</Label>
               <div className="grid grid-cols-2 gap-2">
                 <Input
@@ -819,35 +886,41 @@ export function NewCICDPage() {
           </div>
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>每轮 YOLO 权重继承策略</Label>
               <Select
                 value={initStrategy}
                 onValueChange={(v) => setInitStrategy(v as InitStrategy)}
               >
-                <SelectTrigger>
+                <SelectTrigger
+                  className="w-full"
+                  title={INIT_STRATEGY_LABELS[initStrategy]}
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="base_finetune">
-                    基线微调（始终从 M0 + 累积完整数据微调，稳健防漂移）
+                    {INIT_STRATEGY_LABELS.base_finetune}
                   </SelectItem>
                   <SelectItem value="chain_finetune">
-                    链式微调（上一轮最佳权重 → 新一轮持续微调，收敛更快）
+                    {INIT_STRATEGY_LABELS.chain_finetune}
                   </SelectItem>
                   <SelectItem value="scratch">
-                    从头训练（按同架构每轮重头训练）
+                    {INIT_STRATEGY_LABELS.scratch}
                   </SelectItem>
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>复用 YOLO 训练参数模板</Label>
               <Select
                 value={trainTemplateId}
                 onValueChange={setTrainTemplateId}
               >
-                <SelectTrigger>
+                <SelectTrigger
+                  className="w-full"
+                  title={selectedTrainTemplateLabel}
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -903,13 +976,16 @@ export function NewCICDPage() {
           </div>
 
           <div className="grid grid-cols-1 gap-4 rounded-lg border bg-muted/20 p-3 md:grid-cols-2">
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label className="flex items-center gap-1.5 text-xs">
                 <Cpu className="size-3.5" />
                 指定计算节点（统一用于 AI 流水线、训练与评估）
               </Label>
               <Select value={targetNodeId} onValueChange={setTargetNodeId}>
-                <SelectTrigger className="h-9">
+                <SelectTrigger
+                  className="h-9 w-full"
+                  title={selectedNodeLabel}
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -923,7 +999,7 @@ export function NewCICDPage() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label className="text-xs">
                 指定 GPU 卡号（如 0、2、cpu，避免占用其它业务卡）
               </Label>
@@ -934,7 +1010,7 @@ export function NewCICDPage() {
                 className="h-9"
               />
               {selectedNode && selectedNode.hardware.gpus.length > 0 && (
-                <p className="text-[11px] text-muted-foreground">
+                <p className="break-words text-[11px] text-muted-foreground">
                   节点显卡：
                   {selectedNode.hardware.gpus
                     .map((g) => `GPU ${g.index}: ${g.name}`)
@@ -956,24 +1032,29 @@ export function NewCICDPage() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>人机协作模式</Label>
               <Select
                 value={automationMode}
                 onValueChange={(v) => setAutomationMode(v as AutomationMode)}
               >
-                <SelectTrigger>
+                <SelectTrigger
+                  className="w-full"
+                  title={AUTOMATION_MODE_LABELS[automationMode]}
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="auto">全自动无人值守</SelectItem>
+                  <SelectItem value="auto">
+                    {AUTOMATION_MODE_LABELS.auto}
+                  </SelectItem>
                   <SelectItem value="human_gate">
-                    人工审核门禁（VLM 标完暂停复核）
+                    {AUTOMATION_MODE_LABELS.human_gate}
                   </SelectItem>
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>本批次最大迭代轮数</Label>
               <Input
                 type="number"
@@ -1026,13 +1107,16 @@ export function NewCICDPage() {
             {evalEnabled && (
               <div className="space-y-3 border-t pt-3">
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                  <div className="space-y-1 md:col-span-2">
+                  <div className="min-w-0 space-y-1 md:col-span-2">
                     <Label className="text-xs">固定评估集（冻结数据版本）</Label>
                     <Select
                       value={evalDvId}
                       onValueChange={setChosenEvalDvId}
                     >
-                      <SelectTrigger className="h-9">
+                      <SelectTrigger
+                        className="h-9 w-full"
+                        title={selectedEvalDvLabel}
+                      >
                         <SelectValue placeholder="请选择数据版本" />
                       </SelectTrigger>
                       <SelectContent>
@@ -1045,13 +1129,13 @@ export function NewCICDPage() {
                       </SelectContent>
                     </Select>
                   </div>
-                  <div className="space-y-1">
+                  <div className="min-w-0 space-y-1">
                     <Label className="text-xs">评估划分</Label>
                     <Select
                       value={effectiveEvalSplit}
                       onValueChange={setEvalSplit}
                     >
-                      <SelectTrigger className="h-9">
+                      <SelectTrigger className="h-9 w-full">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -1089,7 +1173,7 @@ export function NewCICDPage() {
 
                 {gateEnabled && (
                   <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                    <div className="space-y-1">
+                    <div className="min-w-0 space-y-1">
                       <Label className="text-xs">主监控指标</Label>
                       <Select
                         value={gateMetric}
@@ -1097,7 +1181,7 @@ export function NewCICDPage() {
                           setGateMetric(v as "map50" | "map50_95" | "f1")
                         }
                       >
-                        <SelectTrigger className="h-9">
+                        <SelectTrigger className="h-9 w-full">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
