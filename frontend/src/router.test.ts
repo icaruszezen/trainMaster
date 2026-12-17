@@ -99,6 +99,7 @@ describe("routes", () => {
     expect(leafComponent("/models")).toBe(ModelsPage)
     expect(leafComponent("/models/5")).toBe(ModelDetailPage)
     expect(leafComponent("/models/inference")).toBe(InferencePage)
+    expect(leaf("/models/inference")?.handle).toEqual({ fullBleed: true })
     expect(leafComponent("/models/5/extra")).toBe(NotFoundPage)
     expect(leaf("/models/5")?.handle).toBeUndefined()
   })
@@ -206,7 +207,10 @@ describe("routes", () => {
     expect(leaf("/models/5/extra")?.handle).toEqual({ notFound: true })
     expect(leaf("/annotation/labelz")?.handle).toEqual({ notFound: true })
     for (const item of navItems) {
-      expect(leaf(item.path)?.handle, item.path).toBeUndefined()
+      const handle = leaf(item.path)?.handle as
+        | { notFound?: boolean; fullBleed?: boolean }
+        | undefined
+      expect(handle?.notFound, item.path).toBeUndefined()
     }
   })
 })

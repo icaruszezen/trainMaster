@@ -23,6 +23,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/evaluation"
 	"github.com/icaruszezen/trainmaster/backend/internal/hostinfo"
 	"github.com/icaruszezen/trainmaster/backend/internal/httpapi"
+	"github.com/icaruszezen/trainmaster/backend/internal/inference"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
 	"github.com/icaruszezen/trainmaster/backend/internal/pipeline"
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
@@ -181,19 +182,25 @@ func run() error {
 	log.Info("training node registration",
 		"token_required", cfg.NodeToken != "", "heartbeat_interval", cfg.NodeHeartbeatInterval.String())
 
+	computeSvc := compute.NewService(compute.Options{
+		DB: db.Pool, StorageNodes: storageNodes, Logger: log, HeartbeatInterval: cfg.NodeHeartbeatInterval,
+	})
+	inferenceSvc := inference.NewService(inference.Options{
+		Models: models, Compute: computeSvc, Logger: log,
+	})
+
 	opts := httpapi.Options{
-		Logger:         log,
-		DB:             db,
-		Storage:        store,
-		StorageNodes:   storageNodes,
-		StartedAt:      startedAt,
-		TrustedProxies: cfg.TrustedProxies,
-		Datasets:       datasets,
-		Projects:       projects,
-		Compute: compute.NewService(compute.Options{
-			DB: db.Pool, StorageNodes: storageNodes, Logger: log, HeartbeatInterval: cfg.NodeHeartbeatInterval,
-		}),
+		Logger:            log,
+		DB:                db,
+		Storage:           store,
+		StorageNodes:      storageNodes,
+		StartedAt:         startedAt,
+		TrustedProxies:    cfg.TrustedProxies,
+		Datasets:          datasets,
+		Projects:          projects,
+		Compute:           computeSvc,
 		Models:            models,
+		Inference:         inferenceSvc,
 		Reviews:           reviews,
 		Prelabel:          prelabelSvc,
 		Pipelines:         pipelineSvc,
@@ -232,6 +239,7 @@ func run() error {
 	// The training nodes' task claims (long polls of up to 30 seconds)
 	// return at once; the nodes claim again after the restart.
 	srv.RegisterOnShutdown(models.StopLongPolls)
+	srv.RegisterOnShutdown(inferenceSvc.StopLongPolls)
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return err

@@ -17,6 +17,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/dataversion"
 	"github.com/icaruszezen/trainmaster/backend/internal/evaluation"
 	"github.com/icaruszezen/trainmaster/backend/internal/hostinfo"
+	"github.com/icaruszezen/trainmaster/backend/internal/inference"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
 	"github.com/icaruszezen/trainmaster/backend/internal/pipeline"
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
@@ -67,6 +68,10 @@ type Options struct {
 	// (/api/v1/compute/agent/tasks, /model-exports) also need Compute,
 	// which identifies the nodes. If nil, those routes are not mounted.
 	Models *model.Service
+	// Inference serves /api/v1/inference (ephemeral interactive model
+	// inference testing) and /api/v1/compute/agent/inference callbacks.
+	// If nil, those routes are not mounted.
+	Inference *inference.Service
 	// DataVersions serves /api/v1/data-versions (数据版本: frozen training
 	// sets of a project) and their restore from the recycle bin (with
 	// Datasets). If nil, those routes are not mounted.
@@ -133,6 +138,7 @@ type server struct {
 	projects     *project.Service // nil unless datasets is set
 	compute      *compute.Service
 	models       *model.Service
+	inference    *inference.Service
 	reviews      *review.Service
 	prelabel     *prelabel.Service
 	pipelines    *pipeline.Service
@@ -156,7 +162,7 @@ type server struct {
 func NewHandler(o Options) http.Handler {
 	s := &server{log: o.Logger, db: o.DB, storage: o.Storage, storageNodes: o.StorageNodes,
 		datasets: o.Datasets, compute: o.Compute,
-		models: o.Models, reviews: o.Reviews, prelabel: o.Prelabel, pipelines: o.Pipelines, cicd: o.CICD, training: o.Training, evaluations: o.Evaluations,
+		models: o.Models, inference: o.Inference, reviews: o.Reviews, prelabel: o.Prelabel, pipelines: o.Pipelines, cicd: o.CICD, training: o.Training, evaluations: o.Evaluations,
 		reviewerTool: o.ReviewerTool, host: o.Host,
 		nodeToken: o.NodeToken, localTrainerMode: o.LocalTrainerMode, startedAt: o.StartedAt,
 		trainerPackage: trainerpkg.New(o.TrainerPackageDir), dataVersions: o.DataVersions}
@@ -200,6 +206,9 @@ func NewHandler(o Options) http.Handler {
 			}
 			if s.models != nil {
 				r.Route("/models", s.modelRoutes)
+			}
+			if s.inference != nil {
+				r.Route("/inference", s.inferenceRoutes)
 			}
 			if s.reviews != nil {
 				r.Route("/reviews", s.reviewRoutes)

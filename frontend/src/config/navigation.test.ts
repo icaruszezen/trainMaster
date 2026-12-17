@@ -182,10 +182,10 @@ describe("navigation config", () => {
       path: "/models",
       apiPath: "/api/v1/models",
     })
-    // 推理测试仍是占位页，路径在模型仓库下面。
     expect(getNavItem("inference")).toMatchObject({
-      status: "planned",
+      status: "ready",
       path: "/models/inference",
+      apiPath: "/api/v1/inference",
     })
   })
 

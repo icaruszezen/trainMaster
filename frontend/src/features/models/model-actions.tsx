@@ -7,6 +7,7 @@ import {
   FileDown,
   Info,
   Pencil,
+  ScanSearch,
   Trash2,
 } from "lucide-react"
 import { Link } from "react-router"
@@ -41,6 +42,7 @@ import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 import { DescriptionCounter } from "@/features/datasets/dataset-actions"
+import { inferenceModelPath } from "@/features/inference/api"
 import {
   deleteModel,
   modelKeys,
@@ -110,6 +112,23 @@ export function ModelActionsMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-44">
+        <DropdownMenuItem
+          asChild={!model.file_missing}
+          disabled={model.file_missing}
+        >
+          {model.file_missing ? (
+            <>
+              <ScanSearch />
+              推理测试
+            </>
+          ) : (
+            <Link to={inferenceModelPath(model.id)}>
+              <ScanSearch />
+              推理测试
+            </Link>
+          )}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
         <DropdownMenuItem
           onSelect={() => actions.download(model, "pt")}
           disabled={model.file_missing}

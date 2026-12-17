@@ -432,4 +432,101 @@ export const evaluationAndModelsChapters: GuideChapter[] = [
       },
     ],
   },
+  {
+    id: "inference",
+    groupId: "evaluation",
+    title: "推理测试：本地传图实时验证模型效果",
+    shortTitle: "推理测试",
+    summary:
+      "位于侧边栏「模型管理 → 推理测试」（也可从模型仓库列表或模型详情页一键直达）：拖拽上传或 Ctrl+V 粘贴本地图片，通过训练节点独立热驻留 GPU 通道即时验证 .pt 权重效果，并支持 0ms 拖动置信度滑块与标注图/报表导出。",
+    moduleId: "inference",
+    targetPath: "/models/inference",
+    targetLabel: "打开推理测试",
+    keywords: [
+      "推理测试",
+      "在线推理",
+      "热驻留",
+      "置信度滑块",
+      "粘贴图片",
+      "批量推理",
+      "导出标注图",
+      "ZIP",
+      "detect",
+      "segment",
+      "obb",
+      "pose",
+      "classify",
+    ],
+    sections: [
+      {
+        id: "inference-workbench",
+        title: "三栏全视口工作台与独立热驻留推理通道",
+        summary:
+          "上传图片仅保存在当前浏览器会话中，不落库也不长期占用服务器磁盘；训练节点维护独立于训练队列的轻量热驻留通道，首次加载模型预热后单图推理可达毫秒级，空闲 10 分钟或手动点击「释放显存」自动回收 GPU 显存。",
+        figures: [
+          {
+            id: "fig-inference-entry",
+            src: modelDetailImg,
+            alt: "从模型详情页或侧边栏进入推理测试工作台",
+            caption:
+              "从模型详情页顶部操作栏或侧边栏「模型管理 → 推理测试」即可直达三栏推理测试工作台",
+            width: 1600,
+            height: 1000,
+            callouts: [
+              {
+                index: 1,
+                label: "快捷入口与模型自动预选",
+                description:
+                  "在模型详情页或模型列表操作菜单点击「推理测试」，将携带 model_id 自动预选当前模型权重。",
+                x: 67.0,
+                y: 18.4,
+                box: { x: 19.3, y: 16.2, width: 47.0, height: 4.4 },
+              },
+              {
+                index: 2,
+                label: "全 YOLO 任务与双检测头适配",
+                description:
+                  "自动读取模型任务类型（detect / segment / obb / pose / classify）与双检测头结构，在画布上精准叠加框、多边形掩码、旋转框、关键点骨架或 Top-K 分类结果。",
+                x: 20.2,
+                y: 28.0,
+                box: { x: 19.4, y: 27.0, width: 78.9, height: 19.0 },
+              },
+            ],
+          },
+        ],
+        steps: [
+          {
+            title: "选择模型权重并上传/粘贴图片",
+            description:
+              "在右侧按项目分组的模型选择器中挑选要验证的 .pt 权重；随后拖拽单张或多张本地图片到左栏/中栏画布，或直接按 Ctrl+V 粘贴剪贴板截图，系统会自动逐张流式推理。",
+          },
+          {
+            title: "0ms 拖动置信度阈值与类别筛选",
+            description:
+              "后端默认按低底噪（conf=0.01）返回候选结果，拖动右侧置信度滑块或点击类别胶囊时，画布叠加层、目标列表与左栏批量检出统计全部 0ms 实时更新，无需重复调用 GPU。",
+          },
+          {
+            title: "高级参数调优与显存管理",
+            description:
+              "展开高级参数可调整 NMS IoU、输入尺寸 imgsz、最大检测数、YOLO26/v10 双检测头分支（NMS / End2End），以及手动指定在线训练节点与显卡（默认自动选择最空闲 GPU 并避开常驻服务占用卡）；测试完毕可随时点击「释放显存」。",
+          },
+          {
+            title: "按当前阈值导出效果图与报告",
+            description:
+              "单图可在右侧检出列表顶部一键导出带叠加框的 PNG 或 JSON；批量可在左栏导出全部结果 JSON / CSV，或一键打包所有标注图与汇总报告为 ZIP 压缩包。",
+          },
+        ],
+        shortcuts: [
+          {
+            title: "推理测试工作台快捷键",
+            items: [
+              { keys: ["Ctrl", "V"], description: "直接粘贴剪贴板图片并自动加入队列推理" },
+              { keys: ["↑", "↓"], description: "在左侧筛选后的图片队列中切换上下张（也支持 A / D）" },
+              { keys: ["Space"], description: "按住临时隐藏检测叠加层，快速对比原图" },
+            ],
+          },
+        ],
+      },
+    ],
+  },
 ]

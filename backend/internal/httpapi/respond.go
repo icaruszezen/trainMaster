@@ -35,6 +35,8 @@ const (
 	codeInternal              = "internal_error"         // 500
 	codeNotImplemented        = "not_implemented"        // 501: planned module
 	codeStorageUnavailable    = "storage_unavailable"    // 503: remote storage node unreachable or misconfigured
+	codeServiceUnavailable    = "service_unavailable"    // 503: no inference worker available
+	codeTimeout               = "timeout"                // 504: interactive inference timed out
 	codeInsufficientStorage   = "insufficient_storage"   // 507: not enough free disk space
 )
 
