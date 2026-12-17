@@ -509,6 +509,10 @@ function Editor({
     ],
     [reviewLabels, modelNames]
   )
+  const hasProjectClasses =
+    classesQ.data?.version !== "" && projectClasses.length > 0
+  const strictMode =
+    hasProjectClasses && Boolean(classesQ.data?.strict_mode)
   const classOptions = useMemo(
     () =>
       buildClassOptions({
@@ -520,6 +524,7 @@ function Editor({
           ...doc.objects.map((object) => object.name),
         ],
         shown: shownNames,
+        strictMode,
       }),
     [
       projectClasses,
@@ -528,6 +533,7 @@ function Editor({
       activeClass,
       doc.objects,
       shownNames,
+      strictMode,
     ]
   )
   if (classesQ.data && labelsQ.data) {
@@ -671,8 +677,8 @@ function Editor({
     classOptions,
     candidateStatus,
     // 用的是模型所属项目的类别列表时（而不是模型的类别）标出列表之外的候选。
-    flagUnlisted: classesQ.data?.version !== "" && projectClasses.length > 0,
-    strictMode: Boolean(classesQ.data?.strict_mode),
+    flagUnlisted: hasProjectClasses,
+    strictMode,
     activeClass,
     onActiveClassChange: setActiveClass,
     onTypedName: (name: string) =>

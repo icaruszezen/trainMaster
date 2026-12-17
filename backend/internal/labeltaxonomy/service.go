@@ -499,6 +499,9 @@ func nodesToReplaceInputs(nodes []Node) []ReplaceNodeInput {
 // CreateNode inserts a single node into an existing taxonomy after validating
 // the resulting full tree (depth, uniqueness, aliases, hotkeys).
 func (s *Service) CreateNode(ctx context.Context, taxonomyID int64, in CreateNodeInput) (TaxonomyDetail, error) {
+	if in.ParentID != nil && *in.ParentID <= 0 {
+		return TaxonomyDetail{}, &Error{Kind: ErrInvalid, Message: "指定的目标父节点不存在"}
+	}
 	var detail TaxonomyDetail
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		cur, err := getDetail(ctx, tx, taxonomyID, true)
@@ -519,9 +522,7 @@ func (s *Service) CreateNode(ctx context.Context, taxonomyID int64, in CreateNod
 		} else {
 			maxOrder := -1
 			for _, n := range cur.Nodes {
-				sameParent := (n.ParentID == nil && in.ParentID == nil) ||
-					(n.ParentID != nil && in.ParentID != nil && *n.ParentID == *in.ParentID)
-				if sameParent && n.SortOrder > maxOrder {
+				if sameParentID(n.ParentID, in.ParentID) && n.SortOrder > maxOrder {
 					maxOrder = n.SortOrder
 				}
 			}
@@ -560,6 +561,14 @@ func (s *Service) CreateNode(ctx context.Context, taxonomyID int64, in CreateNod
 				break
 			}
 		}
+		var parentID *int64
+		if created.parentKey != "" && strings.HasPrefix(created.parentKey, "id:") {
+			pid, perr := strconv.ParseInt(strings.TrimPrefix(created.parentKey, "id:"), 10, 64)
+			if perr != nil || pid <= 0 {
+				return &Error{Kind: ErrInvalid, Message: "指定的目标父节点不存在"}
+			}
+			parentID = &pid
+		}
 		aliasesJSON, err := json.Marshal(created.aliases)
 		if err != nil {
 			return err
@@ -569,7 +578,7 @@ func (s *Service) CreateNode(ctx context.Context, taxonomyID int64, in CreateNod
 				taxonomy_id, parent_id, kind, name, display_name, color, hotkey,
 				aliases, description, distinguishing_tips, archived, sort_order
 			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12)`,
-			taxonomyID, in.ParentID, created.kind, created.name, created.displayName,
+			taxonomyID, parentID, created.kind, created.name, created.displayName,
 			created.color, created.hotkey, aliasesJSON, created.description,
 			created.distinguishingTips, created.archived, created.sortOrder,
 		); err != nil {
@@ -587,8 +596,18 @@ func (s *Service) CreateNode(ctx context.Context, taxonomyID int64, in CreateNod
 	return detail, nil
 }
 
+func sameParentID(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	return a != nil && b != nil && *a == *b
+}
+
 // UpdateNode modifies a single node in a taxonomy while keeping all node IDs stable.
 func (s *Service) UpdateNode(ctx context.Context, taxonomyID, nodeID int64, in UpdateNodeInput) (TaxonomyDetail, error) {
+	if in.ParentIDSet && in.ParentID != nil && *in.ParentID <= 0 {
+		return TaxonomyDetail{}, &Error{Kind: ErrInvalid, Message: "指定的目标父节点不存在"}
+	}
 	var detail TaxonomyDetail
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		cur, err := getDetail(ctx, tx, taxonomyID, true)
@@ -727,13 +746,32 @@ func (s *Service) DeleteNode(ctx context.Context, taxonomyID, nodeID int64, prom
 		}
 
 		if promoteChildren {
-			// Check sibling group name collisions when promoting groups up.
-			if _, err := tx.Exec(ctx, `
-				UPDATE label_taxonomy_nodes
-				SET parent_id = $2, updated_at = now()
-				WHERE taxonomy_id = $1 AND parent_id = $3`,
-				taxonomyID, target.ParentID, nodeID); err != nil {
-				return mapUniqueError(err)
+			var parentSiblings []Node
+			var directChildren []Node
+			for _, n := range cur.Nodes {
+				if sameParentID(n.ParentID, target.ParentID) {
+					parentSiblings = append(parentSiblings, n)
+				}
+				if n.ParentID != nil && *n.ParentID == nodeID {
+					directChildren = append(directChildren, n)
+				}
+			}
+			mergedSiblings := make([]Node, 0, len(parentSiblings)-1+len(directChildren))
+			for _, s := range parentSiblings {
+				if s.ID == nodeID {
+					mergedSiblings = append(mergedSiblings, directChildren...)
+				} else {
+					mergedSiblings = append(mergedSiblings, s)
+				}
+			}
+			for idx, sib := range mergedSiblings {
+				if _, err := tx.Exec(ctx, `
+					UPDATE label_taxonomy_nodes
+					SET parent_id = $2, sort_order = $3, updated_at = now()
+					WHERE taxonomy_id = $1 AND id = $4`,
+					taxonomyID, target.ParentID, idx, sib.ID); err != nil {
+					return mapUniqueError(err)
+				}
 			}
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM label_taxonomy_nodes WHERE id = $1 AND taxonomy_id = $2`, nodeID, taxonomyID); err != nil {
@@ -761,7 +799,8 @@ func (s *Service) DeleteNode(ctx context.Context, taxonomyID, nodeID int64, prom
 }
 
 // ReplaceNodes replaces the full node tree of a taxonomy atomically (used for
-// drag/drop reordering, reparenting, or batch edits) with optimistic locking.
+// drag/drop reordering, reparenting, or batch edits) with optimistic locking,
+// preserving existing node IDs and created_at timestamps for kept nodes.
 func (s *Service) ReplaceNodes(ctx context.Context, taxonomyID int64, nodes []ReplaceNodeInput, baseVersion *string) (TaxonomyDetail, error) {
 	ordered, err := normalizeAndValidateTree(nodes)
 	if err != nil {
@@ -776,16 +815,103 @@ func (s *Service) ReplaceNodes(ctx context.Context, taxonomyID int64, nodes []Re
 		if baseVersion != nil && *baseVersion != cur.Version {
 			return errVersionConflict
 		}
-		// Delete & re-insert inside the transaction avoids unique-index swap
-		// conflicts (e.g. swapping two nodes' hotkeys or names in one batch).
-		if _, err := tx.Exec(ctx, `DELETE FROM label_taxonomy_nodes WHERE taxonomy_id = $1`, taxonomyID); err != nil {
-			return err
+
+		validExisting := make(map[int64]bool, len(cur.Nodes))
+		for _, n := range cur.Nodes {
+			validExisting[n.ID] = true
 		}
-		if len(ordered) > 0 {
-			if err := insertNormalizedTree(ctx, tx, taxonomyID, ordered); err != nil {
+		keepSet := make(map[int64]bool, len(ordered))
+		keepIDs := make([]int64, 0, len(ordered))
+		for i := range ordered {
+			if ordered[i].existingID == nil {
+				continue
+			}
+			eid := *ordered[i].existingID
+			if !validExisting[eid] {
+				ordered[i].existingID = nil
+				continue
+			}
+			if keepSet[eid] {
+				return newError(ErrInvalid, "节点 ID %d 重复", eid)
+			}
+			keepSet[eid] = true
+			keepIDs = append(keepIDs, eid)
+		}
+
+		// Phase A: neutralize kept rows before deleting removed nodes so
+		// ON DELETE CASCADE from deleted parents cannot drop reparented kept
+		// children, and unique indexes on (taxonomy_id, name) / (taxonomy_id, hotkey)
+		// never conflict when swapping names or hotkeys in one batch.
+		if len(keepIDs) > 0 {
+			if _, err := tx.Exec(ctx, `
+				UPDATE label_taxonomy_nodes
+				SET parent_id = NULL,
+				    hotkey = '',
+				    name = '__tm_swap_' || md5(random()::text) || '_' || id::text
+				WHERE taxonomy_id = $1 AND id = ANY($2)`,
+				taxonomyID, keepIDs); err != nil {
 				return err
 			}
 		}
+
+		// Phase B: delete removed rows.
+		if len(keepIDs) == 0 {
+			if _, err := tx.Exec(ctx, `DELETE FROM label_taxonomy_nodes WHERE taxonomy_id = $1`, taxonomyID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `DELETE FROM label_taxonomy_nodes WHERE taxonomy_id = $1 AND NOT (id = ANY($2))`, taxonomyID, keepIDs); err != nil {
+				return err
+			}
+		}
+
+		// Phase C: apply updates and inserts in parent-before-child DFS order.
+		keyToID := make(map[string]int64, len(ordered))
+		for _, n := range ordered {
+			var parentID *int64
+			if n.parentKey != "" {
+				pid, ok := keyToID[n.parentKey]
+				if !ok {
+					return newError(ErrInvalid, "节点“%s”的父节点顺序无效", n.name)
+				}
+				parentID = &pid
+			}
+			aliasesJSON, err := json.Marshal(n.aliases)
+			if err != nil {
+				return err
+			}
+			if n.existingID != nil && keepSet[*n.existingID] {
+				eid := *n.existingID
+				if _, err := tx.Exec(ctx, `
+					UPDATE label_taxonomy_nodes
+					SET parent_id = $2, kind = $3, name = $4, display_name = $5, color = $6,
+					    hotkey = $7, aliases = $8::jsonb, description = $9, distinguishing_tips = $10,
+					    archived = $11, sort_order = $12, updated_at = now()
+					WHERE id = $1 AND taxonomy_id = $13`,
+					eid, parentID, n.kind, n.name, n.displayName, n.color,
+					n.hotkey, aliasesJSON, n.description, n.distinguishingTips,
+					n.archived, n.sortOrder, taxonomyID,
+				); err != nil {
+					return mapUniqueError(err)
+				}
+				keyToID[n.key] = eid
+			} else {
+				var newID int64
+				if err := tx.QueryRow(ctx, `
+					INSERT INTO label_taxonomy_nodes (
+						taxonomy_id, parent_id, kind, name, display_name, color, hotkey,
+						aliases, description, distinguishing_tips, archived, sort_order
+					) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12)
+					RETURNING id`,
+					taxonomyID, parentID, n.kind, n.name, n.displayName, n.color, n.hotkey,
+					aliasesJSON, n.description, n.distinguishingTips, n.archived, n.sortOrder,
+				).Scan(&newID); err != nil {
+					return mapUniqueError(err)
+				}
+				keyToID[n.key] = newID
+			}
+		}
+
 		if _, err := tx.Exec(ctx, `UPDATE label_taxonomies SET updated_at = now() WHERE id = $1`, taxonomyID); err != nil {
 			return err
 		}
@@ -817,6 +943,9 @@ func (s *Service) ExportJSON(ctx context.Context, id int64) (ExportPayload, erro
 func (s *Service) ImportJSON(ctx context.Context, payload ExportPayload, nameOverride string) (TaxonomyDetail, error) {
 	if payload.SchemaVersion != 0 && payload.SchemaVersion != ExportSchemaVersion {
 		return TaxonomyDetail{}, newError(ErrInvalid, "不支持的标签体系文件版本：%d", payload.SchemaVersion)
+	}
+	if payload.Nodes == nil {
+		return TaxonomyDetail{}, &Error{Kind: ErrInvalid, Message: "标签体系 JSON 缺少 nodes 节点列表"}
 	}
 	name := strings.TrimSpace(nameOverride)
 	if name == "" {
@@ -861,6 +990,9 @@ func (s *Service) ExportClassesTxt(ctx context.Context, id int64, includeArchive
 // an existing taxonomy (optionally under parentID), skipping duplicates or
 // names already claimed as aliases.
 func (s *Service) ImportClassesTxt(ctx context.Context, taxonomyID int64, text string, parentID *int64) (ImportClassesTxtResult, error) {
+	if parentID != nil && *parentID <= 0 {
+		return ImportClassesTxtResult{}, &Error{Kind: ErrInvalid, Message: "指定的目标父节点不存在"}
+	}
 	names, err := ParseClassesTxt(text)
 	if err != nil {
 		return ImportClassesTxtResult{}, err
@@ -955,10 +1087,11 @@ func (s *Service) ExtractFromProject(ctx context.Context, in ExtractFromProjectI
 	var (
 		projectName string
 		classesRaw  []byte
+		sourceTaxID *int64
 	)
 	err := s.db.QueryRow(ctx, `
-		SELECT name, classes FROM projects
-		WHERE id = $1 AND deleted_at IS NULL`, in.ProjectID).Scan(&projectName, &classesRaw)
+		SELECT name, classes, label_taxonomy_id FROM projects
+		WHERE id = $1 AND deleted_at IS NULL`, in.ProjectID).Scan(&projectName, &classesRaw, &sourceTaxID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TaxonomyDetail{}, errProjectNotFound
 	}
@@ -976,6 +1109,11 @@ func (s *Service) ExtractFromProject(ctx context.Context, in ExtractFromProjectI
 	}
 	if len(classes) == 0 {
 		return TaxonomyDetail{}, newError(ErrInvalid, "项目“%s”还没有类别列表，无法提取为标签体系", projectName)
+	}
+
+	sourceMeta, err := ResolveMetaWithQuerier(ctx, s.db, sourceTaxID)
+	if err != nil {
+		return TaxonomyDetail{}, err
 	}
 
 	// Load existing VLM / manual class profiles from project_class_profiles.
@@ -1019,17 +1157,67 @@ func (s *Service) ExtractFromProject(ctx context.Context, in ExtractFromProjectI
 		return TaxonomyDetail{}, err
 	}
 
+	inProjectClass := make(map[string]bool, len(classes))
+	for _, c := range classes {
+		inProjectClass[strings.TrimSpace(c.Name)] = true
+	}
+	usedHotkeys := make(map[string]bool)
+	usedAliases := make(map[string]bool)
+
+	sanitizeSingleLine := func(raw string) string {
+		return strings.Map(func(r rune) rune {
+			if isControlChar(r) {
+				return ' '
+			}
+			return r
+		}, raw)
+	}
+
 	replaceNodes := make([]ReplaceNodeInput, 0, len(classes))
 	for i, c := range classes {
 		p := profiles[c.Name]
+		color := c.Color
+		displayName := sanitizeSingleLine(p.DisplayName)
+		visualDesc := p.VisualDescription
+		tips := p.DistinguishingTips
+		var hotkey string
+		var aliases []string
+		if sourceMeta != nil {
+			if tm, ok := sourceMeta.ByName[c.Name]; ok {
+				if strings.TrimSpace(color) == "" {
+					color = tm.Color
+				}
+				if strings.TrimSpace(displayName) == "" {
+					displayName = tm.DisplayName
+				}
+				if strings.TrimSpace(visualDesc) == "" {
+					visualDesc = tm.Description
+				}
+				if strings.TrimSpace(tips) == "" {
+					tips = tm.DistinguishingTips
+				}
+				if tm.Hotkey != "" && !usedHotkeys[tm.Hotkey] {
+					hotkey = tm.Hotkey
+					usedHotkeys[tm.Hotkey] = true
+				}
+				for _, a := range tm.Aliases {
+					if !inProjectClass[a] && !usedAliases[a] {
+						usedAliases[a] = true
+						aliases = append(aliases, a)
+					}
+				}
+			}
+		}
 		replaceNodes = append(replaceNodes, ReplaceNodeInput{
 			Key:                "ext:" + strconv.Itoa(i),
 			Kind:               KindClass,
 			Name:               c.Name,
-			DisplayName:        p.DisplayName,
-			Color:              c.Color,
-			Description:        p.VisualDescription,
-			DistinguishingTips: p.DistinguishingTips,
+			DisplayName:        displayName,
+			Color:              color,
+			Hotkey:             hotkey,
+			Aliases:            aliases,
+			Description:        visualDesc,
+			DistinguishingTips: tips,
 			SortOrder:          i,
 		})
 	}
@@ -1220,6 +1408,10 @@ func (s *Service) PushProfiles(ctx context.Context, taxonomyID int64, items []Pr
 				node.ID, nextDN, nextDesc, nextTips, taxonomyID); err != nil {
 				return err
 			}
+			node.DisplayName = nextDN
+			node.Description = nextDesc
+			node.DistinguishingTips = nextTips
+			byName[node.Name] = node
 			res.Updated++
 		}
 		if res.Updated > 0 {

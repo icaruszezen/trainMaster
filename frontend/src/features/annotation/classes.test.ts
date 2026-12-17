@@ -180,4 +180,44 @@ describe("buildClassOptions", () => {
     expect(optionByHotkey(options, "Shift+2")?.name).toBe("C")
     expect(optionByHotkey(options, "1")?.name).toBe("B")
   })
+
+  it("excludes dataset labels matching project class aliases so aliases normalize to canonical names", () => {
+    const options = buildClassOptions({
+      projectClasses: [
+        { name: "KeShang", color: "", aliases: ["磕伤", "KS"] },
+        { name: "Zang", color: "" },
+      ],
+      datasetLabels: [label("磕伤", 50), label("ks", 10), label("WildLabel", 3)],
+      shown: ["磕伤"],
+      extraNames: ["KS"],
+    })
+    expect(options.map((o) => [o.name, o.source, o.hotkey])).toEqual([
+      ["KeShang", "project", "1"],
+      ["Zang", "project", "2"],
+      ["WildLabel", "dataset", "3"],
+    ])
+    // Searching by alias resolves directly to KeShang first.
+    expect(filterClasses(options, "磕伤").map((o) => o.name)).toEqual([
+      "KeShang",
+    ])
+  })
+
+  it("omits unlisted dataset labels when strictMode is enabled with project classes", () => {
+    const strict = buildClassOptions({
+      projectClasses: [{ name: "KeShang", color: "" }],
+      datasetLabels: [label("WildLabel", 10)],
+      shown: ["OldShown"],
+      extraNames: ["TypedExtra"],
+      strictMode: true,
+    })
+    expect(strict.map((o) => o.name)).toEqual(["KeShang"])
+
+    // When no project classes exist, strictMode does not hide existing dataset labels.
+    const emptyProj = buildClassOptions({
+      projectClasses: [],
+      datasetLabels: [label("WildLabel", 10)],
+      strictMode: true,
+    })
+    expect(emptyProj.map((o) => o.name)).toEqual(["WildLabel"])
+  })
 })

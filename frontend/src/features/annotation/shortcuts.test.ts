@@ -10,6 +10,7 @@ import {
   focusCanvas,
   leaveOverlay,
   pickerDigitIndex,
+  pickerHotkey,
   preventTypeahead,
   shortcutHelp,
   shouldIgnoreKey,
@@ -350,6 +351,40 @@ describe("pickerDigitIndex", () => {
     expect(pickerDigitIndex(typed("2", { ctrlKey: true }))).toBeNull()
     expect(pickerDigitIndex(typed("2", { metaKey: true }))).toBeNull()
     expect(pickerDigitIndex(typed("2", { altKey: true }))).toBeNull()
+  })
+})
+
+describe("pickerHotkey", () => {
+  const evt = (
+    key: string,
+    code: string,
+    modifiers: Partial<KeyInput> = {}
+  ) => ({
+    key,
+    code,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...modifiers,
+  })
+
+  it("recognizes 1-9, 0 and Shift+1-9, Shift+0", () => {
+    expect(pickerHotkey(evt("1", "Digit1"))).toBe("1")
+    expect(pickerHotkey(evt("0", "Digit0"))).toBe("0")
+    expect(pickerHotkey(evt("!", "Digit1", { shiftKey: true }))).toBe("Shift+1")
+    expect(pickerHotkey(evt(")", "Digit0", { shiftKey: true }))).toBe("Shift+0")
+  })
+
+  it("ignores modifiers, IME Process, and numpad navigation keys", () => {
+    expect(pickerHotkey(evt("1", "Digit1", { ctrlKey: true }))).toBeNull()
+    expect(pickerHotkey(evt("1", "Digit1", { metaKey: true }))).toBeNull()
+    expect(pickerHotkey(evt("1", "Digit1", { altKey: true }))).toBeNull()
+    expect(pickerHotkey(evt("Process", "Digit1", { shiftKey: true }))).toBeNull()
+    expect(
+      pickerHotkey(evt("ArrowDown", "Numpad2", { shiftKey: true }))
+    ).toBeNull()
+    expect(pickerHotkey(evt("End", "Numpad1", { shiftKey: true }))).toBeNull()
   })
 })
 

@@ -165,11 +165,25 @@ export function LabelPicker({
     ...(canCreate ? [{ kind: "create", name } as Option] : []),
   ]
 
-  const currentIndex =
+  const exactCurrentIndex =
     name === ""
       ? options.findIndex(
           (option) => option.kind === "class" && option.option.name === current
         )
+      : -1
+  const currentIndex =
+    name === ""
+      ? exactCurrentIndex !== -1
+        ? exactCurrentIndex
+        : current
+          ? options.findIndex(
+              (option) =>
+                option.kind === "class" &&
+                (option.option.aliases ?? []).some(
+                  (a) => a.toLowerCase() === current.toLowerCase()
+                )
+            )
+          : -1
       : -1
   const chosenIndex =
     activeKey === null

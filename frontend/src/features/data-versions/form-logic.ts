@@ -457,25 +457,27 @@ export function mergeKnownUnlisted(
 
 /**
  * 请求中的 ignore_labels：选择忽略的标签（含模板忽略的），去掉现在已在类别
- * 列表中的，排序。
+ * 列表中的以及当前开启别名归并时由关联标签体系接管的别名，排序。
  */
 export function ignoreLabels({
   known,
   choices,
   templateIgnore,
   classNames,
+  aliasNames,
 }: {
   known: KnownUnlisted
   choices: Readonly<Record<string, UnlistedChoice>>
   templateIgnore: readonly string[] | null
   classNames: ReadonlySet<string>
+  aliasNames?: ReadonlySet<string>
 }) {
   const names = new Set([...Object.keys(known), ...(templateIgnore ?? [])])
   const result: string[] = []
   for (const name of names) {
     const label = known[name] ?? { name, other_project: false }
     const choice = choices[name] ?? defaultUnlistedChoice(label, templateIgnore)
-    if (choice === "ignore" && !classNames.has(name)) {
+    if (choice === "ignore" && !classNames.has(name) && !aliasNames?.has(name)) {
       result.push(name)
     }
   }

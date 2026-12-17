@@ -200,7 +200,7 @@ func (s *Service) DatasetClassesEnriched(ctx context.Context, datasetID int64) (
 				}
 				metaCache[*item.taxID] = meta
 			}
-			if meta != nil && meta.StrictMode {
+			if len(item.classes) > 0 && meta != nil && meta.StrictMode {
 				strictMode = true
 			}
 		}

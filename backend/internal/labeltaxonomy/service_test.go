@@ -137,3 +137,117 @@ func TestIntegrationTaxonomyLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
+
+func TestIntegrationTaxonomyEdgeCases(t *testing.T) {
+	db := dbtest.New(t)
+	svc := NewService(Options{DB: db.Pool})
+	ctx := context.Background()
+
+	// Create initial tree: First, GroupA(Child1, Child2), Last.
+	created, err := svc.Create(ctx, CreateInput{
+		Name: "边界测试体系",
+		Nodes: []ReplaceNodeInput{
+			{Key: "c_first", Kind: KindClass, Name: "First", Hotkey: "1", SortOrder: 0},
+			{Key: "g_a", Kind: KindGroup, Name: "GroupA", SortOrder: 1},
+			{Key: "c_1", ParentKey: "g_a", Kind: KindClass, Name: "Child1", Hotkey: "2", SortOrder: 0},
+			{Key: "c_2", ParentKey: "g_a", Kind: KindClass, Name: "Child2", Hotkey: "3", SortOrder: 1},
+			{Key: "c_last", Kind: KindClass, Name: "Last", Hotkey: "4", SortOrder: 2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	byName := map[string]Node{}
+	for _, n := range created.Nodes {
+		byName[n.Name] = n
+	}
+
+	// 1. Invalid parent_id (0 or negative) must fail with ErrInvalid (not DB FK error).
+	zero := int64(0)
+	neg := int64(-5)
+	if _, err := svc.CreateNode(ctx, created.ID, CreateNodeInput{ParentID: &zero, Kind: KindClass, Name: "BadZero"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("CreateNode(parent_id=0) expected ErrInvalid, got %v", err)
+	}
+	if _, err := svc.CreateNode(ctx, created.ID, CreateNodeInput{ParentID: &neg, Kind: KindClass, Name: "BadNeg"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("CreateNode(parent_id=-5) expected ErrInvalid, got %v", err)
+	}
+	if _, err := svc.UpdateNode(ctx, created.ID, byName["First"].ID, UpdateNodeInput{ParentIDSet: true, ParentID: &neg}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("UpdateNode(parent_id=-5) expected ErrInvalid, got %v", err)
+	}
+	if _, err := svc.ImportClassesTxt(ctx, created.ID, "NewCls\n", &zero); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ImportClassesTxt(parent_id=0) expected ErrInvalid, got %v", err)
+	}
+
+	// 2. ImportJSON with missing Nodes (nil) must be rejected; empty []ExportNode{} is allowed.
+	if _, err := svc.ImportJSON(ctx, ExportPayload{Name: "NotATaxonomy"}, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ImportJSON(nil nodes) expected ErrInvalid, got %v", err)
+	}
+	if emptyTax, err := svc.ImportJSON(ctx, ExportPayload{SchemaVersion: ExportSchemaVersion, Name: "空体系", Nodes: []ExportNode{}}, ""); err != nil || emptyTax.ClassCount != 0 {
+		t.Fatalf("ImportJSON(empty nodes) = %+v, %v", emptyTax, err)
+	}
+
+	// 3. DeleteNode(promoteChildren=true) splices direct children into the deleted node's exact sibling position.
+	promoted, err := svc.DeleteNode(ctx, created.ID, byName["GroupA"].ID, true, &created.Version)
+	if err != nil {
+		t.Fatalf("DeleteNode(promote): %v", err)
+	}
+	gotNames := make([]string, len(promoted.Nodes))
+	for i, n := range promoted.Nodes {
+		gotNames[i] = n.Name
+	}
+	wantNames := []string{"First", "Child1", "Child2", "Last"}
+	for i := range wantNames {
+		if len(gotNames) != len(wantNames) || gotNames[i] != wantNames[i] {
+			t.Fatalf("promoted order = %v; want %v", gotNames, wantNames)
+		}
+	}
+
+	// 4. ReplaceNodes preserves existing node IDs and created_at even when swapping names/hotkeys and deleting an old parent.
+	withGroup, err := svc.CreateNode(ctx, created.ID, CreateNodeInput{Kind: KindGroup, Name: "TempGroup"})
+	if err != nil {
+		t.Fatalf("CreateNode(TempGroup): %v", err)
+	}
+	var tempGroupID int64
+	for _, n := range withGroup.Nodes {
+		if n.Name == "TempGroup" {
+			tempGroupID = n.ID
+		}
+	}
+	movedUnderGroup, err := svc.UpdateNode(ctx, created.ID, byName["Child1"].ID, UpdateNodeInput{
+		ParentIDSet: true,
+		ParentID:    &tempGroupID,
+	})
+	if err != nil {
+		t.Fatalf("UpdateNode(reparent Child1): %v", err)
+	}
+
+	firstID := byName["First"].ID
+	firstCreatedAt := byName["First"].CreatedAt
+	child1ID := byName["Child1"].ID
+	child2ID := byName["Child2"].ID
+	lastID := byName["Last"].ID
+
+	// Drop TempGroup while reparenting Child1 back to root, and swap First <-> Last names & hotkeys simultaneously.
+	replaced, err := svc.ReplaceNodes(ctx, created.ID, []ReplaceNodeInput{
+		{ID: &firstID, Key: "n1", Kind: KindClass, Name: "Last", Hotkey: "4", SortOrder: 0},
+		{ID: &child1ID, Key: "n2", Kind: KindClass, Name: "Child1", Hotkey: "2", SortOrder: 1},
+		{ID: &child2ID, Key: "n3", Kind: KindClass, Name: "Child2", Hotkey: "3", SortOrder: 2},
+		{ID: &lastID, Key: "n4", Kind: KindClass, Name: "First", Hotkey: "1", SortOrder: 3},
+	}, &movedUnderGroup.Version)
+	if err != nil {
+		t.Fatalf("ReplaceNodes: %v", err)
+	}
+	if len(replaced.Nodes) != 4 {
+		t.Fatalf("ReplaceNodes node count = %d, want 4", len(replaced.Nodes))
+	}
+	if replaced.Nodes[0].ID != firstID || replaced.Nodes[0].Name != "Last" || replaced.Nodes[0].Hotkey != "4" ||
+		!replaced.Nodes[0].CreatedAt.Equal(firstCreatedAt) {
+		t.Fatalf("expected node 0 to preserve ID & CreatedAt: got %+v (want id=%d createdAt=%v)", replaced.Nodes[0], firstID, firstCreatedAt)
+	}
+	if replaced.Nodes[1].ID != child1ID || replaced.Nodes[1].ParentID != nil {
+		t.Fatalf("expected reparented Child1 to survive deleted parent with same ID %d: got %+v", child1ID, replaced.Nodes[1])
+	}
+	if replaced.Nodes[3].ID != lastID || replaced.Nodes[3].Name != "First" || replaced.Nodes[3].Hotkey != "1" {
+		t.Fatalf("expected node 3 to preserve ID %d with swapped name/hotkey: got %+v", lastID, replaced.Nodes[3])
+	}
+}

@@ -222,7 +222,7 @@ export function setProjectClasses(
   baseVersion: string
 ) {
   return apiSend<ProjectClassList>("PUT", `${projectPath(id)}/classes`, {
-    classes,
+    classes: classes.map(({ name, color }) => ({ name, color })),
     base_version: baseVersion,
   })
 }
@@ -256,6 +256,7 @@ export function cacheProjectClasses(id: number, list: ProjectClassList) {
     exact: true,
   })
   void queryClient.invalidateQueries({ queryKey: projectKeys.lists() })
+  void queryClient.invalidateQueries({ queryKey: ["reviews"] })
 }
 
 /** 所有数据集的标注候选类别（项目的类别列表或数据集所属的项目变化后）。 */
@@ -524,6 +525,7 @@ export async function bindProjectLabelTaxonomy(
   })
   void queryClient.invalidateQueries({ queryKey: projectKeys.lists() })
   void queryClient.invalidateQueries({ queryKey: ["label-taxonomies"] })
+  void queryClient.invalidateQueries({ queryKey: ["reviews"] })
   invalidateDatasetClasses()
   return project
 }

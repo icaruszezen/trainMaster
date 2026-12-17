@@ -136,16 +136,16 @@ type server struct {
 	projects        *project.Service // nil unless datasets is set
 	labelTaxonomies *labeltaxonomy.Service
 	compute         *compute.Service
-	models       *model.Service
-	reviews      *review.Service
-	prelabel     *prelabel.Service
-	pipelines    *pipeline.Service
-	cicd         *cicd.Service
-	training     *training.Service
-	evaluations  *evaluation.Service
-	host         *hostinfo.Host
-	nodeToken    string
-	startedAt    time.Time
+	models          *model.Service
+	reviews         *review.Service
+	prelabel        *prelabel.Service
+	pipelines       *pipeline.Service
+	cicd            *cicd.Service
+	training        *training.Service
+	evaluations     *evaluation.Service
+	host            *hostinfo.Host
+	nodeToken       string
+	startedAt       time.Time
 	// localTrainerMode is Options.LocalTrainerMode.
 	localTrainerMode string
 	// reviewerTool is Options.ReviewerTool.

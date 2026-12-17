@@ -126,62 +126,102 @@ function NodeEditorForm({
     editing?.id ?? null
   )
 
+  const resolvedParentId = parentId === "__root__" ? null : Number(parentId)
   const trimmedName = name.trim()
+  const duplicateSiblingGroup =
+    kind === "group" &&
+    trimmedName !== "" &&
+    otherNodes.some(
+      (n) =>
+        n.kind === "group" &&
+        n.parent_id === resolvedParentId &&
+        n.name === trimmedName
+    )
   const nameErr =
     kind === "class"
-      ? classNameError(trimmedName, otherClassNames) ??
+      ? (classNameError(trimmedName, otherClassNames) ??
         (otherAliasOwners.has(trimmedName)
           ? `规范名与“${otherAliasOwners.get(trimmedName)}”的别名冲突`
-          : null)
+          : aliases.includes(trimmedName)
+            ? "规范名不能与已添加的别名相同"
+            : null))
       : trimmedName === ""
         ? "请输入分组名称"
-        : null
+        : [...trimmedName].length > 100
+          ? "分组名称不能超过 100 个字符"
+          : duplicateSiblingGroup
+            ? "同一层级下已存在同名分组"
+            : null
 
   const effectiveColor = color || (trimmedName ? labelColor(trimmedName) : "#3b82f6")
 
-  const addAliasFromDraft = () => {
-    const parts = aliasDraft
+  const mergeAliasDraft = (
+    currentAliases: string[],
+    rawDraft: string
+  ): { aliases: string[]; error: string | null } => {
+    const parts = rawDraft
       .split(/[,，\n]/)
       .map((s) => s.trim())
       .filter(Boolean)
-    if (parts.length === 0) return
-    const next = [...aliases]
+    if (parts.length === 0) {
+      return { aliases: currentAliases, error: null }
+    }
+    const next = [...currentAliases]
     for (const part of parts) {
+      const formatErr = classNameError(part, [])
+      if (formatErr) {
+        return { aliases: currentAliases, error: `别名“${part}”无效：${formatErr}` }
+      }
       if (part === trimmedName) {
-        setAliasError(`别名“${part}”不能与自身规范名相同`)
-        return
+        return {
+          aliases: currentAliases,
+          error: `别名“${part}”不能与自身规范名相同`,
+        }
       }
       if (otherClassNames.includes(part)) {
-        setAliasError(`别名“${part}”与体系内已有类别规范名冲突`)
-        return
+        return {
+          aliases: currentAliases,
+          error: `别名“${part}”与体系内已有类别规范名冲突`,
+        }
       }
       if (otherAliasOwners.has(part)) {
-        setAliasError(
-          `别名“${part}”已被类别“${otherAliasOwners.get(part)}”占用`
-        )
-        return
+        return {
+          aliases: currentAliases,
+          error: `别名“${part}”已被类别“${otherAliasOwners.get(part)}”占用`,
+        }
       }
       if (!next.includes(part)) {
         next.push(part)
       }
     }
-    setAliases(next)
+    if (next.length > 50) {
+      return { aliases: currentAliases, error: "单个类别的别名数量不能超过 50 个" }
+    }
+    return { aliases: next, error: null }
+  }
+
+  const addAliasFromDraft = () => {
+    const { aliases: merged, error } = mergeAliasDraft(aliases, aliasDraft)
+    if (error !== null) {
+      setAliasError(error)
+      return
+    }
+    setAliases(merged)
     setAliasDraft("")
     setAliasError(null)
   }
 
   const save = useMutation({
-    mutationFn: () => {
-      const resolvedParent = parentId === "__root__" ? null : Number(parentId)
+    mutationFn: (finalAliases: string[]) => {
       if (editing) {
         return updateLabelTaxonomyNode(taxonomy.id, editing.id, {
-          parent_id: resolvedParent,
+          parent_id: resolvedParentId,
           kind,
           name: trimmedName,
           display_name: displayName.trim(),
           color,
           hotkey: kind === "class" ? hotkey : "",
-          aliases: kind === "class" ? aliases : [],
+          aliases: kind === "class" ? finalAliases : [],
           description: description.trim(),
           distinguishing_tips: tips.trim(),
           archived,
@@ -189,13 +229,13 @@ function NodeEditorForm({
         })
       }
       return createLabelTaxonomyNode(taxonomy.id, {
-        parent_id: resolvedParent,
+        parent_id: resolvedParentId,
         kind,
         name: trimmedName,
         display_name: displayName.trim(),
         color,
         hotkey: kind === "class" ? hotkey : "",
-        aliases: kind === "class" ? aliases : [],
+        aliases: kind === "class" ? finalAliases : [],
         description: description.trim(),
         distinguishing_tips: tips.trim(),
         archived,
@@ -216,7 +256,19 @@ function NodeEditorForm({
   const onSubmit = (e: FormEvent) => {
     e.preventDefault()
     if (nameErr) return
-    save.mutate()
+    let finalAliases = aliases
+    if (kind === "class" && aliasDraft.trim() !== "") {
+      const { aliases: merged, error } = mergeAliasDraft(aliases, aliasDraft)
+      if (error !== null) {
+        setAliasError(error)
+        return
+      }
+      finalAliases = merged
+      setAliases(merged)
+      setAliasDraft("")
+      setAliasError(null)
+    }
+    save.mutate(finalAliases)
   }
 
   return (

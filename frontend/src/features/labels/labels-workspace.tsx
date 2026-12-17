@@ -298,6 +298,7 @@ export function LabelsWorkspace() {
               />
             ) : detailQuery.data ? (
               <TaxonomyDetailPanel
+                key={detailQuery.data.id}
                 taxonomy={detailQuery.data}
                 onSelectTaxonomy={selectTaxonomy}
               />
@@ -511,6 +512,19 @@ function TaxonomyDetailPanel({
                     <FileText className="size-4" />
                     导出 classes.txt（仅启用）
                   </DropdownMenuItem>
+                  {taxonomy.archived_class_count > 0 && (
+                    <DropdownMenuItem
+                      onClick={() =>
+                        startDownload(
+                          exportLabelTaxonomyURL(taxonomy.id, "classes_txt", true),
+                          `${taxonomy.name}-classes-all.txt`
+                        )
+                      }
+                    >
+                      <FileText className="size-4" />
+                      导出 classes.txt（含已停用）
+                    </DropdownMenuItem>
+                  )}
                   <DropdownMenuItem onClick={() => setDupOpen(true)}>
                     <Copy className="size-4" />
                     复制体系

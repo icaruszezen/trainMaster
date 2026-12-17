@@ -264,8 +264,8 @@ type Stats struct {
 	Negatives          SplitCounts        `json:"negatives"` // originals without objects
 	ByFolder           int                `json:"by_folder"` // originals whose split came from their folder
 	Skipped            Skipped            `json:"skipped"`
-	DroppedObjects     int                `json:"dropped_objects"`               // objects of ignored labels removed
-	DegenerateObjects  int                `json:"degenerate_objects"`            // boxes with no area after clipping, removed
+	DroppedObjects     int                `json:"dropped_objects"`                // objects of ignored labels removed
+	DegenerateObjects  int                `json:"degenerate_objects"`             // boxes with no area after clipping, removed
 	AliasMappedObjects int                `json:"alias_mapped_objects,omitempty"` // objects canonicalized via taxonomy aliases
 	AliasMappings      []AliasMappingStat `json:"alias_mappings,omitempty"`
 	Storage            StorageStats       `json:"storage"`
@@ -304,13 +304,13 @@ type SourceInput struct {
 // Preview is what a version created with an input would contain, counted
 // from the datasets' index.
 type Preview struct {
-	Classes           []Class         `json:"classes"`       // the project's current class list
-	ClassVersion      string          `json:"class_version"` // its version (send it with Create)
-	ImageCount        int             `json:"image_count"`   // originals
-	ObjectCount       int             `json:"object_count"`
-	AugmentedCount    int             `json:"augmented_count"` // estimate
-	Sources           []PreviewSource `json:"sources"`
-	Skipped           Skipped         `json:"skipped"` // Missing, Changed and AugmentSkipped are known only when building
+	Classes            []Class            `json:"classes"`       // the project's current class list
+	ClassVersion       string             `json:"class_version"` // its version (send it with Create)
+	ImageCount         int                `json:"image_count"`   // originals
+	ObjectCount        int                `json:"object_count"`
+	AugmentedCount     int                `json:"augmented_count"` // estimate
+	Sources            []PreviewSource    `json:"sources"`
+	Skipped            Skipped            `json:"skipped"` // Missing, Changed and AugmentSkipped are known only when building
 	DroppedObjects     int                `json:"dropped_objects"`
 	DegenerateObjects  int                `json:"degenerate_objects"`
 	HasTaxonomyAliases bool               `json:"has_taxonomy_aliases,omitempty"`
@@ -318,9 +318,9 @@ type Preview struct {
 	AliasMappedObjects int                `json:"alias_mapped_objects,omitempty"`
 	AliasMappings      []AliasMappingStat `json:"alias_mappings,omitempty"`
 	Splits             PreviewSplits      `json:"splits"`
-	Labels            []LabelStats    `json:"labels"`          // the class list, in order
-	UnlistedLabels    []UnlistedLabel `json:"unlisted_labels"` // labels of the selection not in the class list, by objects desc, then name
-	Compare           *Compare        `json:"compare"`         // vs the newest ready version of the project
+	Labels             []LabelStats       `json:"labels"`          // the class list, in order
+	UnlistedLabels     []UnlistedLabel    `json:"unlisted_labels"` // labels of the selection not in the class list, by objects desc, then name
+	Compare            *Compare           `json:"compare"`         // vs the newest ready version of the project
 }
 
 // PreviewSource is a source with its counts.

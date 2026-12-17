@@ -26,7 +26,7 @@ import (
 // labelFilter holds the class list, ignored labels, and optional frozen alias
 // map of a version.
 type labelFilter struct {
-	classes      map[string]int    // canonical name -> YOLO class id
+	classes      map[string]int // canonical name -> YOLO class id
 	ignore       map[string]bool
 	aliases      map[string]string // alias -> canonical name (excluding exact classes & ignored)
 	includeEmpty bool

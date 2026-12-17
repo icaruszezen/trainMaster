@@ -186,14 +186,14 @@ func exportTop(dirName string, sv selectedVersions) string {
 type Export struct {
 	FileName string
 
-	db      querier
-	root    storagenode.Dir
-	top     string // the folder everything is in: the dataset's folder name (and the versions)
+	db       querier
+	root     storagenode.Dir
+	top      string // the folder everything is in: the dataset's folder name (and the versions)
 	format   string
 	classes  []string
 	aliasMap map[string]string
 	images   []exportImage
-	log     *slog.Logger
+	log      *slog.Logger
 
 	// subset: the download has only some of the dataset's images (versions
 	// without the base); allInImages: all the dataset's images are in

@@ -117,6 +117,9 @@ func resolveProjectAliasConfig(
 			filtered[alias] = canonical
 		}
 	}
+	if len(filtered) == 0 {
+		filtered = nil
+	}
 	return true, true, filtered, nil
 }
 

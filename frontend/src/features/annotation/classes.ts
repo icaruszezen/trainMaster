@@ -179,11 +179,13 @@ export function buildClassOptions({
   datasetLabels,
   extraNames = [],
   shown = [],
+  strictMode = false,
 }: {
   projectClasses: readonly ProjectClass[]
   datasetLabels: readonly Pick<DatasetLabel, "name" | "object_count">[]
   extraNames?: readonly string[]
   shown?: readonly string[]
+  strictMode?: boolean
 }): ClassOption[] {
   const options: ClassOption[] = []
   const seen = new Set<string>()
@@ -234,15 +236,30 @@ export function buildClassOptions({
       archived: cls.archived,
     })
   }
-  const labels = [...datasetLabels]
-    .sort(
-      (a, b) =>
-        b.object_count - a.object_count ||
-        (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
-    )
-    .map((label) => label.name)
-  for (const name of [...shown, ...labels, ...extraNames]) {
-    add(name, labelColor(name), "dataset")
+  if (!strictMode || projectClasses.length === 0) {
+    // 已知规范类别的别名不再作为独立的“数据集野标签”出现，避免抢占快捷键或在检索时排在规范类别前面。
+    const projectAliasesLower = new Set<string>()
+    for (const cls of projectClasses) {
+      for (const alias of cls.aliases ?? []) {
+        const lower = alias.trim().toLowerCase()
+        if (lower !== "" && !seen.has(alias)) {
+          projectAliasesLower.add(lower)
+        }
+      }
+    }
+    const labels = [...datasetLabels]
+      .sort(
+        (a, b) =>
+          b.object_count - a.object_count ||
+          (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+      )
+      .map((label) => label.name)
+    for (const name of [...shown, ...labels, ...extraNames]) {
+      if (projectAliasesLower.has(name.toLowerCase())) {
+        continue
+      }
+      add(name, labelColor(name), "dataset")
+    }
   }
 
   // 第一轮：去重显式快捷键（先出现者胜出）。

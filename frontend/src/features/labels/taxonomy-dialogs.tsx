@@ -68,6 +68,27 @@ export function CreateTaxonomyDialog({
   onOpenChange: (open: boolean) => void
   onCreated: (detail: LabelTaxonomyDetail) => void
 }) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        {open && (
+          <CreateTaxonomyForm
+            onClose={() => onOpenChange(false)}
+            onCreated={onCreated}
+          />
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function CreateTaxonomyForm({
+  onClose,
+  onCreated,
+}: {
+  onClose: () => void
+  onCreated: (detail: LabelTaxonomyDetail) => void
+}) {
   const [name, setName] = useState("")
   const [description, setDescription] = useState("")
   const [strictMode, setStrictMode] = useState(false)
@@ -81,10 +102,7 @@ export function CreateTaxonomyDialog({
       }),
     onSuccess: (detail) => {
       toast.success(`已创建标签体系“${detail.name}”`)
-      setName("")
-      setDescription("")
-      setStrictMode(false)
-      onOpenChange(false)
+      onClose()
       onCreated(detail)
     },
     onError: (err) => toast.error("创建失败", { description: err.message }),
@@ -100,70 +118,62 @@ export function CreateTaxonomyDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <form onSubmit={onSubmit} className="grid gap-4">
-          <DialogHeader>
-            <DialogTitle>新建标签体系</DialogTitle>
-            <DialogDescription>
-              按产品线、工艺或客户建立独立的缺陷/目标标签体系，供多个项目复用。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-3">
-            <div className="grid gap-1.5">
-              <Label htmlFor="tax-create-name">体系名称</Label>
-              <Input
-                id="tax-create-name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="例如：镀锌磁材外观缺陷体系"
-                maxLength={64}
-                autoFocus
-              />
-            </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor="tax-create-desc">描述（可选）</Label>
-              <Textarea
-                id="tax-create-desc"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="适用产线、工件面别与通用标注口径说明…"
-                rows={3}
-                maxLength={500}
-              />
-            </div>
-            <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
-              <div className="space-y-0.5">
-                <Label htmlFor="tax-create-strict" className="text-sm font-medium">
-                  严格标注模式
-                </Label>
-                <p className="text-xs text-muted-foreground">
-                  开启后，标注与审图选择框仅允许选择已定义标准类别，隐藏自由输入新类别。
-                </p>
-              </div>
-              <Switch
-                id="tax-create-strict"
-                checked={strictMode}
-                onCheckedChange={setStrictMode}
-              />
-            </div>
+    <form onSubmit={onSubmit} className="grid gap-4">
+      <DialogHeader>
+        <DialogTitle>新建标签体系</DialogTitle>
+        <DialogDescription>
+          按产品线、工艺或客户建立独立的缺陷/目标标签体系，供多个项目复用。
+        </DialogDescription>
+      </DialogHeader>
+      <div className="grid gap-3">
+        <div className="grid gap-1.5">
+          <Label htmlFor="tax-create-name">体系名称</Label>
+          <Input
+            id="tax-create-name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="例如：镀锌磁材外观缺陷体系"
+            maxLength={64}
+            autoFocus
+          />
+        </div>
+        <div className="grid gap-1.5">
+          <Label htmlFor="tax-create-desc">描述（可选）</Label>
+          <Textarea
+            id="tax-create-desc"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="适用产线、工件面别与通用标注口径说明…"
+            rows={3}
+            maxLength={500}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5">
+          <div className="space-y-0.5">
+            <Label htmlFor="tax-create-strict" className="text-sm font-medium">
+              严格标注模式
+            </Label>
+            <p className="text-xs text-muted-foreground">
+              开启后，标注与审图选择框仅允许选择已定义标准类别，隐藏自由输入新类别。
+            </p>
           </div>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-            >
-              取消
-            </Button>
-            <Button type="submit" disabled={create.isPending || !name.trim()}>
-              {create.isPending && <Spinner />}
-              创建
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+          <Switch
+            id="tax-create-strict"
+            checked={strictMode}
+            onCheckedChange={setStrictMode}
+          />
+        </div>
+      </div>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onClose}>
+          取消
+        </Button>
+        <Button type="submit" disabled={create.isPending || !name.trim()}>
+          {create.isPending && <Spinner />}
+          创建
+        </Button>
+      </DialogFooter>
+    </form>
   )
 }
 
@@ -298,7 +308,31 @@ export function ExtractFromProjectDialog({
   defaultProjectId?: number
   onExtracted: (detail: LabelTaxonomyDetail) => void
 }) {
-  const projects = useQuery({ ...projectsQuery(""), enabled: open })
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        {open && (
+          <ExtractFromProjectForm
+            defaultProjectId={defaultProjectId}
+            onClose={() => onOpenChange(false)}
+            onExtracted={onExtracted}
+          />
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function ExtractFromProjectForm({
+  defaultProjectId,
+  onClose,
+  onExtracted,
+}: {
+  defaultProjectId?: number
+  onClose: () => void
+  onExtracted: (detail: LabelTaxonomyDetail) => void
+}) {
+  const projects = useQuery(projectsQuery(""))
   const [projectId, setProjectId] = useState<string>(
     defaultProjectId ? String(defaultProjectId) : ""
   )
@@ -324,9 +358,7 @@ export function ExtractFromProjectDialog({
           ? `共提取 ${detail.class_count} 个类别，并已自动绑定到该项目。`
           : `共提取 ${detail.class_count} 个类别。`,
       })
-      setName("")
-      setDescription("")
-      onOpenChange(false)
+      onClose()
       onExtracted(detail)
     },
     onError: (err) => toast.error("提取失败", { description: err.message }),
@@ -342,99 +374,91 @@ export function ExtractFromProjectDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <form onSubmit={onSubmit} className="grid gap-4">
-          <DialogHeader>
-            <DialogTitle>从现有项目提取标签体系</DialogTitle>
-            <DialogDescription>
-              自动带出项目的类别列表、自定义颜色以及已有的 VLM 类别视觉档案（中文显示名、外观描述与区分要点）。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-3">
-            <div className="grid gap-1.5">
-              <Label>来源项目</Label>
-              <Select
-                value={projectId}
-                onValueChange={(v) => {
-                  setProjectId(v)
-                  const p = projects.data?.items.find((x) => String(x.id) === v)
-                  if (p && !name.trim()) {
-                    setName(`${p.name} 标签体系`)
-                  }
-                }}
-                disabled={defaultProjectId !== undefined}
-              >
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="选择一个已有类别的项目" />
-                </SelectTrigger>
-                <SelectContent>
-                  {(projects.data?.items ?? []).map((p) => (
-                    <SelectItem key={p.id} value={String(p.id)}>
-                      <span className="flex items-center gap-2">
-                        <FolderKanban className="size-3.5 text-muted-foreground" />
-                        <span>{p.name}</span>
-                      </span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {selectedProject?.label_taxonomy_name && (
-                <p className="text-xs text-amber-600 dark:text-amber-400">
-                  该项目当前已关联“{selectedProject.label_taxonomy_name}”，若勾选自动绑定将切换为新体系。
-                </p>
-              )}
-            </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor="extract-tax-name">新体系名称</Label>
-              <Input
-                id="extract-tax-name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="留空默认使用“项目名 标签体系”"
-                maxLength={64}
-              />
-            </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor="extract-tax-desc">描述（可选）</Label>
-              <Textarea
-                id="extract-tax-desc"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                rows={2}
-                maxLength={500}
-              />
-            </div>
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5 text-sm">
-              <Checkbox
-                checked={bindProject}
-                onCheckedChange={(v) => setBindProject(v === true)}
-                className="mt-0.5"
-              />
-              <span className="grid gap-0.5">
-                <span className="font-medium">提取后立即绑定到来源项目</span>
-                <span className="text-xs text-muted-foreground">
-                  不会修改该项目现有的 YOLO 类别编号与历史数据版本。
-                </span>
-              </span>
-            </label>
-          </div>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-            >
-              取消
-            </Button>
-            <Button type="submit" disabled={extract.isPending || !projectId}>
-              {extract.isPending && <Spinner />}
-              一键提取
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <form onSubmit={onSubmit} className="grid gap-4">
+      <DialogHeader>
+        <DialogTitle>从现有项目提取标签体系</DialogTitle>
+        <DialogDescription>
+          自动带出项目的类别列表、自定义颜色以及已有的 VLM 类别视觉档案（中文显示名、外观描述与区分要点）。
+        </DialogDescription>
+      </DialogHeader>
+      <div className="grid gap-3">
+        <div className="grid gap-1.5">
+          <Label>来源项目</Label>
+          <Select
+            value={projectId}
+            onValueChange={(v) => {
+              setProjectId(v)
+              const p = projects.data?.items.find((x) => String(x.id) === v)
+              if (p && !name.trim()) {
+                setName(`${p.name} 标签体系`)
+              }
+            }}
+            disabled={defaultProjectId !== undefined}
+          >
+            <SelectTrigger className="w-full">
+              <SelectValue placeholder="选择一个已有类别的项目" />
+            </SelectTrigger>
+            <SelectContent>
+              {(projects.data?.items ?? []).map((p) => (
+                <SelectItem key={p.id} value={String(p.id)}>
+                  <span className="flex items-center gap-2">
+                    <FolderKanban className="size-3.5 text-muted-foreground" />
+                    <span>{p.name}</span>
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {selectedProject?.label_taxonomy_name && (
+            <p className="text-xs text-amber-600 dark:text-amber-400">
+              该项目当前已关联“{selectedProject.label_taxonomy_name}”，若勾选自动绑定将切换为新体系。
+            </p>
+          )}
+        </div>
+        <div className="grid gap-1.5">
+          <Label htmlFor="extract-tax-name">新体系名称</Label>
+          <Input
+            id="extract-tax-name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="留空默认使用“项目名 标签体系”"
+            maxLength={64}
+          />
+        </div>
+        <div className="grid gap-1.5">
+          <Label htmlFor="extract-tax-desc">描述（可选）</Label>
+          <Textarea
+            id="extract-tax-desc"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            rows={2}
+            maxLength={500}
+          />
+        </div>
+        <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5 text-sm">
+          <Checkbox
+            checked={bindProject}
+            onCheckedChange={(v) => setBindProject(v === true)}
+            className="mt-0.5"
+          />
+          <span className="grid gap-0.5">
+            <span className="font-medium">提取后立即绑定到来源项目</span>
+            <span className="text-xs text-muted-foreground">
+              不会修改该项目现有的 YOLO 类别编号与历史数据版本。
+            </span>
+          </span>
+        </label>
+      </div>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onClose}>
+          取消
+        </Button>
+        <Button type="submit" disabled={extract.isPending || !projectId}>
+          {extract.isPending && <Spinner />}
+          一键提取
+        </Button>
+      </DialogFooter>
+    </form>
   )
 }
 
@@ -447,6 +471,27 @@ export function ImportTaxonomyJsonDialog({
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
+  onImported: (detail: LabelTaxonomyDetail) => void
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg">
+        {open && (
+          <ImportTaxonomyJsonForm
+            onClose={() => onOpenChange(false)}
+            onImported={onImported}
+          />
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function ImportTaxonomyJsonForm({
+  onClose,
+  onImported,
+}: {
+  onClose: () => void
   onImported: (detail: LabelTaxonomyDetail) => void
 }) {
   const [nameOverride, setNameOverride] = useState("")
@@ -467,9 +512,7 @@ export function ImportTaxonomyJsonDialog({
       toast.success(`已导入标签体系“${detail.name}”`, {
         description: `共 ${detail.group_count} 个分组、${detail.class_count} 个类别。`,
       })
-      setNameOverride("")
-      setRawJson("")
-      onOpenChange(false)
+      onClose()
       onImported(detail)
     },
     onError: (err) => toast.error("导入失败", { description: err.message }),
@@ -485,83 +528,75 @@ export function ImportTaxonomyJsonDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            imp.mutate()
-          }}
-          className="grid gap-4"
-        >
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <FileJson className="size-4" />
-              导入标签体系 JSON
-            </DialogTitle>
-            <DialogDescription>
-              导入由本平台导出的完整标签体系 JSON（包含层级树、颜色、快捷键、别名与缺陷定义）。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-3">
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="import-json-name">自定义名称（可选，留空沿用文件内名称）</Label>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                onClick={() => fileRef.current?.click()}
-              >
-                <Upload className="size-3.5" />
-                选择 .json 文件
-              </Button>
-              <input
-                ref={fileRef}
-                type="file"
-                accept=".json,application/json"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0]
-                  e.target.value = ""
-                  if (file) void onFile(file)
-                }}
-              />
-            </div>
-            <Input
-              id="import-json-name"
-              value={nameOverride}
-              onChange={(e) => setNameOverride(e.target.value)}
-              placeholder="留空使用 JSON 中的 name"
-              maxLength={64}
-            />
-            <div className="grid gap-1.5">
-              <Label htmlFor="import-json-body">JSON 内容</Label>
-              <Textarea
-                id="import-json-body"
-                value={rawJson}
-                onChange={(e) => setRawJson(e.target.value)}
-                placeholder='{"schema_version": 1, "name": "...", "nodes": [...]}'
-                rows={9}
-                className="font-mono text-xs"
-              />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-            >
-              取消
-            </Button>
-            <Button type="submit" disabled={imp.isPending || !rawJson.trim()}>
-              {imp.isPending && <Spinner />}
-              导入
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        imp.mutate()
+      }}
+      className="grid gap-4"
+    >
+      <DialogHeader>
+        <DialogTitle className="flex items-center gap-2">
+          <FileJson className="size-4" />
+          导入标签体系 JSON
+        </DialogTitle>
+        <DialogDescription>
+          导入由本平台导出的完整标签体系 JSON（包含层级树、颜色、快捷键、别名与缺陷定义）。
+        </DialogDescription>
+      </DialogHeader>
+      <div className="grid gap-3">
+        <div className="flex items-center justify-between gap-2">
+          <Label htmlFor="import-json-name">自定义名称（可选，留空沿用文件内名称）</Label>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() => fileRef.current?.click()}
+          >
+            <Upload className="size-3.5" />
+            选择 .json 文件
+          </Button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              e.target.value = ""
+              if (file) void onFile(file)
+            }}
+          />
+        </div>
+        <Input
+          id="import-json-name"
+          value={nameOverride}
+          onChange={(e) => setNameOverride(e.target.value)}
+          placeholder="留空使用 JSON 中的 name"
+          maxLength={64}
+        />
+        <div className="grid gap-1.5">
+          <Label htmlFor="import-json-body">JSON 内容</Label>
+          <Textarea
+            id="import-json-body"
+            value={rawJson}
+            onChange={(e) => setRawJson(e.target.value)}
+            placeholder='{"schema_version": 1, "name": "...", "nodes": [...]}'
+            rows={9}
+            className="font-mono text-xs"
+          />
+        </div>
+      </div>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onClose}>
+          取消
+        </Button>
+        <Button type="submit" disabled={imp.isPending || !rawJson.trim()}>
+          {imp.isPending && <Spinner />}
+          导入
+        </Button>
+      </DialogFooter>
+    </form>
   )
 }
 
@@ -578,17 +613,46 @@ export function ImportClassesTxtDialog({
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        {open && (
+          <ImportClassesTxtForm
+            taxonomyId={taxonomyId}
+            nodes={nodes}
+            onClose={() => onOpenChange(false)}
+          />
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function ImportClassesTxtForm({
+  taxonomyId,
+  nodes,
+  onClose,
+}: {
+  taxonomyId: number
+  nodes: readonly LabelTaxonomyNode[]
+  onClose: () => void
+}) {
   const [text, setText] = useState("")
   const [parentId, setParentId] = useState<string>("__root__")
   const fileRef = useRef<HTMLInputElement>(null)
   const parentCandidates = validParentOptions(nodes, null)
+  const effectiveParentId =
+    parentId === "__root__" ||
+    parentCandidates.some((n) => String(n.id) === parentId)
+      ? parentId
+      : "__root__"
 
   const imp = useMutation({
     mutationFn: () =>
       importLabelTaxonomyClassesTxt(
         taxonomyId,
         text,
-        parentId === "__root__" ? null : Number(parentId)
+        effectiveParentId === "__root__" ? null : Number(effectiveParentId)
       ),
     onSuccess: (res) => {
       toast.success(`已追加 ${res.added} 个类别`, {
@@ -597,101 +661,92 @@ export function ImportClassesTxtDialog({
             ? `已跳过 ${res.skipped} 个与现有规范名或别名重复的条目。`
             : undefined,
       })
-      setText("")
-      onOpenChange(false)
+      onClose()
     },
     onError: (err) => toast.error("导入失败", { description: err.message }),
   })
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            imp.mutate()
-          }}
-          className="grid gap-4"
-        >
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <FileText className="size-4" />
-              批量导入 classes.txt
-            </DialogTitle>
-            <DialogDescription>
-              每行一个类别规范名，将自动跳过与现有规范名或别名冲突的条目。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-3">
-            <div className="grid gap-1.5">
-              <Label>导入到目标父节点</Label>
-              <Select value={parentId} onValueChange={setParentId}>
-                <SelectTrigger className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__root__">根节点（顶层）</SelectItem>
-                  {parentCandidates.map((n) => (
-                    <SelectItem key={n.id} value={String(n.id)}>
-                      {"　".repeat(n.depth - 1)}
-                      {n.kind === "group" ? "📁 " : "🏷️ "}
-                      {n.name}
-                      {n.display_name ? ` (${n.display_name})` : ""}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="import-txt-body">类别清单</Label>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                onClick={() => fileRef.current?.click()}
-              >
-                <Upload className="size-3.5" />
-                读取文件
-              </Button>
-              <input
-                ref={fileRef}
-                type="file"
-                accept=".txt,.names,text/plain"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0]
-                  e.target.value = ""
-                  if (file) {
-                    void file.text().then(setText)
-                  }
-                }}
-              />
-            </div>
-            <Textarea
-              id="import-txt-body"
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              placeholder={"KeShang\nZang\nMaDian\nLieWen"}
-              rows={7}
-              className="font-mono text-xs"
-            />
-          </div>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-            >
-              取消
-            </Button>
-            <Button type="submit" disabled={imp.isPending || !text.trim()}>
-              {imp.isPending && <Spinner />}
-              追加导入
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        imp.mutate()
+      }}
+      className="grid gap-4"
+    >
+      <DialogHeader>
+        <DialogTitle className="flex items-center gap-2">
+          <FileText className="size-4" />
+          批量导入 classes.txt
+        </DialogTitle>
+        <DialogDescription>
+          每行一个类别规范名，将自动跳过与现有规范名或别名冲突的条目。
+        </DialogDescription>
+      </DialogHeader>
+      <div className="grid gap-3">
+        <div className="grid gap-1.5">
+          <Label>导入到目标父节点</Label>
+          <Select value={effectiveParentId} onValueChange={setParentId}>
+            <SelectTrigger className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__root__">根节点（顶层）</SelectItem>
+              {parentCandidates.map((n) => (
+                <SelectItem key={n.id} value={String(n.id)}>
+                  {"　".repeat(n.depth - 1)}
+                  {n.kind === "group" ? "📁 " : "🏷️ "}
+                  {n.name}
+                  {n.display_name ? ` (${n.display_name})` : ""}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <Label htmlFor="import-txt-body">类别清单</Label>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() => fileRef.current?.click()}
+          >
+            <Upload className="size-3.5" />
+            读取文件
+          </Button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".txt,.names,text/plain"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              e.target.value = ""
+              if (file) {
+                void file.text().then(setText)
+              }
+            }}
+          />
+        </div>
+        <Textarea
+          id="import-txt-body"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder={"KeShang\nZang\nMaDian\nLieWen"}
+          rows={7}
+          className="font-mono text-xs"
+        />
+      </div>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onClose}>
+          取消
+        </Button>
+        <Button type="submit" disabled={imp.isPending || !text.trim()}>
+          {imp.isPending && <Spinner />}
+          追加导入
+        </Button>
+      </DialogFooter>
+    </form>
   )
 }
 
@@ -708,6 +763,30 @@ export function DuplicateTaxonomyDialog({
   onOpenChange: (open: boolean) => void
   onDuplicated: (detail: LabelTaxonomyDetail) => void
 }) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        {open && (
+          <DuplicateTaxonomyForm
+            taxonomy={taxonomy}
+            onClose={() => onOpenChange(false)}
+            onDuplicated={onDuplicated}
+          />
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function DuplicateTaxonomyForm({
+  taxonomy,
+  onClose,
+  onDuplicated,
+}: {
+  taxonomy: LabelTaxonomyDetail
+  onClose: () => void
+  onDuplicated: (detail: LabelTaxonomyDetail) => void
+}) {
   const [name, setName] = useState("")
 
   const dup = useMutation({
@@ -715,56 +794,47 @@ export function DuplicateTaxonomyDialog({
       duplicateLabelTaxonomy(taxonomy.id, name.trim() || undefined),
     onSuccess: (detail) => {
       toast.success(`已复制为“${detail.name}”`)
-      setName("")
-      onOpenChange(false)
+      onClose()
       onDuplicated(detail)
     },
     onError: (err) => toast.error("复制失败", { description: err.message }),
   })
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            dup.mutate()
-          }}
-          className="grid gap-4"
-        >
-          <DialogHeader>
-            <DialogTitle>复制标签体系</DialogTitle>
-            <DialogDescription>
-              完整克隆“{taxonomy.name}”的树形层级、颜色、快捷键、别名与缺陷定义。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-1.5">
-            <Label htmlFor="dup-tax-name">新体系名称（留空自动命名为“{taxonomy.name} 副本”）</Label>
-            <Input
-              id="dup-tax-name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder={`${taxonomy.name} 副本`}
-              maxLength={64}
-              autoFocus
-            />
-          </div>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-            >
-              取消
-            </Button>
-            <Button type="submit" disabled={dup.isPending}>
-              {dup.isPending && <Spinner />}
-              复制
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        dup.mutate()
+      }}
+      className="grid gap-4"
+    >
+      <DialogHeader>
+        <DialogTitle>复制标签体系</DialogTitle>
+        <DialogDescription>
+          完整克隆“{taxonomy.name}”的树形层级、颜色、快捷键、别名与缺陷定义。
+        </DialogDescription>
+      </DialogHeader>
+      <div className="grid gap-1.5">
+        <Label htmlFor="dup-tax-name">新体系名称（留空自动命名为“{taxonomy.name} 副本”）</Label>
+        <Input
+          id="dup-tax-name"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder={`${taxonomy.name} 副本`}
+          maxLength={64}
+          autoFocus
+        />
+      </div>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onClose}>
+          取消
+        </Button>
+        <Button type="submit" disabled={dup.isPending}>
+          {dup.isPending && <Spinner />}
+          复制
+        </Button>
+      </DialogFooter>
+    </form>
   )
 }
 

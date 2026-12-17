@@ -674,42 +674,22 @@ func (s *Service) ListLabels(ctx context.Context, reviewID int64) ([]Label, erro
 }
 
 // ListClasses returns the classes offered when editing boxes: the class
-// list of the model's project when it has one, else the model's class
-// names (without colors).
+// list of the model's project when it has one (resolving live taxonomy colors
+// when not overridden at the project level), else the model's class names.
 func (s *Service) ListClasses(ctx context.Context, reviewID int64) (ClassList, error) {
-	var projectID *int64
-	var ref ModelRef
-	err := s.db.QueryRow(ctx, "SELECT project_id, model_ref FROM reviews WHERE id = $1", reviewID).Scan(&projectID, &ref)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ClassList{}, errReviewNotFound
-	}
+	enriched, err := s.ListClassesEnriched(ctx, reviewID)
 	if err != nil {
 		return ClassList{}, err
 	}
-	if projectID != nil && s.projects != nil {
-		list, err := s.projects.ListClasses(ctx, *projectID)
-		switch {
-		case errors.Is(err, project.ErrNotFound):
-			// Deleted meanwhile: fall back to the model's names.
-		case err != nil:
-			return ClassList{}, err
-		case len(list.Classes) > 0:
-			items := make([]Class, len(list.Classes))
-			for i, c := range list.Classes {
-				items[i] = Class{Name: c.Name, Color: c.Color}
-			}
-			return ClassList{Items: items, Total: len(items), Version: list.Version}, nil
+	items := make([]Class, len(enriched.Items))
+	for i, c := range enriched.Items {
+		color := c.Color
+		if color == "" {
+			color = c.TaxonomyColor
 		}
+		items[i] = Class{Name: c.Name, Color: color}
 	}
-	items := make([]Class, 0, len(ref.ClassNames))
-	seen := map[string]bool{}
-	for _, name := range ref.ClassNames {
-		if name = cleanLabel(name, maxLabelRunes); name != "" && !seen[name] {
-			seen[name] = true
-			items = append(items, Class{Name: name})
-		}
-	}
-	return ClassList{Items: items, Total: len(items), Version: ""}, nil
+	return ClassList{Items: items, Total: len(items), Version: enriched.Version}, nil
 }
 
 // EnrichedClassList extends ClassList with bound label taxonomy metadata for

@@ -184,12 +184,12 @@ func run() error {
 		"token_required", cfg.NodeToken != "", "heartbeat_interval", cfg.NodeHeartbeatInterval.String())
 
 	opts := httpapi.Options{
-		Logger:         log,
-		DB:             db,
-		Storage:        store,
-		StorageNodes:   storageNodes,
-		StartedAt:      startedAt,
-		TrustedProxies: cfg.TrustedProxies,
+		Logger:          log,
+		DB:              db,
+		Storage:         store,
+		StorageNodes:    storageNodes,
+		StartedAt:       startedAt,
+		TrustedProxies:  cfg.TrustedProxies,
 		Datasets:        datasets,
 		Projects:        projects,
 		LabelTaxonomies: labelTaxonomies,

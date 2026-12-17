@@ -115,19 +115,19 @@ type CreateNodeInput struct {
 
 // UpdateNodeInput patches one existing node in a taxonomy.
 type UpdateNodeInput struct {
-	ParentIDSet        bool     `json:"-"`
-	ParentID           *int64   `json:"parent_id,omitempty"`
-	Kind               *string  `json:"kind,omitempty"`
-	Name               *string  `json:"name,omitempty"`
-	DisplayName        *string  `json:"display_name,omitempty"`
-	Color              *string  `json:"color,omitempty"`
-	Hotkey             *string  `json:"hotkey,omitempty"`
+	ParentIDSet        bool      `json:"-"`
+	ParentID           *int64    `json:"parent_id,omitempty"`
+	Kind               *string   `json:"kind,omitempty"`
+	Name               *string   `json:"name,omitempty"`
+	DisplayName        *string   `json:"display_name,omitempty"`
+	Color              *string   `json:"color,omitempty"`
+	Hotkey             *string   `json:"hotkey,omitempty"`
 	Aliases            *[]string `json:"aliases,omitempty"`
-	Description        *string  `json:"description,omitempty"`
-	DistinguishingTips *string  `json:"distinguishing_tips,omitempty"`
-	Archived           *bool    `json:"archived,omitempty"`
-	SortOrder          *int     `json:"sort_order,omitempty"`
-	BaseVersion        *string  `json:"base_version,omitempty"`
+	Description        *string   `json:"description,omitempty"`
+	DistinguishingTips *string   `json:"distinguishing_tips,omitempty"`
+	Archived           *bool     `json:"archived,omitempty"`
+	SortOrder          *int      `json:"sort_order,omitempty"`
+	BaseVersion        *string   `json:"base_version,omitempty"`
 }
 
 // ReplaceNodeInput represents one node in a full-tree save / reorder / import.

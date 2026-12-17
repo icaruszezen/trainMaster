@@ -286,20 +286,20 @@ type build struct {
 	done, total int
 	saved       time.Time
 
-	snaps   []*dataset.Snapshot // by source
-	filter  labelFilter
-	images  []*buildImage // the originals taken, in position order
-	namer   *pathNamer
-	space   spaceGuard
-	dirs    map[string]bool // folders created in the version folder
-	copies  []*buildCopy    // augmented copies inserted, in position order
-	stride  int             // positions per original (1 + copies)
+	snaps      []*dataset.Snapshot // by source
+	filter     labelFilter
+	images     []*buildImage // the originals taken, in position order
+	namer      *pathNamer
+	space      spaceGuard
+	dirs       map[string]bool // folders created in the version folder
+	copies     []*buildCopy    // augmented copies inserted, in position order
+	stride     int             // positions per original (1 + copies)
 	stats      Stats
 	aliasStats map[string]*AliasMappingStat
 	counts     struct{ images, objects, augmented int }
-	perSrc  []int // originals taken per source
-	labels  labelStatsList
-	written int64 // bytes of all stored files
+	perSrc     []int // originals taken per source
+	labels     labelStatsList
+	written    int64 // bytes of all stored files
 
 	crossDevice    map[int]bool // sources on another file system or storage node
 	linkWarned     map[int]bool

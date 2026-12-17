@@ -804,6 +804,16 @@ function SettingsList({ version }: { version: DataVersion }) {
           <span className="text-muted-foreground">无</span>
         )}
       </InfoRow>
+      {(config.apply_aliases ||
+        Object.keys(config.alias_map ?? {}).length > 0) && (
+        <InfoRow label="别名归并">
+          <span className="tabular-nums">
+            已开启（冻结{" "}
+            {formatNumber(Object.keys(config.alias_map ?? {}).length)}{" "}
+            条别名映射）
+          </span>
+        </InfoRow>
+      )}
       <InfoRow label="增强">
         <span className="text-pretty">
           {augmentationText(config.augmentation)}

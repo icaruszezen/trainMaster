@@ -759,13 +759,17 @@ func (s *Service) projectClassColors(ctx context.Context, projectID int64) map[s
 	if s.projects == nil || projectID <= 0 {
 		return out
 	}
-	list, err := s.projects.ListClasses(ctx, projectID)
+	list, err := s.projects.ListClassesEnriched(ctx, projectID)
 	if err != nil {
 		return out
 	}
 	for _, c := range list.Classes {
-		if c.Color != "" {
-			out[c.Name] = c.Color
+		color := c.Color
+		if color == "" {
+			color = c.TaxonomyColor
+		}
+		if color != "" {
+			out[c.Name] = color
 		}
 	}
 	return out

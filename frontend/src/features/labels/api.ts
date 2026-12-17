@@ -204,9 +204,10 @@ export function invalidateLabelTaxonomyCaches(taxonomyId?: number) {
       queryKey: labelTaxonomyKeys.detail(taxonomyId),
     })
   }
-  // 体系元数据变动会实时反映到项目类别、VLM 视觉档案与数据集候选类别中。
+  // 体系元数据变动会实时反映到项目类别、VLM 视觉档案、数据集与审图候选类别中。
   void queryClient.invalidateQueries({ queryKey: projectKeys.all })
   void queryClient.invalidateQueries({ queryKey: datasetKeys.all })
+  void queryClient.invalidateQueries({ queryKey: ["reviews"] })
 }
 
 export async function createLabelTaxonomy(input: CreateTaxonomyInput) {

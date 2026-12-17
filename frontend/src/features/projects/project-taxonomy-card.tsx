@@ -241,103 +241,125 @@ function BindTaxonomyDialog({
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
-  const listQuery = useQuery({ ...labelTaxonomiesQuery(""), enabled: open })
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        {open && (
+          <BindTaxonomyForm
+            projectId={projectId}
+            currentTaxonomyId={currentTaxonomyId}
+            onClose={() => onOpenChange(false)}
+          />
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function BindTaxonomyForm({
+  projectId,
+  currentTaxonomyId,
+  onClose,
+}: {
+  projectId: number
+  currentTaxonomyId: number | null
+  onClose: () => void
+}) {
+  const listQuery = useQuery(labelTaxonomiesQuery(""))
   const items = listQuery.data?.items ?? []
   const [selectedId, setSelectedId] = useState<string>(
     currentTaxonomyId ? String(currentTaxonomyId) : ""
   )
   const [syncNewClasses, setSyncNewClasses] = useState(true)
+  const effectiveSelectedId =
+    listQuery.isPending || items.some((t) => String(t.id) === selectedId)
+      ? selectedId
+      : ""
 
   const bind = useMutation({
     mutationFn: () =>
       bindProjectLabelTaxonomy(
         projectId,
-        selectedId ? Number(selectedId) : null,
+        effectiveSelectedId ? Number(effectiveSelectedId) : null,
         syncNewClasses
       ),
     onSuccess: (p) => {
       toast.success(`已关联标签体系“${p.label_taxonomy_name}”`)
-      onOpenChange(false)
+      onClose()
     },
     onError: (err) => toast.error("关联失败", { description: err.message }),
   })
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>关联标签体系</DialogTitle>
-          <DialogDescription>
-            选择一套标签体系为当前项目提供统一颜色、快捷键、别名映射与缺陷定义。
-          </DialogDescription>
-        </DialogHeader>
-        <div className="grid gap-3 py-1">
-          {items.length === 0 && !listQuery.isPending ? (
-            <div className="rounded-lg border border-dashed p-4 text-center text-sm text-muted-foreground">
-              还没有可用的标签体系，请先前往{" "}
-              <Link
-                to="/annotation/labels"
-                className="font-medium text-primary underline underline-offset-2"
-                onClick={() => onOpenChange(false)}
-              >
-                标签体系
-              </Link>{" "}
-              新建或提取一套。
+    <>
+      <DialogHeader>
+        <DialogTitle>关联标签体系</DialogTitle>
+        <DialogDescription>
+          选择一套标签体系为当前项目提供统一颜色、快捷键、别名映射与缺陷定义。
+        </DialogDescription>
+      </DialogHeader>
+      <div className="grid gap-3 py-1">
+        {items.length === 0 && !listQuery.isPending ? (
+          <div className="rounded-lg border border-dashed p-4 text-center text-sm text-muted-foreground">
+            还没有可用的标签体系，请先前往{" "}
+            <Link
+              to="/annotation/labels"
+              className="font-medium text-primary underline underline-offset-2"
+              onClick={onClose}
+            >
+              标签体系
+            </Link>{" "}
+            新建或提取一套。
+          </div>
+        ) : (
+          <>
+            <div className="grid gap-1.5">
+              <Label>选择标签体系</Label>
+              <Select value={effectiveSelectedId} onValueChange={setSelectedId}>
+                <SelectTrigger className="w-full">
+                  <SelectValue placeholder="请选择一套标签体系" />
+                </SelectTrigger>
+                <SelectContent>
+                  {items.map((t) => (
+                    <SelectItem key={t.id} value={String(t.id)}>
+                      {t.name}（{t.active_class_count} 类）
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
-          ) : (
-            <>
-              <div className="grid gap-1.5">
-                <Label>选择标签体系</Label>
-                <Select value={selectedId} onValueChange={setSelectedId}>
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder="请选择一套标签体系" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {items.map((t) => (
-                      <SelectItem key={t.id} value={String(t.id)}>
-                        {t.name}（{t.active_class_count} 类）
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5 text-sm">
-                <Checkbox
-                  checked={syncNewClasses}
-                  onCheckedChange={(v) => setSyncNewClasses(v === true)}
-                  className="mt-0.5"
-                />
-                <span className="grid gap-0.5">
-                  <span className="font-medium">
-                    将体系中尚未加入的活跃类别追加到项目末尾
-                  </span>
-                  <span className="text-xs text-muted-foreground">
-                    不会调整项目已有类别的顺序，完全保留原有 YOLO 类别编号。
-                  </span>
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5 text-sm">
+              <Checkbox
+                checked={syncNewClasses}
+                onCheckedChange={(v) => setSyncNewClasses(v === true)}
+                className="mt-0.5"
+              />
+              <span className="grid gap-0.5">
+                <span className="font-medium">
+                  将体系中尚未加入的活跃类别追加到项目末尾
                 </span>
-              </label>
-            </>
-          )}
-        </div>
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => onOpenChange(false)}
-          >
-            取消
-          </Button>
-          <Button
-            type="button"
-            disabled={bind.isPending || !selectedId}
-            onClick={() => bind.mutate()}
-          >
-            {bind.isPending && <Spinner />}
-            确认关联
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+                <span className="text-xs text-muted-foreground">
+                  不会调整项目已有类别的顺序，完全保留原有 YOLO 类别编号。
+                </span>
+              </span>
+            </label>
+          </>
+        )}
+      </div>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onClose}>
+          取消
+        </Button>
+        <Button
+          type="button"
+          disabled={bind.isPending || !effectiveSelectedId}
+          onClick={() => bind.mutate()}
+        >
+          {bind.isPending && <Spinner />}
+          确认关联
+        </Button>
+      </DialogFooter>
+    </>
   )
 }
 

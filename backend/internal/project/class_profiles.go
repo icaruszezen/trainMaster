@@ -193,23 +193,24 @@ func (s *Service) ListClassProfiles(ctx context.Context, projectID int64) ([]Cla
 				strings.TrimSpace(p.visualDesc) != "" ||
 				strings.TrimSpace(p.tips) != ""
 		}
-		if !item.HasProfile && taxMeta != nil {
+		if taxMeta != nil {
 			if tm, ok := taxMeta.ByName[c.Name]; ok {
-				hasTaxText := strings.TrimSpace(tm.DisplayName) != "" ||
-					strings.TrimSpace(tm.Description) != "" ||
-					strings.TrimSpace(tm.DistinguishingTips) != ""
-				if hasTaxText {
+				if strings.TrimSpace(item.DisplayName) == "" && strings.TrimSpace(tm.DisplayName) != "" {
 					item.DisplayName = tm.DisplayName
-					item.VisualDescription = tm.Description
-					item.DistinguishingTips = tm.DistinguishingTips
-					item.Source = ClassProfileSourceTaxonomy
-					item.HasProfile = true
 				}
-			}
-		}
-		if item.Color == "" && taxMeta != nil {
-			if tm, ok := taxMeta.ByName[c.Name]; ok && tm.Color != "" {
-				item.Color = tm.Color
+				if !item.HasProfile {
+					hasTaxProfile := strings.TrimSpace(tm.Description) != "" ||
+						strings.TrimSpace(tm.DistinguishingTips) != ""
+					if hasTaxProfile {
+						item.VisualDescription = tm.Description
+						item.DistinguishingTips = tm.DistinguishingTips
+						item.Source = ClassProfileSourceTaxonomy
+						item.HasProfile = true
+					}
+				}
+				if item.Color == "" && tm.Color != "" {
+					item.Color = tm.Color
+				}
 			}
 		}
 		out = append(out, item)

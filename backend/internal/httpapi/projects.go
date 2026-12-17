@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
+	"github.com/icaruszezen/trainmaster/backend/internal/labeltaxonomy"
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
 )
 
@@ -54,6 +55,11 @@ func (s *server) projectError(w http.ResponseWriter, r *http.Request, err error)
 	if errors.As(err, &pe) {
 		status, code := projectErrorStatus(pe.Kind)
 		writeError(w, status, code, pe.Message)
+		return
+	}
+	var le *labeltaxonomy.Error
+	if errors.As(err, &le) {
+		s.labelTaxonomyError(w, r, err)
 		return
 	}
 	s.datasetError(w, r, err)

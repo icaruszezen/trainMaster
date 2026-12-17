@@ -350,9 +350,12 @@ function ClassEditorForm({
             </li>
           )}
           {rows.map((row, index) => {
+            const inheritedTaxonomyColor =
+              row.name.trim() === row.original ? row.taxonomy_color : undefined
             const color = classColor({
               name: row.name.trim(),
               color: row.color,
+              taxonomy_color: inheritedTaxonomyColor,
             })
             const error = rowErrors[index]
             const count = counts.get(row.original ?? row.name.trim())
@@ -416,8 +419,16 @@ function ClassEditorForm({
                           )
                         )
                       }
-                      aria-label="恢复自动配色"
-                      title="恢复自动配色"
+                      aria-label={
+                        inheritedTaxonomyColor
+                          ? "恢复跟随体系配色"
+                          : "恢复自动配色"
+                      }
+                      title={
+                        inheritedTaxonomyColor
+                          ? "恢复跟随体系配色"
+                          : "恢复自动配色"
+                      }
                       className={row.color === "" ? "invisible" : undefined}
                     >
                       <RotateCcw />

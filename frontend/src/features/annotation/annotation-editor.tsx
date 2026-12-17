@@ -213,7 +213,11 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
       ? Boolean(projectClassesQ.data?.strict_mode)
       : Boolean(standaloneTaxonomyQ.data?.strict_mode)
   const datasetLabels = labelsQ.data?.items ?? EMPTY_LABELS
-  const candidateStatus = candidateStatusOf([projectClassesQ, labelsQ])
+  const candidateStatus = candidateStatusOf(
+    activeStandaloneTaxId !== null
+      ? [projectClassesQ, labelsQ, standaloneTaxonomyQ]
+      : [projectClassesQ, labelsQ]
+  )
   const detailQ = useQuery(editorImageQuery(datasetId, imageId))
   const neighborsQ = useQuery(imageNeighborsQuery(datasetId, imageId, filters))
 
@@ -368,6 +372,7 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
           ...doc.objects.map((object) => object.name),
         ],
         shown: shownNames,
+        strictMode,
       }),
     [
       projectClasses,
@@ -376,6 +381,7 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
       activeClass,
       doc.objects,
       shownNames,
+      strictMode,
     ]
   )
   // 候选都读取到之后才记下顺序：第一次记下的就是按目标数排好的顺序，而不是

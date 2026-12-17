@@ -288,6 +288,21 @@ export function formatClassHotkey(hotkey: string) {
   return hotkey.replace(/^Shift\+/i, "⇧")
 }
 
+const PICKER_NON_HOTKEY_KEYS = new Set([
+  "Process",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "Insert",
+  "Delete",
+  "Clear",
+])
+
 /**
  * 类别选择框中按下的类别快捷键（支持 1–9、0 及 Shift+1–9、Shift+0）。
  * 非类别快捷键时返回 null。
@@ -295,7 +310,12 @@ export function formatClassHotkey(hotkey: string) {
 export function pickerHotkey(
   event: Pick<KeyInput, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">
 ): string | null {
-  if (event.ctrlKey || event.metaKey || event.altKey) {
+  if (
+    event.ctrlKey ||
+    event.metaKey ||
+    event.altKey ||
+    PICKER_NON_HOTKEY_KEYS.has(event.key)
+  ) {
     return null
   }
   if (event.shiftKey) {
