@@ -648,6 +648,7 @@ def test_child_main_redirects_noisy_stdout_to_stderr(tmp_path: Path) -> None:
         [sys.executable, "-c", code, str(spec_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=False,
     )
