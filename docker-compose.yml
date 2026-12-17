@@ -69,6 +69,7 @@ x-trainer: &trainer
     TM_EXPORT_TIMEOUT: ${TM_EXPORT_TIMEOUT:-}
     # 审图识别时单张图片（以及加载模型）的时间上限，留空为 5 分钟
     TM_INFERENCE_IMAGE_TIMEOUT: ${TM_INFERENCE_IMAGE_TIMEOUT:-}
+    TM_INFERENCE_IDLE_SECONDS: ${TM_INFERENCE_IDLE_SECONDS:-}
     TM_DATA_DIR: /data
     # 预标注模型权重目录（默认复用共享挂载的 /data/prelabel/models，远程节点可指定本地挂载目录）
     TM_PRELABEL_MODELS_DIR: ${TM_PRELABEL_MODELS_DIR:-/data/prelabel/models}

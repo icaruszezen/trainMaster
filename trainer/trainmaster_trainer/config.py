@@ -37,6 +37,8 @@ MAX_SELF_TEST_TIMEOUT = 86400.0
 DEFAULT_EXPORT_TIMEOUT = 900.0
 # 审图识别时单张图片（以及启动识别进程、加载模型）的时间上限；CPU 上的大模型一张图片也只需要几秒。
 DEFAULT_INFERENCE_IMAGE_TIMEOUT = 300.0
+# 在线推理测试热驻留模型空闲自动卸载释放显存的时长（秒，默认 10 分钟）。
+DEFAULT_INFERENCE_IDLE_SECONDS = 600.0
 MAX_NODE_NAME = 64
 MAX_TOKEN = 256
 
@@ -76,6 +78,7 @@ class Config:
     self_test_timeout: float = DEFAULT_SELF_TEST_TIMEOUT
     export_timeout: float = DEFAULT_EXPORT_TIMEOUT
     inference_image_timeout: float = DEFAULT_INFERENCE_IMAGE_TIMEOUT
+    inference_idle_seconds: float = DEFAULT_INFERENCE_IDLE_SECONDS
     log_level: int = logging.INFO
     # TM_LOG_FILE：日志另外写入这个文件（按大小轮转）。Windows 的计划任务没有 journald 那样收集输出的地方，
     # install.ps1 设置为 <状态目录>\logs\trainer.log。
@@ -316,6 +319,13 @@ def load(
         except ValueError as exc:
             fail("TM_INFERENCE_IMAGE_TIMEOUT", exc)
 
+    inference_idle_seconds = DEFAULT_INFERENCE_IDLE_SECONDS
+    if _clean(env, "TM_INFERENCE_IDLE_SECONDS"):
+        try:
+            inference_idle_seconds = parse_timeout(env["TM_INFERENCE_IDLE_SECONDS"])
+        except ValueError as exc:
+            fail("TM_INFERENCE_IDLE_SECONDS", exc)
+
     service: str | None = None
     if _clean(env, "TM_TRAINER_SERVICE"):
         try:
@@ -372,6 +382,7 @@ def load(
         self_test_timeout=timeout,
         export_timeout=export_timeout,
         inference_image_timeout=inference_image_timeout,
+        inference_idle_seconds=inference_idle_seconds,
         log_level=level,
         log_file=log_file,
         env_file=env_file,

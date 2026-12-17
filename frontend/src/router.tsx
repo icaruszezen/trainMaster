@@ -101,6 +101,9 @@ export const routes: RouteObject[] = [
           ...navItems.map((item): RouteObject => ({
             path: item.path,
             Component: pages[item.id],
+            ...(item.id === "inference"
+              ? { handle: { fullBleed: true } satisfies RouteHandle }
+              : {}),
           })),
           // 模块的子页面。静态路径优先于动态参数，/datasets/versions 仍是数据版本页，
           // /datasets/versions/new 仍是生成数据版本页，/datasets/reviews 仍是模型审图，

@@ -1,5 +1,5 @@
-import { ModulePlaceholder } from "@/components/module-placeholder"
+import { InferenceWorkbench } from "@/features/inference/inference-workbench"
 
 export function InferencePage() {
-  return <ModulePlaceholder moduleId="inference" />
+  return <InferenceWorkbench />
 }

@@ -26,6 +26,7 @@ export type GuideChapterId =
   | "compute"
   | "evaluations"
   | "models"
+  | "inference"
   | "storage"
   | "recycle-bin"
 

@@ -81,8 +81,9 @@ describe("guide paths and contextual help mapping", () => {
 
   it("falls back to quickstart for planned or unknown modules", () => {
     expect(guideChapterForModule("annotation-tasks")).toBe("quickstart")
-    expect(guideChapterForModule("inference")).toBe("quickstart")
+    expect(guideChapterForModule("members")).toBe("quickstart")
     expect(guideChapterForModule(undefined)).toBe("quickstart")
+    expect(guideChapterForModule("inference")).toBe("inference")
     expect(guideChapterForModule("reviews")).toBe("reviews")
     expect(guideChapterForModule("prelabel")).toBe("prelabel")
     expect(guideChapterForModule("ai-pipelines")).toBe("ai-pipelines")

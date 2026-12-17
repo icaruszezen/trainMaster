@@ -21,6 +21,7 @@ import {
   Pencil,
   Rocket,
   Ruler,
+  ScanSearch,
   Search,
   Tags,
   Trash2,
@@ -82,6 +83,7 @@ import {
   ModelEvaluationsCard,
   ModelEvaluationsLink,
 } from "@/features/evaluation/model-evaluation-entry"
+import { inferenceModelPath } from "@/features/inference/api"
 import {
   deleteModelExport,
   isActiveExport,
@@ -256,6 +258,14 @@ function ModelDetail({ id }: { id: number }) {
               )}
               <ReviewWithModelButton model={model} />
               <EvaluateModelButton model={model} />
+              {!model.file_missing && (
+                <Button variant="outline" asChild>
+                  <Link to={inferenceModelPath(model.id)}>
+                    <ScanSearch />
+                    推理测试
+                  </Link>
+                </Button>
+              )}
               <Button
                 variant="outline"
                 onClick={() => actions.download(model, "pt")}

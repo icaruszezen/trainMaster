@@ -21,6 +21,7 @@ const VALID_CHAPTER_IDS = new Set<string>([
   "compute",
   "evaluations",
   "models",
+  "inference",
   "storage",
   "recycle-bin",
 ])
@@ -58,6 +59,7 @@ const MODULE_TO_CHAPTER: Partial<Record<ModuleId, GuideChapterId>> = {
   compute: "compute",
   evaluations: "evaluations",
   models: "models",
+  inference: "inference",
   storage: "storage",
   "recycle-bin": "recycle-bin",
   guide: "quickstart",
