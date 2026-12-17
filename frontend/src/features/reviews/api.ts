@@ -416,12 +416,25 @@ export type ReviewNeighbors = {
   total: number
 }
 
-/** 候选类别：模型所属项目的类别列表，为空时是模型的类别（`color` 为 `""`）。 */
-export type ReviewClass = { name: string; color: string }
+/** 候选类别：模型所属项目的类别列表（含关联标签体系实时元数据），为空时是模型的类别。 */
+export type ReviewClass = {
+  name: string
+  color: string
+  taxonomy_color?: string
+  display_name?: string
+  hotkey?: string
+  aliases?: string[]
+  group_path?: string[]
+  description?: string
+  distinguishing_tips?: string
+  archived?: boolean
+  in_taxonomy?: boolean
+}
 
 export type ReviewClassList = ListResponse<ReviewClass> & {
   /** 项目类别列表的版本；用的是模型的类别时为 `""`。 */
   version: string
+  strict_mode?: boolean
 }
 
 /** 审图标注中的一个类别与它的目标数、图片数。 */

@@ -852,6 +852,9 @@ type createExportRequest struct {
 	// With both, ProjectID wins; other formats ignore them.
 	ProjectID *int64   `json:"project_id"`
 	Classes   []string `json:"classes"`
+	// YOLO with ProjectID: whether bound label taxonomy aliases should be
+	// mapped to canonical class IDs (defaults to true when omitted).
+	ApplyAliases *bool `json:"apply_aliases"`
 	// The versions combined (dataset.VersionSelection): the base version
 	// (default true) and review versions by ID (default none).
 	IncludeBase *bool   `json:"include_base"`
@@ -929,12 +932,14 @@ func (s *server) createDatasetExport(w http.ResponseWriter, r *http.Request) {
 			notFoundMessage(w, "项目不存在")
 			return
 		}
-		classes, err := s.projects.ExportClasses(r.Context(), *req.ProjectID, id)
+		applyAliases := req.ApplyAliases == nil || *req.ApplyAliases
+		classes, aliasMap, err := s.projects.ExportClassesWithAliases(r.Context(), *req.ProjectID, id, applyAliases)
 		if err != nil {
 			s.projectError(w, r, err)
 			return
 		}
 		in.Classes = classes
+		in.AliasMap = aliasMap
 	}
 	t, err := s.datasets.CreateExport(r.Context(), id, in)
 	if err != nil {

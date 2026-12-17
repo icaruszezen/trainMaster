@@ -126,7 +126,8 @@ func TestErrorEnvelopes(t *testing.T) {
 		{"GET", "/api/v1/annotation/tasks", 501, "not_implemented"},
 		{"POST", "/api/v1/annotation/tasks/42/items", 501, "not_implemented"},
 		{"PUT", "/api/v1/annotation/tasks/7", 501, "not_implemented"},
-		{"GET", "/api/v1/annotation/labels", 501, "not_implemented"},
+		// Without a label taxonomy service the label taxonomy routes are not mounted.
+		{"GET", "/api/v1/annotation/labels", 404, "not_found"},
 		// Without an evaluation service the evaluation routes are not mounted.
 		{"GET", "/api/v1/evaluations", 404, "not_found"},
 		{"DELETE", "/api/v1/evaluations/3/report", 404, "not_found"},

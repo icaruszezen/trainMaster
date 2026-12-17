@@ -41,10 +41,11 @@ export type Command =
   | { type: "cycle"; direction: 1 | -1 }
   | { type: "escape" }
   /**
-   * 数字键（下标从 0 开始，0 键是第 10 个候选类别，候选的顺序见
-   * `buildClassOptions`）：有选中的框时修改它的类别，否则切换当前类别。
+   * 类别快捷键：数字键 1–9 / 0（index 0–9）或 Shift+1–9 / Shift+0（index 10–19）。
+   * `hotkey` 为规范键名（如 `"1"`、`"0"`、`"Shift+1"`），有选中的框时修改它的类别，
+   * 否则切换当前类别。
    */
-  | { type: "class"; index: number }
+  | { type: "class"; index: number; hotkey: string }
   /**
    * 打开类别选择框（可搜索）：有选中的框时修改它的类别，否则切换当前类别。
    */
@@ -213,6 +214,14 @@ export function commandForKey(
   if (event.key === "?") {
     return { type: "help" } // 其它键盘布局上的问号
   }
+  const digit = digitIndex(code)
+  if (digit !== null) {
+    const keyNum = digit === 9 ? "0" : String(digit + 1)
+    if (shift) {
+      return { type: "class", index: 10 + digit, hotkey: `Shift+${keyNum}` }
+    }
+    return { type: "class", index: digit, hotkey: keyNum }
+  }
   if (shift) {
     return null
   }
@@ -252,8 +261,7 @@ export function commandForKey(
         return { type: "review", status: "pending" }
     }
   }
-  const index = digitIndex(code)
-  return index === null ? null : { type: "class", index }
+  return null
 }
 
 /** 按住不放时是否重复执行（移动、缩放、撤销可以；切换图片、开关类的不行）。 */
@@ -273,6 +281,52 @@ export function classHotkey(index: number) {
     return null
   }
   return index === 9 ? "0" : String(index + 1)
+}
+
+/** 格式化类别快捷键展示文本（`Shift+1` → `⇧1`）。 */
+export function formatClassHotkey(hotkey: string) {
+  return hotkey.replace(/^Shift\+/i, "⇧")
+}
+
+const PICKER_NON_HOTKEY_KEYS = new Set([
+  "Process",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "Insert",
+  "Delete",
+  "Clear",
+])
+
+/**
+ * 类别选择框中按下的类别快捷键（支持 1–9、0 及 Shift+1–9、Shift+0）。
+ * 非类别快捷键时返回 null。
+ */
+export function pickerHotkey(
+  event: Pick<KeyInput, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">
+): string | null {
+  if (
+    event.ctrlKey ||
+    event.metaKey ||
+    event.altKey ||
+    PICKER_NON_HOTKEY_KEYS.has(event.key)
+  ) {
+    return null
+  }
+  if (event.shiftKey) {
+    const idx = digitIndex(event.code)
+    if (idx === null) return null
+    return `Shift+${idx === 9 ? "0" : String(idx + 1)}`
+  }
+  if (/^[0-9]$/.test(event.key)) {
+    return event.key
+  }
+  return null
 }
 
 /**
@@ -570,9 +624,9 @@ export function shortcutHelp(
       title: "类别与属性",
       items: [
         {
-          keys: ["1 – 9", "0"],
+          keys: ["1 – 9", "0", "Shift+1 – 0"],
           label:
-            "前 10 个候选类别：选中框时修改它的类别，否则切换当前类别；类别选择框中还没有输入时直接选择（名称以数字开头时先输入空格）",
+            "类别快捷键（最多 20 个键位）：标签体系显式绑定的类别优先占用，其余按序自动补齐剩余数字键；选中框时修改类别，否则切换当前类别",
         },
         {
           keys: ["T"],

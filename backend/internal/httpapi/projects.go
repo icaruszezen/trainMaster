@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
+	"github.com/icaruszezen/trainmaster/backend/internal/labeltaxonomy"
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
 )
 
@@ -27,8 +28,14 @@ func (s *server) projectRoutes(r chi.Router) {
 		r.Get("/classes", s.listProjectClasses)
 		r.Put("/classes", s.setProjectClasses)
 		r.Post("/classes", s.addProjectClass)
+		r.Put("/label-taxonomy", s.bindProjectLabelTaxonomy)
+		r.Get("/label-taxonomy/diff", s.getProjectLabelTaxonomyDiff)
+		r.Post("/label-taxonomy/sync", s.syncProjectLabelTaxonomy)
 		r.Get("/class-profiles", s.listProjectClassProfiles)
 		r.Put("/class-profiles", s.upsertProjectClassProfiles)
+		if s.labelTaxonomies != nil {
+			r.Post("/class-profiles/push-to-taxonomy", s.pushProjectClassProfilesToTaxonomy)
+		}
 		if s.prelabel != nil {
 			r.Post("/class-profiles/auto-generate", s.autoGenerateProjectClassProfiles)
 		}
@@ -48,6 +55,11 @@ func (s *server) projectError(w http.ResponseWriter, r *http.Request, err error)
 	if errors.As(err, &pe) {
 		status, code := projectErrorStatus(pe.Kind)
 		writeError(w, status, code, pe.Message)
+		return
+	}
+	var le *labeltaxonomy.Error
+	if errors.As(err, &le) {
+		s.labelTaxonomyError(w, r, err)
 		return
 	}
 	s.datasetError(w, r, err)

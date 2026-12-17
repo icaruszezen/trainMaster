@@ -637,6 +637,32 @@ describe("unlisted labels", () => {
       })
     ).toEqual(["crack", "dirt", "old"])
   })
+
+  it("excludes active taxonomy aliases from ignore_labels while apply_aliases is enabled", () => {
+    const known = mergeKnownUnlisted({}, [
+      { name: "磕伤", other_project: true },
+      { name: "dirt", other_project: true },
+    ])
+    // apply_aliases = true -> pass aliasNames -> 磕伤 is not ignored even if other_project or templateIgnore had it.
+    expect(
+      ignoreLabels({
+        known,
+        choices: { 磕伤: "ignore" },
+        templateIgnore: ["磕伤", "legacy_alias"],
+        classNames: new Set(["KeShang"]),
+        aliasNames: new Set(["磕伤", "legacy_alias"]),
+      })
+    ).toEqual(["dirt"])
+    // apply_aliases = false -> omit aliasNames -> 磕伤 returns to ignore_labels.
+    expect(
+      ignoreLabels({
+        known,
+        choices: { 磕伤: "ignore" },
+        templateIgnore: ["磕伤", "legacy_alias"],
+        classNames: new Set(["KeShang"]),
+      })
+    ).toEqual(["dirt", "legacy_alias", "磕伤"])
+  })
 })
 
 describe("augmentation", () => {
@@ -699,6 +725,7 @@ describe("buildPreviewInput", () => {
         scope: "annotated",
         include_empty: true,
         ignore_labels: ["dirt"],
+        apply_aliases: true,
         augmentation: null,
       },
       errors: {},

@@ -3,6 +3,7 @@ import { useMutation, type UseQueryResult } from "@tanstack/react-query"
 import { Import, ListPlus, Pencil, Plus, Shapes } from "lucide-react"
 import { toast } from "sonner"
 
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -20,6 +21,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty"
+import { Kbd } from "@/components/ui/kbd"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { classColor, colorResolver } from "@/features/annotation/classes"
@@ -39,6 +41,7 @@ import {
   isListConflict,
 } from "@/features/projects/class-editor-dialog"
 import { ProjectClassProfilesCard } from "@/features/projects/class-profiles-card"
+import { ProjectTaxonomyCard } from "@/features/projects/project-taxonomy-card"
 import type { ListResponse } from "@/lib/api"
 import { formatNumber, formatPercent, percentOf } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -168,6 +171,11 @@ export function ProjectClasses({
 
   return (
     <div className="grid grid-cols-1 gap-4">
+      <ProjectTaxonomyCard
+        projectId={projectId}
+        taxonomy={list.taxonomy}
+        hasClasses={list.items.length > 0}
+      />
       {list.items.length === 0 ? (
         <Empty className="border">
           <EmptyHeader className="max-w-md">
@@ -229,6 +237,7 @@ export function ProjectClasses({
                   key={cls.name}
                   id={index}
                   name={cls.name}
+                  cls={cls}
                   color={classColor(cls)}
                   label={labelOf.get(cls.name)}
                   labelsPending={labels.isPending}
@@ -241,7 +250,10 @@ export function ProjectClasses({
       )}
 
       {list.items.length > 0 && (
-        <ProjectClassProfilesCard projectId={projectId} />
+        <ProjectClassProfilesCard
+          projectId={projectId}
+          boundTaxonomyName={list.taxonomy?.name}
+        />
       )}
 
       {labels.error && labels.data === undefined && (
@@ -322,6 +334,8 @@ type DistributionRowProps = {
   /** 类别列表中的行：YOLO 类别编号（列表中的位置，从 0 开始）。 */
   id?: number
   name: string
+  /** 类别的完整元数据（可能含关联标签体系的中文名、快捷键、层级、别名）。 */
+  cls?: ProjectClass
   color: string
   /** 在项目数据集中的分布；没有目标时为 undefined。 */
   label: ProjectLabel | undefined
@@ -339,6 +353,7 @@ type DistributionRowProps = {
 function DistributionRow({
   id,
   name,
+  cls,
   color,
   label,
   labelsPending = false,
@@ -368,9 +383,48 @@ function DistributionRow({
           style={{ backgroundColor: color }}
           aria-hidden
         />
-        <span className="min-w-0 flex-1 truncate text-sm font-medium">
-          {name}
-        </span>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+          <span
+            className={cn(
+              "truncate text-sm font-medium",
+              cls?.archived && "text-muted-foreground line-through"
+            )}
+          >
+            {name}
+          </span>
+          {cls?.display_name && (
+            <span className="truncate text-xs text-muted-foreground">
+              {cls.display_name}
+            </span>
+          )}
+          {cls?.group_path && cls.group_path.length > 0 && (
+            <span className="hidden truncate text-[11px] text-muted-foreground/80 md:inline">
+              {cls.group_path.join(" / ")}
+            </span>
+          )}
+          {cls?.hotkey && (
+            <Kbd className="text-[10px]">
+              {cls.hotkey.replace("Shift+", "⇧")}
+            </Kbd>
+          )}
+          {cls?.aliases && cls.aliases.length > 0 && (
+            <Badge
+              variant="secondary"
+              className="h-4 px-1.5 text-[10px] font-normal"
+              title={`别名：${cls.aliases.join("、")}`}
+            >
+              {cls.aliases.length} 别名
+            </Badge>
+          )}
+          {cls?.archived && (
+            <Badge
+              variant="outline"
+              className="h-4 px-1.5 text-[10px] font-normal text-muted-foreground"
+            >
+              体系已停用
+            </Badge>
+          )}
+        </div>
         {detail !== null ? (
           <>
             <span className="hidden text-xs text-muted-foreground tabular-nums sm:inline">

@@ -144,9 +144,11 @@ type Config struct {
 	// IncludeEmpty takes the images of ScopeAnnotated sources whose
 	// annotation has no objects (negative samples); the other scopes take
 	// the images without objects anyway.
-	IncludeEmpty bool          `json:"include_empty"`
-	IgnoreLabels []string      `json:"ignore_labels"` // labels not in the class list whose objects are dropped; sorted
-	Augmentation *Augmentation `json:"augmentation"`  // nil: none
+	IncludeEmpty bool              `json:"include_empty"`
+	IgnoreLabels []string          `json:"ignore_labels"` // labels not in the class list whose objects are dropped; sorted
+	ApplyAliases bool              `json:"apply_aliases,omitempty"`
+	AliasMap     map[string]string `json:"alias_map,omitempty"` // frozen alias -> canonical class name snapshot
+	Augmentation *Augmentation     `json:"augmentation"`        // nil: none
 }
 
 // SplitConfig is the split of the images, in percent.
@@ -247,16 +249,27 @@ type Compare struct {
 	AnnotationChanged int   `json:"annotation_changed"` // in both, other objects (0 in a preview)
 }
 
+// AliasMappingStat records how many objects/images were canonicalized from an
+// alias to a project class during preview or build (without altering source VOC).
+type AliasMappingStat struct {
+	Alias     string `json:"alias"`
+	Canonical string `json:"canonical"`
+	Objects   int    `json:"objects"`
+	Images    int    `json:"images"`
+}
+
 // Stats describes a ready version.
 type Stats struct {
-	Labels            []LabelStats `json:"labels"`    // the class list, in order; originals only
-	Negatives         SplitCounts  `json:"negatives"` // originals without objects
-	ByFolder          int          `json:"by_folder"` // originals whose split came from their folder
-	Skipped           Skipped      `json:"skipped"`
-	DroppedObjects    int          `json:"dropped_objects"`    // objects of ignored labels removed
-	DegenerateObjects int          `json:"degenerate_objects"` // boxes with no area after clipping, removed
-	Storage           StorageStats `json:"storage"`
-	Compare           *Compare     `json:"compare"` // nil: no earlier ready version
+	Labels             []LabelStats       `json:"labels"`    // the class list, in order; originals only
+	Negatives          SplitCounts        `json:"negatives"` // originals without objects
+	ByFolder           int                `json:"by_folder"` // originals whose split came from their folder
+	Skipped            Skipped            `json:"skipped"`
+	DroppedObjects     int                `json:"dropped_objects"`                // objects of ignored labels removed
+	DegenerateObjects  int                `json:"degenerate_objects"`             // boxes with no area after clipping, removed
+	AliasMappedObjects int                `json:"alias_mapped_objects,omitempty"` // objects canonicalized via taxonomy aliases
+	AliasMappings      []AliasMappingStat `json:"alias_mappings,omitempty"`
+	Storage            StorageStats       `json:"storage"`
+	Compare            *Compare           `json:"compare"` // nil: no earlier ready version
 }
 
 // ---- creating ----
@@ -272,6 +285,10 @@ type CreateInput struct {
 	Scope        string        `json:"scope"` // the default scope of the sources
 	IncludeEmpty bool          `json:"include_empty"`
 	IgnoreLabels []string      `json:"ignore_labels"`
+	// ApplyAliases controls whether bound label taxonomy aliases are mapped to
+	// canonical class names. Nil defaults to true when the project's bound
+	// taxonomy defines applicable aliases.
+	ApplyAliases *bool         `json:"apply_aliases,omitempty"`
 	Augmentation *Augmentation `json:"augmentation"`
 }
 
@@ -287,19 +304,23 @@ type SourceInput struct {
 // Preview is what a version created with an input would contain, counted
 // from the datasets' index.
 type Preview struct {
-	Classes           []Class         `json:"classes"`       // the project's current class list
-	ClassVersion      string          `json:"class_version"` // its version (send it with Create)
-	ImageCount        int             `json:"image_count"`   // originals
-	ObjectCount       int             `json:"object_count"`
-	AugmentedCount    int             `json:"augmented_count"` // estimate
-	Sources           []PreviewSource `json:"sources"`
-	Skipped           Skipped         `json:"skipped"` // Missing, Changed and AugmentSkipped are known only when building
-	DroppedObjects    int             `json:"dropped_objects"`
-	DegenerateObjects int             `json:"degenerate_objects"`
-	Splits            PreviewSplits   `json:"splits"`
-	Labels            []LabelStats    `json:"labels"`          // the class list, in order
-	UnlistedLabels    []UnlistedLabel `json:"unlisted_labels"` // labels of the selection not in the class list, by objects desc, then name
-	Compare           *Compare        `json:"compare"`         // vs the newest ready version of the project
+	Classes            []Class            `json:"classes"`       // the project's current class list
+	ClassVersion       string             `json:"class_version"` // its version (send it with Create)
+	ImageCount         int                `json:"image_count"`   // originals
+	ObjectCount        int                `json:"object_count"`
+	AugmentedCount     int                `json:"augmented_count"` // estimate
+	Sources            []PreviewSource    `json:"sources"`
+	Skipped            Skipped            `json:"skipped"` // Missing, Changed and AugmentSkipped are known only when building
+	DroppedObjects     int                `json:"dropped_objects"`
+	DegenerateObjects  int                `json:"degenerate_objects"`
+	HasTaxonomyAliases bool               `json:"has_taxonomy_aliases,omitempty"`
+	ApplyAliases       bool               `json:"apply_aliases,omitempty"`
+	AliasMappedObjects int                `json:"alias_mapped_objects,omitempty"`
+	AliasMappings      []AliasMappingStat `json:"alias_mappings,omitempty"`
+	Splits             PreviewSplits      `json:"splits"`
+	Labels             []LabelStats       `json:"labels"`          // the class list, in order
+	UnlistedLabels     []UnlistedLabel    `json:"unlisted_labels"` // labels of the selection not in the class list, by objects desc, then name
+	Compare            *Compare           `json:"compare"`         // vs the newest ready version of the project
 }
 
 // PreviewSource is a source with its counts.

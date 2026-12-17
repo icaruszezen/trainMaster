@@ -23,14 +23,16 @@ type querier interface {
 // project_datasets only links projects and datasets in use (the links of
 // one in the recycle bin are kept in recycled_project_datasets).
 const projectSelect = `SELECT p.id, p.name, p.description, p.created_at, p.updated_at,
+		p.label_taxonomy_id, coalesce(lt.name, ''),
 		count(d.id), coalesce(sum(d.image_count), 0), coalesce(sum(d.annotated_count), 0),
 		coalesce(sum(d.empty_count), 0), coalesce(sum(d.invalid_count), 0), coalesce(sum(d.object_count), 0),
 		coalesce(sum(d.total_bytes), 0)::bigint
 	FROM projects p
+	LEFT JOIN label_taxonomies lt ON lt.id = p.label_taxonomy_id
 	LEFT JOIN project_datasets pd ON pd.project_id = p.id
 	LEFT JOIN datasets d ON d.id = pd.dataset_id AND d.deleted_at IS NULL`
 
-const projectGroupBy = ` GROUP BY p.id`
+const projectGroupBy = ` GROUP BY p.id, lt.name`
 
 // projectLive is the condition (on projects p) of a project that is not
 // in the recycle bin. A project goes there only when it is deleted while
@@ -40,7 +42,9 @@ const projectLive = "p.deleted_at IS NULL"
 
 func scanProject(row pgx.Row) (Project, error) {
 	var p Project
-	err := row.Scan(&p.ID, &p.Name, &p.Description, &p.CreatedAt, &p.UpdatedAt, &p.DatasetCount, &p.ImageCount,
+	err := row.Scan(&p.ID, &p.Name, &p.Description, &p.CreatedAt, &p.UpdatedAt,
+		&p.LabelTaxonomyID, &p.LabelTaxonomyName,
+		&p.DatasetCount, &p.ImageCount,
 		&p.AnnotatedCount, &p.EmptyCount, &p.InvalidCount, &p.ObjectCount, &p.TotalBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, errProjectNotFound

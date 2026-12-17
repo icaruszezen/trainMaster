@@ -804,6 +804,16 @@ function SettingsList({ version }: { version: DataVersion }) {
           <span className="text-muted-foreground">无</span>
         )}
       </InfoRow>
+      {(config.apply_aliases ||
+        Object.keys(config.alias_map ?? {}).length > 0) && (
+        <InfoRow label="别名归并">
+          <span className="tabular-nums">
+            已开启（冻结{" "}
+            {formatNumber(Object.keys(config.alias_map ?? {}).length)}{" "}
+            条别名映射）
+          </span>
+        </InfoRow>
+      )}
       <InfoRow label="增强">
         <span className="text-pretty">
           {augmentationText(config.augmentation)}
@@ -816,10 +826,13 @@ function SettingsList({ version }: { version: DataVersion }) {
 function SkippedList({ version }: { version: DataVersion }) {
   const { stats } = version
   const entries = skippedEntries(stats.skipped)
+  const aliasMappings = stats.alias_mappings ?? []
+  const aliasMappedObjects = stats.alias_mapped_objects ?? 0
   if (
     entries.length === 0 &&
     stats.dropped_objects === 0 &&
-    stats.degenerate_objects === 0
+    stats.degenerate_objects === 0 &&
+    aliasMappedObjects === 0
   ) {
     return (
       <p className="text-sm text-muted-foreground">
@@ -830,6 +843,33 @@ function SkippedList({ version }: { version: DataVersion }) {
   const total = skippedTotal(stats.skipped)
   return (
     <div className="grid gap-2">
+      {aliasMappedObjects > 0 && aliasMappings.length > 0 && (
+        <div className="grid gap-1.5 rounded-md border bg-muted/30 p-2.5 text-xs">
+          <p className="font-medium">
+            按标签体系别名归并：{formatNumber(aliasMappedObjects)} 个目标（未改写原始
+            VOC）
+          </p>
+          <ul className="grid gap-1 text-muted-foreground">
+            {aliasMappings.map((m) => (
+              <li
+                key={`${m.alias}->${m.canonical}`}
+                className="flex items-baseline justify-between gap-2"
+              >
+                <span className="min-w-0 truncate">
+                  <span className="font-mono text-foreground">{m.alias}</span>
+                  {" → "}
+                  <span className="font-mono text-foreground">
+                    {m.canonical}
+                  </span>
+                </span>
+                <span className="shrink-0 tabular-nums">
+                  {formatNumber(m.objects)} 框 / {formatNumber(m.images)} 图
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {total > 0 && (
         <p className="text-sm tabular-nums">
           共 {formatNumber(total)} 张图片没有纳入

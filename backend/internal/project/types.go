@@ -27,6 +27,8 @@ type Project struct {
 	// LatestDataVersion is the data version with the highest version
 	// number that is not in the recycle bin; nil without one.
 	LatestDataVersion *DataVersionRef `json:"latest_data_version"`
+	LabelTaxonomyID   *int64          `json:"label_taxonomy_id"`
+	LabelTaxonomyName string          `json:"label_taxonomy_name"`
 	CreatedAt         time.Time       `json:"created_at"`
 	UpdatedAt         time.Time       `json:"updated_at"` // also changes when datasets are added or removed
 }

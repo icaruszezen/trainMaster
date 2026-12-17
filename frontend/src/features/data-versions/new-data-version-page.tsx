@@ -641,12 +641,25 @@ function NewDataVersionForm({
     () => new Set([...classes, ...classList.items].map((cls) => cls.name)),
     [classes, classList.items]
   )
+  // 项目绑定标签体系中可归并到当前项目类别的别名集合。
+  const aliasNames = useMemo(() => {
+    const out = new Set<string>()
+    for (const cls of classList.items) {
+      for (const alias of cls.aliases ?? []) {
+        if (alias && !classNames.has(alias)) {
+          out.add(alias)
+        }
+      }
+    }
+    return out
+  }, [classList.items, classNames])
   const templateIgnore = template?.config.ignore_labels ?? null
   const ignore = ignoreLabels({
     known,
     choices: draft.choices,
     templateIgnore,
     classNames,
+    aliasNames: draft.apply_aliases ? aliasNames : undefined,
   })
   const { input, errors } = buildPreviewInput({
     projectId,
@@ -954,6 +967,9 @@ function NewDataVersionForm({
           <FilterSection
             projectId={projectId}
             annotatedSelected={annotatedSelected}
+            hasTaxonomyAliases={Boolean(
+              lastPreview?.has_taxonomy_aliases ?? aliasNames.size > 0
+            )}
             draft={draft}
             update={update}
             preview={lastPreview}
@@ -1958,6 +1974,7 @@ type UnlistedRow = {
 function FilterSection({
   projectId,
   annotatedSelected,
+  hasTaxonomyAliases,
   draft,
   update,
   preview,
@@ -1969,6 +1986,7 @@ function FilterSection({
   projectId: number
   /** 有选中的数据集参与训练的图片是“仅有标注的图片”（空标注的开关只影响它们）。 */
   annotatedSelected: boolean
+  hasTaxonomyAliases: boolean
   preview: DataVersionPreview | undefined
   ignore: string[]
   templateIgnore: readonly string[] | null
@@ -2026,6 +2044,28 @@ function FilterSection({
           disabled={!annotatedSelected}
         />
       </div>
+
+      {hasTaxonomyAliases && (
+        <div className="flex items-start justify-between gap-4 rounded-lg border p-3">
+          <div className="grid min-w-0 gap-1">
+            <Label htmlFor={`${emptyId}-alias`}>
+              按标签体系别名自动归并
+            </Label>
+            <p className="text-xs text-pretty text-muted-foreground">
+              将标注中的历史别名自动映射为关联标签体系中的规范类别名并冻结映射快照（不改写原始
+              VOC 文件）。
+              {draft.apply_aliases && (preview?.alias_mapped_objects ?? 0) > 0
+                ? `本次预览共归并 ${formatNumber(preview?.alias_mapped_objects ?? 0)} 个目标。`
+                : ""}
+            </p>
+          </div>
+          <Switch
+            id={`${emptyId}-alias`}
+            checked={draft.apply_aliases}
+            onCheckedChange={(apply_aliases) => update({ apply_aliases })}
+          />
+        </div>
+      )}
 
       <div className="grid gap-3">
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">

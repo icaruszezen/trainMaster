@@ -196,6 +196,7 @@ function ObjectDetails({
   // id 不写死：页面上有多份面板（如切换布局时）也不会重复，标签对应各自的控件。
   const id = useId()
   const triggerRef = useRef<HTMLButtonElement>(null)
+  const optionByName = new Map(options.map((o) => [o.name, o]))
   // 框自己的类别总在下拉框中（候选中没有时加在最后）。
   const candidates = options.map((option) => option.name)
   const names = candidates.includes(object.name)
@@ -233,16 +234,24 @@ function ObjectDetails({
               }
             }}
           >
-            {names.map((name) => (
-              <SelectItem key={name} value={name}>
-                <span
-                  className="size-2.5 rounded-sm"
-                  style={{ backgroundColor: colorFor(name) }}
-                  aria-hidden
-                />
-                {name}
-              </SelectItem>
-            ))}
+            {names.map((name) => {
+              const opt = optionByName.get(name)
+              return (
+                <SelectItem key={name} value={name}>
+                  <span
+                    className="size-2.5 rounded-sm"
+                    style={{ backgroundColor: colorFor(name) }}
+                    aria-hidden
+                  />
+                  <span>{name}</span>
+                  {opt?.displayName && (
+                    <span className="text-xs text-muted-foreground">
+                      {opt.displayName}
+                    </span>
+                  )}
+                </SelectItem>
+              )
+            })}
           </SelectContent>
         </Select>
       </div>

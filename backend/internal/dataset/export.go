@@ -48,6 +48,9 @@ type ExportInput struct {
 	// dataset is exported for (see project.Service.ExportClasses) or, for
 	// a dataset in no project, an order given by hand.
 	Classes []string
+	// YOLO optional alias -> canonical class name mapping (from the project's
+	// bound label taxonomy); exact entries in Classes always take precedence.
+	AliasMap map[string]string
 	// Versions selects the versions the download combines (see
 	// VersionSelection); nil is the base version alone.
 	Versions *VersionSelection
@@ -64,6 +67,7 @@ type exportRequest struct {
 	datasetID int64
 	format    string
 	classes   []string
+	aliasMap  map[string]string
 	// The selection: the base, and the review versions newest first.
 	includeBase bool
 	versionIDs  []int64
@@ -141,7 +145,14 @@ func (s *Service) CreateExport(ctx context.Context, datasetID int64, in ExportIn
 		top = exportTop(d.DirName, sv)
 	}
 	now := time.Now()
-	r := exportRequest{datasetID: d.ID, format: format, classes: classes, includeBase: sv.includeBase,
+	var aliasMap map[string]string
+	if format == FormatYOLO && len(in.AliasMap) > 0 {
+		aliasMap = make(map[string]string, len(in.AliasMap))
+		for k, v := range in.AliasMap {
+			aliasMap[k] = v
+		}
+	}
+	r := exportRequest{datasetID: d.ID, format: format, classes: classes, aliasMap: aliasMap, includeBase: sv.includeBase,
 		versionIDs: sv.ids(), top: top, fileName: top + "-" + format + ".zip", expires: now.Add(exportTTL)}
 	token := rand.Text()
 	s.exports.put(token, r, now)
@@ -175,13 +186,14 @@ func exportTop(dirName string, sv selectedVersions) string {
 type Export struct {
 	FileName string
 
-	db      querier
-	root    storagenode.Dir
-	top     string // the folder everything is in: the dataset's folder name (and the versions)
-	format  string
-	classes []string
-	images  []exportImage
-	log     *slog.Logger
+	db       querier
+	root     storagenode.Dir
+	top      string // the folder everything is in: the dataset's folder name (and the versions)
+	format   string
+	classes  []string
+	aliasMap map[string]string
+	images   []exportImage
+	log      *slog.Logger
 
 	// subset: the download has only some of the dataset's images (versions
 	// without the base); allInImages: all the dataset's images are in
@@ -269,7 +281,7 @@ func (s *Service) OpenExport(ctx context.Context, datasetID int64, token string)
 		log = log.With("versions", r.versionIDs, "base", r.includeBase)
 	}
 	return &Export{FileName: r.fileName, db: s.db, root: root, top: r.top, format: r.format, classes: r.classes,
-		images: images, log: log, subset: !r.includeBase, allInImages: allInImages,
+		aliasMap: r.aliasMap, images: images, log: log, subset: !r.includeBase, allInImages: allInImages,
 		entries: map[string]bool{}, loaded: map[int]*vocAnnotation{}}, nil
 }
 
@@ -712,9 +724,17 @@ func (e *Export) writeYOLO(ctx context.Context, zw *zip.Writer) error {
 	}
 	e.reserve(func(img exportImage) string { return ultralyticsLabelPath(prefix + img.Path) }, keepsBaseAnnotation)
 
-	ids := make(map[string]int, len(e.classes))
+	ids := make(map[string]int, len(e.classes)+len(e.aliasMap))
 	for i, name := range e.classes {
 		ids[name] = i
+	}
+	for alias, canonical := range e.aliasMap {
+		if _, exact := ids[alias]; exact {
+			continue
+		}
+		if id, ok := ids[canonical]; ok {
+			ids[alias] = id
+		}
 	}
 	for i, img := range e.images {
 		if err := ctx.Err(); err != nil {

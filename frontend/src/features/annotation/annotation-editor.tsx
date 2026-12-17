@@ -117,6 +117,10 @@ import {
   type DatasetLabel,
   type ImageFilters,
 } from "@/features/datasets/api"
+import {
+  labelTaxonomiesQuery,
+  labelTaxonomyQuery,
+} from "@/features/labels/api"
 import { datasetClassesQuery, type ProjectClass } from "@/features/projects/api"
 import { useMediaQuery } from "@/hooks/use-media-query"
 import { formatNumber } from "@/lib/format"
@@ -124,6 +128,8 @@ import { readPreference, writePreference } from "@/lib/storage"
 
 const classKey = (datasetId: number) =>
   `trainmaster.annotation.class.${datasetId}`
+const standaloneTaxonomyKey = (datasetId: number) =>
+  `trainmaster.annotation.taxonomy.${datasetId}`
 export const lastImageKey = (datasetId: number) =>
   `trainmaster.annotation.last.${datasetId}`
 
@@ -150,12 +156,68 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
   const mod = mac ? "⌘" : "Ctrl"
 
   // 候选类别：数据集所属项目的类别列表（在项目页面中管理）与数据集中已有的
-  // 标签。读取中、读取失败时照样可以画框、输入类别名称，只是候选少一些。
+  // 标签。独立数据集未归属项目（或项目暂无类别）时，允许轻量选用一套标签体系。
   const projectClassesQ = useQuery(datasetClassesQuery(datasetId))
   const labelsQ = useQuery(labelsQuery(datasetId))
-  const projectClasses = projectClassesQ.data?.items ?? EMPTY_CLASSES
+  const serverProjectClasses = projectClassesQ.data?.items ?? EMPTY_CLASSES
+  const canUseStandaloneTaxonomy =
+    projectClassesQ.isSuccess && serverProjectClasses.length === 0
+  const [standaloneTaxId, setStandaloneTaxIdState] = useState<number | null>(
+    () => {
+      const saved = readPreference(standaloneTaxonomyKey(datasetId))
+      const parsed = saved ? Number(saved) : 0
+      return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+    }
+  )
+  const setStandaloneTaxId = (id: number | null) => {
+    setStandaloneTaxIdState(id)
+    writePreference(standaloneTaxonomyKey(datasetId), id !== null ? String(id) : "")
+  }
+  const taxonomiesListQ = useQuery({
+    ...labelTaxonomiesQuery(""),
+    enabled: canUseStandaloneTaxonomy,
+  })
+  const activeStandaloneTaxId =
+    canUseStandaloneTaxonomy &&
+    standaloneTaxId !== null &&
+    (taxonomiesListQ.data?.items.some((t) => t.id === standaloneTaxId) ?? true)
+      ? standaloneTaxId
+      : null
+  const standaloneTaxonomyQ = useQuery({
+    ...labelTaxonomyQuery(activeStandaloneTaxId ?? 0),
+    enabled: activeStandaloneTaxId !== null,
+  })
+  const standaloneClasses = useMemo<ProjectClass[]>(() => {
+    const nodes = standaloneTaxonomyQ.data?.nodes
+    if (!nodes) return EMPTY_CLASSES
+    return nodes
+      .filter((n) => n.kind === "class")
+      .map((n) => ({
+        name: n.name,
+        color: "",
+        taxonomy_color: n.color,
+        display_name: n.display_name,
+        hotkey: n.hotkey,
+        aliases: n.aliases,
+        group_path: n.group_path,
+        description: n.description,
+        distinguishing_tips: n.distinguishing_tips,
+        archived: n.archived,
+        in_taxonomy: true,
+      }))
+  }, [standaloneTaxonomyQ.data])
+  const projectClasses =
+    serverProjectClasses.length > 0 ? serverProjectClasses : standaloneClasses
+  const strictMode =
+    serverProjectClasses.length > 0
+      ? Boolean(projectClassesQ.data?.strict_mode)
+      : Boolean(standaloneTaxonomyQ.data?.strict_mode)
   const datasetLabels = labelsQ.data?.items ?? EMPTY_LABELS
-  const candidateStatus = candidateStatusOf([projectClassesQ, labelsQ])
+  const candidateStatus = candidateStatusOf(
+    activeStandaloneTaxId !== null
+      ? [projectClassesQ, labelsQ, standaloneTaxonomyQ]
+      : [projectClassesQ, labelsQ]
+  )
   const detailQ = useQuery(editorImageQuery(datasetId, imageId))
   const neighborsQ = useQuery(imageNeighborsQuery(datasetId, imageId, filters))
 
@@ -310,6 +372,7 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
           ...doc.objects.map((object) => object.name),
         ],
         shown: shownNames,
+        strictMode,
       }),
     [
       projectClasses,
@@ -318,6 +381,7 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
       activeClass,
       doc.objects,
       shownNames,
+      strictMode,
     ]
   )
   // 候选都读取到之后才记下顺序：第一次记下的就是按目标数排好的顺序，而不是
@@ -438,6 +502,7 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
     classOptions,
     candidateStatus,
     flagUnlisted: projectClasses.length > 0,
+    strictMode,
     activeClass,
     onActiveClassChange: setActiveClass,
     onTypedName: (name: string) =>
@@ -978,6 +1043,15 @@ export function AnnotationEditor({ dataset }: { dataset: Dataset }) {
         onOpenImages={() => setImagesOpen(true)}
         onOpenPanel={() => setPanelOpen(true)}
         mod={mod}
+        standaloneTaxonomy={
+          canUseStandaloneTaxonomy
+            ? {
+                taxonomies: taxonomiesListQ.data?.items ?? [],
+                selectedId: activeStandaloneTaxId,
+                onChange: setStandaloneTaxId,
+              }
+            : null
+        }
       />
 
       <div className="flex min-h-0 flex-1">

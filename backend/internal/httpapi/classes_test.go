@@ -24,7 +24,8 @@ func TestProjectClassesAPI(t *testing.T) {
 		map[string]any{"name": " 划痕 ", "color": "#AABBCC"}, map[string]any{"name": "dent"}}, "base_version": empty.Version}), 200)
 	wantKeys(t, "class", raw["items"].([]any)[0].(map[string]any), "name", "color")
 	list := want[classListResponse](t, e.do("GET", base, nil), 200)
-	if list.Total != 2 || list.Items[0] != (project.Class{Name: "划痕", Color: "#aabbcc"}) || list.Items[1] != (project.Class{Name: "dent"}) ||
+	if list.Total != 2 || list.Items[0].Name != "划痕" || list.Items[0].Color != "#aabbcc" ||
+		list.Items[1].Name != "dent" || list.Items[1].Color != "" ||
 		list.Version != raw["version"] || list.Version == empty.Version {
 		t.Errorf("classes = %+v", list)
 	}
@@ -45,7 +46,7 @@ func TestProjectClassesAPI(t *testing.T) {
 
 	// Adding one class keeps the others.
 	added := want[classListResponse](t, e.do("POST", base, map[string]any{"name": " 孔洞 "}), 200)
-	if added.Total != 3 || added.Items[2] != (project.Class{Name: "孔洞"}) || added.Version == list.Version {
+	if added.Total != 3 || added.Items[2].Name != "孔洞" || added.Items[2].Color != "" || added.Version == list.Version {
 		t.Errorf("added = %+v", added)
 	}
 	if again := want[classListResponse](t, e.do("POST", base, map[string]any{"name": "孔洞", "color": "#123456"}), 200); again.Version != added.Version || again.Total != 3 {

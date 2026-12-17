@@ -463,7 +463,7 @@ func (s *server) listReviewClasses(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	list, err := s.reviews.ListClasses(r.Context(), id)
+	list, err := s.reviews.ListClassesEnriched(r.Context(), id)
 	if err != nil {
 		s.reviewError(w, r, err)
 		return

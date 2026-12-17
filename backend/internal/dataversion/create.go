@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
+	"github.com/icaruszezen/trainmaster/backend/internal/labeltaxonomy"
 	"github.com/icaruszezen/trainmaster/backend/internal/storagenode"
 )
 
@@ -76,13 +77,62 @@ type previewImage struct {
 	objects int
 }
 
+// resolveProjectAliasConfig computes the alias map from the project's bound
+// taxonomy (if any) and resolves whether alias mapping is enabled.
+func resolveProjectAliasConfig(
+	ctx context.Context,
+	q querier,
+	taxID *int64,
+	classes []Class,
+	ignoreLabels []string,
+	applyReq *bool,
+) (hasAliases bool, applyAliases bool, aliasMap map[string]string, err error) {
+	if taxID == nil || len(classes) == 0 {
+		return false, false, nil, nil
+	}
+	meta, err := labeltaxonomy.ResolveMetaWithQuerier(ctx, q, taxID)
+	if err != nil || meta == nil {
+		return false, false, nil, err
+	}
+	names := make([]string, len(classes))
+	for i, c := range classes {
+		names[i] = c.Name
+	}
+	raw := labeltaxonomy.BuildAliasMap(meta, names)
+	if len(raw) == 0 {
+		return false, false, nil, nil
+	}
+	hasAliases = true
+	applyAliases = applyReq == nil || *applyReq
+	if !applyAliases {
+		return true, false, nil, nil
+	}
+	ignored := make(map[string]bool, len(ignoreLabels))
+	for _, l := range ignoreLabels {
+		ignored[l] = true
+	}
+	filtered := make(map[string]string, len(raw))
+	for alias, canonical := range raw {
+		if !ignored[alias] {
+			filtered[alias] = canonical
+		}
+	}
+	if len(filtered) == 0 {
+		filtered = nil
+	}
+	return true, true, filtered, nil
+}
+
 // preview validates req against the database (forCreate: also the class
 // list version) and counts the version it would make from the index. It
 // returns the sources as Create stores them.
 func (s *Service) preview(ctx context.Context, req createRequest, forCreate bool) (Preview, []Source, error) {
-	var classes []Class
-	err := s.db.QueryRow(ctx, "SELECT classes FROM projects WHERE id = $1 AND deleted_at IS NULL", req.projectID).
-		Scan(&classes)
+	var (
+		classes []Class
+		taxID   *int64
+	)
+	err := s.db.QueryRow(ctx, "SELECT classes, label_taxonomy_id FROM projects WHERE id = $1 AND deleted_at IS NULL", req.projectID).
+		Scan(&classes, &taxID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Preview{}, nil, errProjectNotFound
 	}
@@ -105,12 +155,27 @@ func (s *Service) preview(ctx context.Context, req createRequest, forCreate bool
 		return Preview{}, nil, err
 	}
 
+	hasTaxAliases, applyAliases, aliasMap, err := resolveProjectAliasConfig(ctx, s.db, taxID, classes, req.config.IgnoreLabels, req.applyAliases)
+	if err != nil {
+		return Preview{}, nil, err
+	}
+	req.config.ApplyAliases = applyAliases
+	req.config.AliasMap = aliasMap
+
 	filter := newLabelFilter(classes, req.config)
-	p := Preview{Classes: classes, ClassVersion: classVersion(classes), Sources: []PreviewSource{},
-		Labels: []LabelStats{}, UnlistedLabels: []UnlistedLabel{}}
+	p := Preview{
+		Classes:            classes,
+		ClassVersion:       classVersion(classes),
+		HasTaxonomyAliases: hasTaxAliases,
+		ApplyAliases:       applyAliases,
+		Sources:            []PreviewSource{},
+		Labels:             []LabelStats{},
+		UnlistedLabels:     []UnlistedLabel{},
+	}
 	var items []splitItem
 	var taken []previewImage
 	unlisted := map[string]*UnlistedLabel{}
+	aliasStats := map[string]*AliasMappingStat{}
 	for si, src := range sources {
 		snap, err := s.datasets.OpenSnapshot(ctx, src.DatasetID, src.selection(), dataset.SnapshotOptions{IndexOnly: true})
 		if err != nil {
@@ -139,7 +204,7 @@ func (s *Service) preview(ctx context.Context, req createRequest, forCreate bool
 				continue
 			}
 			for name, n := range labels {
-				if !filter.has(name) && n > 0 {
+				if !filter.has(name) && !filter.isMappedAlias(name) && n > 0 {
 					ul := unlisted[name]
 					if ul == nil {
 						ul = &UnlistedLabel{Name: name}
@@ -167,6 +232,15 @@ func (s *Service) preview(ctx context.Context, req createRequest, forCreate bool
 				continue
 			}
 			p.DroppedObjects += r.dropped
+			for alias, cnt := range r.aliasMapped {
+				st := aliasStats[alias]
+				if st == nil {
+					st = &AliasMappingStat{Alias: alias, Canonical: filter.aliases[alias]}
+					aliasStats[alias] = st
+				}
+				st.Objects += cnt
+				st.Images++
+			}
 			items = append(items, splitItem{Source: si, DatasetID: src.DatasetID, RelPath: img.RelPath, Size: img.SizeBytes})
 			taken = append(taken, previewImage{kept: r.kept, objects: r.objects})
 			ps.ImageCount++
@@ -176,6 +250,7 @@ func (s *Service) preview(ctx context.Context, req createRequest, forCreate bool
 		}
 		p.Sources = append(p.Sources, ps)
 	}
+	p.AliasMappedObjects, p.AliasMappings = sortedAliasStats(aliasStats)
 
 	assigned := splitImages(items, req.config.Split)
 	labelStats := newLabelStats(classes)
@@ -375,8 +450,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (DataVersion, erro
 			return err
 		}
 		var classes []Class
+		var taxID *int64
 		var dirName string
-		if version, classes, dirName, err = s.allocateNumber(ctx, tx, vol, req.projectID); err != nil {
+		if version, classes, taxID, dirName, err = s.allocateNumber(ctx, tx, vol, req.projectID); err != nil {
 			return err
 		}
 		if err := checkClasses(classes, req.classVersion); err != nil {
@@ -385,6 +461,13 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (DataVersion, erro
 		if err := checkIgnoredNotClasses(req.config.IgnoreLabels, classes); err != nil {
 			return err
 		}
+		_, applyAliases, aliasMap, err := resolveProjectAliasConfig(ctx, tx, taxID, classes, req.config.IgnoreLabels, req.applyAliases)
+		if err != nil {
+			return err
+		}
+		cfg := req.config
+		cfg.ApplyAliases = applyAliases
+		cfg.AliasMap = aliasMap
 		// The project row is locked by the number: the links cannot change.
 		sources, err := validateNewSources(ctx, tx, req.projectID, req.sources)
 		if err != nil {
@@ -393,7 +476,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (DataVersion, erro
 		return tx.QueryRow(ctx, `INSERT INTO data_versions (project_id, storage_node_id, version, dir_name, note, status, classes,
 				config, sources)
 			VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7, $8) RETURNING id`,
-			req.projectID, activeRef.ID, version, dirName, req.note, classes, req.config, sources).Scan(&id)
+			req.projectID, activeRef.ID, version, dirName, req.note, classes, cfg, sources).Scan(&id)
 	})
 	if err != nil {
 		return DataVersion{}, err
@@ -408,33 +491,34 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (DataVersion, erro
 // transaction (the UPDATE locks the project row until it ends). Numbers
 // whose folder exists on vol (a database restored from an older backup gives
 // them again) are skipped.
-func (s *Service) allocateNumber(ctx context.Context, tx pgx.Tx, vol storagenode.Volume, projectID int64) (int, []Class, string, error) {
+func (s *Service) allocateNumber(ctx context.Context, tx pgx.Tx, vol storagenode.Volume, projectID int64) (int, []Class, *int64, string, error) {
 	for skips := 0; ; skips++ {
 		var version int
 		var classes []Class
+		var taxID *int64
 		err := tx.QueryRow(ctx, `UPDATE projects SET data_version_seq = data_version_seq + 1, updated_at = now()
-			WHERE id = $1 AND deleted_at IS NULL RETURNING data_version_seq, classes`, projectID).Scan(&version, &classes)
+			WHERE id = $1 AND deleted_at IS NULL RETURNING data_version_seq, classes, label_taxonomy_id`, projectID).Scan(&version, &classes, &taxID)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, nil, "", errProjectNotFound
+			return 0, nil, nil, "", errProjectNotFound
 		}
 		if err != nil {
-			return 0, nil, "", err
+			return 0, nil, nil, "", err
 		}
 		dirName := versionDirName(projectID, version)
 		exists, _, err := vol.DirExists(ctx, storagenode.SpaceExports, dirName)
 		if err != nil {
-			return 0, nil, "", fmt.Errorf("check data version folder: %w", err)
+			return 0, nil, nil, "", fmt.Errorf("check data version folder: %w", err)
 		}
 		if !exists {
 			if classes == nil {
 				classes = []Class{}
 			}
-			return version, classes, dirName, nil
+			return version, classes, taxID, dirName, nil
 		}
 		s.log.Warn("data version folder already exists; skipping its number", "project_id", projectID,
 			"version", version, "dir_name", dirName)
 		if skips == maxVersionSkips {
-			return 0, nil, "", newError(ErrConflict, "数据版本文件夹 %s 等已经存在（可能来自备份），请先移走它们", dirName)
+			return 0, nil, nil, "", newError(ErrConflict, "数据版本文件夹 %s 等已经存在（可能来自备份），请先移走它们", dirName)
 		}
 	}
 }

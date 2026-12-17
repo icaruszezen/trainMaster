@@ -3,12 +3,97 @@ import annotationPickerImg from "@/features/guide/assets/annotation-picker.webp"
 import dataVersionDetailImg from "@/features/guide/assets/data-version-detail.webp"
 import dataVersionNewImg from "@/features/guide/assets/data-version-new.webp"
 import dataVersionsListImg from "@/features/guide/assets/data-versions-list.webp"
+import projectDetailImg from "@/features/guide/assets/project-detail.webp"
 import reviewDetailImg from "@/features/guide/assets/review-detail.webp"
 import reviewWorkspaceImg from "@/features/guide/assets/review-workspace.webp"
 import reviewsListImg from "@/features/guide/assets/reviews-list.webp"
 import type { GuideChapter } from "@/features/guide/types"
 
 export const annotationAndReviewChapters: GuideChapter[] = [
+  {
+    id: "labels",
+    groupId: "annotation",
+    title: "标签体系与跨项目口径统一",
+    shortTitle: "标签体系",
+    summary:
+      "位于侧边栏「标注 → 标签体系」，按产品线、工艺或客户维护多套可复用缺陷/目标类别树（1~4 级层级、颜色、20 键位快捷键、别名与判定口径），实现项目软绑定、VLM 视觉档案双向沉淀、标注严格模式以及数据版本/YOLO 导出的非破坏性别名归并。",
+    moduleId: "labels",
+    targetPath: "/annotation/labels",
+    targetLabel: "打开标签体系",
+    keywords: [
+      "标签体系",
+      "缺陷类别",
+      "类别层级",
+      "别名",
+      "别名归并",
+      "快捷键",
+      "Shift+1",
+      "严格模式",
+      "VLM 视觉档案",
+      "classes.txt",
+    ],
+    sections: [
+      {
+        id: "labels-overview",
+        title: "多套标签体系、树形层级与项目软绑定",
+        summary:
+          "每个项目可软绑定一套标签体系并自由勾选子集与独立 YOLO 类别编号；体系的颜色（未覆盖时）、中文显示名、20 键位快捷键、别名与判定要点自动实时继承生效。",
+        figures: [
+          {
+            id: "fig-labels-project-classes",
+            src: projectDetailImg,
+            alt: "项目类别页与标签体系软绑定示意图",
+            caption:
+              "在「标注 → 标签体系」维护跨项目标准体系，或在项目详情「类别」页一键提取/软绑定标签体系并按需增量同步",
+            width: 1600,
+            height: 1000,
+            callouts: [
+              {
+                index: 1,
+                label: "软绑定与增量同步",
+                description:
+                  "体系新增活跃类别不会自动打乱项目已有 YOLO 编号，项目「类别」页会自动提示差异并支持一键勾选追加到末尾。",
+                x: 52.0,
+                y: 28.0,
+                box: { x: 20.0, y: 20.0, width: 64.0, height: 18.0 },
+              },
+            ],
+          },
+        ],
+        steps: [
+          {
+            title: "创建或从现有项目一键提取标签体系",
+            description:
+              "打开「标注 → 标签体系」，可直接新建空白体系、导入完整 JSON，或点击「从项目提取」自动带出已有项目的类别列表、颜色和 VLM 视觉档案，并可选立即绑定回原项目。",
+          },
+          {
+            title: "维护 1~4 级分类树、快捷键与别名",
+            description:
+              "支持建立纯分组目录（group）与可标注类别（class，父类别同样可被标注），配置 20 个零冲突快捷键（1–9、0 与 Shift+1–9、Shift+0）、防冲突别名列表及外观定义/区分要点。",
+          },
+          {
+            title: "项目软绑定与 VLM 视觉档案双向沉淀",
+            description:
+              "项目关联体系后，未手填或未跑 VLM 总结的类别自动继承体系定义；项目中由 VLM 总结完善后的视觉档案可一键「回写沉淀到标签体系」供其它项目共享。",
+          },
+        ],
+        tips: [
+          {
+            variant: "tip",
+            title: "历史别名自动归并不改写原始 VOC 文件",
+            content:
+              "在「生成数据版本」或数据集 YOLO 导出时，默认开启「按标签体系别名自动归并」，可将历史标注中的别名直接归入对应规范类别并冻结映射快照，原始 VOC 文件保持原样不被改写。",
+          },
+          {
+            variant: "note",
+            title: "独立数据集快捷复用与严格标注模式",
+            content:
+              "尚未加入任何项目的独立数据集，可在「标注工作台」顶栏直接临时选用一套标签体系；若在体系上开启「严格标注模式」，标注与审图选择框将禁止自由输入列表外的新类别。",
+          },
+        ],
+      },
+    ],
+  },
   {
     id: "annotation",
     groupId: "annotation",

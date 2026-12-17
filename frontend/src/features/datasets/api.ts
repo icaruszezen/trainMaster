@@ -677,6 +677,8 @@ export type CreateExportInput = {
   project_id?: number
   /** `format` 为 `yolo` 且数据集不属于任何项目时：手动填写的类别顺序。 */
   classes?: string[]
+  /** `format` 为 `yolo` 且使用项目类别顺序时，是否按关联标签体系别名归并（默认 true）。 */
+  apply_aliases?: boolean
 } & Partial<VersionSelection>
 
 // ---- 审图版本 ----

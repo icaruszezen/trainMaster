@@ -307,5 +307,11 @@ describe("findActiveNavItem", () => {
 
   it("returns the group of the active item", () => {
     expect(findActiveNavItem("/annotation/labels")?.group.title).toBe("标注")
+    expect(getNavItem("labels")).toMatchObject({
+      status: "ready",
+      title: "标签体系",
+      path: "/annotation/labels",
+      apiPath: "/api/v1/annotation/labels",
+    })
   })
 })

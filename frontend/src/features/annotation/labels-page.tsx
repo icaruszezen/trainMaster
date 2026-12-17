@@ -1,5 +1,5 @@
-import { ModulePlaceholder } from "@/components/module-placeholder"
+import { LabelsWorkspace } from "@/features/labels/labels-workspace"
 
 export function LabelsPage() {
-  return <ModulePlaceholder moduleId="labels" />
+  return <LabelsWorkspace />
 }

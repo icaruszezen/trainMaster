@@ -24,6 +24,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/hostinfo"
 	"github.com/icaruszezen/trainmaster/backend/internal/httpapi"
 	"github.com/icaruszezen/trainmaster/backend/internal/inference"
+	"github.com/icaruszezen/trainmaster/backend/internal/labeltaxonomy"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
 	"github.com/icaruszezen/trainmaster/backend/internal/pipeline"
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
@@ -112,6 +113,7 @@ func run() error {
 	// the pool closes.
 	models := model.NewService(model.Options{DB: db.Pool, Storage: store, Logger: log})
 	projects := project.NewService(project.Options{DB: db.Pool, Logger: log})
+	labelTaxonomies := labeltaxonomy.NewService(labeltaxonomy.Options{DB: db.Pool, Logger: log})
 	// Data versions (frozen training sets of a project). Start fails the
 	// builds a previous run left (they can be retried), then builds queued
 	// versions one at a time and purges the recycle bin until shutdown; Stop
@@ -198,6 +200,7 @@ func run() error {
 		TrustedProxies:    cfg.TrustedProxies,
 		Datasets:          datasets,
 		Projects:          projects,
+		LabelTaxonomies:   labelTaxonomies,
 		Compute:           computeSvc,
 		Models:            models,
 		Inference:         inferenceSvc,

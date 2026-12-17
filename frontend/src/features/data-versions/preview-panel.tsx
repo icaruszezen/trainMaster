@@ -238,6 +238,36 @@ function PreviewContent({
         </Notice>
       )}
 
+      {(preview.alias_mapped_objects ?? 0) > 0 &&
+        preview.alias_mappings &&
+        preview.alias_mappings.length > 0 && (
+          <div className="grid gap-1.5 rounded-md border bg-muted/30 p-2.5">
+            <h3 className="text-xs font-medium">
+              已按标签体系别名归并（
+              {formatNumber(preview.alias_mapped_objects ?? 0)} 个目标）
+            </h3>
+            <ul className="grid gap-1 text-xs text-muted-foreground">
+              {preview.alias_mappings.map((m) => (
+                <li
+                  key={`${m.alias}->${m.canonical}`}
+                  className="flex items-baseline justify-between gap-2"
+                >
+                  <span className="min-w-0 truncate">
+                    <span className="font-mono text-foreground">{m.alias}</span>
+                    {" → "}
+                    <span className="font-mono text-foreground">
+                      {m.canonical}
+                    </span>
+                  </span>
+                  <span className="shrink-0 tabular-nums">
+                    {formatNumber(m.objects)} 框 / {formatNumber(m.images)} 图
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
       {(skipped.length > 0 ||
         preview.dropped_objects > 0 ||
         preview.degenerate_objects > 0) && (

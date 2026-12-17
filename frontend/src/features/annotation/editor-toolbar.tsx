@@ -34,11 +34,22 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { ToggleGroup } from "@/components/ui/toggle-group"
 import type { SaverState } from "@/features/annotation/autosave"
 import type { ViewOptions } from "@/features/annotation/editor-common"
-import { focusCanvas, type Tool } from "@/features/annotation/shortcuts"
+import {
+  focusCanvas,
+  preventTypeahead,
+  type Tool,
+} from "@/features/annotation/shortcuts"
 import {
   PositionField,
   SaveStatus,
@@ -49,6 +60,7 @@ import {
   ZoomControls,
 } from "@/features/annotation/toolbar-parts"
 import type { DatasetProjectRef } from "@/features/datasets/api"
+import type { LabelTaxonomy } from "@/features/labels/api"
 
 type EditorToolbarProps = {
   datasetId: number
@@ -97,6 +109,12 @@ type EditorToolbarProps = {
   onOpenImages: () => void
   onOpenPanel: () => void
   mod: string
+  /** 独立数据集（未归属项目或所属项目暂无类别）时，支持在工作台轻量选用标签体系。 */
+  standaloneTaxonomy?: {
+    taxonomies: readonly LabelTaxonomy[]
+    selectedId: number | null
+    onChange: (id: number | null) => void
+  } | null
 }
 
 /** 标注工作台顶部的工具栏：图片切换、工具、撤销、缩放、视图设置、保存状态。 */
@@ -252,8 +270,41 @@ export function EditorToolbar(props: EditorToolbarProps) {
         </div>
       </div>
 
-      {/* 第三组：保存状态、更多 */}
+      {/* 第三组：独立数据集标签体系选用、保存状态、更多 */}
       <div className="flex items-center gap-1 md:ml-auto">
+        {props.standaloneTaxonomy &&
+          props.standaloneTaxonomy.taxonomies.length > 0 && (
+            <Select
+              value={
+                props.standaloneTaxonomy.selectedId !== null
+                  ? String(props.standaloneTaxonomy.selectedId)
+                  : "__none__"
+              }
+              onValueChange={(v) =>
+                props.standaloneTaxonomy?.onChange(
+                  v === "__none__" ? null : Number(v)
+                )
+              }
+            >
+              <SelectTrigger
+                size="sm"
+                className="h-7 max-w-44 gap-1 text-xs"
+                title="当前数据集未配置项目类别，可临时选用一套标签体系作为标注候选与快捷键来源"
+                onKeyDown={preventTypeahead}
+              >
+                <Tags className="size-3 shrink-0 text-muted-foreground" />
+                <SelectValue placeholder="选用标签体系" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__none__">不使用标签体系</SelectItem>
+                {props.standaloneTaxonomy.taxonomies.map((t) => (
+                  <SelectItem key={t.id} value={String(t.id)}>
+                    {t.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
         <SaveStatus
           state={props.saveState}
           savedAt={props.savedAt}

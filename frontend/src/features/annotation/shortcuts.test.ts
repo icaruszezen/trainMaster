@@ -10,6 +10,7 @@ import {
   focusCanvas,
   leaveOverlay,
   pickerDigitIndex,
+  pickerHotkey,
   preventTypeahead,
   shortcutHelp,
   shouldIgnoreKey,
@@ -110,20 +111,32 @@ describe("commandForKey", () => {
     ).toBeNull()
   })
 
-  it("maps digits to classes, 0 to the tenth", () => {
+  it("maps digits and Shift+digits to classes (20 slots)", () => {
     expect(commandForKey(key("Digit1"), pc)).toEqual({
       type: "class",
       index: 0,
+      hotkey: "1",
     })
     expect(commandForKey(key("Numpad9"), pc)).toEqual({
       type: "class",
       index: 8,
+      hotkey: "9",
     })
     expect(commandForKey(key("Digit0"), pc)).toEqual({
       type: "class",
       index: 9,
+      hotkey: "0",
     })
-    expect(commandForKey(key("Digit1", { shiftKey: true }), pc)).toBeNull()
+    expect(commandForKey(key("Digit1", { shiftKey: true }), pc)).toEqual({
+      type: "class",
+      index: 10,
+      hotkey: "Shift+1",
+    })
+    expect(commandForKey(key("Numpad0", { shiftKey: true }), pc)).toEqual({
+      type: "class",
+      index: 19,
+      hotkey: "Shift+0",
+    })
   })
 
   it("uses the physical key, whatever the layout or caps lock", () => {
@@ -278,6 +291,7 @@ describe("commandForKey in the review editor", () => {
     expect(commandForKey(key("Digit1"), review)).toEqual({
       type: "class",
       index: 0,
+      hotkey: "1",
     })
     expect(commandForKey(key("KeyC", { shiftKey: true }), review)).toEqual({
       type: "clearAll",
@@ -340,6 +354,40 @@ describe("pickerDigitIndex", () => {
   })
 })
 
+describe("pickerHotkey", () => {
+  const evt = (
+    key: string,
+    code: string,
+    modifiers: Partial<KeyInput> = {}
+  ) => ({
+    key,
+    code,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...modifiers,
+  })
+
+  it("recognizes 1-9, 0 and Shift+1-9, Shift+0", () => {
+    expect(pickerHotkey(evt("1", "Digit1"))).toBe("1")
+    expect(pickerHotkey(evt("0", "Digit0"))).toBe("0")
+    expect(pickerHotkey(evt("!", "Digit1", { shiftKey: true }))).toBe("Shift+1")
+    expect(pickerHotkey(evt(")", "Digit0", { shiftKey: true }))).toBe("Shift+0")
+  })
+
+  it("ignores modifiers, IME Process, and numpad navigation keys", () => {
+    expect(pickerHotkey(evt("1", "Digit1", { ctrlKey: true }))).toBeNull()
+    expect(pickerHotkey(evt("1", "Digit1", { metaKey: true }))).toBeNull()
+    expect(pickerHotkey(evt("1", "Digit1", { altKey: true }))).toBeNull()
+    expect(pickerHotkey(evt("Process", "Digit1", { shiftKey: true }))).toBeNull()
+    expect(
+      pickerHotkey(evt("ArrowDown", "Numpad2", { shiftKey: true }))
+    ).toBeNull()
+    expect(pickerHotkey(evt("End", "Numpad1", { shiftKey: true }))).toBeNull()
+  })
+})
+
 describe("shouldIgnoreKey", () => {
   const event = (code: string, extra: object = {}) => ({
     ...key(code),
@@ -397,6 +445,7 @@ describe("shouldIgnoreKey", () => {
         shouldIgnoreKey(event("Digit1", { key: "1", target: combobox() }), {
           type: "class",
           index: 0,
+          hotkey: "1",
         })
       ).toBe(true)
       // Ctrl+S still saves; keys that type nothing still work.
