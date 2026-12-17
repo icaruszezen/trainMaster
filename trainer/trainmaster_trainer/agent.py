@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import socket
 import sys
@@ -29,6 +30,7 @@ from .backoff import BACKOFF_BASE, BACKOFF_CAP, Backoff
 from .client import ApiError, Client, TransportError
 from .config import Config
 from .environment import EnvironmentDetector, deployment_from, failure_raw, utc_now
+from .inference_worker import InferenceWorker
 from .prelabel import PrelabelServeManager
 from .tasks import TaskWorker
 from .training import DatasetCacheManager, DatasetCachePolicy
@@ -88,6 +90,69 @@ def default_prelabel_serve_manager(agent: Agent) -> PrelabelServeManager:
     )
 
 
+def default_inference_worker(agent: Agent) -> InferenceWorker:
+    """在线推理测试独立热驻留线程：独立客户端与空闲显存回收，不阻塞 TaskWorker。"""
+    cfg = agent.config
+    assert cfg.server_url is not None
+
+    def _pick_device() -> str | None:
+        visible_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+        visible_indices: set[int] | None = None
+        if visible_raw is not None:
+            entries = [e.strip() for e in visible_raw.split(",") if e.strip()]
+            if not entries:
+                return "cpu"
+            if all(e.isdigit() for e in entries):
+                visible_indices = {int(e) for e in entries}
+
+        if agent.prelabel_serve is not None:
+            picked = agent.prelabel_serve.pick_preferred_device()
+            if picked is not None:
+                if visible_indices is None:
+                    return picked
+                if picked.startswith("cuda:") and picked[5:].isdigit():
+                    if int(picked[5:]) in visible_indices:
+                        return picked
+                elif picked == "cpu":
+                    return picked
+        metrics = agent._collect_metrics()
+        gpus = metrics.get("gpus") if isinstance(metrics, dict) else None
+        if not isinstance(gpus, list) or not gpus:
+            return None
+        candidates = [g for g in gpus if isinstance(g, dict) and isinstance(g.get("index"), int)]
+        if visible_indices is not None:
+            candidates = [g for g in candidates if int(g["index"]) in visible_indices]
+        if not candidates:
+            return None
+
+        def _free_bytes(g: dict[str, Any]) -> int:
+            total = g.get("memory_total_bytes")
+            used = g.get("memory_used_bytes")
+            if isinstance(total, (int, float)) and isinstance(used, (int, float)):
+                return max(0, int(total - used))
+            return 0
+
+        occupied = (
+            agent.prelabel_serve.occupied_gpu_indices()
+            if agent.prelabel_serve is not None
+            else set()
+        )
+        unoccupied = [g for g in candidates if int(g["index"]) not in occupied]
+        pool = unoccupied if unoccupied else candidates
+        best = max(pool, key=lambda g: (_free_bytes(g), -int(g["index"])))
+        return f"cuda:{int(best['index'])}"
+
+    return InferenceWorker(
+        client=Client(cfg.server_url, cfg.node_token),
+        node_key=agent.node_key,
+        registration=agent,
+        state_dir=cfg.state_dir,
+        idle_ttl_seconds=cfg.inference_idle_seconds,
+        image_timeout=cfg.inference_image_timeout,
+        device_selector=_pick_device,
+    )
+
+
 def default_task_worker(agent: Agent) -> TaskWorker:
     """任务线程使用自己的客户端（长轮询不占用心跳的连接，停止时互不影响）。"""
     cfg = agent.config
@@ -133,6 +198,7 @@ class Agent:
         hostname: str | None = None,
         task_worker: Callable[[Agent], TaskWorker | None] | None = None,
         prelabel_serve_manager: Callable[[Agent], PrelabelServeManager | None] | None = None,
+        inference_worker: Callable[[Agent], InferenceWorker | None] | None = None,
         wait_slice: float | None = WAIT_SLICE if sys.platform == "win32" else None,
     ) -> None:
         if not config.server_url:
@@ -176,6 +242,13 @@ class Agent:
         else:
             self._prelabel_serve_factory = default_prelabel_serve_manager
         self.prelabel_serve: PrelabelServeManager | None = None
+        if inference_worker is not None:
+            self._inference_worker_factory = inference_worker
+        elif task_worker is not None:
+            self._inference_worker_factory = lambda _agent: None
+        else:
+            self._inference_worker_factory = default_inference_worker
+        self.inference_worker: InferenceWorker | None = None
 
         # registered 与 epoch（每次注册成功加一）由 _registration 保护：任务线程据此等待注册，
         # 收到 unknown_node 时请主循环重新注册（registration_lost）。
@@ -205,6 +278,9 @@ class Agent:
         serve = self.prelabel_serve
         if serve is not None:
             serve.stop()
+        inf = self.inference_worker
+        if inf is not None:
+            inf.stop()
         with self._registration:
             self._registration.notify_all()  # 唤醒等待注册的任务线程
 
@@ -276,6 +352,10 @@ class Agent:
         if serve is not None:
             serve.stop()
             serve.join()
+        inf = self.inference_worker
+        if inf is not None:
+            inf.stop()
+            inf.join()
         thread = self._detect_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=10)
@@ -321,6 +401,15 @@ class Agent:
             else:
                 if self.prelabel_serve is not None:
                     self.prelabel_serve.start()
+        if self.inference_worker is None:
+            try:
+                self.inference_worker = self._inference_worker_factory(self)
+            except Exception:
+                log.exception("cannot create the inference worker")
+                self._inference_worker_factory = lambda agent: None
+            else:
+                if self.inference_worker is not None:
+                    self.inference_worker.start()
         if self.tasks is not None:
             return
         try:
