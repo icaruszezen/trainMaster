@@ -81,6 +81,13 @@ export type Augmentation = {
   only_with_objects: boolean
 }
 
+export type AliasMappingStat = {
+  alias: string
+  canonical: string
+  objects: number
+  images: number
+}
+
 export type DataVersionConfig = {
   split: SplitConfig
   /** 数据集默认的参与训练的图片（各数据集使用的见 {@link DataVersionSource}）。 */
@@ -92,6 +99,10 @@ export type DataVersionConfig = {
    * 标签的图片不纳入。
    */
   ignore_labels: string[]
+  /** 是否按项目绑定标签体系的别名归并到规范名（不改写源 VOC）。 */
+  apply_aliases?: boolean
+  /** 创建时冻结的别名 → 规范名映射快照。 */
+  alias_map?: Record<string, string>
   augmentation: Augmentation | null
 }
 
@@ -178,6 +189,10 @@ export type DataVersionStats = {
   dropped_objects: number
   /** 裁剪到图片范围后没有面积、被去掉的框。 */
   degenerate_objects: number
+  /** 通过标签体系别名自动归并到规范名的目标数。 */
+  alias_mapped_objects?: number
+  /** 按别名统计的归并明细。 */
+  alias_mappings?: AliasMappingStat[]
   storage: {
     linked: number
     copied: number
@@ -251,6 +266,7 @@ export type CreateDataVersionInput = {
   scope: TrainingScope
   include_empty: boolean
   ignore_labels: string[]
+  apply_aliases?: boolean
   augmentation: Augmentation | null
 }
 
@@ -296,6 +312,10 @@ export type DataVersionPreview = {
   skipped: DataVersionSkipped
   dropped_objects: number
   degenerate_objects: number
+  has_taxonomy_aliases?: boolean
+  apply_aliases?: boolean
+  alias_mapped_objects?: number
+  alias_mappings?: AliasMappingStat[]
   splits: Record<Split, PreviewSplit>
   /** 类别列表的顺序：各划分中的目标数与图片数。 */
   labels: DataVersionLabelStats[]

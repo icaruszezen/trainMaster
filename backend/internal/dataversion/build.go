@@ -294,8 +294,9 @@ type build struct {
 	dirs    map[string]bool // folders created in the version folder
 	copies  []*buildCopy    // augmented copies inserted, in position order
 	stride  int             // positions per original (1 + copies)
-	stats   Stats
-	counts  struct{ images, objects, augmented int }
+	stats      Stats
+	aliasStats map[string]*AliasMappingStat
+	counts     struct{ images, objects, augmented int }
 	perSrc  []int // originals taken per source
 	labels  labelStatsList
 	written int64 // bytes of all stored files
@@ -349,7 +350,7 @@ type buildCopy struct {
 func newBuild(s *Service, job buildJob, log *slog.Logger) *build {
 	b := &build{s: s, job: job, log: log, dirs: map[string]bool{},
 		crossDevice: map[int]bool{}, linkWarned: map[int]bool{}, prefetched: map[int]bool{},
-		perSrc: make([]int, len(job.Sources)),
+		perSrc: make([]int, len(job.Sources)), aliasStats: map[string]*AliasMappingStat{},
 		filter: newLabelFilter(job.Classes, job.Config), labels: newLabelStats(job.Classes), stride: 1}
 	if a := job.Config.Augmentation; a != nil {
 		b.stride = 1 + a.Copies
@@ -705,6 +706,15 @@ func (b *build) prepareImage(source int, snap *dataset.Snapshot, img dataset.Sna
 	}
 	b.stats.DroppedObjects += r.dropped
 	b.stats.DegenerateObjects += r.degenerate
+	for alias, cnt := range r.aliasMapped {
+		st := b.aliasStats[alias]
+		if st == nil {
+			st = &AliasMappingStat{Alias: alias, Canonical: b.filter.aliases[alias]}
+			b.aliasStats[alias] = st
+		}
+		st.Objects += cnt
+		st.Images++
+	}
 	return &buildImage{source: source, rel: img.RelPath, sourceSize: fi.Size(), sourceMod: dbTime(fi.ModTime()),
 		width: w, height: h, objects: r.kept, annotation: img.VersionID}, nil
 }
@@ -728,10 +738,10 @@ func readVOC(root storagenode.Dir, rel string) (dataset.VOCFile, error) {
 }
 
 // hasUnlisted reports whether an object has a label neither in the class
-// list nor ignored.
+// list, mapped by alias, nor ignored.
 func (f labelFilter) hasUnlisted(objs []dataset.AnnotationObject) bool {
 	for _, o := range objs {
-		if !f.ignore[o.Name] && !f.has(o.Name) {
+		if !f.ignore[o.Name] && !f.has(o.Name) && !f.isMappedAlias(o.Name) {
 			return true
 		}
 	}
@@ -992,6 +1002,7 @@ func (b *build) finish() error {
 	}
 
 	b.stats.Labels = b.labels.list
+	b.stats.AliasMappedObjects, b.stats.AliasMappings = sortedAliasStats(b.aliasStats)
 	b.stats.Storage.Generated = len(b.copies)
 	for i := range b.job.Sources {
 		b.job.Sources[i].ImageCount = b.perSrc[i]

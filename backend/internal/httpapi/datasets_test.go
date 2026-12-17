@@ -28,6 +28,7 @@ import (
 
 	"github.com/icaruszezen/trainmaster/backend/internal/database/dbtest"
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
+	"github.com/icaruszezen/trainmaster/backend/internal/labeltaxonomy"
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
 	"github.com/icaruszezen/trainmaster/backend/internal/storage"
 )
@@ -49,6 +50,7 @@ func newAPIEnv(t *testing.T, start bool) *apiEnv {
 	log := slog.New(slog.DiscardHandler)
 	svc := dataset.NewService(dataset.Options{DB: db.Pool, Storage: st, Logger: log})
 	projects := project.NewService(project.Options{DB: db.Pool, Logger: log})
+	taxonomies := labeltaxonomy.NewService(labeltaxonomy.Options{DB: db.Pool, Logger: log})
 	if start {
 		ctx, cancel := context.WithCancel(context.Background())
 		if err := svc.Start(ctx); err != nil {
@@ -56,7 +58,8 @@ func newAPIEnv(t *testing.T, start bool) *apiEnv {
 		}
 		t.Cleanup(func() { cancel(); svc.Stop() })
 	}
-	h := NewHandler(Options{Logger: log, DB: fakeDB{}, Storage: st, StartedAt: time.Now(), Datasets: svc, Projects: projects})
+	h := NewHandler(Options{Logger: log, DB: fakeDB{}, Storage: st, StartedAt: time.Now(),
+		Datasets: svc, Projects: projects, LabelTaxonomies: taxonomies})
 	return &apiEnv{h: h, st: st}
 }
 

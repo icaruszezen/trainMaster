@@ -6,6 +6,8 @@ import {
   classNameError,
   colorResolver,
   filterClasses,
+  matchedAliasOf,
+  optionByHotkey,
   unlistedNames,
 } from "@/features/annotation/classes"
 import { labelColor } from "@/features/datasets/label-colors"
@@ -28,8 +30,14 @@ describe("classNameError", () => {
 })
 
 describe("colors", () => {
-  it("uses the set color, else a color from the name", () => {
+  it("uses project color > taxonomy color > auto hash color", () => {
     expect(classColor({ name: "x", color: "#ABCDEF" })).toBe("#abcdef")
+    expect(
+      classColor({ name: "x", color: "#112233", taxonomy_color: "#445566" })
+    ).toBe("#112233")
+    expect(
+      classColor({ name: "x", color: "", taxonomy_color: "#445566" })
+    ).toBe("#445566")
     expect(classColor({ name: "x", color: "" })).toBe(labelColor("x"))
     expect(classColor({ name: "x", color: "red" })).toBe(labelColor("x"))
     const color = colorResolver(classes)
@@ -47,6 +55,17 @@ describe("filterClasses", () => {
     ])
     expect(filterClasses(items, "")).toEqual(items)
     expect(filterClasses(items, "x")).toEqual([])
+  })
+
+  it("matches displayName and aliases case-insensitively", () => {
+    const items = [
+      { name: "KeShang", displayName: "磕伤", aliases: ["撞伤", "KS"] },
+      { name: "Zang", displayName: "脏污", aliases: ["污渍"] },
+    ]
+    expect(filterClasses(items, "ks").map((c) => c.name)).toEqual(["KeShang"])
+    expect(filterClasses(items, "污渍").map((c) => c.name)).toEqual(["Zang"])
+    expect(matchedAliasOf(items[0], "撞伤")).toBe("撞伤")
+    expect(matchedAliasOf(items[0], "KeShang")).toBeNull()
   })
 })
 
@@ -138,5 +157,27 @@ describe("buildClassOptions", () => {
     const labels = [label("a", 1), label("b", 2)]
     buildClassOptions({ projectClasses: [], datasetLabels: labels })
     expect(labels.map((l) => l.name)).toEqual(["a", "b"])
+  })
+
+  it("allocates explicit taxonomy hotkeys first and auto-fills remaining 1-9/0 slots", () => {
+    const options = buildClassOptions({
+      projectClasses: [
+        { name: "A", color: "" },
+        { name: "B", color: "", hotkey: "1" },
+        { name: "C", color: "", hotkey: "Shift+2" },
+        { name: "D", color: "", archived: true, hotkey: "3" },
+        { name: "E", color: "" },
+      ],
+      datasetLabels: [],
+    })
+    expect(options.map((o) => [o.name, o.hotkey])).toEqual([
+      ["A", "2"], // 1 was claimed by explicit B
+      ["B", "1"],
+      ["C", "Shift+2"],
+      ["D", null], // archived does not claim a hotkey
+      ["E", "3"],
+    ])
+    expect(optionByHotkey(options, "Shift+2")?.name).toBe("C")
+    expect(optionByHotkey(options, "1")?.name).toBe("B")
   })
 })

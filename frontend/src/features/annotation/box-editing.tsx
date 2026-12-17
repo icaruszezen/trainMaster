@@ -7,7 +7,10 @@ import { useRef, type Dispatch, type ReactNode, type RefObject } from "react"
 import { toast } from "sonner"
 
 import type { CanvasHandle } from "@/features/annotation/annotation-canvas"
-import type { ClassOption } from "@/features/annotation/classes"
+import {
+  optionByHotkey,
+  type ClassOption,
+} from "@/features/annotation/classes"
 import {
   cycleSelection,
   duplicateBox,
@@ -60,6 +63,8 @@ type BoxEditingOptions = {
   candidateStatus: CandidateStatus | null
   /** 标出不在类别列表中的候选（见 LabelPicker）。 */
   flagUnlisted: boolean
+  /** 严格标注模式：隐藏自由新建类别入口。 */
+  strictMode?: boolean
   activeClass: string | null
   onActiveClassChange: (name: string) => void
   /** 输入了候选中没有的新类别名称。 */
@@ -298,8 +303,8 @@ export function useBoxEditing(options: BoxEditingOptions) {
         }
         return
       case "class": {
-        // 前 10 个候选（顺序见 buildClassOptions）。
-        const option = classOptions[command.index]
+        // 支持 1–9、0 及 Shift+1–9、Shift+0 共 20 个类别键位。
+        const option = optionByHotkey(classOptions, command.hotkey)
         if (!option) {
           if (candidateStatus?.state === "error") {
             const { message, onRetry } = candidateStatus
@@ -319,7 +324,7 @@ export function useBoxEditing(options: BoxEditingOptions) {
             toast.info(
               classOptions.length === 0
                 ? "还没有候选类别：画框后输入类别名称"
-                : `只有 ${formatNumber(classOptions.length)} 个候选类别`
+                : `快捷键 ${command.hotkey} 未绑定类别`
             )
           }
           return
@@ -328,7 +333,10 @@ export function useBoxEditing(options: BoxEditingOptions) {
           relabel(activeObject.uid, option.name)
         } else {
           setActiveClass(option.name)
-          toast(`当前类别：${option.name}`, { duration: 1200 })
+          const label = option.displayName
+            ? `${option.name}（${option.displayName}）`
+            : option.name
+          toast(`当前类别：${label}`, { duration: 1200 })
         }
         return
       }
@@ -408,6 +416,7 @@ export function useBoxEditing(options: BoxEditingOptions) {
       <LabelPicker
         options={classOptions}
         flagUnlisted={options.flagUnlisted}
+        strictMode={options.strictMode}
         current={
           picker.mode === "relabel"
             ? (doc.objects.find((o) => o.uid === picker.uid)?.name ?? null)

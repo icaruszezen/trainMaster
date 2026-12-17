@@ -8,11 +8,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/icaruszezen/trainmaster/backend/internal/labeltaxonomy"
 )
 
 const (
-	ClassProfileSourceManual  = "manual"
-	ClassProfileSourceVLMAuto = "vlm_auto"
+	ClassProfileSourceManual   = "manual"
+	ClassProfileSourceVLMAuto  = "vlm_auto"
+	ClassProfileSourceTaxonomy = "taxonomy"
 
 	maxProfileDisplayRunes = 80
 	maxProfileDescRunes    = 800
@@ -67,6 +70,12 @@ type UpsertClassProfileInput struct {
 // rows and live labeled sample counts across the project's datasets.
 func (s *Service) ListClassProfiles(ctx context.Context, projectID int64) ([]ClassProfile, error) {
 	cl, err := s.ListClasses(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	var taxID *int64
+	_ = s.db.QueryRow(ctx, `SELECT label_taxonomy_id FROM projects WHERE id = $1 AND deleted_at IS NULL`, projectID).Scan(&taxID)
+	taxMeta, err := labeltaxonomy.ResolveMetaWithQuerier(ctx, s.db, taxID)
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +192,25 @@ func (s *Service) ListClassProfiles(ctx context.Context, projectID int64) ([]Cla
 			item.HasProfile = strings.TrimSpace(p.displayName) != "" ||
 				strings.TrimSpace(p.visualDesc) != "" ||
 				strings.TrimSpace(p.tips) != ""
+		}
+		if !item.HasProfile && taxMeta != nil {
+			if tm, ok := taxMeta.ByName[c.Name]; ok {
+				hasTaxText := strings.TrimSpace(tm.DisplayName) != "" ||
+					strings.TrimSpace(tm.Description) != "" ||
+					strings.TrimSpace(tm.DistinguishingTips) != ""
+				if hasTaxText {
+					item.DisplayName = tm.DisplayName
+					item.VisualDescription = tm.Description
+					item.DistinguishingTips = tm.DistinguishingTips
+					item.Source = ClassProfileSourceTaxonomy
+					item.HasProfile = true
+				}
+			}
+		}
+		if item.Color == "" && taxMeta != nil {
+			if tm, ok := taxMeta.ByName[c.Name]; ok && tm.Color != "" {
+				item.Color = tm.Color
+			}
 		}
 		out = append(out, item)
 	}

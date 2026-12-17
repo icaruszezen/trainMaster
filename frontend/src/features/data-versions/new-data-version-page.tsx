@@ -2027,6 +2027,28 @@ function FilterSection({
         />
       </div>
 
+      {preview?.has_taxonomy_aliases && (
+        <div className="flex items-start justify-between gap-4 rounded-lg border p-3">
+          <div className="grid min-w-0 gap-1">
+            <Label htmlFor={`${emptyId}-alias`}>
+              按标签体系别名自动归并
+            </Label>
+            <p className="text-xs text-pretty text-muted-foreground">
+              将标注中的历史别名自动映射为关联标签体系中的规范类别名并冻结映射快照（不改写原始
+              VOC 文件）。
+              {draft.apply_aliases && (preview.alias_mapped_objects ?? 0) > 0
+                ? `本次预览共归并 ${formatNumber(preview.alias_mapped_objects ?? 0)} 个目标。`
+                : ""}
+            </p>
+          </div>
+          <Switch
+            id={`${emptyId}-alias`}
+            checked={draft.apply_aliases}
+            onCheckedChange={(apply_aliases) => update({ apply_aliases })}
+          />
+        </div>
+      )}
+
       <div className="grid gap-3">
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <h3 className="text-sm font-medium">不在类别列表中的标签</h3>

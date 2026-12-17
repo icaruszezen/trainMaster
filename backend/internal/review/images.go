@@ -712,6 +712,57 @@ func (s *Service) ListClasses(ctx context.Context, reviewID int64) (ClassList, e
 	return ClassList{Items: items, Total: len(items), Version: ""}, nil
 }
 
+// EnrichedClassList extends ClassList with bound label taxonomy metadata for
+// the web review editor.
+type EnrichedClassList struct {
+	Items      []project.EnrichedClass `json:"items"`
+	Total      int                     `json:"total"`
+	Version    string                  `json:"version"`
+	StrictMode bool                    `json:"strict_mode,omitempty"`
+	Taxonomy   *project.TaxonomyRef    `json:"taxonomy,omitempty"`
+}
+
+// ListClassesEnriched returns the classes offered when editing boxes in a
+// review, enriched with live taxonomy metadata when its project is bound to one.
+func (s *Service) ListClassesEnriched(ctx context.Context, reviewID int64) (EnrichedClassList, error) {
+	var projectID *int64
+	var ref ModelRef
+	err := s.db.QueryRow(ctx, "SELECT project_id, model_ref FROM reviews WHERE id = $1", reviewID).Scan(&projectID, &ref)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return EnrichedClassList{}, errReviewNotFound
+	}
+	if err != nil {
+		return EnrichedClassList{}, err
+	}
+	if projectID != nil && s.projects != nil {
+		list, err := s.projects.ListClassesEnriched(ctx, *projectID)
+		switch {
+		case errors.Is(err, project.ErrNotFound):
+			// Deleted meanwhile: fall back to the model's names.
+		case err != nil:
+			return EnrichedClassList{}, err
+		case len(list.Classes) > 0:
+			strictMode := list.Taxonomy != nil && list.Taxonomy.StrictMode
+			return EnrichedClassList{
+				Items:      list.Classes,
+				Total:      len(list.Classes),
+				Version:    list.Version,
+				StrictMode: strictMode,
+				Taxonomy:   list.Taxonomy,
+			}, nil
+		}
+	}
+	items := make([]project.EnrichedClass, 0, len(ref.ClassNames))
+	seen := map[string]bool{}
+	for _, name := range ref.ClassNames {
+		if name = cleanLabel(name, maxLabelRunes); name != "" && !seen[name] {
+			seen[name] = true
+			items = append(items, project.EnrichedClass{Name: name})
+		}
+	}
+	return EnrichedClassList{Items: items, Total: len(items), Version: ""}, nil
+}
+
 // imageSource returns the dataset image of a review image.
 func (s *Service) imageSource(ctx context.Context, reviewID, imageID int64) (datasetID, datasetImageID int64, err error) {
 	err = s.db.QueryRow(ctx, "SELECT dataset_id, image_id FROM review_images WHERE id = $1 AND review_id = $2",

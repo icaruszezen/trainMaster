@@ -141,7 +141,8 @@ flowchart LR
 | 模型评估相关接口 | 见第 15 节“模型评估” |
 | 计算资源相关接口（含训练节点的任务接口） | 见下方“计算资源接口” |
 | 回收站相关接口 | 见下方“回收站接口” |
-| `/api/v1/annotation/tasks`、`/api/v1/annotation/labels` 及其子路径 | 预留给规划中的模块，任意方法均返回 `501 not_implemented` |
+| 标签体系相关接口 | `/api/v1/annotation/labels`（多套独立标签体系 CRUD、树形节点管理、JSON/`classes.txt` 导入导出、从现有项目提取）及 `/api/v1/projects/{id}/label-taxonomy*`、`/class-profiles/push-to-taxonomy` |
+| `/api/v1/annotation/tasks` 及其子路径 | 预留给规划中的模块，任意方法均返回 `501 not_implemented` |
 
 `/api/readyz` 示例：
 

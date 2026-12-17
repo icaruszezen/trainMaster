@@ -161,6 +161,8 @@ function project(id: number, name: string): Project {
     latest_model: null,
     data_version_count: 0,
     latest_data_version: null,
+    label_taxonomy_id: null,
+    label_taxonomy_name: "",
     created_at: "2026-10-30T08:00:00Z",
     updated_at: "2026-10-30T08:00:00Z",
   }

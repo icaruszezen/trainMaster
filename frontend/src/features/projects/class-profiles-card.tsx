@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { RefreshCw, Save, Sparkles } from "lucide-react"
+import { RefreshCw, Save, Sparkles, Upload } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -13,6 +13,15 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import {
   Select,
@@ -29,6 +38,7 @@ import {
   autoGenerateProjectClassProfiles,
   projectClassProfilesQuery,
   projectKeys,
+  pushProjectClassProfilesToTaxonomy,
   upsertProjectClassProfiles,
   type ProjectClassProfile,
   type UpsertClassProfileInput,
@@ -49,6 +59,8 @@ type ProjectClassProfilesCardProps = {
   vlmPresetId?: number | null
   /** 可选：外部已输入的工件场景描述，传给 VLM 总结更精准。 */
   objectContext?: string
+  /** 可选：项目当前绑定的标签体系名称（设置后开启“回写沉淀到标签体系”按钮）。 */
+  boundTaxonomyName?: string
   compact?: boolean
 }
 
@@ -57,6 +69,7 @@ export function ProjectClassProfilesCard({
   filterClassNames,
   vlmPresetId,
   objectContext,
+  boundTaxonomyName,
   compact = false,
 }: ProjectClassProfilesCardProps) {
   const qc = useQueryClient()
@@ -73,6 +86,8 @@ export function ProjectClassProfilesCard({
     overrides: Record<string, DraftProfile>
   }>({ projectId, overrides: {} })
   const [singleBusyClass, setSingleBusyClass] = useState<string | null>(null)
+  const [pushDialogOpen, setPushDialogOpen] = useState(false)
+  const [pushOverwrite, setPushOverwrite] = useState(false)
 
   const profiles = useMemo(
     () => profilesQuery.data?.items ?? [],
@@ -85,6 +100,30 @@ export function ProjectClassProfilesCard({
         : profiles,
     [profiles, filterClassNames]
   )
+
+  const pushMutation = useMutation({
+    mutationFn: () =>
+      pushProjectClassProfilesToTaxonomy(projectId, {
+        class_names: visibleProfiles
+          .filter((p) => p.has_profile && p.source !== "taxonomy")
+          .map((p) => p.class_name),
+        overwrite: pushOverwrite,
+      }),
+    onSuccess: (res) => {
+      toast.success(`已回写 ${res.updated} 个类别的视觉档案到标签体系`, {
+        description:
+          res.skipped > 0
+            ? `另有 ${res.skipped} 个类别无需更新或未在体系中匹配。`
+            : undefined,
+      })
+      setPushDialogOpen(false)
+    },
+    onError: (err) => {
+      toast.error("回写标签体系失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    },
+  })
 
   const activeOverrides = useMemo(
     () => (draftState.projectId === projectId ? draftState.overrides : {}),
@@ -252,6 +291,9 @@ export function ProjectClassProfilesCard({
   const labeledCount = visibleProfiles.filter(
     (p) => p.labeled_object_count > 0
   ).length
+  const pushableCount = visibleProfiles.filter(
+    (p) => p.has_profile && p.source !== "taxonomy"
+  ).length
   const vlmPresets = vlmPresetsQuery.data?.items ?? []
 
   return (
@@ -313,6 +355,25 @@ export function ProjectClassProfilesCard({
             )}
             AI 总结全部有标注类别
           </Button>
+          {boundTaxonomyName && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={pushMutation.isPending || pushableCount === 0 || dirty}
+              title={
+                dirty
+                  ? "请先保存当前未保存的修改再回写"
+                  : pushableCount === 0
+                    ? "当前暂无项目级手动或 VLM 总结档案可回写"
+                    : `将本项目的视觉档案回写沉淀到“${boundTaxonomyName}”`
+              }
+              onClick={() => setPushDialogOpen(true)}
+            >
+              <Upload className="size-3.5" />
+              回写沉淀到标签体系
+            </Button>
+          )}
           <Button
             type="button"
             size="sm"
@@ -360,13 +421,19 @@ export function ProjectClassProfilesCard({
                   {p.has_profile ? (
                     <Badge
                       variant={
-                        p.source === "vlm_auto" ? "secondary" : "outline"
+                        p.source === "vlm_auto"
+                          ? "secondary"
+                          : p.source === "taxonomy"
+                            ? "secondary"
+                            : "outline"
                       }
                       className="text-[11px]"
                     >
                       {p.source === "vlm_auto"
                         ? `VLM 自动总结（${p.sample_count} 样本）`
-                        : "手动定义"}
+                        : p.source === "taxonomy"
+                          ? "继承自标签体系"
+                          : "手动定义"}
                     </Badge>
                   ) : (
                     <Badge variant="outline" className="text-[11px] text-amber-600 border-amber-300">
@@ -441,6 +508,50 @@ export function ProjectClassProfilesCard({
           )
         })}
       </CardContent>
+      {boundTaxonomyName && (
+        <Dialog open={pushDialogOpen} onOpenChange={setPushDialogOpen}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>回写视觉档案到标签体系</DialogTitle>
+              <DialogDescription>
+                将本项目中已保存的 {pushableCount} 个手动 / VLM
+                自动总结视觉档案（中文显示名、外观描述与区分要点）沉淀回标签体系“
+                {boundTaxonomyName}”，供其它关联项目直接复用。
+              </DialogDescription>
+            </DialogHeader>
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5 text-sm">
+              <Checkbox
+                checked={pushOverwrite}
+                onCheckedChange={(v) => setPushOverwrite(v === true)}
+                className="mt-0.5"
+              />
+              <span className="grid gap-0.5">
+                <span className="font-medium">覆盖体系中已有文案</span>
+                <span className="text-xs text-muted-foreground">
+                  不勾选时仅填充标签体系里留空的字段，避免覆盖已有标准规范。
+                </span>
+              </span>
+            </label>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setPushDialogOpen(false)}
+              >
+                取消
+              </Button>
+              <Button
+                type="button"
+                disabled={pushMutation.isPending}
+                onClick={() => pushMutation.mutate()}
+              >
+                {pushMutation.isPending && <Spinner />}
+                确认回写
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
     </Card>
   )
 }

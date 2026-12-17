@@ -31,6 +31,7 @@ type createRequest struct {
 	note         string // Create only
 	classVersion string // Create only
 	sources      []SourceInput
+	applyAliases *bool
 	config       Config
 	methods      []augment.Method // the normalized augmentation methods (nil: none)
 }
@@ -40,7 +41,7 @@ type createRequest struct {
 // de-duplicated and sorted, augmentation methods in display order. It does
 // not read the database.
 func normalizeInput(in CreateInput, forCreate bool) (createRequest, error) {
-	req := createRequest{projectID: in.ProjectID, classVersion: in.ClassVersion}
+	req := createRequest{projectID: in.ProjectID, classVersion: in.ClassVersion, applyAliases: in.ApplyAliases}
 	if in.ProjectID <= 0 {
 		return req, errProjectNotFound
 	}

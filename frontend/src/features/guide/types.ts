@@ -14,6 +14,7 @@ export type GuideChapterId =
   | "projects"
   | "datasets"
   | "annotation"
+  | "labels"
   | "prelabel"
   | "ai-pipelines"
   | "model-cicd"

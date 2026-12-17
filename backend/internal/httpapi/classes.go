@@ -14,12 +14,17 @@ import (
 // classListResponse is a project's class list: a List of classes with the
 // version of the list, which a replacement names as its base_version.
 type classListResponse struct {
-	List[project.Class]
-	Version string `json:"version"`
+	List[project.EnrichedClass]
+	Version  string               `json:"version"`
+	Taxonomy *project.TaxonomyRef `json:"taxonomy,omitempty"`
 }
 
-func newClassListResponse(l project.ClassList) classListResponse {
-	return classListResponse{List: NewList(l.Classes, len(l.Classes)), Version: l.Version}
+func newClassListResponse(l project.EnrichedClassList) classListResponse {
+	return classListResponse{
+		List:     NewList(l.Classes, len(l.Classes)),
+		Version:  l.Version,
+		Taxonomy: l.Taxonomy,
+	}
 }
 
 func (s *server) listProjectClasses(w http.ResponseWriter, r *http.Request) {
@@ -27,7 +32,7 @@ func (s *server) listProjectClasses(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	list, err := s.projects.ListClasses(r.Context(), id)
+	list, err := s.projects.ListClassesEnriched(r.Context(), id)
 	if err != nil {
 		s.projectError(w, r, err)
 		return
@@ -55,7 +60,11 @@ func (s *server) setProjectClasses(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, codeValidationFailed, "缺少 classes（类别列表，清空时为 []）")
 		return
 	}
-	list, err := s.projects.SetClasses(r.Context(), id, *req.Classes, req.BaseVersion)
+	if _, err := s.projects.SetClasses(r.Context(), id, *req.Classes, req.BaseVersion); err != nil {
+		s.projectError(w, r, err)
+		return
+	}
+	list, err := s.projects.ListClassesEnriched(r.Context(), id)
 	if err != nil {
 		s.projectError(w, r, err)
 		return
@@ -83,7 +92,11 @@ func (s *server) addProjectClass(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, codeValidationFailed, "缺少 name（类别名称）")
 		return
 	}
-	list, err := s.projects.AddClass(r.Context(), id, project.Class{Name: *req.Name, Color: req.Color})
+	if _, err := s.projects.AddClass(r.Context(), id, project.Class{Name: *req.Name, Color: req.Color}); err != nil {
+		s.projectError(w, r, err)
+		return
+	}
+	list, err := s.projects.ListClassesEnriched(r.Context(), id)
 	if err != nil {
 		s.projectError(w, r, err)
 		return
@@ -91,20 +104,101 @@ func (s *server) addProjectClass(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, newClassListResponse(list))
 }
 
+type datasetClassesResponse struct {
+	List[project.EnrichedClass]
+	StrictMode bool `json:"strict_mode,omitempty"`
+}
+
 // listDatasetClasses lists the classes of the dataset's projects, merged
-// (project.Service.DatasetClasses). It has no version: the lists are
-// edited per project.
+// with live label taxonomy metadata (project.Service.DatasetClassesEnriched).
 func (s *server) listDatasetClasses(w http.ResponseWriter, r *http.Request) {
 	id, _, ok := datasetIDs(w, r, "")
 	if !ok {
 		return
 	}
-	items, err := s.projects.DatasetClasses(r.Context(), id)
+	res, err := s.projects.DatasetClassesEnriched(r.Context(), id)
 	if err != nil {
 		s.projectError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, NewList(items, len(items)))
+	writeJSON(w, http.StatusOK, datasetClassesResponse{
+		List:       NewList(res.Classes, len(res.Classes)),
+		StrictMode: res.StrictMode,
+	})
+}
+
+type bindProjectTaxonomyRequest struct {
+	TaxonomyID     *int64 `json:"taxonomy_id"`
+	SyncNewClasses bool   `json:"sync_new_classes,omitempty"`
+}
+
+func (s *server) bindProjectLabelTaxonomy(w http.ResponseWriter, r *http.Request) {
+	id, ok := projectID(w, r)
+	if !ok {
+		return
+	}
+	var req bindProjectTaxonomyRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	p, err := s.projects.BindTaxonomy(r.Context(), id, req.TaxonomyID, req.SyncNewClasses)
+	if err != nil {
+		s.projectError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *server) getProjectLabelTaxonomyDiff(w http.ResponseWriter, r *http.Request) {
+	id, ok := projectID(w, r)
+	if !ok {
+		return
+	}
+	diff, err := s.projects.TaxonomySyncDiff(r.Context(), id)
+	if err != nil {
+		s.projectError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, diff)
+}
+
+func (s *server) syncProjectLabelTaxonomy(w http.ResponseWriter, r *http.Request) {
+	id, ok := projectID(w, r)
+	if !ok {
+		return
+	}
+	var req project.SyncFromTaxonomyInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	list, err := s.projects.SyncFromTaxonomy(r.Context(), id, req)
+	if err != nil {
+		s.projectError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, newClassListResponse(list))
+}
+
+type pushClassProfilesToTaxonomyRequest struct {
+	ClassNames []string `json:"class_names,omitempty"`
+	Overwrite  bool     `json:"overwrite,omitempty"`
+}
+
+func (s *server) pushProjectClassProfilesToTaxonomy(w http.ResponseWriter, r *http.Request) {
+	id, ok := projectID(w, r)
+	if !ok {
+		return
+	}
+	var req pushClassProfilesToTaxonomyRequest
+	if !decodeOptionalJSON(w, r, &req) {
+		return
+	}
+	res, err := s.projects.PushClassProfilesToTaxonomy(r.Context(), id, s.labelTaxonomies, req.ClassNames, req.Overwrite)
+	if err != nil {
+		s.projectError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *server) listProjectClassProfiles(w http.ResponseWriter, r *http.Request) {

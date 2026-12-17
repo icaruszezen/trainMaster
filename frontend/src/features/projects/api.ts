@@ -68,6 +68,10 @@ export type Project = {
   data_version_count: number
   /** 没有数据版本时为 null。 */
   latest_data_version: ProjectLatestDataVersion | null
+  /** 软绑定的标签体系 ID，未绑定时为 null。 */
+  label_taxonomy_id: number | null
+  /** 软绑定的标签体系名称，未绑定时为空字符串。 */
+  label_taxonomy_name: string
   created_at: string
   /** 修改信息、增减数据集时更新。 */
   updated_at: string
@@ -82,17 +86,45 @@ export type ProjectLabel = {
   dataset_count: number
 }
 
+/** 项目关联的标签体系摘要。 */
+export type ProjectTaxonomyRef = {
+  id: number
+  name: string
+  strict_mode: boolean
+}
+
 /**
  * 项目类别列表中的一个类别。列表的顺序就是训练时 YOLO 的类别编号（第 1 个
- * 为 0）。`color` 为 `#rrggbb`，`""` 表示按名称自动配色。
+ * 为 0）。`color` 为项目级自定义覆盖色（`""` 表示继承体系颜色或按名自动配色）；
+ * 其余可选字段来自关联标签体系的实时元数据。
  */
-export type ProjectClass = { name: string; color: string }
+export type ProjectClass = {
+  name: string
+  color: string
+  taxonomy_color?: string
+  display_name?: string
+  hotkey?: string
+  aliases?: string[]
+  group_path?: string[]
+  description?: string
+  distinguishing_tips?: string
+  archived?: boolean
+  in_taxonomy?: boolean
+}
 
 /**
  * 类别列表接口的响应。`version` 标识列表的内容（不透明的字符串，空列表也有），
  * 整体替换时作为 `base_version` 带上，列表已被别人修改时返回 409 `conflict`。
  */
-export type ProjectClassList = ListResponse<ProjectClass> & { version: string }
+export type ProjectClassList = ListResponse<ProjectClass> & {
+  version: string
+  taxonomy?: ProjectTaxonomyRef | null
+}
+
+/** 数据集标注候选类别响应（合并所属各项目类别及关联标签体系元数据）。 */
+export type DatasetClassList = ListResponse<ProjectClass> & {
+  strict_mode?: boolean
+}
 
 const BASE = "/api/v1/projects"
 
@@ -111,6 +143,8 @@ export const projectKeys = {
   datasets: (id: number) => [...projectKeys.detail(id), "datasets"] as const,
   labels: (id: number) => [...projectKeys.detail(id), "labels"] as const,
   classes: (id: number) => [...projectKeys.detail(id), "classes"] as const,
+  taxonomyDiff: (id: number) =>
+    [...projectKeys.detail(id), "taxonomy-diff"] as const,
   classProfiles: (id: number) =>
     [...projectKeys.detail(id), "class-profiles"] as const,
 }
@@ -171,10 +205,9 @@ export function datasetClassesQuery(datasetId: number) {
   return queryOptions({
     queryKey: datasetKeys.classes(datasetId),
     queryFn: ({ signal }) =>
-      apiGet<ListResponse<ProjectClass>>(
-        `/api/v1/datasets/${datasetId}/classes`,
-        { signal }
-      ),
+      apiGet<DatasetClassList>(`/api/v1/datasets/${datasetId}/classes`, {
+        signal,
+      }),
   })
 }
 
@@ -212,6 +245,9 @@ export function addProjectClass(id: number, name: string, color = "") {
 export function cacheProjectClasses(id: number, list: ProjectClassList) {
   queryClient.setQueryData(projectKeys.classes(id), list)
   invalidateDatasetClasses()
+  void queryClient.invalidateQueries({
+    queryKey: projectKeys.taxonomyDiff(id),
+  })
   void queryClient.invalidateQueries({
     queryKey: projectKeys.classProfiles(id),
   })
@@ -347,7 +383,7 @@ export type ProjectClassProfile = {
   display_name: string
   visual_description: string
   distinguishing_tips: string
-  source: "manual" | "vlm_auto"
+  source: "manual" | "vlm_auto" | "taxonomy"
   sample_count: number
   sample_refs: ProjectClassProfileSampleRef[]
   vlm_preset_id?: number | null
@@ -412,4 +448,112 @@ export function autoGenerateProjectClassProfiles(
     `${projectPath(projectId)}/class-profiles/auto-generate`,
     input
   )
+}
+
+// ---- 项目与标签体系的软绑定、差异同步与视觉档案回写 ----
+
+export type TaxonomyClassMeta = {
+  node_id: number
+  name: string
+  display_name: string
+  color: string
+  hotkey: string
+  aliases: string[]
+  group_path: string[]
+  description: string
+  distinguishing_tips: string
+  archived: boolean
+  sort_order: number
+}
+
+export type TaxonomyColorDiff = {
+  class_name: string
+  project_color: string
+  taxonomy_color: string
+}
+
+export type ProjectTaxonomyDiff = {
+  taxonomy: ProjectTaxonomyRef | null
+  version: string
+  new_in_taxonomy: TaxonomyClassMeta[]
+  archived_in_taxonomy: string[]
+  missing_in_taxonomy: string[]
+  color_overrides: TaxonomyColorDiff[]
+  has_changes: boolean
+}
+
+export type SyncFromTaxonomyInput = {
+  add_classes?: string[]
+  reset_colors?: string[]
+  base_version?: string
+}
+
+export type PushClassProfilesResult = {
+  updated: number
+  skipped: number
+}
+
+export function projectTaxonomyDiffQuery(projectId: number) {
+  return queryOptions({
+    queryKey: projectKeys.taxonomyDiff(projectId),
+    queryFn: ({ signal }) =>
+      apiGet<ProjectTaxonomyDiff>(
+        `${projectPath(projectId)}/label-taxonomy/diff`,
+        { signal }
+      ),
+  })
+}
+
+export async function bindProjectLabelTaxonomy(
+  projectId: number,
+  taxonomyId: number | null,
+  syncNewClasses = false
+) {
+  const project = await apiSend<Project>(
+    "PUT",
+    `${projectPath(projectId)}/label-taxonomy`,
+    { taxonomy_id: taxonomyId, sync_new_classes: syncNewClasses }
+  )
+  queryClient.setQueryData(projectKeys.detail(projectId), project)
+  void queryClient.invalidateQueries({ queryKey: projectKeys.classes(projectId) })
+  void queryClient.invalidateQueries({
+    queryKey: projectKeys.taxonomyDiff(projectId),
+  })
+  void queryClient.invalidateQueries({
+    queryKey: projectKeys.classProfiles(projectId),
+  })
+  void queryClient.invalidateQueries({ queryKey: projectKeys.lists() })
+  void queryClient.invalidateQueries({ queryKey: ["label-taxonomies"] })
+  invalidateDatasetClasses()
+  return project
+}
+
+export async function syncProjectLabelTaxonomy(
+  projectId: number,
+  input: SyncFromTaxonomyInput
+) {
+  const list = await apiSend<ProjectClassList>(
+    "POST",
+    `${projectPath(projectId)}/label-taxonomy/sync`,
+    input
+  )
+  cacheProjectClasses(projectId, list)
+  void queryClient.invalidateQueries({ queryKey: ["label-taxonomies"] })
+  return list
+}
+
+export async function pushProjectClassProfilesToTaxonomy(
+  projectId: number,
+  input: { class_names?: string[]; overwrite?: boolean } = {}
+) {
+  const res = await apiSend<PushClassProfilesResult>(
+    "POST",
+    `${projectPath(projectId)}/class-profiles/push-to-taxonomy`,
+    input
+  )
+  void queryClient.invalidateQueries({ queryKey: ["label-taxonomies"] })
+  void queryClient.invalidateQueries({
+    queryKey: projectKeys.classProfiles(projectId),
+  })
+  return res
 }

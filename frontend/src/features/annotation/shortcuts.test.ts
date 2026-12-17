@@ -110,20 +110,32 @@ describe("commandForKey", () => {
     ).toBeNull()
   })
 
-  it("maps digits to classes, 0 to the tenth", () => {
+  it("maps digits and Shift+digits to classes (20 slots)", () => {
     expect(commandForKey(key("Digit1"), pc)).toEqual({
       type: "class",
       index: 0,
+      hotkey: "1",
     })
     expect(commandForKey(key("Numpad9"), pc)).toEqual({
       type: "class",
       index: 8,
+      hotkey: "9",
     })
     expect(commandForKey(key("Digit0"), pc)).toEqual({
       type: "class",
       index: 9,
+      hotkey: "0",
     })
-    expect(commandForKey(key("Digit1", { shiftKey: true }), pc)).toBeNull()
+    expect(commandForKey(key("Digit1", { shiftKey: true }), pc)).toEqual({
+      type: "class",
+      index: 10,
+      hotkey: "Shift+1",
+    })
+    expect(commandForKey(key("Numpad0", { shiftKey: true }), pc)).toEqual({
+      type: "class",
+      index: 19,
+      hotkey: "Shift+0",
+    })
   })
 
   it("uses the physical key, whatever the layout or caps lock", () => {
@@ -278,6 +290,7 @@ describe("commandForKey in the review editor", () => {
     expect(commandForKey(key("Digit1"), review)).toEqual({
       type: "class",
       index: 0,
+      hotkey: "1",
     })
     expect(commandForKey(key("KeyC", { shiftKey: true }), review)).toEqual({
       type: "clearAll",
@@ -397,6 +410,7 @@ describe("shouldIgnoreKey", () => {
         shouldIgnoreKey(event("Digit1", { key: "1", target: combobox() }), {
           type: "class",
           index: 0,
+          hotkey: "1",
         })
       ).toBe(true)
       // Ctrl+S still saves; keys that type nothing still work.

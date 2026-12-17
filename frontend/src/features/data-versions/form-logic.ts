@@ -569,6 +569,8 @@ export type FormDraft = {
   use_folders: boolean
   group_by: GroupBy
   include_empty: boolean
+  /** 是否按关联标签体系的别名自动归并（默认开启）。 */
+  apply_aliases: boolean
   /** 用户选择的不在类别列表中的标签的处理方式；没有选择的用默认值。 */
   choices: Record<string, UnlistedChoice>
   augment: AugmentDraft
@@ -587,6 +589,7 @@ export function initialDraft(template: DataVersion | null): FormDraft {
       use_folders: true,
       group_by: "stem",
       include_empty: true,
+      apply_aliases: true,
       choices: {},
       augment: DEFAULT_AUGMENT,
       note: "",
@@ -602,6 +605,7 @@ export function initialDraft(template: DataVersion | null): FormDraft {
     use_folders: split.use_folders,
     group_by: split.group_by,
     include_empty: template.config.include_empty,
+    apply_aliases: template.config.apply_aliases ?? true,
     choices: {},
     augment: augmentation
       ? {
@@ -671,6 +675,7 @@ export function buildPreviewInput({
       scope: draft.scope,
       include_empty: draft.include_empty,
       ignore_labels: ignore,
+      apply_aliases: draft.apply_aliases,
       augmentation: augmentation.value,
     },
     errors,

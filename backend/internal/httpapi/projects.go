@@ -27,8 +27,14 @@ func (s *server) projectRoutes(r chi.Router) {
 		r.Get("/classes", s.listProjectClasses)
 		r.Put("/classes", s.setProjectClasses)
 		r.Post("/classes", s.addProjectClass)
+		r.Put("/label-taxonomy", s.bindProjectLabelTaxonomy)
+		r.Get("/label-taxonomy/diff", s.getProjectLabelTaxonomyDiff)
+		r.Post("/label-taxonomy/sync", s.syncProjectLabelTaxonomy)
 		r.Get("/class-profiles", s.listProjectClassProfiles)
 		r.Put("/class-profiles", s.upsertProjectClassProfiles)
+		if s.labelTaxonomies != nil {
+			r.Post("/class-profiles/push-to-taxonomy", s.pushProjectClassProfilesToTaxonomy)
+		}
 		if s.prelabel != nil {
 			r.Post("/class-profiles/auto-generate", s.autoGenerateProjectClassProfiles)
 		}

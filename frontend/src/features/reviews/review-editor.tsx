@@ -672,6 +672,7 @@ function Editor({
     candidateStatus,
     // 用的是模型所属项目的类别列表时（而不是模型的类别）标出列表之外的候选。
     flagUnlisted: classesQ.data?.version !== "" && projectClasses.length > 0,
+    strictMode: Boolean(classesQ.data?.strict_mode),
     activeClass,
     onActiveClassChange: setActiveClass,
     onTypedName: (name: string) =>

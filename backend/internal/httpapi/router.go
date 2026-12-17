@@ -17,6 +17,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/dataversion"
 	"github.com/icaruszezen/trainmaster/backend/internal/evaluation"
 	"github.com/icaruszezen/trainmaster/backend/internal/hostinfo"
+	"github.com/icaruszezen/trainmaster/backend/internal/labeltaxonomy"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
 	"github.com/icaruszezen/trainmaster/backend/internal/pipeline"
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
@@ -59,6 +60,9 @@ type Options struct {
 	// Projects serves /api/v1/projects and the projects of a dataset. It
 	// requires Datasets; if either is nil, those routes are not mounted.
 	Projects *project.Service
+	// LabelTaxonomies serves /api/v1/annotation/labels (reusable label taxonomies).
+	// If nil, those routes are not mounted.
+	LabelTaxonomies *labeltaxonomy.Service
 	// Compute serves /api/v1/compute (training nodes). If nil, those
 	// routes are not mounted.
 	Compute *compute.Service
@@ -121,17 +125,17 @@ type Options struct {
 // 501 for any method and sub-path until a real router replaces its entry.
 var plannedModules = []string{
 	"/annotation/tasks",
-	"/annotation/labels",
 }
 
 type server struct {
-	log          *slog.Logger
-	db           Database
-	storage      *storage.Storage
-	storageNodes *storagenode.Service
-	datasets     *dataset.Service
-	projects     *project.Service // nil unless datasets is set
-	compute      *compute.Service
+	log             *slog.Logger
+	db              Database
+	storage         *storage.Storage
+	storageNodes    *storagenode.Service
+	datasets        *dataset.Service
+	projects        *project.Service // nil unless datasets is set
+	labelTaxonomies *labeltaxonomy.Service
+	compute         *compute.Service
 	models       *model.Service
 	reviews      *review.Service
 	prelabel     *prelabel.Service
@@ -155,7 +159,7 @@ type server struct {
 // NewHandler returns the root HTTP handler.
 func NewHandler(o Options) http.Handler {
 	s := &server{log: o.Logger, db: o.DB, storage: o.Storage, storageNodes: o.StorageNodes,
-		datasets: o.Datasets, compute: o.Compute,
+		datasets: o.Datasets, labelTaxonomies: o.LabelTaxonomies, compute: o.Compute,
 		models: o.Models, reviews: o.Reviews, prelabel: o.Prelabel, pipelines: o.Pipelines, cicd: o.CICD, training: o.Training, evaluations: o.Evaluations,
 		reviewerTool: o.ReviewerTool, host: o.Host,
 		nodeToken: o.NodeToken, localTrainerMode: o.LocalTrainerMode, startedAt: o.StartedAt,
@@ -194,6 +198,9 @@ func NewHandler(o Options) http.Handler {
 			}
 			if s.projects != nil {
 				r.Route("/projects", s.projectRoutes)
+			}
+			if s.labelTaxonomies != nil {
+				r.Route("/annotation/labels", s.labelTaxonomyRoutes)
 			}
 			if s.compute != nil {
 				r.Route("/compute", s.computeRoutes)

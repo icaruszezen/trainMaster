@@ -172,6 +172,7 @@ function ExportForm({
   // refreshMembership 刷新的结果要能反映到对话框中（见 liveDatasetQuery）。
   const { data: dataset } = useQuery(liveDatasetQuery(opened))
   const [format, setFormat] = useState<AnnotationFormat>("voc")
+  const [applyAliases, setApplyAliases] = useState(true)
   const [submitted, setSubmitted] = useState(false)
   const isYolo = format === "yolo"
   const { projects } = dataset
@@ -252,6 +253,13 @@ function ExportForm({
   const projectData = projectList?.data
   const projectClasses = useMemo(
     () => projectData?.items.map((cls) => cls.name),
+    [projectData]
+  )
+  const projectHasAliases = useMemo(
+    () =>
+      Boolean(
+        projectData?.items.some((cls) => (cls.aliases?.length ?? 0) > 0)
+      ),
     [projectData]
   )
 
@@ -373,7 +381,11 @@ function ExportForm({
           ?.focus()
         return
       }
-      input = { ...base, project_id: project.id }
+      input = {
+        ...base,
+        project_id: project.id,
+        ...(projectHasAliases ? { apply_aliases: applyAliases } : {}),
+      }
     } else if (isYolo) {
       if (classList.error) {
         classFieldRef.current?.focus()
@@ -444,17 +456,37 @@ function ExportForm({
       {isYolo && (
         <div className="grid gap-4">
           {inProjects ? (
-            <ProjectClassOrder
-              projects={projects}
-              lists={projectLists}
-              index={projectIndex}
-              chosen={chosenIndex >= 0}
-              classes={projectClasses}
-              onChoose={chooseProject}
-              showRequired={submitted}
-              disabled={mutation.isPending}
-              groupRef={projectGroupRef}
-            />
+            <>
+              <ProjectClassOrder
+                projects={projects}
+                lists={projectLists}
+                index={projectIndex}
+                chosen={chosenIndex >= 0}
+                classes={projectClasses}
+                onChoose={chooseProject}
+                showRequired={submitted}
+                disabled={mutation.isPending}
+                groupRef={projectGroupRef}
+              />
+              {projectHasAliases && (
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5 text-sm">
+                  <Checkbox
+                    checked={applyAliases}
+                    onCheckedChange={(v) => setApplyAliases(v === true)}
+                    disabled={mutation.isPending}
+                    className="mt-0.5"
+                  />
+                  <span className="grid gap-0.5">
+                    <span className="font-medium">
+                      按标签体系别名归并导出 YOLO
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      将 VOC 标注中命中项目标签体系别名的框按规范类别编号导出，不改写原始标注文件。
+                    </span>
+                  </span>
+                </label>
+              )}
+            </>
           ) : (
             <ClassListField
               value={classesText}

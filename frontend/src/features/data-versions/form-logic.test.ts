@@ -699,6 +699,7 @@ describe("buildPreviewInput", () => {
         scope: "annotated",
         include_empty: true,
         ignore_labels: ["dirt"],
+        apply_aliases: true,
         augmentation: null,
       },
       errors: {},
