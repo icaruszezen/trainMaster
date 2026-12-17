@@ -3,10 +3,13 @@ import { describe, expect, it } from "vitest"
 import type { PredictResponse } from "@/features/inference/api"
 import {
   buildBatchCsv,
+  buildExportRecord,
   buildStoredZip,
   computeBatchSummary,
   crc32,
+  estimateSvgLabelWidth,
   filterInferenceResult,
+  getDetectionLabelAnchor,
   type TestImageItem,
 } from "@/features/inference/utils"
 
@@ -136,5 +139,55 @@ describe("inference utils", () => {
     expect(view.getUint32(zipBytes.length - 22, true)).toBe(0x06054b50)
     // Entry count = 1
     expect(view.getUint16(zipBytes.length - 12, true)).toBe(1)
+  })
+
+  it("excludes stale results on errored items from JSON/CSV exports", () => {
+    const file = new File(["x"], "retry_failed.jpg", { type: "image/jpeg" })
+    const failedWithStale: TestImageItem = {
+      id: "err-1",
+      file,
+      name: "retry_failed.jpg",
+      size: 1,
+      previewUrl: "blob:err",
+      status: "error",
+      result: makeResult(),
+      error: "节点已离线",
+      paramSignature: "old-sig",
+    }
+    const rec = buildExportRecord(failedWithStale, 0.25, 300, new Set())
+    expect("status" in rec && rec.status).toBe("error")
+    expect("detections" in rec).toBe(false)
+
+    const csv = buildBatchCsv([failedWithStale], 0.25, 300, new Set())
+    expect(csv).toContain("retry_failed.jpg,error,,0,")
+    expect(csv).not.toContain("KeShang")
+  })
+
+  it("estimates wider SVG tags for CJK labels and picks topmost vertex for OBB anchors", () => {
+    const asciiW = estimateSvgLabelWidth("ABCD 99.0%", 14)
+    const cjkW = estimateSvgLabelWidth("表面脏污 99.0%", 14)
+    expect(cjkW).toBeGreaterThan(asciiW)
+
+    const obbAnchor = getDetectionLabelAnchor({
+      class_id: 0,
+      label: "Chip",
+      confidence: 0.88,
+      bbox: [10, 20, 90, 80],
+      obb: [
+        [90, 75],
+        [45, 18],
+        [10, 50],
+        [55, 82],
+      ],
+    })
+    expect(obbAnchor).toEqual([45, 18])
+
+    const boxAnchor = getDetectionLabelAnchor({
+      class_id: 0,
+      label: "KeShang",
+      confidence: 0.9,
+      bbox: [12, 34, 56, 78],
+    })
+    expect(boxAnchor).toEqual([12, 34])
   })
 })

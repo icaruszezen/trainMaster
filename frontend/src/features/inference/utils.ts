@@ -224,6 +224,34 @@ export function computeBatchSummary(
   }
 }
 
+/**
+ * 计算标签徽章的锚点坐标：OBB 旋转框取最上方顶点（y 最小、x 次之），普通框取左上角。
+ */
+export function getDetectionLabelAnchor(det: Detection): [number, number] {
+  if (det.obb && det.obb.length === 4) {
+    let top = det.obb[0]
+    for (let i = 1; i < det.obb.length; i++) {
+      const pt = det.obb[i]
+      if (pt[1] < top[1] || (pt[1] === top[1] && pt[0] < top[0])) {
+        top = pt
+      }
+    }
+    return [top[0], top[1]]
+  }
+  return [det.bbox[0], det.bbox[1]]
+}
+
+/**
+ * 估算 SVG 标签徽章宽度，兼容中英文混排避免 CJK 字符溢出背景框。
+ */
+export function estimateSvgLabelWidth(text: string, fontSize: number): number {
+  let units = 0
+  for (let i = 0; i < text.length; i++) {
+    units += text.charCodeAt(i) <= 0x7f ? 0.62 : 1.05
+  }
+  return Math.max(fontSize * 3.5, units * fontSize + fontSize * 0.75)
+}
+
 export type OverlayVisibility = {
   showBoxes: boolean
   showLabels: boolean
@@ -364,8 +392,7 @@ export async function renderAnnotatedPngBlob(
         const textW = ctx.measureText(text).width
         const tagW = textW + padX * 2
         const tagH = fontSize + padY * 2
-        const anchorX = det.obb && det.obb.length === 4 ? det.obb[0][0] : det.bbox[0]
-        const anchorY = det.obb && det.obb.length === 4 ? det.obb[0][1] : det.bbox[1]
+        const [anchorX, anchorY] = getDetectionLabelAnchor(det)
         const x = Math.max(0, Math.min(width - tagW, anchorX))
         const y = anchorY >= tagH + 2 ? anchorY - tagH : anchorY + 2
         ctx.fillStyle = color
@@ -415,7 +442,7 @@ export function buildExportRecord(
   hiddenClasses: ReadonlySet<string>
 ) {
   const r = item.result
-  if (!r) {
+  if (item.status !== "done" || !r) {
     return {
       file_name: item.name,
       status: item.status,
@@ -467,7 +494,7 @@ export function buildBatchCsv(
   const rows: string[][] = [header]
 
   for (const item of items) {
-    if (!item.result) {
+    if (item.status !== "done" || !item.result) {
       rows.push([
         item.name,
         item.status,

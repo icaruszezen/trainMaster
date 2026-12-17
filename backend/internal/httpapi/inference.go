@@ -44,6 +44,10 @@ func (s *server) inferenceError(w http.ResponseWriter, r *http.Request, err erro
 	var ie *inference.Error
 	if errors.As(err, &ie) {
 		status, code := inferenceErrorStatus(ie.Kind)
+		if ie.Detail != "" && s.log != nil {
+			s.log.Warn("inference request failed",
+				"path", r.URL.Path, "code", code, "message", ie.Message, "detail", ie.Detail)
+		}
 		writeError(w, status, code, ie.Message)
 		return
 	}
@@ -152,7 +156,7 @@ func (s *server) runInferencePredict(w http.ResponseWriter, r *http.Request) {
 		}
 		in.MaxDet = &v
 	}
-	if raw := strings.TrimSpace(r.FormValue("node_id")); raw != "" && raw != "auto" && raw != "0" {
+	if raw := strings.TrimSpace(r.FormValue("node_id")); raw != "" && !strings.EqualFold(raw, "auto") && raw != "0" {
 		v, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || v < 0 {
 			writeError(w, http.StatusUnprocessableEntity, codeValidationFailed, "节点 ID（node_id）格式无效")
@@ -160,13 +164,19 @@ func (s *server) runInferencePredict(w http.ResponseWriter, r *http.Request) {
 		}
 		in.NodeID = v
 	}
-	if raw := strings.TrimSpace(r.FormValue("imgsz")); raw != "" && raw != "auto" {
+	if raw := strings.TrimSpace(r.FormValue("imgsz")); raw != "" && !strings.EqualFold(raw, "auto") {
 		dims, ok := parseFormImgSize(raw)
 		if !ok {
-			writeError(w, http.StatusUnprocessableEntity, codeValidationFailed, "输入尺寸 imgsz 应为整数或 宽,高（如 640 或 640,640）")
+			writeError(w, http.StatusUnprocessableEntity, codeValidationFailed, "输入尺寸 imgsz 应为整数或 高,宽（如 640 或 640,640）")
 			return
 		}
 		in.ImgSize = dims
+	}
+
+	// Release any multipart temp file on disk immediately before blocking on GPU inference.
+	_ = file.Close()
+	if r.MultipartForm != nil {
+		_ = r.MultipartForm.RemoveAll()
 	}
 
 	res, err := s.inference.Predict(r.Context(), in)
@@ -226,9 +236,11 @@ func (s *server) agentInferencePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) agentInferenceModelFile(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.agentInferenceNode(w, r, ""); !ok {
+	nodeID, ok := s.agentInferenceNode(w, r, "")
+	if !ok {
 		return
 	}
+	s.inference.TouchWorker(nodeID)
 	id, ok := modelID(w, r)
 	if !ok {
 		return
@@ -276,7 +288,11 @@ func (s *server) agentInferenceRequestResult(w http.ResponseWriter, r *http.Requ
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
 	var req inference.AgentResultInput
 	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(&req); err != nil {
+	err := dec.Decode(&req)
+	if err == nil && dec.More() {
+		err = errors.New("trailing data after the JSON value")
+	}
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeError(w, http.StatusRequestEntityTooLarge, codePayloadTooLarge, "推理结果体积超出上限")

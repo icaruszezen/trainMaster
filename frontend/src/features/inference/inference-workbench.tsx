@@ -100,13 +100,21 @@ const DEFAULT_CONF = 0.25
 const DEFAULT_IOU = 0.7
 const DEFAULT_MAX_DET = 300
 const MAX_IMAGE_BYTES = 50 * 1024 * 1024
-const IMGSZ_PRESETS = [320, 480, 640, 800, 960, 1024, 1280, 1600, 1920]
+const IMGSZ_PRESETS = [224, 320, 480, 640, 800, 960, 1024, 1280, 1600, 1920]
 
 const IMAGE_EXT_RE = /\.(jpe?g|png|bmp|webp|tiff?|gif)$/i
 
 function isSupportedImageFile(file: File): boolean {
-  if (file.type && file.type.startsWith("image/")) return true
+  const mime = (file.type || "").toLowerCase()
+  if (mime === "image/svg+xml" || /\.svg$/i.test(file.name)) return false
+  if (mime.startsWith("image/")) return true
   return IMAGE_EXT_RE.test(file.name)
+}
+
+function formatIdleRemaining(seconds: number): string {
+  if (seconds <= 0) return "即将自动释放"
+  if (seconds < 60) return `${seconds}s 后自动释放`
+  return `${Math.ceil(seconds / 60)} 分钟后自动释放`
 }
 
 function makeParamSignature(params: {
@@ -171,15 +179,7 @@ export function InferenceWorkbench() {
   )
   const workersOnline = workersQ.data?.workers_online ?? readyWorkerNodes.length
 
-  const [manualModelId, setManualModelId] = useState<number | null>(urlModelId)
-
   const selectedModelId = useMemo(() => {
-    if (
-      manualModelId !== null &&
-      models.some((m) => m.id === manualModelId && !m.file_missing)
-    ) {
-      return manualModelId
-    }
     if (
       urlModelId !== null &&
       models.some((m) => m.id === urlModelId && !m.file_missing)
@@ -187,7 +187,7 @@ export function InferenceWorkbench() {
       return urlModelId
     }
     return models.find((m) => !m.file_missing)?.id ?? null
-  }, [manualModelId, urlModelId, models])
+  }, [urlModelId, models])
 
   const selectedModel: Model | null = useMemo(
     () => models.find((m) => m.id === selectedModelId) ?? null,
@@ -196,9 +196,11 @@ export function InferenceWorkbench() {
 
   // ---- Thresholds & Inference Options ----
   const [conf, setConf] = useState(DEFAULT_CONF)
+  const [confDraft, setConfDraft] = useState(DEFAULT_CONF.toFixed(2))
   const [iou, setIou] = useState(DEFAULT_IOU)
   const [imgsz, setImgsz] = useState<number | null>(null)
   const [maxDet, setMaxDet] = useState(DEFAULT_MAX_DET)
+  const [maxDetDraft, setMaxDetDraft] = useState(String(DEFAULT_MAX_DET))
   const [postprocess, setPostprocess] = useState<InferencePostprocess>("auto")
   const [nodeId, setNodeId] = useState<number | null>(null)
   const [device, setDevice] = useState<string>("auto")
@@ -207,9 +209,49 @@ export function InferenceWorkbench() {
     () => new Set()
   )
 
+  // Reset per-model class filters & postprocess when switching models (including browser back/forward).
+  const [prevModelId, setPrevModelId] = useState<number | null>(selectedModelId)
+  if (prevModelId !== selectedModelId) {
+    setPrevModelId(selectedModelId)
+    if (prevModelId !== null && selectedModelId !== null) {
+      setHiddenClasses(new Set())
+      setPostprocess("auto")
+    }
+  }
+
+  const commitConf = useCallback(
+    (raw: string) => {
+      const parsed = Number.parseFloat(raw)
+      if (Number.isFinite(parsed)) {
+        const clamped = Math.max(
+          0.01,
+          Math.min(0.99, Number(parsed.toFixed(2)))
+        )
+        setConf(clamped)
+        setConfDraft(clamped.toFixed(2))
+      } else {
+        setConfDraft(conf.toFixed(2))
+      }
+    },
+    [conf]
+  )
+
+  const commitMaxDet = useCallback(
+    (raw: string) => {
+      const parsed = Number.parseInt(raw, 10)
+      if (Number.isFinite(parsed)) {
+        const clamped = Math.max(1, Math.min(1000, parsed))
+        setMaxDet(clamped)
+        setMaxDetDraft(String(clamped))
+      } else {
+        setMaxDetDraft(String(maxDet))
+      }
+    },
+    [maxDet]
+  )
+
   const handleSelectModel = useCallback(
     (modelId: number) => {
-      setManualModelId(modelId)
       setHiddenClasses(new Set())
       setPostprocess("auto")
       const next = new URLSearchParams(searchParams)
@@ -271,11 +313,6 @@ export function InferenceWorkbench() {
 
   // ---- Image Queue & Active Selection ----
   const [items, setItems] = useState<TestImageItem[]>([])
-  const itemsRef = useRef<TestImageItem[]>([])
-  useEffect(() => {
-    itemsRef.current = items
-  }, [items])
-
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null)
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("all")
   const [visibility, setVisibility] = useState<OverlayVisibility>({
@@ -297,26 +334,31 @@ export function InferenceWorkbench() {
   const [exportingZip, setExportingZip] = useState(false)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
-  const previewUrlsRef = useRef<Set<string>>(new Set())
+  const fileByIdRef = useRef<Map<string, File>>(new Map())
+  const previewUrlByIdRef = useRef<Map<string, string>>(new Map())
+  const liveIdsRef = useRef<Set<string>>(new Set())
+  const unmountedRef = useRef(false)
 
   // ---- Serial Streaming Inference Queue ----
   const queueIdsRef = useRef<string[]>([])
   const processingRef = useRef(false)
+  const runningItemIdRef = useRef<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const [isProcessingQueue, setIsProcessingQueue] = useState(false)
 
   const processQueue = useCallback(async () => {
-    if (processingRef.current) return
+    if (processingRef.current || unmountedRef.current) return
     processingRef.current = true
     setIsProcessingQueue(true)
 
     try {
-      while (queueIdsRef.current.length > 0) {
+      while (queueIdsRef.current.length > 0 && !unmountedRef.current) {
         const nextId = queueIdsRef.current.shift()
         if (!nextId) continue
 
-        const item = itemsRef.current.find((it) => it.id === nextId)
-        if (!item) continue
+        if (!liveIdsRef.current.has(nextId)) continue
+        const file = fileByIdRef.current.get(nextId)
+        if (!file) continue
 
         const p = paramsRef.current
         if (!p.modelId) {
@@ -326,6 +368,8 @@ export function InferenceWorkbench() {
                 ? {
                     ...it,
                     status: "error",
+                    result: null,
+                    paramSignature: null,
                     error: "请先在右侧选择一个模型权重",
                   }
                 : it
@@ -334,6 +378,7 @@ export function InferenceWorkbench() {
           continue
         }
 
+        runningItemIdRef.current = nextId
         setItems((prev) =>
           prev.map((it) =>
             it.id === nextId ? { ...it, status: "running", error: null } : it
@@ -347,7 +392,7 @@ export function InferenceWorkbench() {
           const res = await predictImage(
             {
               modelId: p.modelId,
-              file: item.file,
+              file,
               conf: CONF_FLOOR,
               iou: p.iou,
               imgsz: p.imgsz,
@@ -358,58 +403,77 @@ export function InferenceWorkbench() {
             },
             controller.signal
           )
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === nextId
-                ? {
-                    ...it,
-                    status: "done",
-                    result: res,
-                    error: null,
-                    paramSignature: p.sig,
-                  }
-                : it
-            )
-          )
-          // Refresh worker warm status right after a cold load or switch.
-          if (res.cold_start) {
-            void queryClient.invalidateQueries({
-              queryKey: inferenceKeys.workers(),
-            })
-          }
-        } catch (err) {
-          if (isAbortError(err)) {
+          if (!unmountedRef.current && liveIdsRef.current.has(nextId)) {
             setItems((prev) =>
               prev.map((it) =>
                 it.id === nextId
                   ? {
                       ...it,
-                      status: it.result ? "done" : "error",
-                      error: it.result ? null : "已取消推理",
+                      status: "done",
+                      result: res,
+                      error: null,
+                      paramSignature: p.sig,
                     }
                   : it
               )
             )
-            break
+            // Refresh worker warm status right after a cold load or switch.
+            if (res.cold_start) {
+              void queryClient.invalidateQueries({
+                queryKey: inferenceKeys.workers(),
+              })
+            }
+          }
+        } catch (err) {
+          if (isAbortError(err)) {
+            if (!unmountedRef.current && liveIdsRef.current.has(nextId)) {
+              setItems((prev) =>
+                prev.map((it) =>
+                  it.id === nextId
+                    ? {
+                        ...it,
+                        status: it.result ? "done" : "error",
+                        error: it.result ? null : "已取消推理",
+                      }
+                    : it
+                )
+              )
+            }
+            // Do not break: cancelQueue already cleared queueIdsRef, while removing a
+            // single running item or re-enqueueing right after cancel should continue.
+            continue
           }
           const message =
             err instanceof Error ? err.message : "推理请求失败，请稍后重试"
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === nextId
-                ? { ...it, status: "error", error: message }
-                : it
+          if (!unmountedRef.current && liveIdsRef.current.has(nextId)) {
+            setItems((prev) =>
+              prev.map((it) =>
+                it.id === nextId
+                  ? {
+                      ...it,
+                      status: "error",
+                      result: null,
+                      paramSignature: null,
+                      error: message,
+                    }
+                  : it
+              )
             )
-          )
+          }
         } finally {
           if (abortRef.current === controller) {
             abortRef.current = null
+          }
+          if (runningItemIdRef.current === nextId) {
+            runningItemIdRef.current = null
           }
         }
       }
     } finally {
       processingRef.current = false
-      setIsProcessingQueue(false)
+      if (!unmountedRef.current) {
+        setIsProcessingQueue(false)
+      }
     }
   }, [])
 
@@ -418,7 +482,7 @@ export function InferenceWorkbench() {
       if (ids.length === 0) return
       const existing = new Set(queueIdsRef.current)
       for (const id of ids) {
-        if (!existing.has(id)) {
+        if (!existing.has(id) && liveIdsRef.current.has(id)) {
           queueIdsRef.current.push(id)
           existing.add(id)
         }
@@ -450,16 +514,22 @@ export function InferenceWorkbench() {
     }
   }, [])
 
-  // Cleanup on unmount.
+  // Cleanup on unmount (StrictMode safe: reset unmountedRef on setup).
   useEffect(() => {
-    const urls = previewUrlsRef.current
+    unmountedRef.current = false
+    const urls = previewUrlByIdRef.current
+    const files = fileByIdRef.current
+    const live = liveIdsRef.current
     return () => {
+      unmountedRef.current = true
       queueIdsRef.current = []
       abortRef.current?.abort()
-      for (const url of urls) {
+      for (const url of urls.values()) {
         URL.revokeObjectURL(url)
       }
       urls.clear()
+      files.clear()
+      live.clear()
     }
   }, [])
 
@@ -469,6 +539,7 @@ export function InferenceWorkbench() {
       const files = Array.from(incoming)
       if (files.length === 0) return
 
+      const hasModel = selectedModelId !== null
       const valid: TestImageItem[] = []
       let skippedType = 0
       let skippedSize = 0
@@ -482,11 +553,13 @@ export function InferenceWorkbench() {
           skippedSize++
           continue
         }
+        const id = nextItemId()
         const previewUrl = URL.createObjectURL(file)
-        previewUrlsRef.current.add(previewUrl)
-        const hasModel = paramsRef.current.modelId !== null
+        fileByIdRef.current.set(id, file)
+        previewUrlByIdRef.current.set(id, previewUrl)
+        liveIdsRef.current.add(id)
         valid.push({
-          id: nextItemId(),
+          id,
           file,
           name: file.name || `粘贴图片_${Date.now()}.png`,
           size: file.size,
@@ -499,25 +572,23 @@ export function InferenceWorkbench() {
       }
 
       if (skippedType > 0) {
-        toast.warning(`已跳过 ${skippedType} 个非图片格式文件`)
+        toast.warning(`已跳过 ${skippedType} 个不支持的非图片文件`)
       }
       if (skippedSize > 0) {
         toast.warning(`已跳过 ${skippedSize} 个超过 50 MiB 的图片`)
       }
       if (valid.length === 0) return
 
-      const nextItems = [...valid, ...itemsRef.current]
-      itemsRef.current = nextItems
-      setItems(nextItems)
+      setItems((prev) => [...valid, ...prev])
       setSelectedItemId(valid[0].id)
       setPinnedDet(null)
       setHoveredDet(null)
 
-      if (paramsRef.current.modelId !== null) {
+      if (hasModel) {
         enqueueIds(valid.map((v) => v.id))
       }
     },
-    [enqueueIds]
+    [enqueueIds, selectedModelId]
   )
 
   const rerunItems = useCallback(
@@ -541,30 +612,33 @@ export function InferenceWorkbench() {
   const removeItem = useCallback(
     (id: string) => {
       queueIdsRef.current = queueIdsRef.current.filter((qid) => qid !== id)
-      setItems((prev) => {
-        const target = prev.find((it) => it.id === id)
-        if (target) {
-          URL.revokeObjectURL(target.previewUrl)
-          previewUrlsRef.current.delete(target.previewUrl)
-        }
-        const next = prev.filter((it) => it.id !== id)
-        if (selectedItemId === id) {
-          setSelectedItemId(next[0]?.id ?? null)
-        }
-        return next
-      })
+      liveIdsRef.current.delete(id)
+      fileByIdRef.current.delete(id)
+      const url = previewUrlByIdRef.current.get(id)
+      if (url) {
+        URL.revokeObjectURL(url)
+        previewUrlByIdRef.current.delete(id)
+      }
+      if (runningItemIdRef.current === id && abortRef.current) {
+        abortRef.current.abort()
+      }
+      setItems((prev) => prev.filter((it) => it.id !== id))
+      if (selectedItemId === id) {
+        setSelectedItemId(null)
+      }
     },
     [selectedItemId]
   )
 
   const clearAllItems = useCallback(() => {
     cancelQueue()
-    for (const it of itemsRef.current) {
-      URL.revokeObjectURL(it.previewUrl)
-      previewUrlsRef.current.delete(it.previewUrl)
+    for (const url of previewUrlByIdRef.current.values()) {
+      URL.revokeObjectURL(url)
     }
+    previewUrlByIdRef.current.clear()
+    fileByIdRef.current.clear()
+    liveIdsRef.current.clear()
     setItems([])
-    itemsRef.current = []
     setSelectedItemId(null)
     setPinnedDet(null)
     setHoveredDet(null)
@@ -591,16 +665,12 @@ export function InferenceWorkbench() {
     () => items.find((it) => it.id === selectedItemId) ?? items[0] ?? null,
     [items, selectedItemId]
   )
+  const activeResult =
+    selectedItem?.status === "done" ? selectedItem.result : null
 
   const filteredCurrent = useMemo(
-    () =>
-      filterInferenceResult(
-        selectedItem?.result ?? null,
-        conf,
-        maxDet,
-        hiddenClasses
-      ),
-    [selectedItem?.result, conf, maxDet, hiddenClasses]
+    () => filterInferenceResult(activeResult, conf, maxDet, hiddenClasses),
+    [activeResult, conf, maxDet, hiddenClasses]
   )
 
   const batchSummary = useMemo(
@@ -633,15 +703,18 @@ export function InferenceWorkbench() {
       const clipItems = e.clipboardData?.items
       if (!clipItems) return
       const pastedFiles: File[] = []
+      const stamp = Date.now()
       for (const ci of Array.from(clipItems)) {
         if (ci.kind === "file" && ci.type.startsWith("image/")) {
           const f = ci.getAsFile()
           if (f) {
-            const ext = f.type.split("/")[1]?.replace("jpeg", "jpg") || "png"
+            const rawExt = f.type.split("/")[1]?.replace("jpeg", "jpg") || "png"
+            const ext = rawExt.replace(/[^a-z0-9]/gi, "") || "png"
+            const suffix = pastedFiles.length > 0 ? `_${pastedFiles.length + 1}` : ""
             const named =
               f.name && f.name !== "image.png"
                 ? f
-                : new File([f], `剪贴板_${Date.now()}.${ext}`, {
+                : new File([f], `剪贴板_${stamp}${suffix}.${ext}`, {
                     type: f.type,
                   })
             pastedFiles.push(named)
@@ -654,7 +727,25 @@ export function InferenceWorkbench() {
       }
     }
 
+    const isInteractiveElement = (target: HTMLElement | null): boolean => {
+      if (!target) return false
+      if (
+        target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable
+      ) {
+        return true
+      }
+      return (
+        target.closest(
+          'button, a, [role="button"], [role="combobox"], [role="listbox"], [role="option"], [role="menuitem"], [role="slider"], [data-radix-popper-content-wrapper], [role="dialog"]'
+        ) !== null
+      )
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return
       const target = e.target as HTMLElement | null
       const typing =
         target !== null &&
@@ -665,8 +756,11 @@ export function InferenceWorkbench() {
       if (typing) return
 
       if (e.code === "Space") {
+        if (items.length === 0 || isInteractiveElement(target)) return
         e.preventDefault()
-        setSpacePressed(true)
+        if (!e.repeat) {
+          setSpacePressed(true)
+        }
         return
       }
 
@@ -679,6 +773,12 @@ export function InferenceWorkbench() {
           e.key === "a" ||
           e.key === "A")
       ) {
+        if (
+          (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+          isInteractiveElement(target)
+        ) {
+          return
+        }
         e.preventDefault()
         const curIdx = visibleQueueItems.findIndex(
           (it) => it.id === selectedItem?.id
@@ -712,11 +812,11 @@ export function InferenceWorkbench() {
       window.removeEventListener("keyup", onKeyUp)
       window.removeEventListener("blur", onBlur)
     }
-  }, [addFiles, visibleQueueItems, selectedItem?.id])
+  }, [addFiles, items.length, visibleQueueItems, selectedItem?.id])
 
   // ---- Class List for Right Panel Filter ----
   const modelClassNames = selectedModel?.info.class_names
-  const resultClassNames = selectedItem?.result?.class_names
+  const resultClassNames = activeResult?.class_names
   const availableClasses = useMemo(() => {
     const map = new Map<string, { label: string; classId: number; count: number }>()
     const names = resultClassNames ?? modelClassNames ?? []
@@ -775,7 +875,7 @@ export function InferenceWorkbench() {
       readyWorkerNodes.find(
         (n) =>
           n.warm_model &&
-          n.warm_model.state === "ready" &&
+          (n.warm_model.state === "ready" || n.warm_model.state === "loading") &&
           n.warm_model.model_id === selectedModelId
       ) ?? null
     )
@@ -793,6 +893,38 @@ export function InferenceWorkbench() {
     () => readyWorkerNodes.find((n) => n.id === nodeId) ?? null,
     [readyWorkerNodes, nodeId]
   )
+
+  const offlineSelectedNode = useMemo(() => {
+    if (nodeId === null || selectedComputeNode !== null) return null
+    return workerNodes.find((n) => n.id === nodeId) ?? null
+  }, [nodeId, selectedComputeNode, workerNodes])
+
+  const deviceGpuOptions = useMemo(() => {
+    if (selectedComputeNode) {
+      return selectedComputeNode.gpus.map((gpu) => ({
+        value: `cuda:${gpu.index}`,
+        label: formatGpuOptionLabel(gpu),
+      }))
+    }
+    if (readyWorkerNodes.length === 1) {
+      return readyWorkerNodes[0].gpus.map((gpu) => ({
+        value: `cuda:${gpu.index}`,
+        label: formatGpuOptionLabel(gpu),
+      }))
+    }
+    const indices = new Set<number>()
+    for (const n of readyWorkerNodes) {
+      for (const gpu of n.gpus) {
+        indices.add(gpu.index)
+      }
+    }
+    return Array.from(indices)
+      .sort((a, b) => a - b)
+      .map((idx) => ({
+        value: `cuda:${idx}`,
+        label: `GPU ${idx}（跨节点按空闲显存优先）`,
+      }))
+  }, [selectedComputeNode, readyWorkerNodes])
 
   const currentStale =
     selectedItem?.status === "done" &&
@@ -812,11 +944,11 @@ export function InferenceWorkbench() {
 
   // ---- Single & Batch Exports ----
   const handleExportCurrentPng = async () => {
-    if (!selectedItem || !selectedItem.result) return
+    if (!selectedItem || !activeResult) return
     try {
       const blob = await renderAnnotatedPngBlob(
         selectedItem.previewUrl,
-        selectedItem.result,
+        activeResult,
         conf,
         maxDet,
         hiddenClasses,
@@ -830,7 +962,7 @@ export function InferenceWorkbench() {
   }
 
   const handleExportCurrentJson = () => {
-    if (!selectedItem || !selectedItem.result) return
+    if (!selectedItem || !activeResult) return
     const record = buildExportRecord(selectedItem, conf, maxDet, hiddenClasses)
     const blob = new Blob([JSON.stringify(record, null, 2)], {
       type: "application/json;charset=utf-8",
@@ -897,21 +1029,28 @@ export function InferenceWorkbench() {
         return candidate
       }
 
+      let renderedCount = 0
+      let skippedRenderCount = 0
       for (const it of doneItems) {
         if (!it.result) continue
-        const pngBlob = await renderAnnotatedPngBlob(
-          it.previewUrl,
-          it.result,
-          conf,
-          maxDet,
-          hiddenClasses,
-          visibility
-        )
-        const buf = new Uint8Array(await pngBlob.arrayBuffer())
-        entries.push({
-          name: `images/${uniqueName(stripExtension(it.name))}`,
-          data: buf,
-        })
+        try {
+          const pngBlob = await renderAnnotatedPngBlob(
+            it.previewUrl,
+            it.result,
+            conf,
+            maxDet,
+            hiddenClasses,
+            visibility
+          )
+          const buf = new Uint8Array(await pngBlob.arrayBuffer())
+          entries.push({
+            name: `images/${uniqueName(stripExtension(it.name))}`,
+            data: buf,
+          })
+          renderedCount++
+        } catch {
+          skippedRenderCount++
+        }
       }
 
       const jsonText = JSON.stringify(
@@ -942,9 +1081,16 @@ export function InferenceWorkbench() {
         new Blob([zipBuffer], { type: "application/zip" }),
         `inference_results_${Date.now()}.zip`
       )
-      toast.success(`已打包下载 ${doneItems.length} 张标注图与报告`, {
-        id: toastId,
-      })
+      if (skippedRenderCount > 0) {
+        toast.warning(
+          `已打包 ${renderedCount} 张标注图与报告（${skippedRenderCount} 张浏览器不支持预览的格式已跳过标注图，明细保留在报告中）`,
+          { id: toastId }
+        )
+      } else {
+        toast.success(`已打包下载 ${renderedCount} 张标注图与报告`, {
+          id: toastId,
+        })
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "打包 ZIP 失败", {
         id: toastId,
@@ -994,7 +1140,7 @@ export function InferenceWorkbench() {
     ? isDualHeadModel(selectedModel)
     : false
   const isClassifyTask =
-    (selectedItem?.result?.task ?? selectedModel?.task) === "classify"
+    (activeResult?.task ?? selectedModel?.task) === "classify"
 
   return (
     <div className="flex h-full min-h-0 w-full overflow-hidden">
@@ -1410,12 +1556,29 @@ export function InferenceWorkbench() {
                 </div>
               ) : matchingWarmNode && matchingWarmNode.warm_model ? (
                 <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px]">
-                  <div className="flex min-w-0 items-center gap-1.5 text-emerald-800 dark:text-emerald-300">
-                    <Flame className="size-3.5 shrink-0" />
-                    <span className="truncate font-medium">
-                      热驻留 · {matchingWarmNode.name} (
-                      {matchingWarmNode.warm_model.device})
-                    </span>
+                  <div className="min-w-0 flex-1 text-emerald-800 dark:text-emerald-300">
+                    <div className="flex items-center gap-1.5">
+                      {matchingWarmNode.warm_model.state === "loading" ? (
+                        <Spinner className="size-3.5 shrink-0" />
+                      ) : (
+                        <Flame className="size-3.5 shrink-0" />
+                      )}
+                      <span className="truncate font-medium">
+                        {matchingWarmNode.warm_model.state === "loading"
+                          ? "加载中"
+                          : "热驻留"}{" "}
+                        · {matchingWarmNode.name} (
+                        {matchingWarmNode.warm_model.device})
+                      </span>
+                    </div>
+                    {matchingWarmNode.warm_model.state === "ready" &&
+                      matchingWarmNode.warm_model.idle_ttl_seconds > 0 && (
+                        <div className="mt-0.5 pl-5 text-[10px] opacity-80">
+                          {formatIdleRemaining(
+                            matchingWarmNode.warm_model.idle_remaining_seconds
+                          )}
+                        </div>
+                      )}
                   </div>
                   <button
                     type="button"
@@ -1427,20 +1590,27 @@ export function InferenceWorkbench() {
                   </button>
                 </div>
               ) : (
-                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                  <span className="flex items-center gap-1.5">
-                    <CheckCircle2 className="size-3.5 text-emerald-500" />
-                    {workersOnline} 台推理节点就绪（首次推理自动热驻留）
-                  </span>
-                  {anyWarmNode && (
-                    <button
-                      type="button"
-                      disabled={unloadMutation.isPending}
-                      onClick={() => unloadMutation.mutate(undefined)}
-                      className="shrink-0 text-primary hover:underline disabled:opacity-50"
-                    >
-                      释放显存
-                    </button>
+                <div className="grid gap-1 text-[11px] text-muted-foreground">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5">
+                      <CheckCircle2 className="size-3.5 text-emerald-500" />
+                      {workersOnline} 台推理节点就绪（首次推理自动热驻留）
+                    </span>
+                    {anyWarmNode && (
+                      <button
+                        type="button"
+                        disabled={unloadMutation.isPending}
+                        onClick={() => unloadMutation.mutate(undefined)}
+                        className="shrink-0 text-primary hover:underline disabled:opacity-50"
+                      >
+                        释放显存
+                      </button>
+                    )}
+                  </div>
+                  {anyWarmNode?.warm_model && (
+                    <div className="truncate pl-5 text-[10px] text-muted-foreground/90">
+                      当前驻留：{anyWarmNode.warm_model.model_title || `模型 #${anyWarmNode.warm_model.model_id}`} · {anyWarmNode.name} ({anyWarmNode.warm_model.device})
+                    </div>
                   )}
                 </div>
               )}
@@ -1500,11 +1670,20 @@ export function InferenceWorkbench() {
                     min={0.01}
                     max={0.99}
                     step={0.01}
-                    value={conf}
+                    value={confDraft}
                     onChange={(e) => {
-                      const v = Number.parseFloat(e.target.value)
-                      if (Number.isFinite(v)) {
-                        setConf(Math.max(0.01, Math.min(0.99, Number(v.toFixed(2)))))
+                      const raw = e.target.value
+                      setConfDraft(raw)
+                      const v = Number.parseFloat(raw)
+                      if (Number.isFinite(v) && v >= 0.01 && v <= 0.99) {
+                        setConf(Number(v.toFixed(2)))
+                      }
+                    }}
+                    onBlur={() => commitConf(confDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        commitConf(confDraft)
+                        e.currentTarget.blur()
                       }
                     }}
                     className="h-7 w-18 px-2 text-right font-mono text-xs tabular-nums"
@@ -1515,7 +1694,11 @@ export function InferenceWorkbench() {
                   max={0.99}
                   step={0.01}
                   value={[conf]}
-                  onValueChange={([v]) => setConf(Number(v.toFixed(2)))}
+                  onValueChange={([v]) => {
+                    const next = Number(v.toFixed(2))
+                    setConf(next)
+                    setConfDraft(next.toFixed(2))
+                  }}
                 />
                 <div className="flex justify-between font-mono text-[10px] text-muted-foreground">
                   <span>0.01</span>
@@ -1628,7 +1811,7 @@ export function InferenceWorkbench() {
                           setImgsz(v === "auto" ? null : Number.parseInt(v, 10))
                         }
                       >
-                        <SelectTrigger className="h-8 text-xs">
+                        <SelectTrigger className="h-8 w-full text-xs">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1656,11 +1839,20 @@ export function InferenceWorkbench() {
                           type="number"
                           min={1}
                           max={1000}
-                          value={maxDet}
+                          value={maxDetDraft}
                           onChange={(e) => {
-                            const v = Number.parseInt(e.target.value, 10)
-                            if (Number.isFinite(v)) {
-                              setMaxDet(Math.max(1, Math.min(1000, v)))
+                            const raw = e.target.value
+                            setMaxDetDraft(raw)
+                            const v = Number.parseInt(raw, 10)
+                            if (Number.isFinite(v) && v >= 1 && v <= 1000) {
+                              setMaxDet(v)
+                            }
+                          }}
+                          onBlur={() => commitMaxDet(maxDetDraft)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              commitMaxDet(maxDetDraft)
+                              e.currentTarget.blur()
                             }
                           }}
                           className="h-8 font-mono text-xs tabular-nums"
@@ -1680,7 +1872,7 @@ export function InferenceWorkbench() {
                           setPostprocess(v as InferencePostprocess)
                         }
                       >
-                        <SelectTrigger className="h-8 text-xs">
+                        <SelectTrigger className="h-8 w-full text-xs">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1703,7 +1895,7 @@ export function InferenceWorkbench() {
                       value={nodeId === null ? "auto" : String(nodeId)}
                       onValueChange={handleSelectNode}
                     >
-                      <SelectTrigger className="h-8 text-xs">
+                      <SelectTrigger className="h-8 w-full text-xs">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -1718,6 +1910,11 @@ export function InferenceWorkbench() {
                               : ""}
                           </SelectItem>
                         ))}
+                        {nodeId !== null && selectedComputeNode === null && (
+                          <SelectItem value={String(nodeId)} disabled>
+                            {offlineSelectedNode?.name ?? `节点 #${nodeId}`}（当前离线）
+                          </SelectItem>
+                        )}
                       </SelectContent>
                     </Select>
                   </div>
@@ -1728,23 +1925,16 @@ export function InferenceWorkbench() {
                       推理显卡 / 设备
                     </Label>
                     <Select value={device} onValueChange={setDevice}>
-                      <SelectTrigger className="h-8 text-xs">
+                      <SelectTrigger className="h-8 w-full text-xs">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="auto">
                           自动选择最空闲 GPU（自动避开已占用卡）
                         </SelectItem>
-                        {(
-                          selectedComputeNode ??
-                          readyWorkerNodes[0] ??
-                          null
-                        )?.gpus.map((gpu) => (
-                          <SelectItem
-                            key={gpu.index}
-                            value={`cuda:${gpu.index}`}
-                          >
-                            {formatGpuOptionLabel(gpu)}
+                        {deviceGpuOptions.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
                           </SelectItem>
                         ))}
                         <SelectItem value="cpu">仅使用 CPU</SelectItem>
@@ -1761,6 +1951,7 @@ export function InferenceWorkbench() {
                         setIou(DEFAULT_IOU)
                         setImgsz(null)
                         setMaxDet(DEFAULT_MAX_DET)
+                        setMaxDetDraft(String(DEFAULT_MAX_DET))
                         setPostprocess("auto")
                         setNodeId(null)
                         setDevice("auto")
@@ -1786,7 +1977,7 @@ export function InferenceWorkbench() {
             </section>
 
             {/* 5. 当前图片耗时与运行信息 */}
-            {selectedItem?.result && (
+            {selectedItem && activeResult && (
               <>
                 <Separator />
                 <section className="grid gap-2">
@@ -1797,9 +1988,9 @@ export function InferenceWorkbench() {
                         variant="outline"
                         className="h-4 px-1.5 font-mono text-[10px] font-normal"
                       >
-                        {taskLabel(selectedItem.result.task)}
+                        {taskLabel(activeResult.task)}
                       </Badge>
-                      {selectedItem.result.used_end2end && (
+                      {activeResult.used_end2end && (
                         <Badge
                           variant="secondary"
                           className="h-4 px-1.5 text-[10px] font-normal"
@@ -1815,7 +2006,7 @@ export function InferenceWorkbench() {
                         预处理
                       </div>
                       <div className="font-mono text-xs font-semibold tabular-nums">
-                        {formatDurationMs(selectedItem.result.speed.preprocess_ms)}
+                        {formatDurationMs(activeResult.speed.preprocess_ms)}
                       </div>
                     </div>
                     <div>
@@ -1823,7 +2014,7 @@ export function InferenceWorkbench() {
                         推理
                       </div>
                       <div className="font-mono text-xs font-semibold tabular-nums text-primary">
-                        {formatDurationMs(selectedItem.result.speed.inference_ms)}
+                        {formatDurationMs(activeResult.speed.inference_ms)}
                       </div>
                     </div>
                     <div>
@@ -1831,9 +2022,7 @@ export function InferenceWorkbench() {
                         后处理
                       </div>
                       <div className="font-mono text-xs font-semibold tabular-nums">
-                        {formatDurationMs(
-                          selectedItem.result.speed.postprocess_ms
-                        )}
+                        {formatDurationMs(activeResult.speed.postprocess_ms)}
                       </div>
                     </div>
                     <div>
@@ -1841,20 +2030,18 @@ export function InferenceWorkbench() {
                         FPS
                       </div>
                       <div className="font-mono text-xs font-semibold tabular-nums">
-                        {selectedItem.result.speed.total_ms > 0
-                          ? (1000 / selectedItem.result.speed.total_ms).toFixed(0)
+                        {activeResult.speed.total_ms > 0
+                          ? (1000 / activeResult.speed.total_ms).toFixed(0)
                           : "—"}
                       </div>
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground">
                     <span className="truncate">
-                      {selectedItem.result.device_name ||
-                        selectedItem.result.device}
+                      {activeResult.device_name || activeResult.device}
                     </span>
                     <span className="font-mono tabular-nums">
-                      输入 {selectedItem.result.imgsz[0]}×
-                      {selectedItem.result.imgsz[1]} ·{" "}
+                      输入 {activeResult.imgsz[0]}×{activeResult.imgsz[1]} ·{" "}
                       {formatBytes(selectedItem.size)}
                     </span>
                   </div>
@@ -1863,13 +2050,13 @@ export function InferenceWorkbench() {
             )}
 
             {/* 6. 检测目标列表 / 分类概率条 */}
-            {selectedItem?.result && (
+            {selectedItem && activeResult && (
               <>
                 <Separator />
                 <section className="grid gap-2">
                   <div className="flex items-center justify-between">
                     <Label className="text-xs font-semibold">
-                      {selectedItem.result.task === "classify"
+                      {activeResult.task === "classify"
                         ? `分类预测 Top-${filteredCurrent.classifications.length}`
                         : `检出目标 (${formatNumber(filteredCurrent.visibleDetections.length)})`}
                     </Label>
@@ -1895,7 +2082,16 @@ export function InferenceWorkbench() {
                     </div>
                   </div>
 
-                  {selectedItem.result.task === "classify" ? (
+                  {activeResult.truncated && activeResult.task !== "classify" && (
+                    <div className="flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-800 dark:text-amber-300">
+                      <AlertTriangle className="size-3.5 shrink-0" />
+                      <span>
+                        低置信度候选已达上限（{activeResult.max_det}），如需保留更多目标可调大最大检测数
+                      </span>
+                    </div>
+                  )}
+
+                  {activeResult.task === "classify" ? (
                     filteredCurrent.classifications.length === 0 ? (
                       <p className="py-4 text-center text-xs text-muted-foreground">
                         未返回分类结果

@@ -8,9 +8,11 @@
 package inference
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -73,6 +75,7 @@ type workerState struct {
 	warmState    *AgentWarmState
 	queue        []*pendingCommand
 	notify       chan struct{}
+	pollCancel   chan struct{}
 }
 
 type pendingCommand struct {
@@ -144,24 +147,55 @@ func (s *Service) getOrCreateWorkerLocked(nodeID int64) *workerState {
 	if !ok {
 		w = &workerState{
 			nodeID: nodeID,
-			notify: make(chan struct{}, 1),
 		}
 		s.workers[nodeID] = w
 	}
 	return w
 }
 
+func (s *Service) hasInFlightCommandLocked(nodeID int64) bool {
+	for _, pc := range s.commands {
+		if pc.claimedBy == nodeID && !pc.finished {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) isWorkerActiveLocked(w *workerState, now time.Time) bool {
 	if w == nil || w.lastSeen.IsZero() {
 		return false
 	}
-	if now.Sub(w.lastSeen) > s.activeTTL {
+	if !w.capabilities.Torch || !w.capabilities.Ultralytics {
 		return false
 	}
-	return w.capabilities.Torch && w.capabilities.Ultralytics
+	elapsed := now.Sub(w.lastSeen)
+	if elapsed <= s.activeTTL {
+		return true
+	}
+	// While executing a slow cold-start or CPU inference, the sequential worker
+	// loop cannot re-poll until the command completes; keep it marked active for
+	// the duration of its in-flight command window.
+	return s.hasInFlightCommandLocked(w.nodeID) && elapsed <= s.predictTimeout+s.activeTTL
+}
+
+// TouchWorker refreshes a worker's liveness timestamp during auxiliary agent
+// callbacks such as streaming large model weights.
+func (s *Service) TouchWorker(nodeID int64) {
+	if nodeID <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if w, ok := s.workers[nodeID]; ok {
+		w.lastSeen = s.now()
+	}
+	s.mu.Unlock()
 }
 
 func wakeWorker(w *workerState) {
+	if w == nil || w.notify == nil {
+		return
+	}
 	select {
 	case w.notify <- struct{}{}:
 	default:
@@ -364,10 +398,31 @@ func (s *Service) Predict(ctx context.Context, in PredictInput) (PredictResponse
 // Unload asks one node (nodeID > 0) or all warm nodes (nodeID == 0) to release
 // their warm-loaded inference model and free GPU memory immediately.
 func (s *Service) Unload(ctx context.Context, nodeID int64) (UnloadResponse, error) {
+	if nodeID < 0 {
+		return UnloadResponse{}, &Error{Kind: ErrInvalid, Message: "节点 ID 无效"}
+	}
+	nodes, err := s.compute.List(ctx)
+	if err != nil {
+		return UnloadResponse{}, err
+	}
+	nodeByID := make(map[int64]compute.Node, len(nodes))
+	for _, n := range nodes {
+		nodeByID[n.ID] = n
+	}
+
 	now := s.now()
 	var targets []int64
 	s.mu.Lock()
 	if nodeID > 0 {
+		n, exists := nodeByID[nodeID]
+		if !exists {
+			s.mu.Unlock()
+			return UnloadResponse{}, &Error{Kind: ErrNotFound, Message: "所选训练节点不存在"}
+		}
+		if n.Status != compute.StatusOnline {
+			s.mu.Unlock()
+			return UnloadResponse{}, newError(ErrUnavailable, "所选训练节点「%s」当前离线", n.Name)
+		}
 		w := s.workers[nodeID]
 		if !s.isWorkerActiveLocked(w, now) {
 			s.mu.Unlock()
@@ -375,10 +430,14 @@ func (s *Service) Unload(ctx context.Context, nodeID int64) (UnloadResponse, err
 		}
 		targets = append(targets, nodeID)
 	} else {
-		for id, w := range s.workers {
+		for _, n := range nodes {
+			if n.Status != compute.StatusOnline {
+				continue
+			}
+			w := s.workers[n.ID]
 			if s.isWorkerActiveLocked(w, now) && w.warmState != nil &&
 				w.warmState.State != "" && w.warmState.State != "idle" {
-				targets = append(targets, id)
+				targets = append(targets, n.ID)
 			}
 		}
 		slices.Sort(targets)
@@ -496,13 +555,21 @@ func (s *Service) cleanupCommand(pc *pendingCommand) {
 // AgentPoll updates the node's live inference worker status and long-polls for
 // the next command (infer or unload).
 func (s *Service) AgentPoll(ctx context.Context, nodeID int64, in AgentPollInput) (*AgentCommand, error) {
-	if in.WaitSeconds < 0 || in.WaitSeconds > MaxClaimWait.Seconds() {
+	if math.IsNaN(in.WaitSeconds) || math.IsInf(in.WaitSeconds, 0) ||
+		in.WaitSeconds < 0 || in.WaitSeconds > MaxClaimWait.Seconds() {
 		return nil, newError(ErrInvalid, "wait_seconds 必须在 0–%d 之间", int(MaxClaimWait.Seconds()))
 	}
 	wait := time.Duration(in.WaitSeconds * float64(time.Second))
 
 	s.mu.Lock()
 	w := s.getOrCreateWorkerLocked(nodeID)
+	// Supersede any stale long-poll connection from the same node so a dead
+	// socket can never wake up and claim a newly enqueued command.
+	if w.pollCancel != nil {
+		close(w.pollCancel)
+		w.pollCancel = nil
+		w.notify = nil
+	}
 	w.lastSeen = s.now()
 	w.capabilities = in.Capabilities
 	w.busy = in.Busy
@@ -534,24 +601,47 @@ func (s *Service) AgentPoll(ctx context.Context, nodeID int64, in AgentPollInput
 		}
 	}
 
+	if in.Busy {
+		s.mu.Unlock()
+		return nil, nil
+	}
+
 	if cmd := s.popNextCommandLocked(w); cmd != nil {
 		s.mu.Unlock()
 		return cmd, nil
 	}
-	notify := w.notify
-	s.mu.Unlock()
-
 	if wait <= 0 {
+		s.mu.Unlock()
 		return nil, nil
 	}
+	notify := make(chan struct{}, 1)
+	myCancel := make(chan struct{})
+	w.notify = notify
+	w.pollCancel = myCancel
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		if w.pollCancel == myCancel {
+			w.pollCancel = nil
+			w.notify = nil
+		}
+		s.mu.Unlock()
+	}()
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 
 	for {
 		select {
+		case <-myCancel:
+			return nil, nil
 		case <-notify:
 			s.mu.Lock()
+			if w.pollCancel != myCancel {
+				s.mu.Unlock()
+				return nil, nil
+			}
 			w.lastSeen = s.now()
 			cmd := s.popNextCommandLocked(w)
 			s.mu.Unlock()
@@ -560,7 +650,9 @@ func (s *Service) AgentPoll(ctx context.Context, nodeID int64, in AgentPollInput
 			}
 		case <-timer.C:
 			s.mu.Lock()
-			w.lastSeen = s.now()
+			if w.pollCancel == myCancel {
+				w.lastSeen = s.now()
+			}
 			s.mu.Unlock()
 			return nil, nil
 		case <-ctx.Done():
@@ -609,6 +701,11 @@ func (s *Service) AgentRequestImage(nodeID int64, requestID string) ([]byte, str
 // AgentReportResult delivers the outcome of an infer or unload command back to the caller.
 func (s *Service) AgentReportResult(nodeID int64, requestID string, in AgentResultInput) error {
 	s.mu.Lock()
+	pc, ok := s.commands[requestID]
+	if ok && !pc.finished && pc.claimedBy != nodeID {
+		s.mu.Unlock()
+		return &Error{Kind: ErrConflict, Message: "该推理请求不属于当前节点"}
+	}
 	w := s.getOrCreateWorkerLocked(nodeID)
 	w.lastSeen = s.now()
 	w.busy = false
@@ -616,14 +713,9 @@ func (s *Service) AgentReportResult(nodeID int64, requestID string, in AgentResu
 		cp := *in.WarmState
 		w.warmState = &cp
 	}
-	pc, ok := s.commands[requestID]
 	if !ok || pc.finished {
 		s.mu.Unlock()
 		return &Error{Kind: ErrNotFound, Message: "推理请求不存在或已结束"}
-	}
-	if pc.claimedBy != nodeID {
-		s.mu.Unlock()
-		return &Error{Kind: ErrConflict, Message: "该推理请求不属于当前节点"}
 	}
 	pc.finished = true
 	pc.imageBytes = nil
@@ -682,14 +774,17 @@ func (s *Service) pickTargetNode(ctx context.Context, m model.Model, requestedNo
 		return n.ID, n.Name, nil
 	}
 
+	requestedGPUIdx := parseCUDAIndex(requestedDevice)
+
 	type candidate struct {
 		node       compute.Node
 		warmMatch  bool
 		queueDepth int
 		busy       bool
-		maxFreeMem int64
+		freeMem    int64
 	}
 	var cands []candidate
+	var readyCount int
 	for _, n := range nodes {
 		if n.Status != compute.StatusOnline {
 			continue
@@ -698,6 +793,18 @@ func (s *Service) pickTargetNode(ctx context.Context, m model.Model, requestedNo
 		if !s.isWorkerActiveLocked(w, now) {
 			continue
 		}
+		readyCount++
+		var freeMem int64
+		if requestedGPUIdx >= 0 {
+			gpuFree, hasGPU := nodeGPUFreeVRAM(n, requestedGPUIdx)
+			if !hasGPU {
+				continue
+			}
+			freeMem = gpuFree
+		} else if requestedDevice != "cpu" {
+			freeMem = maxNodeFreeVRAM(n)
+		}
+
 		warmMatch := false
 		if w.warmState != nil &&
 			(w.warmState.State == "ready" || w.warmState.State == "loading") &&
@@ -712,10 +819,13 @@ func (s *Service) pickTargetNode(ctx context.Context, m model.Model, requestedNo
 			warmMatch:  warmMatch,
 			queueDepth: len(w.queue),
 			busy:       w.busy,
-			maxFreeMem: maxNodeFreeVRAM(n),
+			freeMem:    freeMem,
 		})
 	}
 	if len(cands) == 0 {
+		if readyCount > 0 && requestedGPUIdx >= 0 {
+			return 0, "", newError(ErrUnavailable, "当前在线推理节点中未找到显卡 %s，请切换设备或指定计算节点", requestedDevice)
+		}
 		return 0, "", &Error{
 			Kind:    ErrUnavailable,
 			Message: "当前没有可用的推理测试节点：请确认至少有一个在线训练节点已安装 PyTorch / Ultralytics 并启动推理通道",
@@ -738,21 +848,12 @@ func (s *Service) pickTargetNode(ctx context.Context, m model.Model, requestedNo
 			bLoad++
 		}
 		if aLoad != bLoad {
-			if aLoad < bLoad {
-				return -1
-			}
-			return 1
+			return cmp.Compare(aLoad, bLoad)
 		}
-		if a.maxFreeMem != b.maxFreeMem {
-			if a.maxFreeMem > b.maxFreeMem {
-				return -1
-			}
-			return 1
+		if a.freeMem != b.freeMem {
+			return cmp.Compare(b.freeMem, a.freeMem)
 		}
-		if a.node.ID < b.node.ID {
-			return -1
-		}
-		return 1
+		return cmp.Compare(a.node.ID, b.node.ID)
 	})
 
 	chosen := cands[0].node
@@ -790,6 +891,9 @@ func normalizeOptions(m model.Model, in PredictInput) (AgentCommandOptions, erro
 	switch len(in.ImgSize) {
 	case 0:
 		size := 640
+		if strings.EqualFold(m.Task, "classify") {
+			size = 224
+		}
 		if m.Info.ImageSize != nil && *m.Info.ImageSize > 0 {
 			size = roundImgSize(*m.Info.ImageSize)
 		}
@@ -977,6 +1081,34 @@ func extractNodeGPUs(n compute.Node) []WorkerGPU {
 	return out
 }
 
+func parseCUDAIndex(device string) int {
+	m := cudaDeviceRe.FindStringSubmatch(strings.ToLower(strings.TrimSpace(device)))
+	if m == nil {
+		return -1
+	}
+	idx, err := strconv.Atoi(m[1])
+	if err != nil || idx < 0 {
+		return -1
+	}
+	return idx
+}
+
+func nodeGPUFreeVRAM(n compute.Node, idx int) (int64, bool) {
+	gpus := extractNodeGPUs(n)
+	for _, g := range gpus {
+		if g.Index == idx {
+			if g.MemoryFreeBytes != nil {
+				return *g.MemoryFreeBytes, true
+			}
+			if g.MemoryTotalBytes != nil {
+				return *g.MemoryTotalBytes, true
+			}
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
 func maxNodeFreeVRAM(n compute.Node) int64 {
 	var best int64
 	for _, g := range extractNodeGPUs(n) {
@@ -990,11 +1122,11 @@ func maxNodeFreeVRAM(n compute.Node) int64 {
 }
 
 func mapModelError(err error) error {
-	var me *model.Error
 	if err == nil {
 		return nil
 	}
-	if ok := asModelError(err, &me); ok {
+	var me *model.Error
+	if errors.As(err, &me) {
 		switch me.Kind {
 		case model.ErrNotFound:
 			return &Error{Kind: ErrNotFound, Message: me.Message}
@@ -1007,22 +1139,6 @@ func mapModelError(err error) error {
 		}
 	}
 	return err
-}
-
-func asModelError(err error, target **model.Error) bool {
-	for err != nil {
-		if me, ok := err.(*model.Error); ok {
-			*target = me
-			return true
-		}
-		type unwrapper interface{ Unwrap() error }
-		u, ok := err.(unwrapper)
-		if !ok {
-			return false
-		}
-		err = u.Unwrap()
-	}
-	return false
 }
 
 func newRequestID() string {

@@ -19,6 +19,7 @@ import argparse
 import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import logging
 import math
@@ -35,7 +36,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from . import procs
 from .backoff import Backoff
@@ -44,6 +45,7 @@ from .environment import _kill, summarize_exception
 from .model_export import (
     MAX_DETAIL,
     NMS_TASKS,
+    SAFE_LOAD_ENV,
     TRANSFER_TIMEOUT,
     ExportSpec,
     _clean_message,
@@ -60,10 +62,10 @@ from .review_inference import (
     CLOSE_TIMEOUT,
     MAX_STDERR,
     MIN_STARTUP_TIMEOUT,
+    ImageReadError,
+    _is_gpu_failure,
     inference_env,
     pick_device,
-    read_image,
-    remember_pillow_open,
 )
 
 log = logging.getLogger(__name__)
@@ -112,6 +114,89 @@ def _normalize_device_hint(raw: Any) -> str | None:
     if s.startswith("cuda:") and s[5:].isdigit():
         return f"cuda:{int(s[5:])}"
     return None
+
+
+def _resolve_child_cuda_env(
+    requested_device: str | None,
+    existing_visible: str | None = None,
+) -> tuple[str | None, str | None]:
+    """根据请求设备计算子进程 (CUDA_VISIBLE_DEVICES, spec_device)，隔离显卡并兼容裸机 CUDA_VISIBLE_DEVICES。"""
+    norm = _normalize_device_hint(requested_device)
+    if norm is None:
+        return None, None
+    if norm == "cpu":
+        return "", "cpu"
+    idx = int(norm.partition(":")[2])
+    if existing_visible is not None:
+        entries = [e.strip() for e in existing_visible.split(",") if e.strip()]
+        if not entries:
+            raise WarmProcessError(
+                f"当前节点已通过 CUDA_VISIBLE_DEVICES 禁用 GPU，无法使用 {norm}", fatal=True
+            )
+        if str(idx) in entries:
+            return str(idx), "cuda:0"
+        if 0 <= idx < len(entries):
+            return entries[idx], "cuda:0"
+        raise WarmProcessError(
+            f"显卡 {norm} 未在当前节点的 CUDA_VISIBLE_DEVICES（{existing_visible}）中启用",
+            fatal=True,
+        )
+    return str(idx), "cuda:0"
+
+
+# Pillow 原生 Image.open：在导入 ultralytics 之前捕获，避免 Ultralytics 的 patch 在离线环境触发 pi-heif 安装。
+_pillow_open: Callable[..., Any] | None = None
+
+
+def _remember_pillow_open() -> None:
+    global _pillow_open
+    if _pillow_open is None:
+        with contextlib.suppress(Exception):
+            from PIL import Image
+
+            _pillow_open = Image.open
+
+
+def read_image_oriented(path: str) -> Any:
+    """按与浏览器 <img>/<canvas> 一致的 EXIF 方向读取图片为 BGR 数组（高 × 宽 × 3，uint8）。"""
+    import cv2
+    import numpy as np
+
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        raise ImageReadError("文件不存在") from None
+    except (OSError, ValueError) as exc:
+        raise ImageReadError(f"无法打开文件：{_clean_message(exc)}") from None
+    if not data:
+        raise ImageReadError("文件是空的")
+    try:
+        # 不传 IMREAD_IGNORE_ORIENTATION，让 OpenCV 与浏览器同样按 EXIF 方向旋转像素。
+        image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception as exc:
+        print(f"OpenCV cannot decode {path}: {_clean_message(exc)}", file=sys.stderr)
+        image = None
+    if image is not None:
+        return image
+    return _read_oriented_with_pillow(data, cv2, np)
+
+
+def _read_oriented_with_pillow(data: bytes, cv2: Any, np: Any) -> Any:
+    try:
+        from PIL import Image, ImageOps, UnidentifiedImageError
+    except ImportError:
+        raise ImageReadError("不是 OpenCV 能读取的格式，训练节点也没有安装 Pillow") from None
+    opener = _pillow_open or Image.open
+    try:
+        with opener(io.BytesIO(data)) as img:
+            transposed = ImageOps.exif_transpose(img)
+            rgb = transposed.convert("RGB")
+    except UnidentifiedImageError:
+        raise ImageReadError("文件已损坏，或不是支持的图片格式") from None
+    except Exception as exc:
+        raise ImageReadError(f"文件已损坏或不完整：{_clean_message(exc)}") from None
+    return cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
 
 
 def _simplify_polygon(pts: Any, w: int, h: int) -> list[list[float]]:
@@ -357,12 +442,13 @@ def _extract_result(
     }
 
 
-def _run_child(spec_path: Path) -> int:
+def _run_child(spec_path: Path, out: IO[str] | None = None) -> int:
     """子进程入口：加载模型预热一次后，循环处理 stdin 的 JSON-lines 推理请求。"""
+    stream = out if out is not None else sys.stdout
 
     def emit(payload: dict[str, Any]) -> None:
-        sys.stdout.write(json.dumps(json_safe(payload), ensure_ascii=False, allow_nan=False) + "\n")
-        sys.stdout.flush()
+        stream.write(json.dumps(json_safe(payload), ensure_ascii=False, allow_nan=False) + "\n")
+        stream.flush()
 
     try:
         raw_spec = json.loads(spec_path.read_text(encoding="utf-8"))
@@ -373,7 +459,7 @@ def _run_child(spec_path: Path) -> int:
 
     try:
         load_started = time.monotonic()
-        remember_pillow_open()
+        _remember_pillow_open()
         import numpy as np
         import torch
         import ultralytics
@@ -420,6 +506,8 @@ def _run_child(spec_path: Path) -> int:
         default_imgsz = _resolve_model_imgsz(model)
 
         # Warm up on a small dummy frame so CUDA kernels are ready and device errors surface early.
+        # Pass the exact same `nms` key shape as real predict calls so Ultralytics' PREDICTOR_SETUP_KEYS
+        # check does not rebuild AutoBackend on the first real image.
         warm_kwargs: dict[str, Any] = {
             "device": device,
             "verbose": False,
@@ -429,7 +517,9 @@ def _run_child(spec_path: Path) -> int:
             warm_kwargs["conf"] = 0.25
             warm_kwargs["iou"] = 0.7
             warm_kwargs["max_det"] = 10
-            if default_e2e:
+            if can_e2e and can_o2m:
+                warm_kwargs["nms"] = not default_e2e
+            elif default_e2e:
                 warm_kwargs["nms"] = False
         model.predict(source=np.zeros((320, 320, 3), dtype=np.uint8), **warm_kwargs)
         model_load_ms = _round2((time.monotonic() - load_started) * 1000.0)
@@ -477,9 +567,12 @@ def _run_child(spec_path: Path) -> int:
                 imgsz = list(default_imgsz)
 
             try:
-                bgr = read_image(img_path)
+                bgr = read_image_oriented(img_path)
+            except ImageReadError as exc:
+                emit({"id": req_id, "ok": False, "error": f"无法读取图片：{exc.message}"})
+                continue
             except Exception as exc:
-                emit({"id": req_id, "ok": False, "error": f"无法读取图片：{exc}"})
+                emit({"id": req_id, "ok": False, "error": f"无法读取图片：{_clean_message(exc)}"})
                 continue
 
             h, w = int(bgr.shape[0]), int(bgr.shape[1])
@@ -513,7 +606,7 @@ def _run_child(spec_path: Path) -> int:
             wall_ms = (time.monotonic() - t0) * 1000.0
             first = results[0] if results else None
 
-            out = _extract_result(
+            out_payload = _extract_result(
                 first,
                 task=task,
                 names_map=names_map,
@@ -527,7 +620,7 @@ def _run_child(spec_path: Path) -> int:
                 imgsz=imgsz,
                 wall_ms=wall_ms,
             )
-            emit({"id": req_id, "ok": True, "result": out})
+            emit({"id": req_id, "ok": True, "result": out_payload})
         except Exception as exc:
             if _is_out_of_memory(exc):
                 emit(
@@ -536,6 +629,17 @@ def _run_child(spec_path: Path) -> int:
                         "ok": False,
                         "fatal": True,
                         "error": "推理时显存不足（CUDA OOM），请减小输入尺寸或切换空闲显卡",
+                        "detail": summarize_exception(exc, MAX_DETAIL),
+                    }
+                )
+                return 1
+            if device.startswith("cuda") and _is_gpu_failure(exc):
+                emit(
+                    {
+                        "id": req_id,
+                        "ok": False,
+                        "fatal": True,
+                        "error": f"显卡执行出错（{_clean_message(exc)}），推理进程将自动重建",
                         "detail": summarize_exception(exc, MAX_DETAIL),
                     }
                 )
@@ -623,9 +727,15 @@ class ModelWeightCache:
             return False
 
     def _evict(self, keep: Path) -> None:
+        def _mtime_ns(p: Path) -> int:
+            try:
+                return p.stat().st_mtime_ns
+            except OSError:
+                return 0
+
         entries = sorted(
             (p for p in self.cache_dir.glob("model_*.pt") if p.is_file()),
-            key=lambda p: p.stat().st_mtime,
+            key=_mtime_ns,
             reverse=True,
         )
         for old in entries[self.max_models :]:
@@ -679,6 +789,7 @@ class WarmInferenceProcess:
         self._stdout_queue: queue.Queue[bytes | None] = queue.Queue()
         self._stdout_thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._closed = False
 
         self.task: str = task or ""
@@ -689,11 +800,15 @@ class WarmInferenceProcess:
         self.last_used_at: float = 0.0
 
         work_dir.mkdir(parents=True, exist_ok=True)
+        env = inference_env(state_dir)
+        cuda_vis, child_dev = _resolve_child_cuda_env(device, env.get("CUDA_VISIBLE_DEVICES"))
+        if cuda_vis is not None:
+            env["CUDA_VISIBLE_DEVICES"] = cuda_vis
         spec_obj = {
             "weights": str(weights_path),
             "task": task,
             "yolo_version": yolo_version,
-            "device": device,
+            "device": child_dev if child_dev is not None else device,
         }
         self._spec_path.write_text(json.dumps(spec_obj, ensure_ascii=False), encoding="utf-8")
 
@@ -702,7 +817,6 @@ class WarmInferenceProcess:
             if command is not None
             else [sys.executable, "-m", CHILD_MODULE, "--spec", str(self._spec_path)]
         )
-        env = inference_env(state_dir)
         self._stderr_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
         self._proc = subprocess.Popen(
             cmd,
@@ -742,27 +856,32 @@ class WarmInferenceProcess:
         except queue.Empty:
             return None
 
+    def _stderr_snapshot(self) -> str:
+        with self._lock:
+            return _stderr_tail(self._stderr_file, MAX_STDERR)
+
     def _wait_ready(self) -> None:
         timeout = max(MIN_STARTUP_TIMEOUT, self.image_timeout)
         line = self._next_line(timeout)
         if line is None:
-            detail = _stderr_tail(self._stderr_file, MAX_STDERR)
+            detail = self._stderr_snapshot()
             raise WarmProcessError("加载推理模型超时或子进程意外退出", detail, fatal=True)
         try:
             msg = json.loads(line.decode("utf-8", errors="replace"))
         except json.JSONDecodeError as exc:
-            detail = _join_detail(
-                line.decode("utf-8", errors="replace"), _stderr_tail(self._stderr_file, MAX_STDERR)
-            )
+            detail = _join_detail(line.decode("utf-8", errors="replace"), self._stderr_snapshot())
             raise WarmProcessError(f"推理进程启动输出异常：{exc}", detail, fatal=True) from exc
         if not msg.get("ready"):
             err = str(msg.get("error") or "加载推理模型失败")
-            detail = _join_detail(
-                str(msg.get("detail") or ""), _stderr_tail(self._stderr_file, MAX_STDERR)
-            )
+            detail = _join_detail(str(msg.get("detail") or ""), self._stderr_snapshot())
             raise WarmProcessError(err, detail, fatal=True)
         self.task = str(msg.get("task") or self.task or "detect")
-        self.device = str(msg.get("device") or self.device)
+        reported_device = str(msg.get("device") or "")
+        # Preserve the logical/physical requested GPU (e.g. cuda:2) when isolated via CUDA_VISIBLE_DEVICES.
+        if reported_device == "cpu" or not self.requested_device:
+            self.device = reported_device or self.device
+        else:
+            self.device = self.requested_device
         self.device_name = str(msg.get("device_name") or "")
         self.model_load_ms = float(msg.get("model_load_ms") or 0.0)
         now = time.time()
@@ -771,7 +890,8 @@ class WarmInferenceProcess:
 
     @property
     def alive(self) -> bool:
-        return not self._closed and self._proc is not None and self._proc.poll() is None
+        with self._lock:
+            return not self._closed and self._proc is not None and self._proc.poll() is None
 
     def matches(self, model_id: int, sha256: str, target_device: str | None) -> bool:
         if not self.alive:
@@ -783,28 +903,34 @@ class WarmInferenceProcess:
         return target_device is None or target_device.lower() == self.device.lower()
 
     def predict(self, request_payload: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            if not self.alive or self._proc is None or self._proc.stdin is None:
-                raise WarmProcessError("热驻留推理进程已退出", fatal=True)
+        # _io_lock serializes predict requests without blocking close() from killing a hung child.
+        with self._io_lock:
+            with self._lock:
+                if self._closed or self._proc is None or self._proc.poll() is not None:
+                    raise WarmProcessError("热驻留推理进程已退出", fatal=True)
+                stdin = self._proc.stdin
+                if stdin is None:
+                    raise WarmProcessError("热驻留推理进程已退出", fatal=True)
             raw = (json.dumps(request_payload, ensure_ascii=False) + "\n").encode("utf-8")
             try:
-                self._proc.stdin.write(raw)
-                self._proc.stdin.flush()
+                stdin.write(raw)
+                stdin.flush()
             except OSError as exc:
                 raise WarmProcessError(f"写入推理子进程失败：{exc}", fatal=True) from exc
 
             line = self._next_line(self.image_timeout)
             if line is None:
-                detail = _stderr_tail(self._stderr_file, MAX_STDERR)
+                detail = self._stderr_snapshot()
                 raise WarmProcessError("单图推理超时或子进程意外中断", detail, fatal=True)
             try:
                 msg = json.loads(line.decode("utf-8", errors="replace"))
             except json.JSONDecodeError as exc:
                 raw_text = line.decode("utf-8", errors="replace")
-                detail = _join_detail(raw_text, _stderr_tail(self._stderr_file, MAX_STDERR))
+                detail = _join_detail(raw_text, self._stderr_snapshot())
                 raise WarmProcessError(f"解析推理结果失败：{exc}", detail, fatal=True) from exc
 
-            self.last_used_at = time.time()
+            with self._lock:
+                self.last_used_at = time.time()
             if not msg.get("ok"):
                 raise WarmProcessError(
                     str(msg.get("error") or "推理失败"),
@@ -814,6 +940,8 @@ class WarmInferenceProcess:
             res = msg.get("result")
             if not isinstance(res, dict):
                 raise WarmProcessError("推理进程返回格式异常", fatal=True)
+            if self.device != "cpu" and str(res.get("device") or "") != "cpu":
+                res["device"] = self.device
             return res
 
     def close(self) -> None:
@@ -832,10 +960,12 @@ class WarmInferenceProcess:
                     proc.wait(timeout=min(CLOSE_TIMEOUT, 3.0))
             if proc.poll() is None:
                 _kill(proc)
-        if self._stderr_file is not None:
-            with contextlib.suppress(OSError):
-                self._stderr_file.close()
+        with self._lock:
+            stderr_file = self._stderr_file
             self._stderr_file = None
+        if stderr_file is not None:
+            with contextlib.suppress(OSError):
+                stderr_file.close()
         with contextlib.suppress(OSError):
             self._spec_path.unlink()
 
@@ -903,7 +1033,9 @@ class InferenceWorker:
         thread = self._thread
         if thread is None or not thread.is_alive():
             return
-        thread.join(timeout if self._busy else min(timeout, 0.3))
+        with self._lock:
+            busy = self._busy
+        thread.join(timeout if busy else min(timeout, 0.3))
 
     def _check_capabilities(self) -> dict[str, bool]:
         now = self._clock()
@@ -1037,28 +1169,29 @@ class InferenceWorker:
                 if not isinstance(cmd, dict):
                     continue
 
-                self._handle_command(cmd)
+                self._handle_command(cmd, epoch)
         finally:
             self._unload_warm(reason="worker_exit")
             shutil.rmtree(self._work_dir, ignore_errors=True)
 
-    def _handle_command(self, cmd: dict[str, Any]) -> None:
+    def _handle_command(self, cmd: dict[str, Any], epoch: int | None = None) -> None:
         kind = str(cmd.get("kind") or "")
         req_id = str(cmd.get("request_id") or "")
         result_url = str(cmd.get("result_url") or "")
         if not req_id or not result_url:
             return
 
-        self._busy = True
+        with self._lock:
+            self._busy = True
         try:
             if kind == "unload":
                 self._unload_warm(reason="manual_unload")
                 self._report_result(
-                    result_url, {"ok": True, "warm_state": self._current_warm_state()}
+                    result_url, {"ok": True, "warm_state": self._current_warm_state()}, epoch=epoch
                 )
                 return
             if kind == "infer":
-                self._execute_infer(cmd, req_id, result_url)
+                self._execute_infer(cmd, req_id, result_url, epoch=epoch)
                 return
             self._report_result(
                 result_url,
@@ -1067,9 +1200,11 @@ class InferenceWorker:
                     "error": f"不支持的推理指令类型：{kind}",
                     "warm_state": self._current_warm_state(),
                 },
+                epoch=epoch,
             )
         finally:
-            self._busy = False
+            with self._lock:
+                self._busy = False
 
     def _resolve_device_for_infer(
         self, model_id: int, sha256: str, requested_device: str | None
@@ -1117,11 +1252,16 @@ class InferenceWorker:
             image_timeout=self.image_timeout,
         )
         with self._lock:
+            if self._stop.is_set():
+                proc.close()
+                raise WarmProcessError("训练节点正在停止", fatal=True)
             self._warm = proc
             self._warm_monotonic = self._clock()
         return proc, True
 
-    def _execute_infer(self, cmd: dict[str, Any], req_id: str, result_url: str) -> None:
+    def _execute_infer(
+        self, cmd: dict[str, Any], req_id: str, result_url: str, *, epoch: int | None = None
+    ) -> None:
         model_info = cmd.get("model") or {}
         options = cmd.get("options") or {}
         image_url = str(cmd.get("image_url") or "")
@@ -1136,6 +1276,28 @@ class InferenceWorker:
 
         img_path: Path | None = None
         try:
+            # Fetch the small image first: fails fast if the browser canceled before downloading weights.
+            self._work_dir.mkdir(parents=True, exist_ok=True)
+            img_path = self._work_dir / f"req_{req_id}.img"
+            try:
+                self.client.download(
+                    image_url,
+                    img_path,
+                    headers={"X-Node-Key": self.node_key},
+                    timeout=60.0,
+                )
+            except ApiError as exc:
+                if exc.status == 404 and exc.code == "unknown_node":
+                    if epoch is not None:
+                        self.registration.registration_lost(epoch)
+                    return
+                if exc.status in (404, 409):
+                    log.debug(
+                        "inference request %s gone (%s), skipping result report", req_id, exc.status
+                    )
+                    return
+                raise
+
             weights_path = self._cache.ensure(
                 client=self.client,
                 node_key=self.node_key,
@@ -1143,14 +1305,6 @@ class InferenceWorker:
                 sha256=sha256,
                 size_bytes=size_bytes,
                 download_url=download_url,
-            )
-            self._work_dir.mkdir(parents=True, exist_ok=True)
-            img_path = self._work_dir / f"req_{req_id}.img"
-            self.client.download(
-                image_url,
-                img_path,
-                headers={"X-Node-Key": self.node_key},
-                timeout=60.0,
             )
 
             target_device = self._resolve_device_for_infer(model_id, sha256, requested_device)
@@ -1175,7 +1329,7 @@ class InferenceWorker:
             try:
                 res = proc.predict(req_payload)
             except WarmProcessError as first_err:
-                if not cold_start and first_err.fatal:
+                if not cold_start and first_err.fatal and not self._stop.is_set():
                     # A previously warm child process may have crashed silently; restart once cleanly.
                     self._unload_warm(reason="crash_recovery")
                     proc, cold_start = self._ensure_warm_process(
@@ -1186,7 +1340,12 @@ class InferenceWorker:
                         yolo_version=yolo_version,
                         target_device=target_device,
                     )
-                    res = proc.predict(req_payload)
+                    try:
+                        res = proc.predict(req_payload)
+                    except WarmProcessError as second_err:
+                        if second_err.fatal:
+                            self._unload_warm(reason="fatal_error")
+                        raise
                 else:
                     if first_err.fatal:
                         self._unload_warm(reason="fatal_error")
@@ -1205,6 +1364,7 @@ class InferenceWorker:
                     "result": res,
                     "warm_state": self._current_warm_state(),
                 },
+                epoch=epoch,
             )
         except WarmProcessError as exc:
             self._report_result(
@@ -1215,13 +1375,12 @@ class InferenceWorker:
                     "detail": exc.detail,
                     "warm_state": self._current_warm_state(),
                 },
+                epoch=epoch,
             )
         except ApiError as exc:
-            if exc.status in (404, 409):
-                # Browser canceled the request before image download finished.
-                log.debug(
-                    "inference request %s gone (%s), skipping result report", req_id, exc.status
-                )
+            if exc.status == 404 and exc.code == "unknown_node":
+                if epoch is not None:
+                    self.registration.registration_lost(epoch)
                 return
             self._report_result(
                 result_url,
@@ -1230,6 +1389,7 @@ class InferenceWorker:
                     "error": f"拉取模型或图片失败：{exc}",
                     "warm_state": self._current_warm_state(),
                 },
+                epoch=epoch,
             )
         except Exception as exc:
             log.exception("inference request %s failed unexpectedly", req_id)
@@ -1241,13 +1401,16 @@ class InferenceWorker:
                     "detail": summarize_exception(exc, MAX_DETAIL),
                     "warm_state": self._current_warm_state(),
                 },
+                epoch=epoch,
             )
         finally:
             if img_path is not None:
                 with contextlib.suppress(OSError):
                     img_path.unlink()
 
-    def _report_result(self, result_url: str, body: dict[str, Any]) -> None:
+    def _report_result(
+        self, result_url: str, body: dict[str, Any], *, epoch: int | None = None
+    ) -> None:
         try:
             self.client.post(
                 result_url,
@@ -1256,6 +1419,10 @@ class InferenceWorker:
                 timeout=30.0,
             )
         except ApiError as exc:
+            if exc.status == 404 and exc.code == "unknown_node":
+                if epoch is not None:
+                    self.registration.registration_lost(epoch)
+                return
             if exc.status in (404, 409):
                 return
             log.warning("reporting inference result failed: %s", exc)
@@ -1267,7 +1434,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="trainMaster interactive inference child worker")
     parser.add_argument("--spec", required=True, help="JSON spec file path")
     args = parser.parse_args(argv)
-    return _run_child(Path(args.spec))
+    os.environ.setdefault("YOLO_OFFLINE", "1")
+    os.environ.setdefault("YOLO_AUTOINSTALL", "False")
+    os.environ[SAFE_LOAD_ENV] = "1"
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
+
+    sys.stdout.flush()
+    json_out = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    os.dup2(
+        2, 1
+    )  # Redirect fd 1 to stderr so C/Ultralytics prints never corrupt the JSON-lines channel.
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            return _run_child(Path(args.spec), out=json_out)
+    finally:
+        with contextlib.suppress(OSError):
+            json_out.close()
 
 
 if __name__ == "__main__":

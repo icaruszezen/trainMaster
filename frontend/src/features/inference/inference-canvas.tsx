@@ -6,11 +6,11 @@
  */
 import {
   useCallback,
+  useEffect,
   useRef,
   useState,
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
-  type WheelEvent as ReactWheelEvent,
 } from "react"
 import {
   AlertCircle,
@@ -44,6 +44,8 @@ import type {
 import {
   COCO_SKELETON,
   colorForClass,
+  estimateSvgLabelWidth,
+  getDetectionLabelAnchor,
   hexToRgba,
   type OverlayVisibility,
   type TestImageItem,
@@ -91,35 +93,37 @@ export function InferenceCanvas({
     w: 0,
     h: 0,
   })
-  const [zoom, setZoom] = useState(1)
-  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const [imageError, setImageError] = useState(false)
+  const [view, setView] = useState<{ zoom: number; panX: number; panY: number }>({
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+  })
   const [dragging, setDragging] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const dragOriginRef = useRef<{ x: number; y: number; px: number; py: number } | null>(
     null
   )
+  const dragMovedRef = useRef(false)
 
-  const imgW = item?.result?.width || naturalSize.w
-  const imgH = item?.result?.height || naturalSize.h
+  const result: PredictResponse | null =
+    item?.status === "done" ? item.result : null
+  const imgW = result?.width || naturalSize.w
+  const imgH = result?.height || naturalSize.h
 
-  const fitToViewport = useCallback(
-    (w: number, h: number) => {
-      const vp = viewportRef.current
-      if (!vp || w <= 0 || h <= 0) {
-        setZoom(1)
-        setPan({ x: 0, y: 0 })
-        return
-      }
-      const rect = vp.getBoundingClientRect()
-      const pad = 40
-      const availW = Math.max(120, rect.width - pad)
-      const availH = Math.max(120, rect.height - pad)
-      const fit = Math.min(availW / w, availH / h, 1)
-      setZoom(Math.max(MIN_SCALE, fit))
-      setPan({ x: 0, y: 0 })
-    },
-    []
-  )
+  const fitToViewport = useCallback((w: number, h: number) => {
+    const vp = viewportRef.current
+    if (!vp || w <= 0 || h <= 0) {
+      setView({ zoom: 1, panX: 0, panY: 0 })
+      return
+    }
+    const rect = vp.getBoundingClientRect()
+    const pad = 40
+    const availW = Math.max(120, rect.width - pad)
+    const availH = Math.max(120, rect.height - pad)
+    const fit = Math.min(availW / w, availH / h, 1)
+    setView({ zoom: Math.max(MIN_SCALE, fit), panX: 0, panY: 0 })
+  }, [])
 
   // Reset natural size & fit when switching images without triggering an effect cascade.
   const currentItemId = item?.id ?? null
@@ -127,42 +131,79 @@ export function InferenceCanvas({
   if (prevItemId !== currentItemId) {
     setPrevItemId(currentItemId)
     setNaturalSize({ w: 0, h: 0 })
-    setPan({ x: 0, y: 0 })
-    setZoom(1)
+    setImageError(false)
+    setView({ zoom: 1, panX: 0, panY: 0 })
   }
+
+  // Attach native non-passive wheel listener for cursor-anchored zoom without passive preventDefault warnings.
+  useEffect(() => {
+    const vp = viewportRef.current
+    if (!vp || !currentItemId) return
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      const rect = vp.getBoundingClientRect()
+      const cx = rect.left + rect.width / 2
+      const cy = rect.top + rect.height / 2
+      const mx = e.clientX - cx
+      const my = e.clientY - cy
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15
+      setView((prev) => {
+        const nextZoom = Math.max(
+          MIN_SCALE,
+          Math.min(MAX_SCALE, Number((prev.zoom * factor).toFixed(4)))
+        )
+        if (nextZoom === prev.zoom) return prev
+        const ratio = nextZoom / prev.zoom
+        return {
+          zoom: nextZoom,
+          panX: mx - (mx - prev.panX) * ratio,
+          panY: my - (my - prev.panY) * ratio,
+        }
+      })
+    }
+
+    vp.addEventListener("wheel", onWheel, { passive: false })
+    return () => {
+      vp.removeEventListener("wheel", onWheel)
+    }
+  }, [currentItemId])
 
   const handleImageLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
     const el = e.currentTarget
     const w = el.naturalWidth
     const h = el.naturalHeight
+    setImageError(false)
     setNaturalSize({ w, h })
     fitToViewport(w, h)
-  }
-
-  const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
-    if (!item) return
-    e.preventDefault()
-    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15
-    setZoom((prev) => {
-      const next = Math.max(MIN_SCALE, Math.min(MAX_SCALE, prev * factor))
-      return Number(next.toFixed(4))
-    })
   }
 
   const handleMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (!item || e.button !== 0) return
     setDragging(true)
-    dragOriginRef.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y }
+    dragMovedRef.current = false
+    dragOriginRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      px: view.panX,
+      py: view.panY,
+    }
   }
 
   const handleMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (!dragging || !dragOriginRef.current) return
     const dx = e.clientX - dragOriginRef.current.x
     const dy = e.clientY - dragOriginRef.current.y
-    setPan({
-      x: dragOriginRef.current.px + dx,
-      y: dragOriginRef.current.py + dy,
-    })
+    if (Math.hypot(dx, dy) > 4) {
+      dragMovedRef.current = true
+    }
+    const nextX = dragOriginRef.current.px + dx
+    const nextY = dragOriginRef.current.py + dy
+    setView((prev) => ({
+      ...prev,
+      panX: nextX,
+      panY: nextY,
+    }))
   }
 
   const endDrag = () => {
@@ -189,7 +230,6 @@ export function InferenceCanvas({
     }
   }
 
-  const result: PredictResponse | null = item?.result ?? null
   const isClassify = result?.task === "classify"
   const hasShapes =
     result?.task === "segment" ||
@@ -371,7 +411,10 @@ export function InferenceCanvas({
                 size="icon-sm"
                 className="size-7"
                 onClick={() =>
-                  setZoom((z) => Math.max(MIN_SCALE, Number((z / 1.25).toFixed(4))))
+                  setView((prev) => ({
+                    ...prev,
+                    zoom: Math.max(MIN_SCALE, Number((prev.zoom / 1.25).toFixed(4))),
+                  }))
                 }
                 aria-label="缩小"
               >
@@ -379,21 +422,21 @@ export function InferenceCanvas({
               </Button>
               <button
                 type="button"
-                onClick={() => {
-                  setZoom(1)
-                  setPan({ x: 0, y: 0 })
-                }}
+                onClick={() => setView({ zoom: 1, panX: 0, panY: 0 })}
                 className="min-w-11 rounded px-1 py-0.5 text-center font-mono text-[11px] tabular-nums text-muted-foreground hover:bg-accent hover:text-foreground"
                 title="点击恢复 100% 原始比例"
               >
-                {Math.round(zoom * 100)}%
+                {Math.round(view.zoom * 100)}%
               </button>
               <Button
                 variant="ghost"
                 size="icon-sm"
                 className="size-7"
                 onClick={() =>
-                  setZoom((z) => Math.min(MAX_SCALE, Number((z * 1.25).toFixed(4))))
+                  setView((prev) => ({
+                    ...prev,
+                    zoom: Math.min(MAX_SCALE, Number((prev.zoom * 1.25).toFixed(4))),
+                  }))
                 }
                 aria-label="放大"
               >
@@ -423,15 +466,21 @@ export function InferenceCanvas({
         ref={viewportRef}
         className={cn(
           "relative flex min-h-0 flex-1 items-center justify-center overflow-hidden select-none",
-          item && (dragging ? "cursor-grabbing" : "cursor-grab")
+          item && !imageError && (dragging ? "cursor-grabbing" : "cursor-grab")
         )}
-        onWheel={handleWheel}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={endDrag}
         onMouseLeave={endDrag}
+        onClick={() => {
+          if (!dragMovedRef.current && item && highlightedIndex !== null) {
+            onSelectDetection(null)
+          }
+        }}
         onDoubleClick={() => {
-          if (item && imgW > 0 && imgH > 0) fitToViewport(imgW, imgH)
+          if (item && !imageError && imgW > 0 && imgH > 0) {
+            fitToViewport(imgW, imgH)
+          }
         }}
       >
         {!item ? (
@@ -478,11 +527,21 @@ export function InferenceCanvas({
               选择本地图片
             </Button>
           </div>
+        ) : imageError ? (
+          <div className="mx-6 flex max-w-md flex-col items-center gap-3 rounded-xl border bg-card/90 p-6 text-center shadow-xs">
+            <AlertCircle className="size-8 text-amber-500" />
+            <div className="grid gap-1">
+              <p className="text-sm font-medium">浏览器无法直接预览此图片格式</p>
+              <p className="text-xs text-muted-foreground">
+                例如 TIFF 等非浏览器原生解码格式仍会正常送往训练节点推理，您可在右侧查看检出明细并导出 JSON / CSV 结果。
+              </p>
+            </div>
+          </div>
         ) : (
           <div
-            className="relative origin-center transition-transform duration-75 ease-out"
+            className="relative origin-center"
             style={{
-              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+              transform: `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`,
               willChange: "transform",
             }}
           >
@@ -491,6 +550,7 @@ export function InferenceCanvas({
               alt={item.name}
               draggable={false}
               onLoad={handleImageLoad}
+              onError={() => setImageError(true)}
               className="block max-w-none rounded-xs shadow-lg"
             />
 
@@ -515,15 +575,9 @@ export function InferenceCanvas({
                     const boxW = Math.max(1, x2 - x1)
                     const boxH = Math.max(1, y2 - y1)
                     const labelText = `${det.label} ${(det.confidence * 100).toFixed(1)}%`
-                    const anchorX =
-                      det.obb && det.obb.length === 4 ? det.obb[0][0] : x1
-                    const anchorY =
-                      det.obb && det.obb.length === 4 ? det.obb[0][1] : y1
+                    const [anchorX, anchorY] = getDetectionLabelAnchor(det)
                     const tagH = fontSizeBase * 1.45
-                    const tagW = Math.max(
-                      fontSizeBase * 3.5,
-                      labelText.length * fontSizeBase * 0.62 + fontSizeBase * 0.7
-                    )
+                    const tagW = estimateSvgLabelWidth(labelText, fontSizeBase)
                     const tagX = Math.max(0, Math.min(imgW - tagW, anchorX))
                     const tagY =
                       anchorY >= tagH + 2 ? anchorY - tagH : anchorY + 2
@@ -537,6 +591,7 @@ export function InferenceCanvas({
                         onMouseLeave={() => onHoverDetection(null)}
                         onClick={(e) => {
                           e.stopPropagation()
+                          if (dragMovedRef.current) return
                           onSelectDetection(active ? null : idx)
                         }}
                       >

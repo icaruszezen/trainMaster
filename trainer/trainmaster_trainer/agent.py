@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import socket
 import sys
@@ -95,15 +96,32 @@ def default_inference_worker(agent: Agent) -> InferenceWorker:
     assert cfg.server_url is not None
 
     def _pick_device() -> str | None:
+        visible_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+        visible_indices: set[int] | None = None
+        if visible_raw is not None:
+            entries = [e.strip() for e in visible_raw.split(",") if e.strip()]
+            if not entries:
+                return "cpu"
+            if all(e.isdigit() for e in entries):
+                visible_indices = {int(e) for e in entries}
+
         if agent.prelabel_serve is not None:
             picked = agent.prelabel_serve.pick_preferred_device()
             if picked is not None:
-                return picked
+                if visible_indices is None:
+                    return picked
+                if picked.startswith("cuda:") and picked[5:].isdigit():
+                    if int(picked[5:]) in visible_indices:
+                        return picked
+                elif picked == "cpu":
+                    return picked
         metrics = agent._collect_metrics()
         gpus = metrics.get("gpus") if isinstance(metrics, dict) else None
         if not isinstance(gpus, list) or not gpus:
             return None
         candidates = [g for g in gpus if isinstance(g, dict) and isinstance(g.get("index"), int)]
+        if visible_indices is not None:
+            candidates = [g for g in candidates if int(g["index"]) in visible_indices]
         if not candidates:
             return None
 
@@ -114,7 +132,14 @@ def default_inference_worker(agent: Agent) -> InferenceWorker:
                 return max(0, int(total - used))
             return 0
 
-        best = max(candidates, key=lambda g: (_free_bytes(g), -int(g["index"])))
+        occupied = (
+            agent.prelabel_serve.occupied_gpu_indices()
+            if agent.prelabel_serve is not None
+            else set()
+        )
+        unoccupied = [g for g in candidates if int(g["index"]) not in occupied]
+        pool = unoccupied if unoccupied else candidates
+        best = max(pool, key=lambda g: (_free_bytes(g), -int(g["index"])))
         return f"cuda:{int(best['index'])}"
 
     return InferenceWorker(

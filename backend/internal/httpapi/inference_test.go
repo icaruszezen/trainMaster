@@ -173,4 +173,43 @@ func TestInferenceHTTPEndpoints(t *testing.T) {
 	if len(ur.UnloadedNodes) != 0 {
 		t.Fatalf("expected empty unloaded_nodes, got %v", ur.UnloadedNodes)
 	}
+
+	// 5. Negative node_id on Unload -> 422
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/inference/unload", bytes.NewReader([]byte(`{"node_id": -1}`)))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for negative unload node_id, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 6. Case-insensitive "AUTO" for imgsz and node_id is accepted and succeeds end-to-end.
+	var autoBody bytes.Buffer
+	amw := multipart.NewWriter(&autoBody)
+	_ = amw.WriteField("model_id", "7")
+	_ = amw.WriteField("imgsz", "AUTO")
+	_ = amw.WriteField("node_id", "AUTO")
+	afw, _ := amw.CreateFormFile("image", "b.jpg")
+	_, _ = afw.Write([]byte("raw"))
+	_ = amw.Close()
+	go func() {
+		cmd, err := infSvc.AgentPoll(context.Background(), 11, inference.AgentPollInput{
+			WaitSeconds:  2,
+			Capabilities: inference.AgentCapabilities{Torch: true, Ultralytics: true},
+		})
+		if err == nil && cmd != nil {
+			_ = infSvc.AgentReportResult(11, cmd.RequestID, inference.AgentResultInput{
+				OK:     true,
+				Result: &inference.AgentPredictResult{Task: "detect", Width: 64, Height: 64},
+			})
+		}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/inference/predict", &autoBody)
+	req.Header.Set("Content-Type", amw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for AUTO imgsz/node_id, got %d (%s)", rec.Code, rec.Body.String())
+	}
 }
