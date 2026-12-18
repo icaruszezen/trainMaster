@@ -242,15 +242,48 @@ func TestTriageMergeDeduplicatesWhilePreservingProvenance(t *testing.T) {
 		t.Fatalf("expected merged triage provenance from both branches, got sources=%v", merged[0].Sources)
 	}
 
-	// Explicit negative thresholds disable triage dedup when requested.
+	// Explicit zero/negative iou_threshold disables triage dedup cleanly without requiring contain_thr=0.
 	rawOut, _ := MergeMultiBranchResults(branches, names, "", nil, 0.5, 256, 256, map[string]any{
 		"strategy":       "triage_merge",
-		"iou_threshold":  -1.0,
-		"contain_thr":    0.0,
+		"iou_threshold":  0.0,
 		"enabled_inputs": allOn,
 	})
 	if len(rawOut) != 4 {
-		t.Fatalf("expected 4 raw boxes when dedup disabled, got %d", len(rawOut))
+		t.Fatalf("expected 4 raw boxes when triage iou_threshold=0, got %d", len(rawOut))
+	}
+
+	// Plain concat with iou_threshold=0 must NOT silently trigger containment dedup.
+	concatZeroOut, _ := MergeMultiBranchResults(branches, names, "", nil, 0.5, 256, 256, map[string]any{
+		"strategy":       "concat",
+		"iou_threshold":  0.0,
+		"enabled_inputs": allOn,
+	})
+	if len(concatZeroOut) != 4 {
+		t.Fatalf("expected plain concat with iou_threshold=0 to keep all 4 boxes, got %d", len(concatZeroOut))
+	}
+
+	// Rejected or VLM-conflict heterogeneous boxes must NOT leak their SourceModel onto an active YOLO box.
+	dedupNoLeak := DedupTriageBoxes([]Box{
+		{
+			X1: 10, Y1: 10, X2: 60, Y2: 60, Label: "Other", Score: 0.14, SourceModel: ModelYOLO,
+			Sources: []string{"桶 B · 灰带漏检"},
+			VLM:     &VLMBoxVerdict{IsDefect: true, Confidence: 0.85},
+		},
+		{
+			X1: 12, Y1: 12, X2: 58, Y2: 58, Label: "Other", Score: 0.80, SourceModel: ModelDINOv2,
+			ReviewStatus: ReviewStatusVLMConflict,
+			VLM:          &VLMBoxVerdict{IsDefect: false, ReviewStatus: ReviewStatusVLMConflict},
+		},
+		{
+			X1: 11, Y1: 11, X2: 59, Y2: 59, Label: "Other", Score: 0.90, SourceModel: ModelAnomalib,
+			Rejected: true,
+		},
+	}, 0.50, 0.80)
+	if len(dedupNoLeak) != 1 {
+		t.Fatalf("expected 1 kept active box, got %d: %+v", len(dedupNoLeak), dedupNoLeak)
+	}
+	if hasHeterogeneousBoxSource(dedupNoLeak) {
+		t.Fatalf("rejected/vlm_conflict heterogeneous boxes must not inject heterogeneous provenance onto active YOLO box: sources=%v", dedupNoLeak[0].Sources)
 	}
 }
 

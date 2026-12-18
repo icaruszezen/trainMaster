@@ -671,7 +671,8 @@ export function CICDDetailPage() {
                       </div>
                       {((r.vlm_label_summary.skipped_first_pass_boxes ?? 0) > 0 ||
                         (r.vlm_label_summary.skipped_mined_images ?? 0) > 0 ||
-                        (r.vlm_label_summary.skipped_protected_images ?? 0) > 0) && (
+                        (r.vlm_label_summary.skipped_protected_images ?? 0) > 0 ||
+                        (r.vlm_label_summary.skipped_solo_gray_images ?? 0) > 0) && (
                         <div className="mt-0.5 text-[11px] text-muted-foreground">
                           {[
                             (r.vlm_label_summary.skipped_first_pass_boxes ?? 0) > 0
@@ -682,6 +683,9 @@ export function CICDDetailPage() {
                               : "",
                             (r.vlm_label_summary.skipped_mined_images ?? 0) > 0
                               ? `冷却跳过 ${r.vlm_label_summary.skipped_mined_images} 图`
+                              : "",
+                            (r.vlm_label_summary.skipped_solo_gray_images ?? 0) > 0
+                              ? `灰带拦截 ${r.vlm_label_summary.skipped_solo_gray_images} 图`
                               : "",
                           ]
                             .filter(Boolean)
@@ -699,12 +703,20 @@ export function CICDDetailPage() {
                             : "—"}
                       </div>
                       {((r.dataset_summary.p0_truncated_images ?? 0) > 0 ||
+                        (r.dataset_summary.skipped_protected_images ?? 0) > 0 ||
+                        (r.dataset_summary.dropped_tiny_boxes ?? 0) > 0 ||
                         (r.dataset_summary.dedup_dropped_boxes ?? 0) > 0 ||
                         (r.dataset_summary.merged_fragment_boxes ?? 0) > 0) && (
                         <div className="mt-0.5 text-[11px] text-muted-foreground">
                           {[
                             (r.dataset_summary.p0_truncated_images ?? 0) > 0
                               ? `配额截断 ${r.dataset_summary.p0_truncated_images} 图`
+                              : "",
+                            (r.dataset_summary.skipped_protected_images ?? 0) > 0
+                              ? `真值保护 ${r.dataset_summary.skipped_protected_images} 图`
+                              : "",
+                            (r.dataset_summary.dropped_tiny_boxes ?? 0) > 0
+                              ? `滤微噪 ${r.dataset_summary.dropped_tiny_boxes} 框`
                               : "",
                             (r.dataset_summary.dedup_dropped_boxes ?? 0) > 0
                               ? `图内去重 ${r.dataset_summary.dedup_dropped_boxes} 框`

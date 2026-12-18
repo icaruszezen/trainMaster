@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1429,18 +1430,13 @@ func MergeMultiBranchResults(
 		for i, br := range activeBranches {
 			for _, b := range br {
 				nb := b
-				nb.Sources = mergeBoxSources(nb.Sources, activeNames[i])
+				nb.Sources = mergeBoxSources(slices.Clone(nb.Sources), activeNames[i])
 				out = append(out, nb)
 			}
 		}
 		isTriage := strategy == "triage_merge" || boolParam(params, "triage_merge", false)
-		rawIoU, hasIoU := params["iou_threshold"]
-		if isTriage || (hasIoU && rawIoU != nil) {
-			iouThr := floatParamVal(params, "iou_threshold", 0.50)
-			containThr := floatParamVal(params, "contain_thr", 0.80)
-			if iouThr > 0 || containThr > 0 {
-				out = DedupTriageBoxes(out, iouThr, containThr)
-			}
+		if iouThr, containThr := resolveTriageDedupThresholds(params, isTriage); iouThr > 0 || containThr > 0 {
+			out = DedupTriageBoxes(out, iouThr, containThr)
 		}
 		return out, make([][]byte, len(out))
 
@@ -1491,9 +1487,45 @@ func triageBoxPriority(b Box) int {
 	return 2
 }
 
+// resolveTriageDedupThresholds resolves (iouThr, containThr) for concat / triage_merge.
+// Triage merges default to (0.50, 0.80) unless explicitly disabled (iou_threshold <= 0
+// with no explicit contain_thr); plain concat only deduplicates when an explicit positive
+// threshold is configured.
+func resolveTriageDedupThresholds(params map[string]any, isTriage bool) (float64, float64) {
+	rawIoU, hasIoU := params["iou_threshold"]
+	hasIoU = hasIoU && rawIoU != nil
+	rawContain, hasContain := params["contain_thr"]
+	hasContain = hasContain && rawContain != nil
+
+	if !isTriage && !hasIoU && !hasContain {
+		return 0, 0
+	}
+	iouThr := 0.0
+	if hasIoU {
+		iouThr = floatParamVal(params, "iou_threshold", 0)
+	} else if isTriage {
+		iouThr = 0.50
+	}
+	containThr := 0.0
+	if hasContain {
+		containThr = floatParamVal(params, "contain_thr", 0)
+	} else if isTriage && iouThr > 0 {
+		containThr = 0.80
+	}
+	if iouThr < 0 {
+		iouThr = 0
+	}
+	if containThr < 0 {
+		containThr = 0
+	}
+	return iouThr, containThr
+}
+
 // DedupTriageBoxes performs class-agnostic intra-image NMS (iouThr) and
 // high-containment nested-box suppression (containThr) while preserving
-// triage branch provenance tags across suppressed duplicates.
+// triage branch provenance tags across suppressed duplicates. Rejected or
+// VLM-conflict boxes never inject their model/branch provenance onto active
+// higher-priority boxes.
 func DedupTriageBoxes(boxes []Box, iouThr, containThr float64) []Box {
 	if len(boxes) <= 1 || (iouThr <= 0 && containThr <= 0) {
 		out := make([]Box, len(boxes))
@@ -1501,7 +1533,11 @@ func DedupTriageBoxes(boxes []Box, iouThr, containThr float64) []Box {
 		return out
 	}
 	ranked := make([]Box, len(boxes))
-	copy(ranked, boxes)
+	for i, b := range boxes {
+		nb := b
+		nb.Sources = slices.Clone(b.Sources)
+		ranked[i] = nb
+	}
 	sort.SliceStable(ranked, func(i, j int) bool {
 		pi, pj := triageBoxPriority(ranked[i]), triageBoxPriority(ranked[j])
 		if pi != pj {
@@ -1515,16 +1551,19 @@ func DedupTriageBoxes(boxes []Box, iouThr, containThr float64) []Box {
 
 	kept := make([]Box, 0, len(ranked))
 	for _, cand := range ranked {
+		candPrio := triageBoxPriority(cand)
 		suppressed := false
 		for ki := range kept {
 			iouHit := iouThr > 0 && boxIoU(cand, kept[ki]) >= iouThr
 			containHit := containThr > 0 && boxContainmentIoA(cand, kept[ki]) >= containThr
 			if iouHit || containHit {
-				for _, src := range cand.Sources {
-					kept[ki].Sources = mergeBoxSources(kept[ki].Sources, src)
-				}
-				if strings.TrimSpace(cand.SourceModel) != "" {
-					kept[ki].Sources = mergeBoxSources(kept[ki].Sources, cand.SourceModel)
+				if candPrio >= 2 || triageBoxPriority(kept[ki]) <= 1 {
+					for _, src := range cand.Sources {
+						kept[ki].Sources = mergeBoxSources(kept[ki].Sources, src)
+					}
+					if strings.TrimSpace(cand.SourceModel) != "" {
+						kept[ki].Sources = mergeBoxSources(kept[ki].Sources, cand.SourceModel)
+					}
 				}
 				suppressed = true
 				break
@@ -1846,17 +1885,12 @@ func (s *Service) runResultMergeStep(ctx context.Context, jobID int64, stepIdx i
 			merged = make([]Box, len(srcBoxes))
 			for bi, sb := range srcBoxes {
 				nb := sb
-				nb.Sources = mergeBoxSources(nb.Sources, branchLabels[singleNonSkippedIdx])
+				nb.Sources = mergeBoxSources(slices.Clone(nb.Sources), branchLabels[singleNonSkippedIdx])
 				merged[bi] = nb
 			}
 			isTriage := strat == "triage_merge" || boolParam(step.Params, "triage_merge", false)
-			rawIoU, hasIoU := step.Params["iou_threshold"]
-			if isTriage || (hasIoU && rawIoU != nil) {
-				iouThr := floatParamVal(step.Params, "iou_threshold", 0.50)
-				containThr := floatParamVal(step.Params, "contain_thr", 0.80)
-				if iouThr > 0 || containThr > 0 {
-					merged = DedupTriageBoxes(merged, iouThr, containThr)
-				}
+			if iouThr, containThr := resolveTriageDedupThresholds(step.Params, isTriage); iouThr > 0 || containThr > 0 {
+				merged = DedupTriageBoxes(merged, iouThr, containThr)
 			}
 			pngs = make([][]byte, len(merged))
 		} else {

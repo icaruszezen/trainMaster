@@ -126,8 +126,10 @@ func FilterSecondPassBoxes(boxes []Box, skipFirstPassRejected bool) ([]Box, int)
 }
 
 // IsSoloYOLOGrayBandBoxes reports whether every active box originates solely
-// from YOLO (with zero heterogeneous anomaly/CV source support) and has score
-// strictly below highThr (default 0.25).
+// from YOLO low-confidence gray band (with zero heterogeneous anomaly/CV
+// source support), either via score < highThr (default 0.25) or an explicit
+// Bucket B / gray-band provenance tag preserved across first-pass VLM review
+// (which replaces box.Score with VLM confidence).
 func IsSoloYOLOGrayBandBoxes(boxes []Box, highThr float64) bool {
 	if len(boxes) == 0 {
 		return false
@@ -143,26 +145,25 @@ func IsSoloYOLOGrayBandBoxes(boxes []Box, highThr float64) bool {
 		if isHeterogeneousModelTag(b.SourceModel) {
 			return false
 		}
+		isGrayBandTagged := false
+		isYOLO := strings.EqualFold(strings.TrimSpace(b.SourceModel), ModelYOLO)
 		for _, s := range b.Sources {
 			if isHeterogeneousModelTag(s) {
 				return false
 			}
-		}
-		isYOLO := strings.EqualFold(strings.TrimSpace(b.SourceModel), ModelYOLO)
-		if !isYOLO {
-			for _, s := range b.Sources {
-				ls := strings.ToLower(strings.TrimSpace(s))
-				if ls == ModelYOLO || strings.Contains(ls, "灰带") || strings.Contains(ls, "bucket_b") {
-					isYOLO = true
-					break
-				}
+			ls := strings.ToLower(strings.TrimSpace(s))
+			if strings.Contains(ls, "灰带") || strings.Contains(ls, "bucket_b") || strings.Contains(ls, "gray_band") {
+				isGrayBandTagged = true
+				isYOLO = true
+			} else if ls == ModelYOLO {
+				isYOLO = true
 			}
 		}
 		if !isYOLO {
 			return false
 		}
 		sawYOLO = true
-		if b.Score >= highThr {
+		if !isGrayBandTagged && b.Score >= highThr {
 			return false
 		}
 	}

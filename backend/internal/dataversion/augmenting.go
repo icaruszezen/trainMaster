@@ -56,6 +56,7 @@ func (b *build) repeatBaselineImages() error {
 		excludeVers[vid] = true
 	}
 	var originals []*buildImage
+	var totalBytes int64
 	for _, img := range b.images {
 		if !img.inserted || img.split != SplitTrain {
 			continue
@@ -64,9 +65,16 @@ func (b *build) repeatBaselineImages() error {
 			continue
 		}
 		originals = append(originals, img)
+		totalBytes += img.size
 	}
 	if len(originals) == 0 {
 		return nil
+	}
+	if b.verDir.LocalDir() == "" && totalBytes > 0 {
+		b.space.force()
+		if err := b.space.before(totalBytes * int64(repeatExtra)); err != nil {
+			return err
+		}
 	}
 	ids := b.classIDs()
 	var batch []*buildCopy
@@ -107,9 +115,12 @@ func (b *build) repeatBaselineImages() error {
 		}
 		for k := 1; k <= repeatExtra; k++ {
 			repPath := b.namer.repeatPath(img.path, k)
-			sz, mt, err := b.writeRepeatImage(img.path, repPath)
+			sz, copied, mt, err := b.writeRepeatImage(img.path, repPath)
 			if err != nil {
 				return err
+			}
+			if copied {
+				b.space.wrote(sz)
 			}
 			if err := b.writeLabels(repPath, img.objects, img.width, img.height, ids); err != nil {
 				return err
@@ -139,57 +150,63 @@ func (b *build) repeatBaselineImages() error {
 	return b.flushDockerStage(nil)
 }
 
-func (b *build) writeRepeatImage(srcRel, dstRel string) (int64, time.Time, error) {
+func (b *build) writeRepeatImage(srcRel, dstRel string) (int64, bool, time.Time, error) {
 	if b.verDir.LocalDir() != "" {
 		srcName := filepath.Join(b.verDir.LocalDir(), filepath.FromSlash(srcRel))
 		dstName := filepath.Join(b.verDir.LocalDir(), filepath.FromSlash(dstRel))
 		if err := os.Link(srcName, dstName); err == nil {
 			fi, err := os.Lstat(dstName)
 			if err != nil {
-				return 0, time.Time{}, err
+				return 0, false, time.Time{}, err
 			}
-			return fi.Size(), dbTime(fi.ModTime()), nil
+			return fi.Size(), false, dbTime(fi.ModTime()), nil
 		}
 		// Fallback to copying file bytes if hardlinking fails (e.g., filesystem limit).
 		raw, err := os.ReadFile(srcName)
 		if err != nil {
-			return 0, time.Time{}, fmt.Errorf("read repeat source image: %w", err)
+			return 0, false, time.Time{}, fmt.Errorf("read repeat source image: %w", err)
+		}
+		if err := b.space.before(int64(len(raw))); err != nil {
+			return 0, false, time.Time{}, err
 		}
 		if err := os.WriteFile(dstName, raw, 0o644); err != nil {
-			return 0, time.Time{}, fmt.Errorf("write repeat image: %w", err)
+			return 0, false, time.Time{}, fmt.Errorf("write repeat image: %w", err)
 		}
 		fi, err := os.Lstat(dstName)
 		if err != nil {
-			return 0, time.Time{}, err
+			return 0, false, time.Time{}, err
 		}
-		return fi.Size(), dbTime(fi.ModTime()), nil
+		return fi.Size(), true, dbTime(fi.ModTime()), nil
 	}
 
 	f, err := b.verDir.Open(srcRel)
 	if err != nil {
-		return 0, time.Time{}, fmt.Errorf("open repeat source image: %w", err)
+		return 0, false, time.Time{}, fmt.Errorf("open repeat source image: %w", err)
 	}
 	raw, err := io.ReadAll(f)
 	_ = f.Close()
 	if err != nil {
-		return 0, time.Time{}, fmt.Errorf("read repeat source image: %w", err)
+		return 0, false, time.Time{}, fmt.Errorf("read repeat source image: %w", err)
+	}
+	if err := b.space.before(int64(len(raw))); err != nil {
+		return 0, false, time.Time{}, err
 	}
 	if ok, mt, err := b.stageDockerBytesWithModTime(dstRel, raw, true); err != nil {
-		return 0, time.Time{}, fmt.Errorf("write repeat image: %w", err)
+		return 0, false, time.Time{}, fmt.Errorf("write repeat image: %w", err)
 	} else if ok {
-		return int64(len(raw)), dbTime(mt), nil
+		return int64(len(raw)), true, dbTime(mt), nil
 	}
 	if err := b.mkdirFor(dstRel); err != nil {
-		return 0, time.Time{}, err
+		return 0, false, time.Time{}, err
 	}
 	if err := b.verDir.CreateExclusive(b.ctx, dstRel, raw, 0o644); err != nil {
-		return 0, time.Time{}, fmt.Errorf("write repeat image: %w", err)
+		return 0, false, time.Time{}, fmt.Errorf("write repeat image: %w", err)
 	}
 	fi, err := b.verDir.Lstat(dstRel)
 	if err != nil {
-		return 0, time.Time{}, err
+		return 0, false, time.Time{}, err
 	}
-	return fi.Size(), dbTime(fi.ModTime()), nil
+	return fi.Size(), true, dbTime(fi.ModTime()), nil
 }
 
 // augmentImages makes the augmented copies of the train originals.

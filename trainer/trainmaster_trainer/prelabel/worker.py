@@ -5296,8 +5296,13 @@ def _dedup_end2end_boxes(
     contain_thr: float = 0.80,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Class-agnostic NMS + high-containment (IoA >= contain_thr) suppression keeping masks aligned."""
-    if len(boxes) <= 1:
-        return list(boxes), list(masks_b64 or [])
+    if not boxes:
+        return [], []
+    if len(boxes) == 1:
+        if _yolo_box_area_xyxy(boxes[0]) <= 0.0:
+            return [], []
+        src_masks = masks_b64 or []
+        return [boxes[0]], ([src_masks[0]] if src_masks else [])
 
     eff_iou = iou_thr if 0.0 < iou_thr <= 1.0 else 0.45
     eff_contain = contain_thr if 0.0 < contain_thr <= 1.0 else 0.0
@@ -5347,11 +5352,16 @@ def _normalize_yolo_imgsz(raw: Any) -> int | list[int] | None:
                 if h >= 32 and w >= 32:
                     return [h, w]
         return None
-    if isinstance(raw, (list, tuple)) and len(raw) == 2:
-        with contextlib.suppress(TypeError, ValueError):
-            h, w = int(raw[0]), int(raw[1])
-            if h >= 32 and w >= 32:
-                return [h, w]
+    if isinstance(raw, (list, tuple)):
+        if len(raw) == 1 and not isinstance(raw[0], bool):
+            with contextlib.suppress(TypeError, ValueError):
+                v = int(raw[0])
+                return v if v >= 32 else None
+        if len(raw) == 2 and not isinstance(raw[0], bool) and not isinstance(raw[1], bool):
+            with contextlib.suppress(TypeError, ValueError):
+                h, w = int(raw[0]), int(raw[1])
+                if h >= 32 and w >= 32:
+                    return [h, w]
     return None
 
 

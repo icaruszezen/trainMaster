@@ -439,53 +439,71 @@ func (s *Service) ComputeClassScaleStats(ctx context.Context, projectID int64, c
 	samplesByClass := make(map[string][]ScaleBoxSample, len(classSet))
 	const maxPerClass = 200
 
-	// 1. Collect from scoped review versions (fast SQL-only JSONB scan).
+	// 1. Collect from scoped review versions (fast SQL-only JSONB scan, newest version wins per image).
 	if len(versionIDs) > 0 {
-		vrows, verr := s.db.Query(ctx, `SELECT vi.width, vi.height, di.width, di.height, vi.objects
-			FROM dataset_version_images vi
-			JOIN dataset_versions dv ON dv.id = vi.version_id AND dv.status = 'ready' AND dv.deleted_at IS NULL
-			LEFT JOIN dataset_images di ON di.dataset_id = dv.dataset_id AND di.rel_path = vi.rel_path
-			WHERE vi.version_id = ANY($1::bigint[])
-			ORDER BY (vi.id % 97), vi.id
+		vrows, verr := s.db.Query(ctx, `WITH latest_ver AS (
+				SELECT DISTINCT ON (dv.dataset_id, vi.rel_path)
+					vi.version_id,
+					vi.rel_path,
+					coalesce(di.id, 0) AS img_id,
+					vi.width AS vw,
+					vi.height AS vh,
+					di.width AS dw,
+					di.height AS dh,
+					vi.objects
+				FROM dataset_version_images vi
+				JOIN dataset_versions dv ON dv.id = vi.version_id AND dv.status = 'ready' AND dv.deleted_at IS NULL
+				JOIN datasets d ON d.id = dv.dataset_id AND d.deleted_at IS NULL
+				LEFT JOIN dataset_images di ON di.dataset_id = dv.dataset_id AND di.rel_path = vi.rel_path
+				WHERE vi.version_id = ANY($1::bigint[]) AND vi.object_count > 0
+				ORDER BY dv.dataset_id, vi.rel_path, array_position($1::bigint[], dv.id)
+			)
+			SELECT vw, vh, dw, dh, objects
+			FROM latest_ver
+			ORDER BY (img_id % 97), version_id, rel_path
 			LIMIT 2000`, versionIDs)
-		if verr == nil {
-			for vrows.Next() {
-				var vw, vh, dw, dh *int
-				var objsRaw []byte
-				if vrows.Scan(&vw, &vh, &dw, &dh, &objsRaw) != nil {
-					continue
-				}
-				iw, ih := 0.0, 0.0
-				if vw != nil && vh != nil && *vw > 0 && *vh > 0 {
-					iw, ih = float64(*vw), float64(*vh)
-				} else if dw != nil && dh != nil && *dw > 0 && *dh > 0 {
-					iw, ih = float64(*dw), float64(*dh)
-				}
-				var objs []struct {
-					Name string `json:"name"`
-					Xmin int    `json:"xmin"`
-					Ymin int    `json:"ymin"`
-					Xmax int    `json:"xmax"`
-					Ymax int    `json:"ymax"`
-				}
-				if json.Unmarshal(objsRaw, &objs) != nil {
-					continue
-				}
-				for _, obj := range objs {
-					if !classSet[obj.Name] || len(samplesByClass[obj.Name]) >= maxPerClass {
-						continue
-					}
-					bw := float64(obj.Xmax - obj.Xmin)
-					bh := float64(obj.Ymax - obj.Ymin)
-					if bw < 2 || bh < 2 {
-						continue
-					}
-					samplesByClass[obj.Name] = append(samplesByClass[obj.Name], ScaleBoxSample{
-						Width: bw, Height: bh, ImgWidth: iw, ImgHeight: ih,
-					})
-				}
+		if verr != nil {
+			return out, verr
+		}
+		for vrows.Next() {
+			var vw, vh, dw, dh *int
+			var objsRaw []byte
+			if vrows.Scan(&vw, &vh, &dw, &dh, &objsRaw) != nil {
+				continue
 			}
-			vrows.Close()
+			iw, ih := 0.0, 0.0
+			if vw != nil && vh != nil && *vw > 0 && *vh > 0 {
+				iw, ih = float64(*vw), float64(*vh)
+			} else if dw != nil && dh != nil && *dw > 0 && *dh > 0 {
+				iw, ih = float64(*dw), float64(*dh)
+			}
+			var objs []struct {
+				Name string `json:"name"`
+				Xmin int    `json:"xmin"`
+				Ymin int    `json:"ymin"`
+				Xmax int    `json:"xmax"`
+				Ymax int    `json:"ymax"`
+			}
+			if json.Unmarshal(objsRaw, &objs) != nil {
+				continue
+			}
+			for _, obj := range objs {
+				if !classSet[obj.Name] || len(samplesByClass[obj.Name]) >= maxPerClass {
+					continue
+				}
+				bw := float64(obj.Xmax - obj.Xmin)
+				bh := float64(obj.Ymax - obj.Ymin)
+				if bw < 2 || bh < 2 {
+					continue
+				}
+				samplesByClass[obj.Name] = append(samplesByClass[obj.Name], ScaleBoxSample{
+					Width: bw, Height: bh, ImgWidth: iw, ImgHeight: ih,
+				})
+			}
+		}
+		vrows.Close()
+		if err := vrows.Err(); err != nil {
+			return out, err
 		}
 	}
 

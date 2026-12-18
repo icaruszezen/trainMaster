@@ -1971,16 +1971,19 @@ def test_yolo_end2end_low_conf_dedup_and_imgsz_normalization() -> None:
     assert [b["label"] for b in kept_boxes] == ["KeShang", "LieWen"]
     assert kept_masks == ["m_primary", "m_distant"]
 
-    # Edge cases: empty / single box
+    # Edge cases: empty / single valid box / single zero-area degenerate box
     assert worker._dedup_end2end_boxes([], []) == ([], [])
     single_b, single_m = worker._dedup_end2end_boxes([boxes[0]], ["m0"])
     assert len(single_b) == 1 and single_m == ["m0"]
+    assert worker._dedup_end2end_boxes([boxes[-1]], ["m_zero"]) == ([], [])
 
     # Rectangular / narrow-strip imgsz normalization
     assert worker._normalize_yolo_imgsz(640) == 640
+    assert worker._normalize_yolo_imgsz([640]) == 640
     assert worker._normalize_yolo_imgsz([640, 1280]) == [640, 1280]
     assert worker._normalize_yolo_imgsz("640,1280") == [640, 1280]
     assert worker._normalize_yolo_imgsz("640x1280") == [640, 1280]
+    assert worker._normalize_yolo_imgsz([True, 640]) is None
     assert worker._normalize_yolo_imgsz(16) is None
     assert worker._normalize_yolo_imgsz(True) is None
     assert worker._normalize_yolo_imgsz(None) is None

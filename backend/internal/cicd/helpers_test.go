@@ -263,6 +263,23 @@ func TestSanitizeAndDeduplicateVOCBoxes(t *testing.T) {
 	if kept[0].Name != "MaDian" || kept[1].Name != "KeShang" || kept[1].Xmin != 100 || kept[1].Xmax != 146 {
 		t.Fatalf("unexpected cleaned boxes: %+v", kept)
 	}
+
+	// Same-class sloppy low-score duplicate enclosing a tight high-score box must be SUPPRESSED
+	// (dedup before clustering), NOT union-merged into the sloppy larger envelope.
+	sameClassNested := []ScoredVOCBox{
+		{Obj: dataset.AnnotationObject{Name: "KeShang", Xmin: 100, Ymin: 100, Xmax: 130, Ymax: 130}, Score: 0.95},
+		{Obj: dataset.AnnotationObject{Name: "KeShang", Xmin: 90, Ymin: 90, Xmax: 150, Ymax: 150}, Score: 0.25},
+	}
+	keptTight, _, ddTight, mfTight := SanitizeAndDeduplicateVOCBoxes(sameClassNested, VOCSanitizeOptions{
+		IoUThreshold:     0.50,
+		ContainThreshold: 0.80,
+		ClusterGapPx:     12,
+	})
+	if len(keptTight) != 1 || ddTight != 1 || mfTight != 0 ||
+		keptTight[0].Xmin != 100 || keptTight[0].Xmax != 130 || keptTight[0].Ymin != 100 || keptTight[0].Ymax != 130 {
+		t.Fatalf("expected tight high-score box [100,100,130,130] preserved with dd=1 mf=0, got kept=%+v dd=%d mf=%d",
+			keptTight, ddTight, mfTight)
+	}
 }
 
 func TestDynamicP3OKCapAndAutoBaselineEvaluation(t *testing.T) {
@@ -329,7 +346,7 @@ func TestApplyCICDPipelineGuardsOnPlaneTemplate(t *testing.T) {
 		TrainRect:          &rectTrue,
 	})
 
-	var sawYOLO, sawDINO, sawMerge bool
+	var sawYOLO, sawDINO, sawMerge, sawVLMA, sawVLMB, sawVLMC bool
 	for _, st := range guarded {
 		switch st.Model {
 		case prelabel.ModelYOLO:
@@ -352,6 +369,24 @@ func TestApplyCICDPipelineGuardsOnPlaneTemplate(t *testing.T) {
 			if st.ImageSourceStep == nil {
 				t.Fatalf("align_yolo_original must preserve pre_roi ImageSourceStep on dino_c")
 			}
+		case prelabel.ModelVLM:
+			switch st.NodeKey {
+			case "vlm_a":
+				sawVLMA = true
+				if st.ImageSourceStep != nil {
+					t.Fatalf("align_yolo_original must clear pre_roi ImageSourceStep on vlm_a (YOLO lineage), got %d", *st.ImageSourceStep)
+				}
+			case "vlm_b":
+				sawVLMB = true
+				if st.ImageSourceStep != nil {
+					t.Fatalf("align_yolo_original must clear pre_roi ImageSourceStep on vlm_b (YOLO lineage), got %d", *st.ImageSourceStep)
+				}
+			case "vlm_c":
+				sawVLMC = true
+				if st.ImageSourceStep == nil {
+					t.Fatalf("align_yolo_original must preserve pre_roi ImageSourceStep on vlm_c (DINOv2 lineage)")
+				}
+			}
 		case prelabel.ModelResultMerge:
 			sawMerge = true
 			if st.Params["solo_gray_band_to_p1"] != true {
@@ -362,8 +397,9 @@ func TestApplyCICDPipelineGuardsOnPlaneTemplate(t *testing.T) {
 			}
 		}
 	}
-	if !sawYOLO || !sawDINO || !sawMerge {
-		t.Fatalf("missing expected plane steps: yolo=%v dino=%v merge=%v", sawYOLO, sawDINO, sawMerge)
+	if !sawYOLO || !sawDINO || !sawMerge || !sawVLMA || !sawVLMB || !sawVLMC {
+		t.Fatalf("missing expected plane steps: yolo=%v dino=%v merge=%v vlm_a=%v vlm_b=%v vlm_c=%v",
+			sawYOLO, sawDINO, sawMerge, sawVLMA, sawVLMB, sawVLMC)
 	}
 
 	// keep_template preserves yolo ImageSourceStep; disable_roi_crop clears both yolo and dino_c.

@@ -433,7 +433,52 @@ func SanitizeAndDeduplicateVOCBoxes(
 		return nil, droppedTiny, 0, 0
 	}
 
-	// 2. Optional adjacent same-class fragment clustering (connected components).
+	dedupPass := func(in []ScoredVOCBox) ([]ScoredVOCBox, int) {
+		if len(in) <= 1 {
+			return in, 0
+		}
+		ranked := slices.Clone(in)
+		slices.SortStableFunc(ranked, func(a, b ScoredVOCBox) int {
+			if a.Score != b.Score {
+				if a.Score > b.Score {
+					return -1
+				}
+				return 1
+			}
+			areaA := (a.Obj.Xmax - a.Obj.Xmin) * (a.Obj.Ymax - a.Obj.Ymin)
+			areaB := (b.Obj.Xmax - b.Obj.Xmin) * (b.Obj.Ymax - b.Obj.Ymin)
+			if areaA != areaB {
+				if areaA > areaB {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Obj.Name, b.Obj.Name)
+		})
+		out := make([]ScoredVOCBox, 0, len(ranked))
+		dropped := 0
+		for _, cand := range ranked {
+			suppressed := false
+			for _, prev := range out {
+				if BoxIoU(cand.Obj, prev.Obj) >= iouThr || BoxContainmentIoA(cand.Obj, prev.Obj) >= containThr {
+					suppressed = true
+					dropped++
+					break
+				}
+			}
+			if !suppressed {
+				out = append(out, cand)
+			}
+		}
+		return out, dropped
+	}
+
+	// 2. Enforce intra-image same-class & cross-class IoU + IoA containment deduplication
+	// BEFORE fragment clustering so sloppy low-score duplicates cannot expand tight high-score boxes.
+	filtered, dd1 := dedupPass(filtered)
+	dedupDropped += dd1
+
+	// 3. Optional adjacent same-class fragment clustering (connected components) on surviving disjoint boxes.
 	if opts.ClusterGapPx > 0 && len(filtered) > 1 {
 		n := len(filtered)
 		parent := make([]int, n)
@@ -518,40 +563,17 @@ func SanitizeAndDeduplicateVOCBoxes(
 			}
 		}
 		filtered = clustered
+		if mergedFragments > 0 {
+			// Run a final dedup pass in case merged fragment envelopes now overlap/contain another class box.
+			var dd2 int
+			filtered, dd2 = dedupPass(filtered)
+			dedupDropped += dd2
+		}
 	}
 
-	// 3. Intra-image same-class & cross-class IoU + IoA containment deduplication.
-	slices.SortStableFunc(filtered, func(a, b ScoredVOCBox) int {
-		if a.Score != b.Score {
-			if a.Score > b.Score {
-				return -1
-			}
-			return 1
-		}
-		areaA := (a.Obj.Xmax - a.Obj.Xmin) * (a.Obj.Ymax - a.Obj.Ymin)
-		areaB := (b.Obj.Xmax - b.Obj.Xmin) * (b.Obj.Ymax - b.Obj.Ymin)
-		if areaA != areaB {
-			if areaA > areaB {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.Obj.Name, b.Obj.Name)
-	})
-
 	kept = make([]dataset.AnnotationObject, 0, len(filtered))
-	for _, cand := range filtered {
-		suppressed := false
-		for _, prev := range kept {
-			if BoxIoU(cand.Obj, prev) >= iouThr || BoxContainmentIoA(cand.Obj, prev) >= containThr {
-				suppressed = true
-				dedupDropped++
-				break
-			}
-		}
-		if !suppressed {
-			kept = append(kept, cand.Obj)
-		}
+	for _, sb := range filtered {
+		kept = append(kept, sb.Obj)
 	}
 	return kept, droppedTiny, dedupDropped, mergedFragments
 }
@@ -671,6 +693,10 @@ func ApplyCICDPipelineGuards(steps []prelabel.PipelineStep, opts CICDPipelineGua
 			v := *st.ImageSourceStep
 			cp.ImageSourceStep = &v
 		}
+		if st.OKSamplesSourceStep != nil {
+			v := *st.OKSamplesSourceStep
+			cp.OKSamplesSourceStep = &v
+		}
 		out[i] = cp
 		if st.Model == prelabel.ModelOpenCV {
 			opencvStepSet[i] = true
@@ -690,6 +716,19 @@ func ApplyCICDPipelineGuards(steps []prelabel.PipelineStep, opts CICDPipelineGua
 		roiPolicy = PreROIDomainAlignYOLOOriginal
 	}
 
+	// Track YOLO box-lineage steps whose upstream OpenCV pre_roi image source was
+	// cleared under align_yolo_original so downstream VLM reviewers (e.g. vlm_a,
+	// vlm_b) also read the full original image instead of clipping/dropping YOLO
+	// detections outside pre_roi via ForwardMapBox, while keeping pre_roi intact
+	// for heterogeneous anomaly branches (dino_c / vlm_c).
+	yoloClearedOpenCVSrc := map[int]int{}
+	recordYOLOLineage := func(idx int, st *prelabel.PipelineStep, opencvSrc int) {
+		yoloClearedOpenCVSrc[idx] = opencvSrc
+		if st.StepIndex >= 0 {
+			yoloClearedOpenCVSrc[st.StepIndex] = opencvSrc
+		}
+	}
+
 	for i := range out {
 		st := &out[i]
 		if st.Disabled {
@@ -702,7 +741,9 @@ func ApplyCICDPipelineGuards(steps []prelabel.PipelineStep, opts CICDPipelineGua
 			}
 			if roiPolicy == PreROIDomainAlignYOLOOriginal || roiPolicy == PreROIDomainDisableCrop {
 				if st.ImageSourceStep != nil && opencvStepSet[*st.ImageSourceStep] {
+					src := *st.ImageSourceStep
 					st.ImageSourceStep = nil
+					recordYOLOLineage(i, st, src)
 				}
 			}
 			if opts.SyncPrelabelImgsz {
@@ -728,8 +769,24 @@ func ApplyCICDPipelineGuards(steps []prelabel.PipelineStep, opts CICDPipelineGua
 				}
 			}
 		default:
-			if roiPolicy == PreROIDomainDisableCrop && st.ImageSourceStep != nil && opencvStepSet[*st.ImageSourceStep] {
-				st.ImageSourceStep = nil
+			if roiPolicy == PreROIDomainAlignYOLOOriginal && st.BoxesSourceStep != nil {
+				if clearedOpenCV, fromYOLO := yoloClearedOpenCVSrc[*st.BoxesSourceStep]; fromYOLO {
+					recordYOLOLineage(i, st, clearedOpenCV)
+					if st.ImageSourceStep != nil && *st.ImageSourceStep == clearedOpenCV {
+						st.ImageSourceStep = nil
+					}
+					if st.OKSamplesSourceStep != nil && *st.OKSamplesSourceStep == clearedOpenCV {
+						st.OKSamplesSourceStep = nil
+					}
+				}
+			}
+			if roiPolicy == PreROIDomainDisableCrop {
+				if st.ImageSourceStep != nil && opencvStepSet[*st.ImageSourceStep] {
+					st.ImageSourceStep = nil
+				}
+				if st.OKSamplesSourceStep != nil && opencvStepSet[*st.OKSamplesSourceStep] {
+					st.OKSamplesSourceStep = nil
+				}
 			}
 		}
 	}

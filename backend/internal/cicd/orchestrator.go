@@ -979,11 +979,30 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 		}
 	}
 
+	// Gather prior CI/CD review versions per dataset for cross-round IoU dedup merging
+	// and P3_OK prior-annotation safety checks.
+	prevVersionsByDataset := collectPriorRoundVersions(allRounds, r.RoundNo)
+	baselineByDataset := map[int64]dataversion.SourceInput{}
+	for _, bs := range p.DataConfig.BaselineSources {
+		baselineByDataset[bs.DatasetID] = bs
+	}
+
 	p3Cap := 0
 	if p.DataConfig.IncludeP3OKNegatives && len(p3Candidates) > 0 {
 		p3Cap = ComputeDynamicP3OKCap(p0Count+p2aCount, p.DataConfig.P3OKMaxPerRound, p.DataConfig.P3OKPosRatio)
 		if p3Cap > 0 {
-			// Prefer the cleanest P3_OK images (lowest risk_score) first.
+			// Load prior annotations for P3_OK candidate paths so we can filter out
+			// already-defective images BEFORE enforcing the global cleanest p3Cap quota
+			// across all mining datasets.
+			p3PathsByDataset := map[int64][]string{}
+			for _, sn := range p3Candidates {
+				p3PathsByDataset[sn.DatasetID] = append(p3PathsByDataset[sn.DatasetID], sn.RelPath)
+			}
+			p3PrevByDataset := make(map[int64]map[string][]dataset.AnnotationObject, len(p3PathsByDataset))
+			for did, paths := range p3PathsByDataset {
+				p3PrevByDataset[did] = s.loadPriorAnnotationsForDataset(ctx, did, paths, prevVersionsByDataset[did], baselineByDataset[did])
+			}
+			// Prefer the cleanest P3_OK images (lowest risk_score) globally across all datasets.
 			slices.SortStableFunc(p3Candidates, func(a, b prelabel.JobBucketImageSnapshot) int {
 				if a.RiskScore != b.RiskScore {
 					if a.RiskScore < b.RiskScore {
@@ -991,9 +1010,21 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 					}
 					return 1
 				}
+				if a.DatasetID != b.DatasetID {
+					if a.DatasetID < b.DatasetID {
+						return -1
+					}
+					return 1
+				}
 				return strings.Compare(a.RelPath, b.RelPath)
 			})
 			for _, sn := range p3Candidates {
+				if p3okCount >= p3Cap {
+					break
+				}
+				if len(p3PrevByDataset[sn.DatasetID][sn.RelPath]) > 0 {
+					continue
+				}
 				addEntry(sn.DatasetID, sn.RelPath, sn.Width, sn.Height, []dataset.AnnotationObject{}, "p3ok", sn.RiskScore)
 				p3okCount++
 			}
@@ -1003,13 +1034,6 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 	if p0Count+p2aCount+p3okCount == 0 {
 		s.markRoundConverged(ctx, p.ID, r.ID, fmt.Sprintf("第 %d 轮审核后没有可合并入训的新增有效样本，迭代收敛结束", r.RoundNo))
 		return
-	}
-
-	// Gather prior CI/CD review versions per dataset for cross-round IoU dedup merging.
-	prevVersionsByDataset := collectPriorRoundVersions(allRounds, r.RoundNo)
-	baselineByDataset := map[int64]dataversion.SourceInput{}
-	for _, bs := range p.DataConfig.BaselineSources {
-		baselineByDataset[bs.DatasetID] = bs
 	}
 
 	// Build optional VersionModel metadata for dataset review versions.
@@ -1902,7 +1926,7 @@ func (s *Service) loadProtectedBaselineImages(ctx context.Context, cfg DataConfi
 		}
 		if bs.IncludeBase {
 			rows, err := s.db.Query(ctx, `SELECT id, rel_path FROM dataset_images
-				WHERE dataset_id = $1 AND annotation_state = 'annotated'`, bs.DatasetID)
+				WHERE dataset_id = $1 AND annotation_state IN ('annotated', 'empty')`, bs.DatasetID)
 			if err == nil {
 				for rows.Next() {
 					var iid int64
@@ -1934,33 +1958,31 @@ func (s *Service) loadProtectedBaselineImages(ctx context.Context, cfg DataConfi
 	return byID, byDatasetRel
 }
 
-// loadPriorMinedImageIDs returns image IDs already accepted/ingested with defect
-// boxes in prior rounds of this CI/CD pipeline so redundant VLM re-mining is skipped.
+// loadPriorMinedImageIDs returns image IDs actually persisted with defect boxes
+// into prior non-failed rounds' ready dataset review versions so redundant VLM
+// re-mining is skipped without locking out MaxP0PerRound-truncated or failed-round
+// candidates.
 func (s *Service) loadPriorMinedImageIDs(ctx context.Context, cicdID int64, beforeRoundNo int) map[int64]bool {
 	out := map[int64]bool{}
 	if s.db == nil || beforeRoundNo <= 1 {
 		return out
 	}
-	rows, err := s.db.Query(ctx, `SELECT DISTINCT vi.image_id
-		FROM cicd_round_vlm_items vi
-		JOIN cicd_rounds cr ON cr.id = vi.round_id
-		WHERE cr.cicd_id = $1 AND cr.round_no < $2 AND vi.accepted_count > 0`, cicdID, beforeRoundNo)
-	if err == nil {
-		for rows.Next() {
-			var iid int64
-			if rows.Scan(&iid) == nil && iid > 0 {
-				out[iid] = true
-			}
-		}
-		rows.Close()
-	}
-	// Also include positive images persisted into prior rounds' dataset review versions (e.g. human-gate edits).
 	vrows, verr := s.db.Query(ctx, `SELECT DISTINCT di.id
 		FROM cicd_rounds cr,
 			jsonb_each_text(coalesce(cr.dataset_version_ids, '{}'::jsonb)) AS kv(ds_id, ver_id)
-		JOIN dataset_version_images dvi ON dvi.version_id = kv.ver_id::bigint AND dvi.object_count > 0
-		JOIN dataset_images di ON di.dataset_id = kv.ds_id::bigint AND di.rel_path = dvi.rel_path
-		WHERE cr.cicd_id = $1 AND cr.round_no < $2`, cicdID, beforeRoundNo)
+		JOIN dataset_versions dv
+			ON dv.id = (CASE WHEN kv.ver_id ~ '^[0-9]+$' THEN kv.ver_id::bigint END)
+			AND dv.status = 'ready'
+			AND dv.deleted_at IS NULL
+		JOIN dataset_version_images dvi
+			ON dvi.version_id = dv.id
+			AND dvi.object_count > 0
+		JOIN dataset_images di
+			ON di.dataset_id = (CASE WHEN kv.ds_id ~ '^[0-9]+$' THEN kv.ds_id::bigint END)
+			AND di.rel_path = dvi.rel_path
+		WHERE cr.cicd_id = $1
+			AND cr.round_no < $2
+			AND cr.status NOT IN ('failed', 'canceled')`, cicdID, beforeRoundNo)
 	if verr == nil {
 		for vrows.Next() {
 			var iid int64

@@ -657,3 +657,275 @@ func TestIntegrationExecTrainingPinsDeviceOverTemplateNil(t *testing.T) {
 		t.Fatalf("expected training job params.device = \"2\" (overriding template nil), got %#v", job.Params["device"])
 	}
 }
+
+func TestIntegrationStageBAutoEvalProtectionQuotaCooldownAndMultiDatasetP3OK(t *testing.T) {
+	e := newCICDTestEnv(t)
+	ctx := context.Background()
+
+	// Seed project with Dataset 1 (8 images):
+	//   img_0000: human-annotated base VOC defect (protected!)
+	//   img_0001: human-verified pure-OK empty VOC (annotation_state='empty', MUST ALSO be protected!)
+	//   img_0002..img_0004: 3 P0 candidates (MaxP0PerRound=2 will keep top 2 and truncate 1!)
+	//   img_0005..img_0007: 3 P3_OK candidates with higher risk_score (0.15..0.17)
+	projID, ds1ID, modelID, _, ds1ImgIDs := e.seedProjectWithModelAndDataset(t, "stageb_cicd_proj", 8)
+
+	// Mark img_0000 annotated and img_0001 empty in base VOC.
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE dataset_images SET annotation_state = 'annotated', object_count = 1, label_counts = '{"KeShang":1}'::jsonb WHERE id = $1`, ds1ImgIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE dataset_images SET annotation_state = 'empty', object_count = 0, label_counts = '{}'::jsonb WHERE id = $1`, ds1ImgIDs[1]); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a second mining dataset (ds2) with 3 ultra-clean P3_OK images (risk_score 0.01..0.03).
+	dirName2 := fmt.Sprintf("ds2_%d", time.Now().UnixNano())
+	ds2Dir := filepath.Join(e.st.Root(), "datasets", dirName2)
+	if err := os.MkdirAll(ds2Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var jpgBuf bytes.Buffer
+	im := image.NewRGBA(image.Rect(0, 0, 128, 128))
+	_ = jpeg.Encode(&jpgBuf, im, &jpeg.Options{Quality: 85})
+	jpgBytes := jpgBuf.Bytes()
+	var ds2ID int64
+	if err := e.db.Pool.QueryRow(ctx, `INSERT INTO datasets (name, dir_name, origin, image_count, total_bytes)
+		VALUES ($1, $2, 'upload', 3, $3) RETURNING id`, "ds2_"+dirName2, dirName2, int64(3*len(jpgBytes))).Scan(&ds2ID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	ds2ImgIDs := make([]int64, 3)
+	for i := 0; i < 3; i++ {
+		rel := fmt.Sprintf("clean_%02d.jpg", i)
+		if err := os.WriteFile(filepath.Join(ds2Dir, rel), jpgBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.db.Pool.QueryRow(ctx, `INSERT INTO dataset_images (
+				dataset_id, rel_path, size_bytes, mod_time, width, height, annotation_state
+			) VALUES ($1, $2, $3, $4, 128, 128, 'none') RETURNING id`,
+			ds2ID, rel, int64(len(jpgBytes)), now).Scan(&ds2ImgIDs[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.projects.AddDatasets(ctx, projID, []int64{ds2ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert a ready baseline DataVersion with val_count=20 referencing ds1 IncludeBase=true.
+	var baseDVID int64
+	baseSourcesJSON, _ := json.Marshal([]dataversion.Source{{
+		DatasetID: ds1ID, DatasetName: "ds1", DirName: "ds1", IncludeBase: true, Scope: dataversion.ScopeAnnotated,
+	}})
+	if err := e.db.Pool.QueryRow(ctx, `INSERT INTO data_versions (
+			project_id, version, dir_name, note, status, classes, config, sources, image_count, train_count, val_count, test_count
+		) VALUES ($1, 1, 'data-versions/stageb/v1', 'baseline', 'ready', '[{"name":"KeShang","color":"#ef4444"}]'::jsonb,
+			'{"split":{"train":80,"val":20,"test":0,"seed":42,"group_by":"stem"},"scope":"annotated"}'::jsonb,
+			$2::jsonb, 100, 80, 20, 0) RETURNING id`, projID, baseSourcesJSON).Scan(&baseDVID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pick builtin_yolo_leak_triage_plane (which defines PlaneMultiModalVLMContext on VLM nodes).
+	var planeTmplID int64
+	if err := e.db.Pool.QueryRow(ctx, `SELECT id FROM ai_pipeline_templates WHERE builtin_key = 'builtin_yolo_leak_triage_plane'`).Scan(&planeTmplID); err != nil {
+		t.Fatalf("select builtin_yolo_leak_triage_plane: %v", err)
+	}
+
+	// 1. Create CI/CD pipeline with BaselineDataVersionID, empty ObjectContext, and disabled EvaluationConfig ->
+	//    must auto-inherit ObjectContext AND auto-enable baseline val regression gate + patience=2!
+	created, err := e.svc.Create(ctx, CreateInput{
+		ProjectID:          projID,
+		Name:               "stageb_auto_guards",
+		PipelineTemplateID: planeTmplID,
+		MiningDatasetIDs:   []int64{ds1ID, ds2ID},
+		InitialModelID:     modelID,
+		DataConfig: DataConfig{
+			BaselineDataVersionID: &baseDVID,
+			MaxP0PerRound:         2,
+			IncludeP3OKNegatives:  true,
+			P3OKMaxPerRound:       10,
+			P3OKPosRatio:          1.0, // 2 merged P0 -> dynamic cap = 2 cleanest P3_OK globally!
+		},
+		LoopConfig: LoopConfig{AutomationMode: AutomationAuto, MaxRounds: 3},
+	})
+	if err != nil {
+		t.Fatalf("Create Stage-B pipeline: %v", err)
+	}
+	if strings.TrimSpace(created.VLMRelabelConfig.ObjectContext) != strings.TrimSpace(prelabel.PlaneMultiModalVLMContext) {
+		t.Fatalf("expected VLM ObjectContext auto-inherited from plane template, got %q", created.VLMRelabelConfig.ObjectContext)
+	}
+	if !created.EvaluationConfig.Enabled || !created.EvaluationConfig.AutoBaselineFallback || !created.EvaluationConfig.Gate.Enabled ||
+		created.EvaluationConfig.Source.Type != evaluation.SourceDataVersion ||
+		created.EvaluationConfig.Source.DataVersionID != baseDVID ||
+		created.LoopConfig.PatienceRounds != 2 {
+		t.Fatalf("expected AutoBaselineFallback activated on Create, got eval=%+v loop=%+v",
+			created.EvaluationConfig, created.LoopConfig)
+	}
+
+	// Verify Update removing BaselineDataVersionID clears stale AutoBaselineFallback cleanly, and restoring re-enables it.
+	noBaseData := created.DataConfig
+	noBaseData.BaselineDataVersionID = nil
+	updatedNoBase, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &noBaseData})
+	if err != nil {
+		t.Fatalf("Update clear baseline DV: %v", err)
+	}
+	if updatedNoBase.EvaluationConfig.Enabled || updatedNoBase.EvaluationConfig.AutoBaselineFallback {
+		t.Fatalf("expected removing baseline DV to clear AutoBaselineFallback, got %+v", updatedNoBase.EvaluationConfig)
+	}
+	restoredData := created.DataConfig
+	restoredData.BaselineDataVersionID = &baseDVID
+	updatedRestored, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &restoredData})
+	if err != nil {
+		t.Fatalf("Update restore baseline DV: %v", err)
+	}
+	if !updatedRestored.EvaluationConfig.Enabled || !updatedRestored.EvaluationConfig.AutoBaselineFallback {
+		t.Fatalf("expected restoring baseline DV to re-activate AutoBaselineFallback, got %+v", updatedRestored.EvaluationConfig)
+	}
+
+	// 2. Verify loadProtectedBaselineImages protects BOTH 'annotated' (img_0000) AND 'empty' (img_0001).
+	protIDs, protRel := e.svc.loadProtectedBaselineImages(ctx, updatedRestored.DataConfig)
+	if !protIDs[ds1ImgIDs[0]] || !protIDs[ds1ImgIDs[1]] || !protRel[ds1ID]["img_0000.jpg"] || !protRel[ds1ID]["img_0001.jpg"] {
+		t.Fatalf("expected both annotated and empty baseline images protected, got ids=%v rel=%v", protIDs, protRel)
+	}
+
+	// 3. Seed Round 1 in StageMergingDataset with:
+	//    - Prelabel job containing P3_OK candidates across ds1 (noisy 0.15..0.17) and ds2 (clean 0.01..0.03)
+	//    - 5 VLM items: img_0000 (protected annotated), img_0001 (protected empty),
+	//      img_0002 (conf 0.95 -> kept), img_0003 (conf 0.85 -> kept), img_0004 (conf 0.65 -> truncated by MaxP0PerRound=2!)
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE cicd_pipelines SET status = 'running' WHERE id = $1`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	var pjID int64
+	if err := e.db.Pool.QueryRow(ctx, `INSERT INTO prelabel_jobs (name, project_id, status, pipeline)
+		VALUES ('stageb-pj', $1, 'succeeded', '[]'::jsonb) RETURNING id`, projID).Scan(&pjID); err != nil {
+		t.Fatal(err)
+	}
+	// Seed noisy P3_OK on ds1 (img_0005..0007) and cleaner P3_OK on ds2 (clean_00..02).
+	for idx, i := range []int{5, 6, 7} {
+		if _, err := e.db.Pool.Exec(ctx, `INSERT INTO prelabel_job_images (
+				job_id, dataset_id, image_id, rel_path, file_name, role, position, status, triage_bucket, risk_score, boxes
+			) VALUES ($1, $2, $3, $4, $4, 'target', $5, 'done', 'p3_ok', $6, '[]'::jsonb)`,
+			pjID, ds1ID, ds1ImgIDs[i], fmt.Sprintf("img_%04d.jpg", i), idx, 0.15+0.01*float64(idx)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for idx := 0; idx < 3; idx++ {
+		if _, err := e.db.Pool.Exec(ctx, `INSERT INTO prelabel_job_images (
+				job_id, dataset_id, image_id, rel_path, file_name, role, position, status, triage_bucket, risk_score, boxes
+			) VALUES ($1, $2, $3, $4, $4, 'target', $5, 'done', 'p3_ok', $6, '[]'::jsonb)`,
+			pjID, ds2ID, ds2ImgIDs[idx], fmt.Sprintf("clean_%02d.jpg", idx), 10+idx, 0.01+0.01*float64(idx)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var round1ID int64
+	if err := e.db.Pool.QueryRow(ctx, `INSERT INTO cicd_rounds (
+			cicd_id, round_no, status, stage, input_model_id, prelabel_job_id
+		) VALUES ($1, 1, 'running', 'merging_dataset', $2, $3) RETURNING id`,
+		created.ID, modelID, pjID).Scan(&round1ID); err != nil {
+		t.Fatal(err)
+	}
+	type vlmSeed struct {
+		imgIdx int
+		conf   float64
+		risk   float64
+	}
+	for _, vs := range []vlmSeed{
+		{0, 0.99, 0.99}, // protected annotated -> skipped!
+		{1, 0.98, 0.98}, // protected empty OK -> skipped!
+		{2, 0.95, 0.95}, // kept #1
+		{3, 0.85, 0.88}, // kept #2
+		{4, 0.65, 0.82}, // truncated by MaxP0PerRound=2!
+	} {
+		boxesJSON, _ := json.Marshal([]prelabel.Box{
+			{X1: 10, Y1: 10, X2: 50, Y2: 50, Label: "KeShang", Score: vs.conf, VLM: &prelabel.VLMBoxVerdict{IsDefect: true, Confidence: vs.conf}},
+			// Overlapping duplicate box to exercise ingest-time intra-image dedup!
+			{X1: 11, Y1: 11, X2: 49, Y2: 49, Label: "Zang", Score: 0.40},
+		})
+		if _, err := e.db.Pool.Exec(ctx, `INSERT INTO cicd_round_vlm_items (
+				round_id, dataset_id, image_id, rel_path, file_name, source_bucket, risk_score,
+				classified_boxes, accepted_count, status
+			) VALUES ($1, $2, $3, $4, $4, 'p0_leak', $5, $6::jsonb, 2, 'done')`,
+			round1ID, ds1ID, ds1ImgIDs[vs.imgIdx], fmt.Sprintf("img_%04d.jpg", vs.imgIdx), vs.risk, boxesJSON); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cur, err := e.svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.svc.execMergingDataset(ctx, cur.Pipeline, cur.Rounds, cur.Rounds[0])
+
+	after, err := e.svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1 := after.Rounds[0]
+	if r1.Stage != StageBuildingDataVersion {
+		t.Fatalf("expected round 1 advanced to building_dataversion, got stage=%s err=%q", r1.Stage, r1.Error)
+	}
+	if r1.DatasetSummary.SkippedProtectedImages != 2 ||
+		r1.DatasetSummary.P0MergedImages != 2 ||
+		r1.DatasetSummary.P0TruncatedImages != 1 ||
+		r1.DatasetSummary.P3OKMergedImages != 2 ||
+		r1.DatasetSummary.DedupDroppedBoxes != 3 {
+		t.Fatalf("unexpected Stage-B dataset summary: %+v", r1.DatasetSummary)
+	}
+
+	// Verify global multi-dataset P3_OK selection picked the 2 cleanest images from ds2 (clean_00, clean_01), NOT noisy ds1!
+	ds2VerID := r1.DatasetVersionIDs[ds2ID]
+	if ds2VerID <= 0 {
+		t.Fatalf("expected ds2 review version to receive the 2 globally cleanest P3_OK images, got versions=%v", r1.DatasetVersionIDs)
+	}
+	var ds2Paths []string
+	rows2, err := e.db.Pool.Query(ctx, `SELECT rel_path FROM dataset_version_images WHERE version_id = $1 ORDER BY rel_path`, ds2VerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows2.Next() {
+		var rp string
+		_ = rows2.Scan(&rp)
+		ds2Paths = append(ds2Paths, rp)
+	}
+	rows2.Close()
+	if len(ds2Paths) != 2 || ds2Paths[0] != "clean_00.jpg" || ds2Paths[1] != "clean_01.jpg" {
+		t.Fatalf("expected globally cleanest [clean_00.jpg clean_01.jpg] in ds2 version, got %v", ds2Paths)
+	}
+
+	// 4. Mark Round 1 succeeded and insert a failed Round 2 with a stale version to test loadPriorMinedImageIDs for Round 3:
+	//    - img_0002 & img_0003 (ingested into Round 1's ready review version) MUST be in priorMined!
+	//    - img_0004 (truncated by MaxP0PerRound=2, NEVER ingested!) MUST NOT be in priorMined!
+	//    - clean_00 & clean_01 (empty P3_OK, object_count=0) MUST NOT be in priorMined!
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE cicd_rounds SET status = 'succeeded', stage = 'completed' WHERE id = $1`, round1ID); err != nil {
+		t.Fatal(err)
+	}
+	// Also test a failed Round 2 carrying img_0004 in dataset_version_ids -> failed round must NOT block img_0004!
+	failVer, err := e.datasets.CreateReadyReviewVersion(ctx, dataset.ReadyReviewVersionInput{
+		DatasetID: ds1ID,
+		Note:      "failed-r2",
+		Source:    dataset.VersionSource{ReviewName: "r2", Statuses: []string{"needs_sample"}},
+		Images: []dataset.VersionImage{{
+			Path: "img_0004.jpg", ReviewStatus: "needs_sample",
+			Objects: []dataset.AnnotationObject{{Name: "KeShang", Xmin: 10, Ymin: 10, Xmax: 40, Ymax: 40}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failVerJSON, _ := json.Marshal(map[string]int64{fmt.Sprintf("%d", ds1ID): failVer.ID})
+	if _, err := e.db.Pool.Exec(ctx, `INSERT INTO cicd_rounds (
+			cicd_id, round_no, status, stage, input_model_id, dataset_version_ids
+		) VALUES ($1, 2, 'failed', 'training', $2, $3::jsonb)`, created.ID, modelID, failVerJSON); err != nil {
+		t.Fatal(err)
+	}
+
+	priorMined := e.svc.loadPriorMinedImageIDs(ctx, created.ID, 3)
+	if !priorMined[ds1ImgIDs[2]] || !priorMined[ds1ImgIDs[3]] {
+		t.Fatalf("expected Round 1 ingested images (img_0002, img_0003) in priorMined, got %v", priorMined)
+	}
+	if priorMined[ds1ImgIDs[4]] {
+		t.Fatalf("MaxP0PerRound-truncated / failed-round image (img_0004) must NOT be locked out by priorMined: %v", priorMined)
+	}
+	if priorMined[ds2ImgIDs[0]] || priorMined[ds2ImgIDs[1]] {
+		t.Fatalf("empty P3_OK images must NOT be locked out by priorMined: %v", priorMined)
+	}
+}

@@ -64,8 +64,9 @@ const METHOD_INFO = new Map(AUGMENT_METHODS.map((info) => [info.id, info]))
 /** 后端每张图片最多生成的增强图片数（与方法无关的上限）。 */
 export const AUGMENT_COPIES_LIMIT = 5
 
-export function augmentMethodLabel(method: AugmentMethod) {
-  return METHOD_INFO.get(method)?.label ?? method
+export function augmentMethodLabel(method: AugmentMethod | (string & {})) {
+  if (method === "repeat") return "底库重采样"
+  return METHOD_INFO.get(method as AugmentMethod)?.label ?? method
 }
 
 export function isGeometricMethod(method: AugmentMethod) {

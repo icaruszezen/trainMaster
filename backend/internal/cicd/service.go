@@ -503,6 +503,20 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 			return PipelineDetail{}, err
 		}
 		p.EvaluationConfig = ec
+	} else if in.DataConfig != nil {
+		if p.DataConfig.BaselineDataVersionID != nil && *p.DataConfig.BaselineDataVersionID > 0 {
+			if !p.EvaluationConfig.Enabled && !p.EvaluationConfig.DisableAutoBaselineEval && baselineValCount > 0 {
+				evalIn, nextLoop := ApplyAutoBaselineEvaluation(p.EvaluationConfig, p.LoopConfig, p.DataConfig.BaselineDataVersionID, baselineValCount)
+				if ec, err := s.normalizeEvaluationConfig(ctx, evalIn); err == nil {
+					p.EvaluationConfig = ec
+					p.LoopConfig = nextLoop
+				}
+			}
+		} else if p.EvaluationConfig.AutoBaselineFallback {
+			p.EvaluationConfig.Enabled = false
+			p.EvaluationConfig.AutoBaselineFallback = false
+			p.EvaluationConfig.Source = evaluation.SourceInput{}
+		}
 	}
 	if in.DeliveryConfig != nil {
 		p.DeliveryConfig = *in.DeliveryConfig

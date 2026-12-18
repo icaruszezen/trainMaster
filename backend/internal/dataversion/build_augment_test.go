@@ -304,3 +304,170 @@ func TestCoreBuildOrientationFix(t *testing.T) {
 		}
 	}
 }
+
+func TestCoreBuildStageBPinValRepeatAndSkipPseudoAug(t *testing.T) {
+	e := coreNewEnv(t)
+	ctx := context.Background()
+
+	// Baseline human dataset: 3 train + 2 val images.
+	baseFiles := map[string][]byte{}
+	coreLabeled(t, baseFiles, "train/h01.png", 1, "scratch")
+	coreLabeled(t, baseFiles, "train/h02.png", 2, "dent")
+	coreLabeled(t, baseFiles, "train/h03.png", 3) // negative
+	coreLabeled(t, baseFiles, "val/v01.png", 4, "scratch")
+	coreLabeled(t, baseFiles, "val/v02.png", 5, "dent")
+	dsBase := e.coreDataset(t, "human_base", baseFiles)
+
+	// Mining dataset with 4 unannotated images, later given pseudo boxes via a review version.
+	miningFiles := map[string][]byte{}
+	for i := 1; i <= 4; i++ {
+		miningFiles[fmt.Sprintf("m%02d.png", i)] = corePNG(t, 24, 24, 10+i*15)
+	}
+	dsMining := e.coreDataset(t, "mining_pool", miningFiles)
+
+	p := e.coreProject(t, "stageb_proj", []string{"scratch", "dent"}, dsBase.ID, dsMining.ID)
+	clsVer := e.coreClassVersion(t, p.ID)
+
+	// 1. Build baseline v1 (human only, split by folders -> 3 train, 2 val).
+	v1In := coreInput(p.ID, clsVer, coreBase(dsBase.ID)...)
+	v1In.Split.UseFolders = true
+	v1 := e.coreCreateBuilt(t, v1In)
+	if v1.TrainCount != 3 || v1.ValCount != 2 {
+		t.Fatalf("unexpected v1 splits: train=%d val=%d", v1.TrainCount, v1.ValCount)
+	}
+
+	// 2. Create simulated CI/CD pseudo review version on dsMining with 4 mined images.
+	w, h := 24, 24
+	pseudoImgs := make([]dataset.VersionImage, 0, 4)
+	for i := 1; i <= 4; i++ {
+		pseudoImgs = append(pseudoImgs, dataset.VersionImage{
+			Path:         fmt.Sprintf("m%02d.png", i),
+			ReviewStatus: "needs_sample",
+			Width:        &w,
+			Height:       &h,
+			Objects:      []dataset.AnnotationObject{{Name: "scratch", Xmin: 2, Ymin: 2, Xmax: 14, Ymax: 14}},
+		})
+	}
+	pseudoVer, err := e.datasets.CreateReadyReviewVersion(ctx, dataset.ReadyReviewVersionInput{
+		DatasetID: dsMining.ID,
+		Note:      "cicd-round-1",
+		Source:    dataset.VersionSource{ReviewName: "cicd-r1", Statuses: []string{"needs_sample"}},
+		Images:    pseudoImgs,
+	})
+	if err != nil {
+		t.Fatalf("CreateReadyReviewVersion: %v", err)
+	}
+
+	// 3. Build Stage-B v2 with:
+	//    - PinValFromVersionID = &v1.ID (freezes v1 val, all 4 pseudo images MUST go to train)
+	//    - BaselineRepeatWeight = 3 with RepeatExcludeVersionIDs = [pseudoVer.ID] (3 human train originals get 2 repeats each = 6)
+	//    - Augmentation(hflip, copies=1, OnlyWithObjects=true, SkipReviewVersionIDs=[pseudoVer.ID]) (2 human positive train originals get 1 aug each = 2)
+	v2In := CreateInput{
+		ProjectID:    p.ID,
+		Note:         "stage-b-v2",
+		ClassVersion: clsVer,
+		Sources: []SourceInput{
+			{DatasetID: dsBase.ID, IncludeBase: true, Scope: ScopeAnnotated},
+			{DatasetID: dsMining.ID, IncludeBase: false, VersionIDs: []int64{pseudoVer.ID}, Scope: ScopeAnnotated},
+		},
+		Split: SplitConfig{
+			Train: 80, Val: 20, Test: 0, Seed: 42, GroupBy: GroupByStem,
+			PinValFromVersionID: &v1.ID,
+		},
+		Scope:                   ScopeAnnotated,
+		IncludeEmpty:            true,
+		BaselineRepeatWeight:    3,
+		RepeatExcludeVersionIDs: []int64{pseudoVer.ID},
+		Augmentation: &Augmentation{
+			Methods:              []string{"hflip"},
+			Copies:               1,
+			OnlyWithObjects:      true,
+			SkipReviewVersionIDs: []int64{pseudoVer.ID},
+		},
+	}
+
+	pre, err := e.svc.Preview(ctx, v2In)
+	if err != nil {
+		t.Fatalf("Preview v2: %v", err)
+	}
+	// Expected Preview: 9 originals (7 train + 2 val), 6 repeats + 2 aug = 8 augmented_count.
+	if pre.Splits.Val.Images != 2 || pre.Splits.Train.Images != 7 || pre.AugmentedCount != 8 {
+		t.Fatalf("unexpected v2 preview: splits=%+v aug=%d", pre.Splits, pre.AugmentedCount)
+	}
+
+	v2 := e.coreCreateBuilt(t, v2In)
+	// Expected Built: ValCount=2 (strictly frozen!), TrainCount=7 originals + 6 repeats + 2 augs = 15, AugmentedCount=8, ImageCount=17.
+	if v2.ValCount != 2 || v2.TrainCount != 15 || v2.AugmentedCount != 8 || v2.ImageCount != 17 {
+		t.Fatalf("unexpected v2 built counts: train=%d val=%d aug=%d total=%d",
+			v2.TrainCount, v2.ValCount, v2.AugmentedCount, v2.ImageCount)
+	}
+
+	// Verify val.txt has ONLY the 2 frozen baseline val images (zero pseudo leakage!).
+	dir := e.coreDir(t, v2)
+	valRaw, err := os.ReadFile(filepath.Join(dir, "val.txt"))
+	if err != nil {
+		t.Fatalf("read val.txt: %v", err)
+	}
+	valLines := strings.Split(strings.TrimSpace(string(valRaw)), "\n")
+	if len(valLines) != 2 {
+		t.Fatalf("expected 2 lines in val.txt, got %d: %v", len(valLines), valLines)
+	}
+	for _, line := range valLines {
+		if strings.Contains(line, "mining_pool") {
+			t.Fatalf("pseudo-labeled image leaked into val.txt: %s", line)
+		}
+	}
+
+	// Verify train.txt has 15 unique existing image paths + matching label files, and pseudo images got 0 repeats & 0 augs.
+	trainRaw, err := os.ReadFile(filepath.Join(dir, "train.txt"))
+	if err != nil {
+		t.Fatalf("read train.txt: %v", err)
+	}
+	trainLines := strings.Split(strings.TrimSpace(string(trainRaw)), "\n")
+	if len(trainLines) != 15 {
+		t.Fatalf("expected 15 lines in train.txt, got %d: %v", len(trainLines), trainLines)
+	}
+	seenTrain := map[string]bool{}
+	repCount, augCount, pseudoCount := 0, 0, 0
+	for _, line := range trainLines {
+		if seenTrain[line] {
+			t.Fatalf("duplicate path in train.txt (Ultralytics would deduplicate): %s", line)
+		}
+		seenTrain[line] = true
+		rel := strings.TrimPrefix(line, "./")
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("train image missing on disk: %s: %v", rel, err)
+		}
+		lblRel := dataset.UltralyticsLabelPath(rel)
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(lblRel))); err != nil {
+			t.Fatalf("train label missing on disk: %s: %v", lblRel, err)
+		}
+		if strings.Contains(rel, "mining_pool") {
+			pseudoCount++
+			if strings.Contains(rel, "-rep") || strings.Contains(rel, "-aug") {
+				t.Fatalf("pseudo-labeled image must not be repeated or augmented: %s", rel)
+			}
+		}
+		if strings.Contains(rel, "-rep") {
+			repCount++
+		}
+		if strings.Contains(rel, "-aug") {
+			augCount++
+		}
+	}
+	if pseudoCount != 4 || repCount != 6 || augCount != 2 {
+		t.Fatalf("unexpected train.txt breakdown: pseudo=%d rep=%d aug=%d (lines=%v)",
+			pseudoCount, repCount, augCount, trainLines)
+	}
+
+	// Verify DB rows have strictly increasing non-colliding positions and valid CHECK constraints.
+	rows := e.coreRows(t, v2.ID)
+	if len(rows) != 17 {
+		t.Fatalf("expected 17 data_version_images rows, got %d", len(rows))
+	}
+	for i := 1; i < len(rows); i++ {
+		if rows[i].Position <= rows[i-1].Position {
+			t.Fatalf("non-increasing positions at %d: %d <= %d", i, rows[i].Position, rows[i-1].Position)
+		}
+	}
+}
