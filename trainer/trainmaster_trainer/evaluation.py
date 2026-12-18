@@ -95,6 +95,7 @@ def evaluation_env(
         env["CUDA_VISIBLE_DEVICES"] = cuda_vis
     return env, resolved_device
 
+
 KIND = "model_evaluation"
 WORK_DIR_PREFIX = "model-evaluation-"
 CHILD_MODULE = "trainmaster_trainer.evaluation"
