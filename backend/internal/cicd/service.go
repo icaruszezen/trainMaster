@@ -464,10 +464,28 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		}
 		p.VLMRelabelConfig = vlmCfg
 	}
+	prevDataCfg := p.DataConfig
+	prevEvalCfg := p.EvaluationConfig
+	prevWasAutoFallback := prevEvalCfg.Enabled && prevEvalCfg.AutoBaselineFallback
+	prevBaselineEvalID := p.BaselineEvaluationID
+	prevBaselineEvalSummary := p.BaselineEvalSummary
+
 	baselineValCount := 0
 	haveBaselineValCount := false
 	if in.DataConfig != nil {
-		dc, bvc, err := s.normalizeDataConfig(ctx, p.ProjectID, *in.DataConfig)
+		dcIn := *in.DataConfig
+		if dcIn.BaselineDataVersionID != nil && *dcIn.BaselineDataVersionID <= 0 {
+			dcIn.BaselineDataVersionID = nil
+		}
+		// When switching BaselineDataVersionID from A -> B while echoing A's
+		// BaselineSources unchanged, clear BaselineSources so normalizeDataConfig
+		// refreshes them from B instead of leaving A's sources paired with B's val split.
+		if prevDataCfg.BaselineDataVersionID != nil && *prevDataCfg.BaselineDataVersionID > 0 &&
+			dcIn.BaselineDataVersionID != nil && *dcIn.BaselineDataVersionID != *prevDataCfg.BaselineDataVersionID &&
+			baselineSourcesEqual(dcIn.BaselineSources, prevDataCfg.BaselineSources) {
+			dcIn.BaselineSources = nil
+		}
+		dc, bvc, err := s.normalizeDataConfig(ctx, p.ProjectID, dcIn)
 		if err != nil {
 			return PipelineDetail{}, err
 		}
@@ -492,17 +510,22 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 			p.TargetMaxRounds = p.LoopConfig.MaxRounds
 		}
 	}
-	resolveBaselineValCount := func() int {
+	resolveBaselineValCount := func() (int, error) {
 		if haveBaselineValCount {
-			return baselineValCount
+			return baselineValCount, nil
 		}
 		if p.DataConfig.BaselineDataVersionID != nil && *p.DataConfig.BaselineDataVersionID > 0 && s.dataVersions != nil {
-			if dv, derr := s.dataVersions.Get(ctx, *p.DataConfig.BaselineDataVersionID); derr == nil && dv.Status == dataversion.StatusReady {
+			dv, derr := s.dataVersions.Get(ctx, *p.DataConfig.BaselineDataVersionID)
+			if derr != nil {
+				if !errors.Is(derr, dataversion.ErrNotFound) {
+					return 0, derr
+				}
+			} else if dv.Status == dataversion.StatusReady {
 				baselineValCount = dv.ValCount
 			}
 		}
 		haveBaselineValCount = true
-		return baselineValCount
+		return baselineValCount, nil
 	}
 	if in.EvaluationConfig != nil {
 		evalIn := *in.EvaluationConfig
@@ -518,9 +541,17 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		if !evalIn.Enabled || evalIn.AutoBaselineFallback {
 			bvc := 0
 			if !evalIn.DisableAutoBaselineEval && p.DataConfig.BaselineDataVersionID != nil && *p.DataConfig.BaselineDataVersionID > 0 {
-				bvc = resolveBaselineValCount()
+				var berr error
+				bvc, berr = resolveBaselineValCount()
+				if berr != nil {
+					return PipelineDetail{}, berr
+				}
 			}
+			prevPatience := p.LoopConfig.PatienceRounds
 			evalIn, p.LoopConfig = ApplyAutoBaselineEvaluation(evalIn, p.LoopConfig, p.DataConfig.BaselineDataVersionID, bvc)
+			if prevWasAutoFallback {
+				p.LoopConfig.PatienceRounds = prevPatience
+			}
 		}
 		ec, err := s.normalizeEvaluationConfig(ctx, evalIn)
 		if err != nil {
@@ -549,6 +580,11 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		p.ComputeConfig = cc
 	}
 
+	evalTargetChanged := prevEvalCfg.Enabled != p.EvaluationConfig.Enabled ||
+		(p.EvaluationConfig.Enabled && (!evalSourcesEqual(prevEvalCfg.Source, p.EvaluationConfig.Source) ||
+			!evalMetricOptionsEqual(prevEvalCfg.Options, p.EvaluationConfig.Options)))
+	clearBaselineEval := evalTargetChanged && (prevBaselineEvalID != nil || prevBaselineEvalSummary.HasData)
+
 	miningJSON, _ := json.Marshal(p.MiningDatasetIDs)
 	okSelJSON, _ := json.Marshal(p.OKSelection)
 	vlmJSON, _ := json.Marshal(p.VLMRelabelConfig)
@@ -563,15 +599,21 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 			name = $2, description = $3, mining_dataset_ids = $4::jsonb, ok_selection = $5::jsonb,
 			vlm_relabel_config = $6::jsonb, data_config = $7::jsonb, training_config = $8::jsonb,
 			evaluation_config = $9::jsonb, delivery_config = $10::jsonb, loop_config = $11::jsonb,
-			compute_config = $12::jsonb, target_max_rounds = $13, updated_at = now()
+			compute_config = $12::jsonb, target_max_rounds = $13,
+			baseline_evaluation_id = CASE WHEN $14 THEN NULL ELSE baseline_evaluation_id END,
+			baseline_eval_summary = CASE WHEN $14 THEN '{}'::jsonb ELSE baseline_eval_summary END,
+			updated_at = now()
 		WHERE id = $1 AND status <> 'running'`,
 		id, p.Name, p.Description, miningJSON, okSelJSON,
-		vlmJSON, dataJSON, trainJSON, evalJSON, delivJSON, loopJSON, computeJSON, p.TargetMaxRounds)
+		vlmJSON, dataJSON, trainJSON, evalJSON, delivJSON, loopJSON, computeJSON, p.TargetMaxRounds, clearBaselineEval)
 	if err != nil {
 		return PipelineDetail{}, err
 	}
 	if tag.RowsAffected() == 0 {
 		return PipelineDetail{}, newError(ErrConflict, "任务正在运行中，请先暂停后再修改配置")
+	}
+	if clearBaselineEval && prevBaselineEvalID != nil && !prevBaselineEvalSummary.HasData && s.evaluations != nil {
+		_, _ = s.evaluations.Cancel(ctx, *prevBaselineEvalID)
 	}
 	return s.Get(ctx, id)
 }
@@ -1462,11 +1504,107 @@ func (s *Service) normalizeTrainingConfig(ctx context.Context, in TrainingConfig
 	return out, nil
 }
 
+func boolPtrVal(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func baselineSourcesEqual(a, b []dataversion.SourceInput) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].DatasetID != b[i].DatasetID ||
+			a[i].IncludeBase != b[i].IncludeBase ||
+			a[i].Scope != b[i].Scope ||
+			!slices.Equal(a[i].VersionIDs, b[i].VersionIDs) {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalEvalSplits(splits []string) []string {
+	if len(splits) == 0 {
+		return []string{dataversion.SplitVal}
+	}
+	seen := make(map[string]bool, len(splits))
+	out := make([]string, 0, len(splits))
+	for _, s := range splits {
+		v := strings.ToLower(strings.TrimSpace(s))
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return []string{dataversion.SplitVal}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func evalDatasetSourcesEqual(a, b []evaluation.DatasetSourceInput) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		modeA := a[i].ImageMode
+		if modeA == "" {
+			modeA = evaluation.ImageModeAnnotated
+		}
+		modeB := b[i].ImageMode
+		if modeB == "" {
+			modeB = evaluation.ImageModeAnnotated
+		}
+		if a[i].DatasetID != b[i].DatasetID ||
+			boolPtrVal(a[i].IncludeBase, true) != boolPtrVal(b[i].IncludeBase, true) ||
+			modeA != modeB ||
+			boolPtrVal(a[i].IncludeEmpty, true) != boolPtrVal(b[i].IncludeEmpty, true) ||
+			!slices.Equal(a[i].VersionIDs, b[i].VersionIDs) {
+			return false
+		}
+	}
+	return true
+}
+
 func evalSourcesEqual(a, b evaluation.SourceInput) bool {
-	return a.Type == b.Type &&
-		a.DataVersionID == b.DataVersionID &&
-		slices.Equal(a.Splits, b.Splits) &&
-		len(a.Datasets) == 0 && len(b.Datasets) == 0
+	if a.Type != b.Type {
+		return false
+	}
+	switch a.Type {
+	case evaluation.SourceDataVersion:
+		return a.DataVersionID == b.DataVersionID &&
+			slices.Equal(canonicalEvalSplits(a.Splits), canonicalEvalSplits(b.Splits)) &&
+			len(a.Datasets) == 0 && len(b.Datasets) == 0
+	case evaluation.SourceDatasets:
+		return a.DataVersionID == b.DataVersionID &&
+			slices.Equal(a.Splits, b.Splits) &&
+			evalDatasetSourcesEqual(a.Datasets, b.Datasets)
+	default:
+		return a.DataVersionID == b.DataVersionID &&
+			slices.Equal(a.Splits, b.Splits) &&
+			evalDatasetSourcesEqual(a.Datasets, b.Datasets)
+	}
+}
+
+func evalMetricOptionsEqual(a, b evaluation.OptionsInput) bool {
+	oa, errA := evaluation.NormalizeOptions(a)
+	ob, errB := evaluation.NormalizeOptions(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	imgEq := (oa.ImgSize == nil && ob.ImgSize == nil) ||
+		(oa.ImgSize != nil && ob.ImgSize != nil && *oa.ImgSize == *ob.ImgSize)
+	return oa.Conf == ob.Conf &&
+		oa.IoU == ob.IoU &&
+		oa.NMSIoU == ob.NMSIoU &&
+		oa.MaxDet == ob.MaxDet &&
+		oa.Half == ob.Half &&
+		imgEq
 }
 
 func (s *Service) normalizeEvaluationConfig(ctx context.Context, in EvaluationConfig) (EvaluationConfig, error) {

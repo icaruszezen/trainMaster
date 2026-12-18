@@ -1544,6 +1544,34 @@ func (s *Service) execEvaluating(ctx context.Context, p Pipeline, allRounds []Ro
 		s.failRound(ctx, p.ID, r.ID, StageEvaluating, "缺少本轮产出模型 ID，无法运行评估", "")
 		return
 	}
+	if !p.EvaluationConfig.Enabled && r.EvaluationID == nil {
+		nextStage := StageCompleted
+		if p.DeliveryConfig.AutoExportONNX {
+			nextStage = StageExporting
+		}
+		promoted := false
+		_ = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+			rtag, err := tx.Exec(ctx, `UPDATE cicd_rounds
+				SET promotion_status = 'promoted', promotion_reason = '训练完成自动晋级（固定评估已关闭）',
+					stage = $2, updated_at = now()
+				WHERE id = $1 AND status = 'running' AND EXISTS (SELECT 1 FROM cicd_pipelines WHERE id = $3 AND status = 'running')`,
+				r.ID, nextStage, p.ID)
+			if err != nil || rtag.RowsAffected() == 0 {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE cicd_pipelines
+				SET current_model_id = $2, best_model_id = $2, no_improve_streak = 0, updated_at = now()
+				WHERE id = $1 AND status = 'running'`, p.ID, *r.OutputModelID); err != nil {
+				return err
+			}
+			promoted = true
+			return nil
+		})
+		if promoted {
+			s.wake()
+		}
+		return
+	}
 	if r.EvaluationID == nil {
 		opts := p.EvaluationConfig.Options
 		if (opts.Device == nil || strings.TrimSpace(*opts.Device) == "") && p.ComputeConfig.TargetDevice != "" {

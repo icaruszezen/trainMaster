@@ -498,3 +498,85 @@ func TestCountTargetCandidatesHonorsStageBFilters(t *testing.T) {
 		t.Fatalf("expected only image 4 to pass all Stage-B filters, got %d", got)
 	}
 }
+
+func TestEvalEqualityAndBaselineSourcesHelpers(t *testing.T) {
+	tTrue := true
+	tFalse := false
+
+	// DataVersion source equality normalizes empty splits -> ["val"] and split ordering.
+	dvA := evaluation.SourceInput{Type: evaluation.SourceDataVersion, DataVersionID: 10, Splits: []string{"val"}}
+	dvAEmptySplits := evaluation.SourceInput{Type: evaluation.SourceDataVersion, DataVersionID: 10}
+	dvATestVal := evaluation.SourceInput{Type: evaluation.SourceDataVersion, DataVersionID: 10, Splits: []string{"test", "val"}}
+	dvAValTest := evaluation.SourceInput{Type: evaluation.SourceDataVersion, DataVersionID: 10, Splits: []string{"val", "test"}}
+	dvB := evaluation.SourceInput{Type: evaluation.SourceDataVersion, DataVersionID: 11, Splits: []string{"val"}}
+
+	if !evalSourcesEqual(dvA, dvAEmptySplits) {
+		t.Fatalf("expected nil splits to match canonical ['val']")
+	}
+	if !evalSourcesEqual(dvATestVal, dvAValTest) {
+		t.Fatalf("expected split ordering to be canonicalized")
+	}
+	if evalSourcesEqual(dvA, dvB) || evalSourcesEqual(dvA, dvATestVal) {
+		t.Fatalf("expected distinct DataVersionID or splits not to be equal")
+	}
+
+	// Dataset source equality handles default true bool pointers and empty -> "annotated" mode.
+	dsA := evaluation.SourceInput{
+		Type: evaluation.SourceDatasets,
+		Datasets: []evaluation.DatasetSourceInput{{
+			DatasetID: 5, IncludeBase: nil, ImageMode: "", IncludeEmpty: nil, VersionIDs: []int64{1, 2},
+		}},
+	}
+	dsACanon := evaluation.SourceInput{
+		Type: evaluation.SourceDatasets,
+		Datasets: []evaluation.DatasetSourceInput{{
+			DatasetID: 5, IncludeBase: &tTrue, ImageMode: evaluation.ImageModeAnnotated, IncludeEmpty: &tTrue, VersionIDs: []int64{1, 2},
+		}},
+	}
+	dsADiff := evaluation.SourceInput{
+		Type: evaluation.SourceDatasets,
+		Datasets: []evaluation.DatasetSourceInput{{
+			DatasetID: 5, IncludeBase: &tFalse, ImageMode: evaluation.ImageModeAnnotated, IncludeEmpty: &tTrue, VersionIDs: []int64{1, 2},
+		}},
+	}
+	if !evalSourcesEqual(dsA, dsACanon) {
+		t.Fatalf("expected identical dataset sources with explicit defaults to be equal")
+	}
+	if evalSourcesEqual(dsA, dsADiff) {
+		t.Fatalf("expected differing include_base not to be equal")
+	}
+
+	// Metric options ignore device/batch scheduling knobs but detect conf/imgsz/iou changes.
+	dev0, dev2 := "0", "2"
+	batch8, batch16 := 8, 16
+	conf25, conf40 := 0.25, 0.40
+	if !evalMetricOptionsEqual(
+		evaluation.OptionsInput{Conf: &conf25, Batch: &batch8, Device: &dev0},
+		evaluation.OptionsInput{Conf: &conf25, Batch: &batch16, Device: &dev2},
+	) {
+		t.Fatalf("device/batch changes must not invalidate metric options equality")
+	}
+	if evalMetricOptionsEqual(
+		evaluation.OptionsInput{Conf: &conf25},
+		evaluation.OptionsInput{Conf: &conf40},
+	) {
+		t.Fatalf("conf change must be detected as metric option change")
+	}
+	if evalMetricOptionsEqual(
+		evaluation.OptionsInput{ImgSize: []int{640}},
+		evaluation.OptionsInput{ImgSize: []int{640, 1280}},
+	) {
+		t.Fatalf("imgsz change must be detected as metric option change")
+	}
+
+	// BaselineSources equality treats nil vs empty VersionIDs as equal.
+	bs1 := []dataversion.SourceInput{{DatasetID: 1, IncludeBase: true, Scope: "annotated"}}
+	bs2 := []dataversion.SourceInput{{DatasetID: 1, IncludeBase: true, VersionIDs: []int64{}, Scope: "annotated"}}
+	bs3 := []dataversion.SourceInput{{DatasetID: 2, IncludeBase: true, Scope: "annotated"}}
+	if !baselineSourcesEqual(bs1, bs2) {
+		t.Fatalf("expected nil and empty VersionIDs in baselineSourcesEqual to match")
+	}
+	if baselineSourcesEqual(bs1, bs3) {
+		t.Fatalf("expected distinct DatasetID in baselineSourcesEqual not to match")
+	}
+}

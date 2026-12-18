@@ -1115,4 +1115,221 @@ func TestIntegrationUpdateAutoBaselineFallbackTransitions(t *testing.T) {
 	if afterOptOutSwitch.EvaluationConfig.Enabled || afterOptOutSwitch.EvaluationConfig.AutoBaselineFallback {
 		t.Fatalf("DisableAutoBaselineEval=true should block auto fallback on B, got %+v", afterOptOutSwitch.EvaluationConfig)
 	}
+
+	// 8. Re-entering AutoBaselineFallback via EvaluationConfig={Enabled: false} while already in
+	//    AutoBaselineFallback with PatienceRounds == 0 must preserve PatienceRounds == 0.
+	reEnableBase := dataA
+	reEnableEval := EvaluationConfig{Enabled: false, DisableAutoBaselineEval: false}
+	reActivated, err := e.svc.Update(ctx, created.ID, UpdateInput{
+		DataConfig:       &reEnableBase,
+		EvaluationConfig: &reEnableEval,
+	})
+	if err != nil {
+		t.Fatalf("Update re-activate auto fallback on A: %v", err)
+	}
+	if !reActivated.EvaluationConfig.Enabled || !reActivated.EvaluationConfig.AutoBaselineFallback ||
+		reActivated.EvaluationConfig.Source.DataVersionID != dvA {
+		t.Fatalf("expected re-activated AutoBaselineFallback on A=%d, got %+v", dvA, reActivated.EvaluationConfig)
+	}
+	zeroLoop := reActivated.LoopConfig
+	zeroLoop.PatienceRounds = 0
+	if _, err := e.svc.Update(ctx, created.ID, UpdateInput{LoopConfig: &zeroLoop}); err != nil {
+		t.Fatalf("Update PatienceRounds=0 before re-entry: %v", err)
+	}
+	resetToAuto := EvaluationConfig{Enabled: false, DisableAutoBaselineEval: false}
+	afterReEntry, err := e.svc.Update(ctx, created.ID, UpdateInput{EvaluationConfig: &resetToAuto})
+	if err != nil {
+		t.Fatalf("Update re-enter auto fallback: %v", err)
+	}
+	if !afterReEntry.EvaluationConfig.Enabled || !afterReEntry.EvaluationConfig.AutoBaselineFallback ||
+		afterReEntry.LoopConfig.PatienceRounds != 0 {
+		t.Fatalf("expected PatienceRounds=0 preserved when already in AutoBaselineFallback, got eval=%+v loop=%+v",
+			afterReEntry.EvaluationConfig, afterReEntry.LoopConfig)
+	}
+}
+
+func TestIntegrationUpdateBaselineSwitchRefreshesSourcesInvalidatesEvalAndExecEvaluatingGuard(t *testing.T) {
+	e := newCICDTestEnv(t)
+	ctx := context.Background()
+	projID, ds1ID, modelID, tmplID, _ := e.seedProjectWithModelAndDataset(t, "baseline_invalidation_proj", 3)
+
+	// Create a second dataset ds2 so dvA (ds1) and dvB (ds2) have distinct BaselineSources.
+	var ds2ID int64
+	if err := e.db.Pool.QueryRow(ctx, `INSERT INTO datasets (name, dir_name, origin, image_count, total_bytes)
+		VALUES ('ds2_inv', 'ds2_inv', 'upload', 0, 0) RETURNING id`).Scan(&ds2ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.projects.AddDatasets(ctx, projID, []int64{ds2ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	insertDV := func(version int, srcDatasetID int64, trainCount, valCount int) int64 {
+		t.Helper()
+		var dvID int64
+		srcJSON, _ := json.Marshal([]dataversion.Source{{
+			DatasetID: srcDatasetID, DatasetName: fmt.Sprintf("ds-%d", srcDatasetID), DirName: fmt.Sprintf("ds-%d", srcDatasetID),
+			IncludeBase: true, Scope: dataversion.ScopeAnnotated,
+		}})
+		if err := e.db.Pool.QueryRow(ctx, `INSERT INTO data_versions (
+				project_id, version, dir_name, note, status, classes, config, sources, image_count, train_count, val_count, test_count
+			) VALUES ($1, $2, $3, 'dv', 'ready', '[{"name":"KeShang","color":"#ef4444"}]'::jsonb,
+				'{"split":{"train":80,"val":20,"test":0,"seed":42,"group_by":"stem"},"scope":"annotated"}'::jsonb,
+				$4::jsonb, $5, $6, $7, 0) RETURNING id`,
+			projID, version, fmt.Sprintf("data-versions/inv/v%d", version), srcJSON, trainCount+valCount, trainCount, valCount).Scan(&dvID); err != nil {
+			t.Fatalf("insert data_version v%d: %v", version, err)
+		}
+		return dvID
+	}
+
+	dvA := insertDV(1, ds1ID, 80, 20)
+	dvB := insertDV(2, ds2ID, 85, 15)
+	dvC := insertDV(3, ds2ID, 100, 0)
+
+	created, err := e.svc.Create(ctx, CreateInput{
+		ProjectID:          projID,
+		Name:               "paused_invalidation",
+		PipelineTemplateID: tmplID,
+		MiningDatasetIDs:   []int64{ds1ID},
+		InitialModelID:     modelID,
+		DataConfig:         DataConfig{BaselineDataVersionID: &dvA},
+		LoopConfig:         LoopConfig{AutomationMode: AutomationAuto, MaxRounds: 3},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if len(created.DataConfig.BaselineSources) != 1 || created.DataConfig.BaselineSources[0].DatasetID != ds1ID {
+		t.Fatalf("expected initial BaselineSources from dvA(ds1=%d), got %+v", ds1ID, created.DataConfig.BaselineSources)
+	}
+
+	// Seed a completed M0 baseline evaluation on A while pipeline is paused.
+	var evalAID int64
+	if err := e.db.Pool.QueryRow(ctx, `INSERT INTO evaluations (
+			project_id, model_id, model_ref, name, description,
+			source_type, source_fingerprint, data_version_id, source_ref,
+			options, classes, status, stage, progress_done, progress_total
+		) VALUES ($1, $2, '{}'::jsonb, 'base-eval-A', '', 'data_version', 'fp-a', $3, '{}'::jsonb,
+			'{}'::jsonb, '[]'::jsonb, 'succeeded', '', 1, 1) RETURNING id`,
+		projID, modelID, dvA).Scan(&evalAID); err != nil {
+		t.Fatalf("insert evaluation A: %v", err)
+	}
+	summaryA, _ := json.Marshal(EvalSummary{HasData: true, MAP50: 0.91, MAP50_95: 0.72, F1: 0.88})
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE cicd_pipelines
+		SET status = 'paused', baseline_evaluation_id = $2, baseline_eval_summary = $3::jsonb
+		WHERE id = $1`, created.ID, evalAID, summaryA); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Tweaking ONLY Gate.MaxDrop (same source & metric options) must PRESERVE baseline_evaluation_id & baseline_eval_summary.
+	curPaused, err := e.svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateOnly := curPaused.EvaluationConfig
+	gateOnly.Gate.MaxDrop = 0.03
+	afterGateOnly, err := e.svc.Update(ctx, created.ID, UpdateInput{EvaluationConfig: &gateOnly})
+	if err != nil {
+		t.Fatalf("Update gate-only: %v", err)
+	}
+	if afterGateOnly.BaselineEvaluationID == nil || *afterGateOnly.BaselineEvaluationID != evalAID ||
+		!afterGateOnly.BaselineEvalSummary.HasData || afterGateOnly.BaselineEvalSummary.MAP50 != 0.91 {
+		t.Fatalf("expected gate-only update to preserve baseline eval, got id=%v summary=%+v",
+			afterGateOnly.BaselineEvaluationID, afterGateOnly.BaselineEvalSummary)
+	}
+
+	// 2. Switching BaselineDataVersionID A -> B using copied DataConfig on paused pipeline MUST:
+	//    (a) rebind AutoBaselineFallback Source to dvB,
+	//    (b) refresh echoed BaselineSources from dvA(ds1) to dvB(ds2),
+	//    (c) invalidate stale baseline_evaluation_id & baseline_eval_summary from A!
+	switchB := afterGateOnly.DataConfig
+	switchB.BaselineDataVersionID = &dvB
+	afterSwitchB, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &switchB})
+	if err != nil {
+		t.Fatalf("Update paused A -> B: %v", err)
+	}
+	if !afterSwitchB.EvaluationConfig.Enabled || !afterSwitchB.EvaluationConfig.AutoBaselineFallback ||
+		afterSwitchB.EvaluationConfig.Source.DataVersionID != dvB {
+		t.Fatalf("expected AutoBaselineFallback rebound to B=%d, got %+v", dvB, afterSwitchB.EvaluationConfig)
+	}
+	if len(afterSwitchB.DataConfig.BaselineSources) != 1 || afterSwitchB.DataConfig.BaselineSources[0].DatasetID != ds2ID {
+		t.Fatalf("expected BaselineSources refreshed to dvB(ds2=%d), got %+v", ds2ID, afterSwitchB.DataConfig.BaselineSources)
+	}
+	if afterSwitchB.BaselineEvaluationID != nil || afterSwitchB.BaselineEvalSummary.HasData || len(afterSwitchB.Trend) != 0 {
+		t.Fatalf("expected stale M0 baseline eval from A invalidated on A->B, got id=%v summary=%+v trend=%+v",
+			afterSwitchB.BaselineEvaluationID, afterSwitchB.BaselineEvalSummary, afterSwitchB.Trend)
+	}
+
+	// 3. Explicit custom BaselineSources supplied alongside A -> B switch must be preserved.
+	customSwitchA := afterSwitchB.DataConfig
+	customSwitchA.BaselineDataVersionID = &dvA
+	customSwitchA.BaselineSources = []dataversion.SourceInput{
+		{DatasetID: ds1ID, IncludeBase: true, Scope: dataversion.ScopeAnnotated},
+		{DatasetID: ds2ID, IncludeBase: true, Scope: dataversion.ScopeAnnotated},
+	}
+	afterCustomSources, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &customSwitchA})
+	if err != nil {
+		t.Fatalf("Update custom BaselineSources with dvA: %v", err)
+	}
+	if len(afterCustomSources.DataConfig.BaselineSources) != 2 {
+		t.Fatalf("expected custom BaselineSources preserved, got %+v", afterCustomSources.DataConfig.BaselineSources)
+	}
+
+	// 4. Seed a pending (queued) baseline_evaluation_id without summary on paused pipeline, then switch A -> C (val_count == 0):
+	//    must clear EvaluationConfig, clear baseline_evaluation_id, and cancel the queued evaluation job!
+	var pendingEvalID int64
+	if err := e.db.Pool.QueryRow(ctx, `INSERT INTO evaluations (
+			project_id, model_id, model_ref, name, description,
+			source_type, source_fingerprint, data_version_id, source_ref,
+			options, classes, status, stage, progress_done, progress_total
+		) VALUES ($1, $2, '{}'::jsonb, 'base-eval-pending', '', 'data_version', 'fp-pend', $3, '{}'::jsonb,
+			'{}'::jsonb, '[]'::jsonb, 'queued', '', 0, 1) RETURNING id`,
+		projID, modelID, dvA).Scan(&pendingEvalID); err != nil {
+		t.Fatalf("insert pending evaluation: %v", err)
+	}
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE cicd_pipelines
+		SET status = 'paused', baseline_evaluation_id = $2, baseline_eval_summary = '{}'::jsonb
+		WHERE id = $1`, created.ID, pendingEvalID); err != nil {
+		t.Fatal(err)
+	}
+	switchC := afterCustomSources.DataConfig
+	switchC.BaselineDataVersionID = &dvC
+	afterSwitchC, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &switchC})
+	if err != nil {
+		t.Fatalf("Update paused A -> C: %v", err)
+	}
+	if afterSwitchC.EvaluationConfig.Enabled || afterSwitchC.EvaluationConfig.AutoBaselineFallback ||
+		afterSwitchC.BaselineEvaluationID != nil || afterSwitchC.BaselineEvalSummary.HasData {
+		t.Fatalf("expected A->C to clear eval config and pending baseline_evaluation_id, got eval=%+v baseID=%v summary=%+v",
+			afterSwitchC.EvaluationConfig, afterSwitchC.BaselineEvaluationID, afterSwitchC.BaselineEvalSummary)
+	}
+	var pendingStatus string
+	if err := e.db.Pool.QueryRow(ctx, `SELECT status FROM evaluations WHERE id = $1`, pendingEvalID).Scan(&pendingStatus); err != nil {
+		t.Fatal(err)
+	}
+	if pendingStatus != evaluation.StatusCanceled {
+		t.Fatalf("expected superseded pending baseline evaluation to be canceled, got status=%q", pendingStatus)
+	}
+
+	// 5. If a round was sitting in StageEvaluating (evaluation_id=NULL) when A -> C disabled evaluation,
+	//    resuming execEvaluating must auto-promote the output model instead of failing on an empty Source.
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE cicd_pipelines SET status = 'running' WHERE id = $1`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Pool.Exec(ctx, `INSERT INTO cicd_rounds (
+			cicd_id, round_no, status, stage, input_model_id, output_model_id
+		) VALUES ($1, 1, 'running', 'evaluating', $2, $2)`, created.ID, modelID); err != nil {
+		t.Fatal(err)
+	}
+	runningDetail, err := e.svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.svc.execEvaluating(ctx, runningDetail.Pipeline, runningDetail.Rounds, runningDetail.Rounds[0])
+	afterEvalSkip, err := e.svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterEvalSkip.Rounds[0].Stage != StageCompleted || afterEvalSkip.Rounds[0].PromotionStatus != PromotionPromoted {
+		t.Fatalf("expected execEvaluating with disabled eval to auto-promote to completed, got stage=%s promo=%s err=%q",
+			afterEvalSkip.Rounds[0].Stage, afterEvalSkip.Rounds[0].PromotionStatus, afterEvalSkip.Rounds[0].Error)
+	}
 }
