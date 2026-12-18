@@ -1939,3 +1939,51 @@ def test_plane_cam8_roi_and_white_bg_filter_scripts_execute_edge_cases(
     )
     assert out_flt_robust["scalars"] == {"kept_count": 1, "dropped_white_bg": 1}
     assert out_flt_robust["max_score"] == 0.0
+
+
+def test_yolo_end2end_low_conf_dedup_and_imgsz_normalization() -> None:
+    """End-to-end YOLO26 at low conf runs class-agnostic NMS + IoA>=0.80 containment suppression."""
+    assert worker._should_dedup_end2end(True, 0.05, {}) is True
+    assert worker._should_dedup_end2end(True, 0.24, {}) is True
+    assert worker._should_dedup_end2end(True, 0.25, {}) is False
+    assert worker._should_dedup_end2end(True, 0.25, {"agnostic_nms": True}) is True
+    assert worker._should_dedup_end2end(True, 0.05, {"end2end_dedup": False}) is False
+    assert worker._should_dedup_end2end(False, 0.05, {}) is False
+    assert worker._should_dedup_end2end(False, 0.05, {"end2end_dedup": True}) is True
+
+    boxes = [
+        # Highest-score primary defect box
+        {"x1": 100.0, "y1": 100.0, "x2": 160.0, "y2": 160.0, "label": "KeShang", "score": 0.21},
+        # Overlapping cross-class duplicate at same location (IoU ~ 0.87 >= 0.45)
+        {"x1": 102.0, "y1": 101.0, "x2": 158.0, "y2": 159.0, "label": "Zang", "score": 0.16},
+        # Tightly nested sub-box inside primary (IoU ~ 0.11 < 0.45, but IoA = 1.0 >= 0.80!)
+        {"x1": 120.0, "y1": 120.0, "x2": 140.0, "y2": 140.0, "label": "MaDian", "score": 0.14},
+        # Separate distant genuine defect
+        {"x1": 300.0, "y1": 200.0, "x2": 340.0, "y2": 240.0, "label": "LieWen", "score": 0.19},
+        # Degenerate zero-area box
+        {"x1": 50.0, "y1": 50.0, "x2": 50.0, "y2": 60.0, "label": "Other", "score": 0.99},
+    ]
+    masks = ["m_primary", "m_overlap", "m_nested", "m_distant", "m_zero"]
+
+    kept_boxes, kept_masks = worker._dedup_end2end_boxes(
+        boxes, masks, iou_thr=0.45, contain_thr=0.80
+    )
+    assert [b["label"] for b in kept_boxes] == ["KeShang", "LieWen"]
+    assert kept_masks == ["m_primary", "m_distant"]
+
+    # Edge cases: empty / single valid box / single zero-area degenerate box
+    assert worker._dedup_end2end_boxes([], []) == ([], [])
+    single_b, single_m = worker._dedup_end2end_boxes([boxes[0]], ["m0"])
+    assert len(single_b) == 1 and single_m == ["m0"]
+    assert worker._dedup_end2end_boxes([boxes[-1]], ["m_zero"]) == ([], [])
+
+    # Rectangular / narrow-strip imgsz normalization
+    assert worker._normalize_yolo_imgsz(640) == 640
+    assert worker._normalize_yolo_imgsz([640]) == 640
+    assert worker._normalize_yolo_imgsz([640, 1280]) == [640, 1280]
+    assert worker._normalize_yolo_imgsz("640,1280") == [640, 1280]
+    assert worker._normalize_yolo_imgsz("640x1280") == [640, 1280]
+    assert worker._normalize_yolo_imgsz([True, 640]) is None
+    assert worker._normalize_yolo_imgsz(16) is None
+    assert worker._normalize_yolo_imgsz(True) is None
+    assert worker._normalize_yolo_imgsz(None) is None

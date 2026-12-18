@@ -1,6 +1,7 @@
 package dataversion
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -352,9 +353,12 @@ func newBuild(s *Service, job buildJob, log *slog.Logger) *build {
 		crossDevice: map[int]bool{}, linkWarned: map[int]bool{}, prefetched: map[int]bool{},
 		perSrc: make([]int, len(job.Sources)), aliasStats: map[string]*AliasMappingStat{},
 		filter: newLabelFilter(job.Classes, job.Config), labels: newLabelStats(job.Classes), stride: 1}
+	repeatExtra := max(0, job.Config.BaselineRepeatWeight-1)
+	augCopies := 0
 	if a := job.Config.Augmentation; a != nil {
-		b.stride = 1 + a.Copies
+		augCopies = a.Copies
 	}
+	b.stride = 1 + repeatExtra + augCopies
 	usageFn := func() (storage.Usage, error) {
 		if b.vol == nil || b.vol.NodeID() == storagenode.BuiltinID {
 			return s.usage()
@@ -417,6 +421,9 @@ func (b *build) run(ctx context.Context) error {
 		return err
 	}
 	if err := b.linkImages(); err != nil {
+		return err
+	}
+	if err := b.repeatBaselineImages(); err != nil {
 		return err
 	}
 	if err := b.augmentImages(); err != nil {
@@ -752,12 +759,16 @@ func (f labelFilter) hasUnlisted(objs []dataset.AnnotationObject) bool {
 
 // split assigns the splits and the positions of the originals.
 func (b *build) split() error {
+	pinned, err := b.s.loadPinnedSplits(b.ctx, b.job.ProjectID, b.job.Config.Split.PinValFromVersionID)
+	if err != nil {
+		return err
+	}
 	items := make([]splitItem, len(b.images))
 	for i, img := range b.images {
 		items[i] = splitItem{Source: img.source, DatasetID: b.job.Sources[img.source].DatasetID, RelPath: img.rel,
 			Size: img.sourceSize}
 	}
-	assigned := splitImages(items, b.job.Config.Split)
+	assigned := splitImagesWithPinned(items, b.job.Config.Split, pinned)
 	for i, img := range b.images {
 		img.split, img.splitBy = assigned[i].Split, assigned[i].By
 		img.position = i * b.stride
@@ -984,6 +995,9 @@ func (b *build) finish() error {
 		lists[split] = append(lists[split], "./"+p+"\n"...)
 		counts.add(split, 1)
 	}
+	slices.SortFunc(b.copies, func(a, b *buildCopy) int {
+		return cmp.Compare(a.position, b.position)
+	})
 	copies := b.copies
 	for _, img := range b.images {
 		if !img.inserted {

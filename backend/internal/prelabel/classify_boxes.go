@@ -20,27 +20,31 @@ type ClassSemanticDef struct {
 	DisplayName        string `json:"display_name,omitempty"`
 	VisualDescription  string `json:"visual_description,omitempty"`
 	DistinguishingTips string `json:"distinguishing_tips,omitempty"`
+	ScaleGuidance      string `json:"scale_guidance,omitempty"`
 }
 
 // ClassifyJobTargetsInput configures a targeted second-pass VLM true-label
 // classification over a subset of images (e.g. P0 leak bucket) from a
 // completed prelabel job.
 type ClassifyJobTargetsInput struct {
-	JobID              int64
-	TargetBuckets      []string           // e.g. ["p0_leak"]; empty or non-triage falls back to all active-box targets
-	Classes            []ClassSemanticDef // closed defect vocabulary (required, non-empty)
-	VLMPresetID        *int64
-	CloudPresetID      *int64
-	CloudMode          string // off | low | all
-	CloudConfThreshold float64
-	MinConfidence      float64 // default 0.60; boxes below threshold or is_defect=false are rejected
-	Votes              int     // default 1
-	Workers            int     // default 4
-	CropExpand         float64 // default 3.0
-	MinCropPx          int     // default 140
-	ObjectContext      string
-	DisableThinking    bool
-	PanelPrefix        string // optional filename prefix for saved 3-image audit panels
+	JobID                 int64
+	TargetBuckets         []string           // e.g. ["p0_leak"]; empty or non-triage falls back to all active-box targets
+	Classes               []ClassSemanticDef // closed defect vocabulary (required, non-empty)
+	VLMPresetID           *int64
+	CloudPresetID         *int64
+	CloudMode             string // off | low | all
+	CloudConfThreshold    float64
+	MinConfidence         float64 // default 0.60; boxes below threshold or is_defect=false are rejected
+	Votes                 int     // default 1
+	Workers               int     // default 4
+	CropExpand            float64 // default 3.0
+	MinCropPx             int     // default 140
+	ObjectContext         string
+	DisableThinking       bool
+	PanelPrefix           string  // optional filename prefix for saved 3-image audit panels
+	SkipFirstPassRejected *bool   // nil defaults to true: skip boxes already rejected by first-pass VLM even when drop_rejected=false
+	ExcludeImageIDs       []int64 // optional image IDs to skip (e.g. protected baseline GT or previously mined images)
+	SkipSoloGrayBand      bool    // defense-in-depth: skip images whose active boxes are solely YOLO < 0.25 without heterogeneous support
 }
 
 // ClassifiedImageResult holds the VLM true-label classification outcome for
@@ -65,16 +69,105 @@ type ClassifiedImageResult struct {
 
 // ClassifyJobTargetsResult summarizes a targeted VLM true-label pass.
 type ClassifyJobTargetsResult struct {
-	Items          []ClassifiedImageResult `json:"items"`
-	TargetImages   int                     `json:"target_images"`
-	InputBoxes     int                     `json:"input_boxes"`
-	AcceptedBoxes  int                     `json:"accepted_boxes"`
-	RejectedBoxes  int                     `json:"rejected_boxes"`
-	ErrorBoxes     int                     `json:"error_boxes"`
-	AcceptedImages int                     `json:"accepted_images"`
-	FailedImages   int                     `json:"failed_images"`
-	FirstError     string                  `json:"first_error,omitempty"`
-	ClassCounts    map[string]int          `json:"class_counts"`
+	Items                   []ClassifiedImageResult `json:"items"`
+	TargetImages            int                     `json:"target_images"`
+	InputBoxes              int                     `json:"input_boxes"`
+	AcceptedBoxes           int                     `json:"accepted_boxes"`
+	RejectedBoxes           int                     `json:"rejected_boxes"`
+	ErrorBoxes              int                     `json:"error_boxes"`
+	AcceptedImages          int                     `json:"accepted_images"`
+	FailedImages            int                     `json:"failed_images"`
+	SkippedFirstPassBoxes   int                     `json:"skipped_first_pass_boxes,omitempty"`
+	SkippedExcludedImages   int                     `json:"skipped_excluded_images,omitempty"`
+	SkippedExcludedImageIDs []int64                 `json:"-"`
+	SkippedSoloGrayImages   int                     `json:"skipped_solo_gray_images,omitempty"`
+	FirstError              string                  `json:"first_error,omitempty"`
+	ClassCounts             map[string]int          `json:"class_counts"`
+}
+
+// IsFirstPassVLMRejected reports whether a box was already explicitly rejected
+// by a first-pass VLM step (including when drop_rejected=false left b.Rejected=false
+// and marked it vlm_conflict / is_defect=false).
+func IsFirstPassVLMRejected(b Box) bool {
+	if b.Rejected {
+		return true
+	}
+	if b.ReviewStatus == ReviewStatusVLMConflict || b.ReviewStatus == ReviewStatusVLMDropped {
+		return true
+	}
+	if b.VLM != nil {
+		if b.VLM.ReviewStatus == ReviewStatusVLMConflict || b.VLM.ReviewStatus == ReviewStatusVLMDropped {
+			return true
+		}
+		if !b.VLM.IsDefect && b.ReviewStatus != ReviewStatusNeedsReview && b.VLM.ReviewStatus != ReviewStatusNeedsReview {
+			return true
+		}
+	}
+	return false
+}
+
+// FilterSecondPassBoxes returns candidate boxes eligible for second-pass VLM
+// true-label classification along with the count of boxes skipped due to a
+// prior first-pass VLM rejection.
+func FilterSecondPassBoxes(boxes []Box, skipFirstPassRejected bool) ([]Box, int) {
+	active := make([]Box, 0, len(boxes))
+	skippedFirstPass := 0
+	for _, b := range boxes {
+		if b.Rejected {
+			continue
+		}
+		if skipFirstPassRejected && IsFirstPassVLMRejected(b) {
+			skippedFirstPass++
+			continue
+		}
+		active = append(active, b)
+	}
+	return active, skippedFirstPass
+}
+
+// IsSoloYOLOGrayBandBoxes reports whether every active box originates solely
+// from YOLO low-confidence gray band (with zero heterogeneous anomaly/CV
+// source support), either via score < highThr (default 0.25) or an explicit
+// Bucket B / gray-band provenance tag preserved across first-pass VLM review
+// (which replaces box.Score with VLM confidence).
+func IsSoloYOLOGrayBandBoxes(boxes []Box, highThr float64) bool {
+	if len(boxes) == 0 {
+		return false
+	}
+	if highThr <= 0 {
+		highThr = 0.25
+	}
+	sawYOLO := false
+	for _, b := range boxes {
+		if b.Rejected {
+			continue
+		}
+		if isHeterogeneousModelTag(b.SourceModel) {
+			return false
+		}
+		isGrayBandTagged := false
+		isYOLO := strings.EqualFold(strings.TrimSpace(b.SourceModel), ModelYOLO)
+		for _, s := range b.Sources {
+			if isHeterogeneousModelTag(s) {
+				return false
+			}
+			ls := strings.ToLower(strings.TrimSpace(s))
+			if strings.Contains(ls, "灰带") || strings.Contains(ls, "bucket_b") || strings.Contains(ls, "gray_band") {
+				isGrayBandTagged = true
+				isYOLO = true
+			} else if ls == ModelYOLO {
+				isYOLO = true
+			}
+		}
+		if !isYOLO {
+			return false
+		}
+		sawYOLO = true
+		if !isGrayBandTagged && b.Score >= highThr {
+			return false
+		}
+	}
+	return sawYOLO
 }
 
 // JobBucketImageSnapshot summarizes one target image of a completed prelabel
@@ -189,6 +282,10 @@ func BuildTrueLabelUserPrompt(classes []ClassSemanticDef) string {
 		if dt := strings.TrimSpace(c.DistinguishingTips); dt != "" {
 			sb.WriteString("；区分要点：")
 			sb.WriteString(dt)
+		}
+		if sg := strings.TrimSpace(c.ScaleGuidance); sg != "" {
+			sb.WriteString("；")
+			sb.WriteString(sg)
 		}
 		sb.WriteString("\n")
 	}
@@ -478,6 +575,18 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 	if err != nil {
 		return ClassifyJobTargetsResult{}, err
 	}
+	skipFirstPass := in.SkipFirstPassRejected == nil || *in.SkipFirstPassRejected
+	excludeSet := make(map[int64]bool, len(in.ExcludeImageIDs))
+	for _, eid := range in.ExcludeImageIDs {
+		if eid > 0 {
+			excludeSet[eid] = true
+		}
+	}
+	skippedFirstPassBoxes := 0
+	skippedExcludedImages := 0
+	var skippedExcludedIDs []int64
+	skippedSoloGrayImages := 0
+
 	targets := []targetRow{}
 	for rows.Next() {
 		var t targetRow
@@ -489,13 +598,18 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 			rows.Close()
 			return ClassifyJobTargetsResult{}, scanErr
 		}
-		active := make([]Box, 0, len(t.boxes))
-		for _, b := range t.boxes {
-			if !b.Rejected {
-				active = append(active, b)
-			}
+		if excludeSet[t.imageID] {
+			skippedExcludedImages++
+			skippedExcludedIDs = append(skippedExcludedIDs, t.imageID)
+			continue
 		}
+		active, skippedFP := FilterSecondPassBoxes(t.boxes, skipFirstPass)
+		skippedFirstPassBoxes += skippedFP
 		if len(active) == 0 {
+			continue
+		}
+		if in.SkipSoloGrayBand && IsSoloYOLOGrayBandBoxes(active, 0.25) {
+			skippedSoloGrayImages++
 			continue
 		}
 		t.boxes = active
@@ -507,8 +621,12 @@ func (s *Service) ClassifyJobTargets(ctx context.Context, in ClassifyJobTargetsI
 	}
 
 	out := ClassifyJobTargetsResult{
-		Items:       make([]ClassifiedImageResult, len(targets)),
-		ClassCounts: map[string]int{},
+		Items:                   make([]ClassifiedImageResult, len(targets)),
+		SkippedFirstPassBoxes:   skippedFirstPassBoxes,
+		SkippedExcludedImages:   skippedExcludedImages,
+		SkippedExcludedImageIDs: skippedExcludedIDs,
+		SkippedSoloGrayImages:   skippedSoloGrayImages,
+		ClassCounts:             map[string]int{},
 	}
 	if len(targets) == 0 {
 		return out, nil

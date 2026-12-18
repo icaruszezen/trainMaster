@@ -73,8 +73,62 @@ func indexSize(img dataset.SnapshotImage) (int, int) {
 
 // previewImage is an image a preview would take.
 type previewImage struct {
-	kept    map[string]int
-	objects int
+	kept      map[string]int
+	objects   int
+	versionID *int64
+}
+
+// loadPinnedSplits loads the original (non-augmented) split assignments from
+// pinnedVersionID so new versions can freeze the baseline val/test split.
+func (s *Service) loadPinnedSplits(ctx context.Context, projectID int64, pinnedVersionID *int64) (map[pinnedSplitKey]splitAssignment, error) {
+	if pinnedVersionID == nil || *pinnedVersionID <= 0 {
+		return nil, nil
+	}
+	var (
+		verProjectID int64
+		status       string
+	)
+	err := s.db.QueryRow(ctx, `SELECT project_id, status FROM data_versions WHERE id = $1 AND deleted_at IS NULL`, *pinnedVersionID).
+		Scan(&verProjectID, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, newError(ErrInvalid, "锁定验证集所引用的基线数据版本 #%d 不存在或已被删除", *pinnedVersionID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if verProjectID != projectID {
+		return nil, newError(ErrInvalid, "锁定验证集所引用的基线数据版本 #%d 不属于当前项目", *pinnedVersionID)
+	}
+	if status != StatusReady {
+		return nil, newError(ErrConflict, "锁定验证集所引用的基线数据版本 #%d 尚未生成就绪", *pinnedVersionID)
+	}
+	rows, err := s.db.Query(ctx, `SELECT dataset_id, source_path, split, split_by
+		FROM data_version_images
+		WHERE version_id = $1 AND augmented_from IS NULL`, *pinnedVersionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[pinnedSplitKey]splitAssignment{}
+	valCnt := 0
+	for rows.Next() {
+		var did int64
+		var rel, sp, by string
+		if scanErr := rows.Scan(&did, &rel, &sp, &by); scanErr != nil {
+			return nil, scanErr
+		}
+		out[pinnedSplitKey{DatasetID: did, RelPath: rel}] = splitAssignment{Split: sp, By: by}
+		if sp == SplitVal {
+			valCnt++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if valCnt == 0 {
+		return nil, newError(ErrInvalid, "锁定验证集所引用的基线数据版本 #%d 中没有验证集图片", *pinnedVersionID)
+	}
+	return out, nil
 }
 
 // resolveProjectAliasConfig computes the alias map from the project's bound
@@ -162,6 +216,11 @@ func (s *Service) preview(ctx context.Context, req createRequest, forCreate bool
 	req.config.ApplyAliases = applyAliases
 	req.config.AliasMap = aliasMap
 
+	pinned, err := s.loadPinnedSplits(ctx, req.projectID, req.config.Split.PinValFromVersionID)
+	if err != nil {
+		return Preview{}, nil, err
+	}
+
 	filter := newLabelFilter(classes, req.config)
 	p := Preview{
 		Classes:            classes,
@@ -242,7 +301,7 @@ func (s *Service) preview(ctx context.Context, req createRequest, forCreate bool
 				st.Images++
 			}
 			items = append(items, splitItem{Source: si, DatasetID: src.DatasetID, RelPath: img.RelPath, Size: img.SizeBytes})
-			taken = append(taken, previewImage{kept: r.kept, objects: r.objects})
+			taken = append(taken, previewImage{kept: r.kept, objects: r.objects, versionID: img.VersionID})
 			ps.ImageCount++
 			if r.objects == 0 {
 				ps.Negatives++
@@ -252,7 +311,20 @@ func (s *Service) preview(ctx context.Context, req createRequest, forCreate bool
 	}
 	p.AliasMappedObjects, p.AliasMappings = sortedAliasStats(aliasStats)
 
-	assigned := splitImages(items, req.config.Split)
+	assigned := splitImagesWithPinned(items, req.config.Split, pinned)
+	skipAugVers := map[int64]bool{}
+	if aug := req.config.Augmentation; aug != nil {
+		for _, vid := range aug.SkipReviewVersionIDs {
+			skipAugVers[vid] = true
+		}
+	}
+	repeatExclude := map[int64]bool{}
+	repeatExtra := max(0, req.config.BaselineRepeatWeight-1)
+	if repeatExtra > 0 {
+		for _, vid := range req.config.RepeatExcludeVersionIDs {
+			repeatExclude[vid] = true
+		}
+	}
 	labelStats := newLabelStats(classes)
 	for i, a := range assigned {
 		img := taken[i]
@@ -271,8 +343,14 @@ func (s *Service) preview(ctx context.Context, req createRequest, forCreate bool
 		for name, n := range img.kept {
 			labelStats.add(name, a.Split, n)
 		}
-		if aug := req.config.Augmentation; aug != nil && a.Split == SplitTrain && (img.objects > 0 || !aug.OnlyWithObjects) {
-			p.AugmentedCount += aug.Copies
+		if a.Split == SplitTrain {
+			if repeatExtra > 0 && (img.versionID == nil || !repeatExclude[*img.versionID]) {
+				p.AugmentedCount += repeatExtra
+			}
+			if aug := req.config.Augmentation; aug != nil && (img.objects > 0 || !aug.OnlyWithObjects) &&
+				(img.versionID == nil || !skipAugVers[*img.versionID]) {
+				p.AugmentedCount += aug.Copies
+			}
 		}
 	}
 	p.Labels = labelStats.list

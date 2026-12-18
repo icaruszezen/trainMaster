@@ -9,7 +9,9 @@ import (
 
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
 	"github.com/icaruszezen/trainmaster/backend/internal/dataversion"
+	"github.com/icaruszezen/trainmaster/backend/internal/evaluation"
 	"github.com/icaruszezen/trainmaster/backend/internal/pipeline"
+	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 )
 
 // NormalizeDeviceForPrelabel converts user device specs ("0", "cuda:2", "0,1", "cpu")
@@ -282,6 +284,518 @@ func BuildCumulativeSources(
 					VersionIDs:  vers,
 					Scope:       dataversion.ScopeAnnotated,
 				})
+			}
+		}
+	}
+	return out
+}
+
+// ExtractVLMObjectContextFromGraph extracts the domain object_context configured
+// on VLM nodes in an AI pipeline template graph so CI/CD second-pass VLM
+// classification and class-profile summarization automatically inherit domain
+// troubleshooting context when vlm_relabel_config.object_context is left empty.
+func ExtractVLMObjectContextFromGraph(g pipeline.Graph) string {
+	best := ""
+	bestRank := -1
+	for _, n := range g.Nodes {
+		if n.Type != pipeline.NodeVLM || n.Params == nil {
+			continue
+		}
+		raw, ok := n.Params["object_context"]
+		if !ok || raw == nil {
+			continue
+		}
+		ctxStr := strings.TrimSpace(fmt.Sprint(raw))
+		if ctxStr == "" {
+			continue
+		}
+		// Prefer leak-mining / bucket C VLM context when multiple VLM nodes exist,
+		// then longer/richer context descriptions deterministically.
+		rank := 1
+		idLow := strings.ToLower(strings.TrimSpace(n.ID))
+		if strings.Contains(idLow, "vlm_c") {
+			rank = 3
+		} else if strings.Contains(idLow, "vlm_b") {
+			rank = 2
+		}
+		if rank > bestRank || (rank == bestRank && len(ctxStr) > len(best)) {
+			best = ctxStr
+			bestRank = rank
+		}
+	}
+	return best
+}
+
+// BoxContainmentIoA computes intersection-over-smaller-area (IoA) between two
+// VOC boxes so tightly nested duplicate boxes can be suppressed reliably.
+func BoxContainmentIoA(a, b dataset.AnnotationObject) float64 {
+	ix1 := max(a.Xmin, b.Xmin)
+	iy1 := max(a.Ymin, b.Ymin)
+	ix2 := min(a.Xmax, b.Xmax)
+	iy2 := min(a.Ymax, b.Ymax)
+	iw := ix2 - ix1
+	ih := iy2 - iy1
+	if iw <= 0 || ih <= 0 {
+		return 0
+	}
+	areaA := float64(max(0, a.Xmax-a.Xmin) * max(0, a.Ymax-a.Ymin))
+	areaB := float64(max(0, b.Xmax-b.Xmin) * max(0, b.Ymax-b.Ymin))
+	minArea := math.Min(areaA, areaB)
+	if minArea <= 0 {
+		return 0
+	}
+	return float64(iw*ih) / minArea
+}
+
+// ScoredVOCBox pairs a VOC annotation object with a priority score used during
+// intra-image deduplication and fragment clustering.
+type ScoredVOCBox struct {
+	Obj   dataset.AnnotationObject
+	Score float64
+}
+
+// VOCSanitizeOptions controls CI/CD ingest-time intra-image box cleaning.
+type VOCSanitizeOptions struct {
+	IoUThreshold     float64                             // default 0.50 (both same-class and cross-class)
+	ContainThreshold float64                             // default 0.80 (nested box suppression)
+	MinBoxSidePx     int                                 // default 4
+	MinBoxAreaPx     int                                 // default 16
+	ClusterGapPx     int                                 // >0 merges adjacent same-class fragments within edge gap
+	ClassScaleBounds map[string]prelabel.ClassScaleStats // optional baseline scale stats
+	MinScaleRatio    float64                             // default 0.15 of baseline P10 area when ClassScaleBounds set
+}
+
+// SanitizeAndDeduplicateVOCBoxes cleans single-image candidate boxes before
+// committing a CI/CD dataset review version:
+//  1. Drops degenerate/tiny noise boxes (< MinBoxSidePx or < MinBoxAreaPx) and
+//     extreme micro-fragment outliers far below baseline human annotation scale;
+//  2. Optionally clusters adjacent same-class fragmented sub-boxes within
+//     ClusterGapPx into a single unified envelope;
+//  3. Enforces intra-image same-class and cross-class NMS (IoU >= IoUThreshold)
+//     and high-containment suppression (IoA >= ContainThreshold) keeping higher
+//     priority boxes.
+func SanitizeAndDeduplicateVOCBoxes(
+	boxes []ScoredVOCBox,
+	opts VOCSanitizeOptions,
+) (kept []dataset.AnnotationObject, droppedTiny int, dedupDropped int, mergedFragments int) {
+	if len(boxes) == 0 {
+		return nil, 0, 0, 0
+	}
+	iouThr := opts.IoUThreshold
+	if iouThr <= 0 || iouThr > 1 {
+		iouThr = 0.50
+	}
+	containThr := opts.ContainThreshold
+	if containThr <= 0 || containThr > 1 {
+		containThr = 0.80
+	}
+	minSide := opts.MinBoxSidePx
+	if minSide <= 0 {
+		minSide = 4
+	}
+	minArea := opts.MinBoxAreaPx
+	if minArea <= 0 {
+		minArea = 16
+	}
+	minScaleRatio := opts.MinScaleRatio
+	if minScaleRatio <= 0 {
+		minScaleRatio = 0.15
+	}
+
+	// 1. Filter invalid, degenerate tiny, and extreme micro-fragment boxes.
+	filtered := make([]ScoredVOCBox, 0, len(boxes))
+	for _, sb := range boxes {
+		o := sb.Obj
+		o.Name = strings.TrimSpace(o.Name)
+		if o.Name == "" || o.Xmax <= o.Xmin || o.Ymax <= o.Ymin {
+			droppedTiny++
+			continue
+		}
+		w := o.Xmax - o.Xmin
+		h := o.Ymax - o.Ymin
+		area := w * h
+		if w < minSide || h < minSide || area < minArea {
+			droppedTiny++
+			continue
+		}
+		if st, ok := opts.ClassScaleBounds[o.Name]; ok && st.Count >= 5 && st.P10Area > 0 && st.P10MinSide > 0 {
+			areaFloor := math.Max(float64(minArea), st.P10Area*minScaleRatio)
+			sideFloor := math.Max(float64(minSide*2), st.P10MinSide*0.35)
+			if float64(area) < areaFloor && float64(max(w, h)) < sideFloor {
+				droppedTiny++
+				continue
+			}
+		}
+		sb.Obj = o
+		filtered = append(filtered, sb)
+	}
+	if len(filtered) == 0 {
+		return nil, droppedTiny, 0, 0
+	}
+
+	dedupPass := func(in []ScoredVOCBox) ([]ScoredVOCBox, int) {
+		if len(in) <= 1 {
+			return in, 0
+		}
+		ranked := slices.Clone(in)
+		slices.SortStableFunc(ranked, func(a, b ScoredVOCBox) int {
+			if a.Score != b.Score {
+				if a.Score > b.Score {
+					return -1
+				}
+				return 1
+			}
+			areaA := (a.Obj.Xmax - a.Obj.Xmin) * (a.Obj.Ymax - a.Obj.Ymin)
+			areaB := (b.Obj.Xmax - b.Obj.Xmin) * (b.Obj.Ymax - b.Obj.Ymin)
+			if areaA != areaB {
+				if areaA > areaB {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Obj.Name, b.Obj.Name)
+		})
+		out := make([]ScoredVOCBox, 0, len(ranked))
+		dropped := 0
+		for _, cand := range ranked {
+			suppressed := false
+			for _, prev := range out {
+				if BoxIoU(cand.Obj, prev.Obj) >= iouThr || BoxContainmentIoA(cand.Obj, prev.Obj) >= containThr {
+					suppressed = true
+					dropped++
+					break
+				}
+			}
+			if !suppressed {
+				out = append(out, cand)
+			}
+		}
+		return out, dropped
+	}
+
+	// 2. Enforce intra-image same-class & cross-class IoU + IoA containment deduplication
+	// BEFORE fragment clustering so sloppy low-score duplicates cannot expand tight high-score boxes.
+	filtered, dd1 := dedupPass(filtered)
+	dedupDropped += dd1
+
+	// 3. Optional adjacent same-class fragment clustering (connected components) on surviving disjoint boxes.
+	if opts.ClusterGapPx > 0 && len(filtered) > 1 {
+		n := len(filtered)
+		parent := make([]int, n)
+		for i := range parent {
+			parent[i] = i
+		}
+		var find func(int) int
+		find = func(x int) int {
+			for parent[x] != x {
+				parent[x] = parent[parent[x]]
+				x = parent[x]
+			}
+			return x
+		}
+		union := func(a, b int) {
+			ra, rb := find(a), find(b)
+			if ra != rb {
+				parent[max(ra, rb)] = min(ra, rb)
+			}
+		}
+		edgeGap := func(a, b dataset.AnnotationObject) (int, int) {
+			dx := max(0, max(a.Xmin-b.Xmax, b.Xmin-a.Xmax))
+			dy := max(0, max(a.Ymin-b.Ymax, b.Ymin-a.Ymax))
+			return dx, dy
+		}
+		for i := 0; i < n; i++ {
+			for j := i + 1; j < n; j++ {
+				if filtered[i].Obj.Name != filtered[j].Obj.Name {
+					continue
+				}
+				dx, dy := edgeGap(filtered[i].Obj, filtered[j].Obj)
+				if dx <= opts.ClusterGapPx && dy <= opts.ClusterGapPx {
+					union(i, j)
+				}
+			}
+		}
+		groups := map[int][]int{}
+		groupOrder := make([]int, 0, n)
+		for i := 0; i < n; i++ {
+			r := find(i)
+			if _, exists := groups[r]; !exists {
+				groupOrder = append(groupOrder, r)
+			}
+			groups[r] = append(groups[r], i)
+		}
+		clustered := make([]ScoredVOCBox, 0, len(groupOrder))
+		for _, r := range groupOrder {
+			idxs := groups[r]
+			if len(idxs) == 1 {
+				clustered = append(clustered, filtered[idxs[0]])
+				continue
+			}
+			u := filtered[idxs[0]].Obj
+			maxScore := filtered[idxs[0]].Score
+			maxMemberSide := max(u.Xmax-u.Xmin, u.Ymax-u.Ymin)
+			for _, idx := range idxs[1:] {
+				o := filtered[idx].Obj
+				u.Xmin = min(u.Xmin, o.Xmin)
+				u.Ymin = min(u.Ymin, o.Ymin)
+				u.Xmax = max(u.Xmax, o.Xmax)
+				u.Ymax = max(u.Ymax, o.Ymax)
+				if filtered[idx].Score > maxScore {
+					maxScore = filtered[idx].Score
+				}
+				if ms := max(o.Xmax-o.Xmin, o.Ymax-o.Ymin); ms > maxMemberSide {
+					maxMemberSide = ms
+				}
+			}
+			// Guard against over-merging distant chains into a giant full-frame box.
+			uMaxSide := max(u.Xmax-u.Xmin, u.Ymax-u.Ymin)
+			limitSide := float64(maxMemberSide) * 4.0
+			if st, ok := opts.ClassScaleBounds[u.Name]; ok && st.Count >= 5 && st.P90MaxSide > 0 {
+				limitSide = math.Max(limitSide, st.P90MaxSide*2.5)
+			}
+			if float64(uMaxSide) <= limitSide {
+				clustered = append(clustered, ScoredVOCBox{Obj: u, Score: maxScore})
+				mergedFragments += len(idxs) - 1
+			} else {
+				for _, idx := range idxs {
+					clustered = append(clustered, filtered[idx])
+				}
+			}
+		}
+		filtered = clustered
+		if mergedFragments > 0 {
+			// Run a final dedup pass in case merged fragment envelopes now overlap/contain another class box.
+			var dd2 int
+			filtered, dd2 = dedupPass(filtered)
+			dedupDropped += dd2
+		}
+	}
+
+	kept = make([]dataset.AnnotationObject, 0, len(filtered))
+	for _, sb := range filtered {
+		kept = append(kept, sb.Obj)
+	}
+	return kept, droppedTiny, dedupDropped, mergedFragments
+}
+
+// ComputeDynamicP3OKCap computes the effective P3_OK negative cap for one round.
+// When ratio > 0, negatives scale proportionally to actual merged positive images
+// (and become 0 if posCount == 0), still bounded by fixedMax.
+func ComputeDynamicP3OKCap(posCount int, fixedMax int, ratio float64) int {
+	if fixedMax <= 0 {
+		fixedMax = 200
+	}
+	if ratio <= 0 {
+		return fixedMax
+	}
+	if posCount <= 0 {
+		return 0
+	}
+	dyn := int(math.Ceil(float64(posCount) * ratio))
+	if dyn < 0 {
+		return 0
+	}
+	return min(fixedMax, dyn)
+}
+
+// BuildClassProfileSourceScopes converts CI/CD baseline sources into scoped
+// sampling descriptors for class visual profile summarization & scale stats.
+func BuildClassProfileSourceScopes(baselineSources []dataversion.SourceInput) []prelabel.ClassProfileSourceScope {
+	if len(baselineSources) == 0 {
+		return nil
+	}
+	out := make([]prelabel.ClassProfileSourceScope, 0, len(baselineSources))
+	for _, bs := range baselineSources {
+		if bs.DatasetID <= 0 {
+			continue
+		}
+		out = append(out, prelabel.ClassProfileSourceScope{
+			DatasetID:   bs.DatasetID,
+			IncludeBase: bs.IncludeBase,
+			VersionIDs:  slices.Clone(bs.VersionIDs),
+		})
+	}
+	return out
+}
+
+// ApplyAutoBaselineEvaluation activates or reconciles default golden regression
+// gating on the baseline DataVersion's frozen val split when no explicit
+// evaluation set is configured and the user has not opted out.
+// If evalCfg already carries AutoBaselineFallback, changing the baseline
+// DataVersion rebinds Source to the new ready val split, or clears the fallback
+// cleanly when the baseline is removed, opted out, or has val_count == 0.
+func ApplyAutoBaselineEvaluation(
+	evalCfg EvaluationConfig,
+	loopCfg LoopConfig,
+	baselineDVID *int64,
+	baselineValCount int,
+) (EvaluationConfig, LoopConfig) {
+	if evalCfg.Enabled && !evalCfg.AutoBaselineFallback {
+		return evalCfg, loopCfg
+	}
+	if evalCfg.DisableAutoBaselineEval || baselineDVID == nil || *baselineDVID <= 0 || baselineValCount <= 0 {
+		if evalCfg.AutoBaselineFallback {
+			evalCfg.Enabled = false
+			evalCfg.AutoBaselineFallback = false
+			evalCfg.Source = evaluation.SourceInput{}
+		}
+		return evalCfg, loopCfg
+	}
+	wasAutoFallback := evalCfg.Enabled && evalCfg.AutoBaselineFallback
+	evalCfg.Enabled = true
+	evalCfg.AutoBaselineFallback = true
+	evalCfg.Source = evaluation.SourceInput{
+		Type:          evaluation.SourceDataVersion,
+		DataVersionID: *baselineDVID,
+		Splits:        []string{dataversion.SplitVal},
+	}
+	evalCfg.Gate.Enabled = true
+	if strings.TrimSpace(evalCfg.Gate.PrimaryMetric) == "" {
+		evalCfg.Gate.PrimaryMetric = "map50"
+	}
+	if evalCfg.Gate.MaxDrop <= 0 {
+		evalCfg.Gate.MaxDrop = 0.01
+	}
+	if evalCfg.Gate.MinImproveDelta <= 0 {
+		evalCfg.Gate.MinImproveDelta = 0.002
+	}
+	if !wasAutoFallback && loopCfg.PatienceRounds == 0 {
+		loopCfg.PatienceRounds = 2
+	}
+	return evalCfg, loopCfg
+}
+
+// CICDPipelineGuardOptions configures runtime step guards injected by CI/CD
+// before launching each round's prelabel job.
+type CICDPipelineGuardOptions struct {
+	AutomationMode     string
+	AllowSoloGrayBand  bool
+	TriageDedupIoU     float64
+	PreROIDomainPolicy string
+	SyncPrelabelImgsz  bool
+	TrainImgsz         any   // int or []int{h, w}
+	TrainRect          *bool // optional rect flag synced to YOLO predict
+}
+
+// ApplyCICDPipelineGuards clones steps and injects Stage-B CI/CD architecture
+// safeguards:
+//  1. Enables triage_merge intra-image dedup (default iou_threshold=0.50);
+//  2. Demotes solo YOLO gray-band hits without heterogeneous anomaly consensus
+//     to P1_SUSPECT in full-auto mode (blocking gray-band self-amplification);
+//  3. Aligns YOLO inference image domain with full-frame YOLO training when
+//     upstream pre_roi cropping is present (align_yolo_original / disable_roi_crop);
+//  4. Optionally syncs effective training imgsz & rect onto YOLO prelabel steps.
+func ApplyCICDPipelineGuards(steps []prelabel.PipelineStep, opts CICDPipelineGuardOptions) []prelabel.PipelineStep {
+	out := make([]prelabel.PipelineStep, len(steps))
+	opencvStepSet := map[int]bool{}
+	for i, st := range steps {
+		cp := st
+		if st.Params != nil {
+			cp.Params = make(map[string]any, len(st.Params)+4)
+			for k, v := range st.Params {
+				cp.Params[k] = v
+			}
+		} else {
+			cp.Params = map[string]any{}
+		}
+		if st.ImageSourceStep != nil {
+			v := *st.ImageSourceStep
+			cp.ImageSourceStep = &v
+		}
+		if st.OKSamplesSourceStep != nil {
+			v := *st.OKSamplesSourceStep
+			cp.OKSamplesSourceStep = &v
+		}
+		out[i] = cp
+		if st.Model == prelabel.ModelOpenCV {
+			opencvStepSet[i] = true
+			if st.StepIndex >= 0 {
+				opencvStepSet[st.StepIndex] = true
+			}
+		}
+	}
+
+	demoteSoloGray := opts.AutomationMode == AutomationAuto && !opts.AllowSoloGrayBand
+	triageIoU := opts.TriageDedupIoU
+	if triageIoU <= 0 || triageIoU > 1 {
+		triageIoU = 0.50
+	}
+	roiPolicy := opts.PreROIDomainPolicy
+	if roiPolicy == "" {
+		roiPolicy = PreROIDomainAlignYOLOOriginal
+	}
+
+	// Track YOLO box-lineage steps whose upstream OpenCV pre_roi image source was
+	// cleared under align_yolo_original so downstream VLM reviewers (e.g. vlm_a,
+	// vlm_b) also read the full original image instead of clipping/dropping YOLO
+	// detections outside pre_roi via ForwardMapBox, while keeping pre_roi intact
+	// for heterogeneous anomaly branches (dino_c / vlm_c).
+	yoloClearedOpenCVSrc := map[int]int{}
+	recordYOLOLineage := func(idx int, st *prelabel.PipelineStep, opencvSrc int) {
+		yoloClearedOpenCVSrc[idx] = opencvSrc
+		if st.StepIndex >= 0 {
+			yoloClearedOpenCVSrc[st.StepIndex] = opencvSrc
+		}
+	}
+
+	for i := range out {
+		st := &out[i]
+		if st.Disabled {
+			continue
+		}
+		switch st.Model {
+		case prelabel.ModelYOLO:
+			if demoteSoloGray {
+				st.Params["solo_gray_band_to_p1"] = true
+			}
+			if roiPolicy == PreROIDomainAlignYOLOOriginal || roiPolicy == PreROIDomainDisableCrop {
+				if st.ImageSourceStep != nil && opencvStepSet[*st.ImageSourceStep] {
+					src := *st.ImageSourceStep
+					st.ImageSourceStep = nil
+					recordYOLOLineage(i, st, src)
+				}
+			}
+			if opts.SyncPrelabelImgsz {
+				if opts.TrainImgsz != nil {
+					st.Params["imgsz"] = opts.TrainImgsz
+				}
+				if opts.TrainRect != nil {
+					st.Params["rect"] = *opts.TrainRect
+				}
+			}
+		case prelabel.ModelResultMerge:
+			strat := strings.ToLower(strings.TrimSpace(fmt.Sprint(st.Params["strategy"])))
+			isTriage := strat == "triage_merge"
+			if tm, ok := st.Params["triage_merge"].(bool); ok && tm {
+				isTriage = true
+			}
+			if isTriage {
+				if demoteSoloGray {
+					st.Params["solo_gray_band_to_p1"] = true
+				}
+				if _, has := st.Params["iou_threshold"]; !has {
+					st.Params["iou_threshold"] = triageIoU
+				}
+			}
+		default:
+			if roiPolicy == PreROIDomainAlignYOLOOriginal && st.BoxesSourceStep != nil {
+				if clearedOpenCV, fromYOLO := yoloClearedOpenCVSrc[*st.BoxesSourceStep]; fromYOLO {
+					recordYOLOLineage(i, st, clearedOpenCV)
+					if st.ImageSourceStep != nil && *st.ImageSourceStep == clearedOpenCV {
+						st.ImageSourceStep = nil
+					}
+					if st.OKSamplesSourceStep != nil && *st.OKSamplesSourceStep == clearedOpenCV {
+						st.OKSamplesSourceStep = nil
+					}
+				}
+			}
+			if roiPolicy == PreROIDomainDisableCrop {
+				if st.ImageSourceStep != nil && opencvStepSet[*st.ImageSourceStep] {
+					st.ImageSourceStep = nil
+				}
+				if st.OKSamplesSourceStep != nil && opencvStepSet[*st.OKSamplesSourceStep] {
+					st.OKSamplesSourceStep = nil
+				}
 			}
 		}
 	}

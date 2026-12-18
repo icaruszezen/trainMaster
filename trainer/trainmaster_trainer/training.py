@@ -259,6 +259,12 @@ def _build_train_kwargs(
     elif spec.init_mode == "resume":
         kwargs["resume"] = True
 
+    # 矩形训练（rect=True）与 multi_scale 在 Ultralytics 中不兼容；启用 rect 保留窄条长宽比时自动归零 multi_scale。
+    if kwargs.get("rect") is True:
+        ms = kwargs.get("multi_scale")
+        if ms is True or (isinstance(ms, (int, float)) and ms > 0):
+            kwargs["multi_scale"] = 0.0
+
     # Windows 或受限容器环境中适度限制默认 workers，用户显式改小后尊重用户值。
     kwargs["data"] = spec.data_yaml
     kwargs["project"] = spec.project_dir

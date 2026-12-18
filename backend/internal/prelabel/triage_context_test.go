@@ -1088,3 +1088,55 @@ func TestPlaneMultiModalRoutingAndTriageEndToEndDB(t *testing.T) {
 		}
 	}
 }
+
+func TestComputeImageTriageSoloGrayBandDemotionInAutoCICD(t *testing.T) {
+	baseSteps := []PipelineStep{
+		{StepIndex: 0, Model: ModelYOLO, Params: map[string]any{"conf": 0.05}},
+		{StepIndex: 1, Model: ModelIfElse, Params: map[string]any{
+			"compiled_conditions": []CompiledCondition{{SourceStepIndex: 0, SourceOutput: "max_conf", Operator: "gte", Value: "0.25"}},
+		}},
+		{StepIndex: 2, Model: ModelDINOv2},
+		{StepIndex: 3, Model: ModelResultMerge, Params: map[string]any{
+			"strategy":             "concat",
+			"triage_merge":         true,
+			"solo_gray_band_to_p1": true,
+		}},
+	}
+
+	// 1. Solo YOLO gray-band (0.14) confirmed by VLM WITHOUT heterogeneous anomaly consensus -> demoted to P1_SUSPECT!
+	outsSolo := map[string]json.RawMessage{
+		"0": json.RawMessage(`{"model":"yolo","max_conf":0.14,"boxes":[{"x1":10,"y1":10,"x2":40,"y2":40,"score":0.14}]}`),
+		"2": json.RawMessage(`{"model":"dinov2","skipped":true}`),
+	}
+	soloBoxes := []Box{{
+		X1: 10, Y1: 10, X2: 40, Y2: 40, Label: "Other", Score: 0.14, SourceModel: ModelYOLO,
+		VLM: &VLMBoxVerdict{IsDefect: true, Confidence: 0.86},
+	}}
+	b1, sc1 := ComputeImageTriage(baseSteps, outsSolo, soloBoxes, nil, ImageDone)
+	if b1 != TriageBucketP1Suspect || sc1 < 0.66 || sc1 > 0.80 {
+		t.Fatalf("expected solo gray-band with solo_gray_band_to_p1=true to demote to p1_suspect, got (%s, %.4f)", b1, sc1)
+	}
+
+	// 2. Gray-band WITH heterogeneous DINOv2 consensus -> still qualifies for P0_LEAK!
+	outsHetero := map[string]json.RawMessage{
+		"0": json.RawMessage(`{"model":"yolo","max_conf":0.14,"boxes":[{"x1":10,"y1":10,"x2":40,"y2":40,"score":0.14}]}`),
+		"2": json.RawMessage(`{"model":"dinov2","max_score":0.82,"boxes":[{"x1":12,"y1":12,"x2":42,"y2":42,"score":0.82}]}`),
+	}
+	heteroBoxes := []Box{{
+		X1: 10, Y1: 10, X2: 40, Y2: 40, Label: "Other", Score: 0.82, SourceModel: ModelYOLO,
+		Sources: []string{ModelYOLO, ModelDINOv2},
+		VLM:     &VLMBoxVerdict{IsDefect: true, Confidence: 0.86},
+	}}
+	b2, sc2 := ComputeImageTriage(baseSteps, outsHetero, heteroBoxes, nil, ImageDone)
+	if b2 != TriageBucketP0Leak || sc2 < 0.86 {
+		t.Fatalf("expected gray-band WITH heterogeneous DINOv2 consensus to stay p0_leak, got (%s, %.4f)", b2, sc2)
+	}
+
+	// 3. Without solo_gray_band_to_p1 (human-review triage default) -> Bucket B stays P0_LEAK.
+	humanSteps := append([]PipelineStep(nil), baseSteps...)
+	humanSteps[3] = PipelineStep{StepIndex: 3, Model: ModelResultMerge, Params: map[string]any{"strategy": "concat", "triage_merge": true}}
+	b3, _ := ComputeImageTriage(humanSteps, outsSolo, soloBoxes, nil, ImageDone)
+	if b3 != TriageBucketP0Leak {
+		t.Fatalf("expected default human triage Bucket B to remain p0_leak, got %s", b3)
+	}
+}

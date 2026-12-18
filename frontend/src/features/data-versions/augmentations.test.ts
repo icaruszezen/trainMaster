@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import type { AugmentMethod } from "@/features/data-versions/api"
 import {
   AUGMENT_METHODS,
+  augmentMethodLabel,
   augmentMethodsText,
   copiesLimit,
   maxCopies,
@@ -73,5 +74,6 @@ describe("normalizeMethods", () => {
     expect(augmentMethodsText(["hflip", "brightness_contrast"])).toBe(
       "水平翻转、亮度 / 对比度"
     )
+    expect(augmentMethodLabel("repeat")).toBe("底库重采样")
   })
 })

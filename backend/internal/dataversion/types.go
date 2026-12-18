@@ -149,23 +149,29 @@ type Config struct {
 	ApplyAliases bool              `json:"apply_aliases,omitempty"`
 	AliasMap     map[string]string `json:"alias_map,omitempty"` // frozen alias -> canonical class name snapshot
 	Augmentation *Augmentation     `json:"augmentation"`        // nil: none
+	// BaselineRepeatWeight (1..5) oversamples non-excluded train originals by creating
+	// distinct hard-linked/copied training entries so Ultralytics preserves their weight.
+	BaselineRepeatWeight    int     `json:"baseline_repeat_weight,omitempty"`
+	RepeatExcludeVersionIDs []int64 `json:"repeat_exclude_version_ids,omitempty"`
 }
 
 // SplitConfig is the split of the images, in percent.
 type SplitConfig struct {
-	Train      int    `json:"train"` // >= 1
-	Val        int    `json:"val"`   // >= 1
-	Test       int    `json:"test"`  // >= 0; train + val + test = 100
-	Seed       int64  `json:"seed"`  // 0..2147483647
-	UseFolders bool   `json:"use_folders"`
-	GroupBy    string `json:"group_by"` // GroupByStem or GroupByFolder
+	Train               int    `json:"train"` // >= 1
+	Val                 int    `json:"val"`   // >= 1
+	Test                int    `json:"test"`  // >= 0; train + val + test = 100
+	Seed                int64  `json:"seed"`  // 0..2147483647
+	UseFolders          bool   `json:"use_folders"`
+	GroupBy             string `json:"group_by"`                          // GroupByStem or GroupByFolder
+	PinValFromVersionID *int64 `json:"pin_val_from_version_id,omitempty"` // pin baseline version's splits; new images go 100% to train
 }
 
 // Augmentation generates augmented copies of the train images.
 type Augmentation struct {
-	Methods         []string `json:"methods"`           // augment.Method values, in augment.Methods order
-	Copies          int      `json:"copies"`            // per train image, 1..augment.MaxCopies(methods)
-	OnlyWithObjects bool     `json:"only_with_objects"` // negatives get no copies
+	Methods              []string `json:"methods"`                           // augment.Method values, in augment.Methods order
+	Copies               int      `json:"copies"`                            // per train image, 1..augment.MaxCopies(methods)
+	OnlyWithObjects      bool     `json:"only_with_objects"`                 // negatives get no copies
+	SkipReviewVersionIDs []int64  `json:"skip_review_version_ids,omitempty"` // review versions excluded from offline augmentation
 }
 
 // Source is a dataset a version takes images from, as it was when the
@@ -288,8 +294,10 @@ type CreateInput struct {
 	// ApplyAliases controls whether bound label taxonomy aliases are mapped to
 	// canonical class names. Nil defaults to true when the project's bound
 	// taxonomy defines applicable aliases.
-	ApplyAliases *bool         `json:"apply_aliases,omitempty"`
-	Augmentation *Augmentation `json:"augmentation"`
+	ApplyAliases            *bool         `json:"apply_aliases,omitempty"`
+	Augmentation            *Augmentation `json:"augmentation"`
+	BaselineRepeatWeight    int           `json:"baseline_repeat_weight,omitempty"`
+	RepeatExcludeVersionIDs []int64       `json:"repeat_exclude_version_ids,omitempty"`
 }
 
 // SourceInput selects a dataset of the project and the versions of its

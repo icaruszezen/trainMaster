@@ -19,7 +19,7 @@ import { projectClassesQuery, projectsQuery } from "@/features/projects/api"
 import { trainingTemplatesQuery } from "@/features/training/api"
 import { computeNodesQuery } from "@/features/training/compute-api"
 
-import { NewCICDPage } from "./new-cicd-page"
+import { NewCICDPage, parseCICDOverrideImgsz } from "./new-cicd-page"
 
 const LONG_TEMPLATE_NAME =
   "YOLO 单模型平面/长侧多模态漏检挖掘与高效审图（黑帧拦截 + cam8 ROI → 64 簇分层抽样 + 0.35 门控 + DINOv2 + 白边后滤 → VLM 不删框）"
@@ -138,5 +138,62 @@ describe("NewCICDPage select layout", () => {
     // Long AI pipeline template and initial model expose their full text on hover.
     expect(html).toContain(`title="${LONG_TEMPLATE_NAME}"`)
     expect(html).toContain('title="v9 · yolo26 · yolo26l-job9-best.pt"')
+    // Stage-B data protection, narrow-strip rect training, and ROI domain alignment controls render.
+    expect(html).toContain("基线人工真值写保护")
+    expect(html).toContain("启用矩形批次训练")
+    expect(html).toContain("预标注 pre_roi 裁剪域与训练域对齐策略")
+  })
+
+  it("renders baseline val pinning and auto baseline eval notice when a ready baseline data version exists", () => {
+    const qc = buildQueryClient()
+    const seed = qc.setQueryData.bind(qc) as (
+      key: readonly unknown[],
+      data: unknown
+    ) => void
+    seed(dataVersionsQuery(4).queryKey, {
+      items: [
+        {
+          id: 12,
+          version: 12,
+          status: "ready",
+          image_count: 1000,
+          train_count: 800,
+          val_count: 200,
+          test_count: 0,
+          note: "baseline-human",
+        },
+      ],
+      total: 1,
+    })
+
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/cicd/new?project=4"]}>
+          <NewCICDPage />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+
+    expect(html).toContain("冻结基线人工 Val 验证集")
+    expect(html).toContain("默认黄金评估集")
+  })
+})
+
+describe("parseCICDOverrideImgsz", () => {
+  it("supports empty, square integer, and rectangular [H, W] dimensions", () => {
+    expect(parseCICDOverrideImgsz("")).toBeUndefined()
+    expect(parseCICDOverrideImgsz("   ")).toBeUndefined()
+    expect(parseCICDOverrideImgsz("640")).toBe(640)
+    expect(parseCICDOverrideImgsz("1280")).toBe(1280)
+    expect(parseCICDOverrideImgsz("640,1280")).toEqual([640, 1280])
+    expect(parseCICDOverrideImgsz("640x1280")).toEqual([640, 1280])
+    expect(parseCICDOverrideImgsz("[512, 1280]")).toEqual([512, 1280])
+  })
+
+  it("rejects non-multiples of 32, out-of-range, or malformed inputs", () => {
+    expect(() => parseCICDOverrideImgsz("650")).toThrow(/32 的倍数/)
+    expect(() => parseCICDOverrideImgsz("16")).toThrow(/32–4096/)
+    expect(() => parseCICDOverrideImgsz("640, 5000")).toThrow(/32–4096/)
+    expect(() => parseCICDOverrideImgsz("640,640,640")).toThrow(/格式无效/)
   })
 })

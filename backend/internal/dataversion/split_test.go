@@ -379,3 +379,112 @@ func TestSplitFixUp(t *testing.T) {
 		t.Errorf("copies: %v", err)
 	}
 }
+
+func TestSplitImagesWithPinnedFreezesBaselineValAndRoutesNewToTrain(t *testing.T) {
+	pinned := map[pinnedSplitKey]splitAssignment{
+		{DatasetID: 10, RelPath: "base/img_01.jpg"}: {Split: SplitTrain, By: SplitByRatio},
+		{DatasetID: 10, RelPath: "base/img_02.jpg"}: {Split: SplitVal, By: SplitByRatio},
+		{DatasetID: 10, RelPath: "base/img_03.jpg"}: {Split: SplitTest, By: SplitByFolder},
+	}
+
+	items := []splitItem{
+		{Source: 0, DatasetID: 10, RelPath: "base/img_01.jpg", Size: 100},
+		{Source: 0, DatasetID: 10, RelPath: "base/img_02.jpg", Size: 101},
+		{Source: 0, DatasetID: 10, RelPath: "base/img_03.jpg", Size: 102},
+	}
+	// Add 100 newly mined CI/CD images across another dataset: EVERY single one MUST go to SplitTrain!
+	for i := range 100 {
+		items = append(items, splitItem{
+			Source:    1,
+			DatasetID: 20,
+			RelPath:   fmt.Sprintf("mined/pseudo_%03d.jpg", i),
+			Size:      200 + int64(i),
+		})
+	}
+
+	cfg := coreSplitConfig(80, 20, 0)
+	got := splitImagesWithPinned(items, cfg, pinned)
+	if got[0] != (splitAssignment{Split: SplitTrain, By: SplitByRatio}) ||
+		got[1] != (splitAssignment{Split: SplitVal, By: SplitByRatio}) ||
+		got[2] != (splitAssignment{Split: SplitTest, By: SplitByFolder}) {
+		t.Fatalf("baseline pinned splits altered: %+v", got[:3])
+	}
+	counts := splitCounts(got)
+	if counts.Val != 1 || counts.Test != 1 || counts.Train != 101 {
+		t.Fatalf("expected Val=1 Test=1 Train=101 (zero pseudo leakage into val/test), got %+v", counts)
+	}
+	for i := 3; i < len(got); i++ {
+		if got[i].Split != SplitTrain {
+			t.Fatalf("mined image %d leaked into %s", i, got[i].Split)
+		}
+	}
+
+	// Empty pinned map delegates identically to splitImages.
+	unpinned := splitImagesWithPinned(items, cfg, nil)
+	if c := splitCounts(unpinned); c.Val <= 1 {
+		t.Fatalf("expected unpinned split to place ~20%% into val, got %+v", c)
+	}
+}
+
+func TestNormalizeInputStageBFieldsAndRepeatPathNamer(t *testing.T) {
+	pinID := int64(99)
+	req, err := normalizeInput(CreateInput{
+		ProjectID: 1,
+		Sources:   []SourceInput{{DatasetID: 1, IncludeBase: true}},
+		Split: SplitConfig{
+			Train: 80, Val: 20, Test: 0, Seed: 42, GroupBy: GroupByStem,
+			PinValFromVersionID: &pinID,
+		},
+		Scope:                   ScopeAnnotated,
+		BaselineRepeatWeight:    3,
+		RepeatExcludeVersionIDs: []int64{30, 10, 30, 0, -2},
+		Augmentation: &Augmentation{
+			Methods:              []string{"hflip"},
+			Copies:               1,
+			SkipReviewVersionIDs: []int64{45, 12, 45},
+		},
+	}, false)
+	if err != nil {
+		t.Fatalf("normalizeInput valid Stage-B config: %v", err)
+	}
+	if req.config.Split.PinValFromVersionID == nil || *req.config.Split.PinValFromVersionID != 99 {
+		t.Fatalf("PinValFromVersionID lost: %+v", req.config.Split.PinValFromVersionID)
+	}
+	if req.config.BaselineRepeatWeight != 3 || len(req.config.RepeatExcludeVersionIDs) != 2 ||
+		req.config.RepeatExcludeVersionIDs[0] != 10 || req.config.RepeatExcludeVersionIDs[1] != 30 {
+		t.Fatalf("unexpected repeat config: %+v", req.config)
+	}
+	if len(req.config.Augmentation.SkipReviewVersionIDs) != 2 || req.config.Augmentation.SkipReviewVersionIDs[0] != 12 {
+		t.Fatalf("unexpected skip review versions: %+v", req.config.Augmentation.SkipReviewVersionIDs)
+	}
+
+	// Invalid PinValFromVersionID and BaselineRepeatWeight rejected cleanly.
+	badPin := int64(0)
+	if _, err := normalizeInput(CreateInput{
+		ProjectID: 1,
+		Sources:   []SourceInput{{DatasetID: 1, IncludeBase: true}},
+		Split:     SplitConfig{Train: 80, Val: 20, GroupBy: GroupByStem, PinValFromVersionID: &badPin},
+		Scope:     ScopeAnnotated,
+	}, false); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for pin_val_from_version_id=0, got %v", err)
+	}
+	if _, err := normalizeInput(CreateInput{
+		ProjectID:            1,
+		Sources:              []SourceInput{{DatasetID: 1, IncludeBase: true}},
+		Split:                SplitConfig{Train: 80, Val: 20, GroupBy: GroupByStem},
+		Scope:                ScopeAnnotated,
+		BaselineRepeatWeight: 6,
+	}, false); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for baseline_repeat_weight=6, got %v", err)
+	}
+
+	// pathNamer.repeatPath creates collision-free distinct paths for Ultralytics.
+	namer := newPathNamer()
+	orig := namer.originalPath("ds1", "cam/a.jpg")
+	rep1 := namer.repeatPath(orig, 1)
+	rep2 := namer.repeatPath(orig, 2)
+	aug1 := namer.copyStem(orig, 1) + ".jpg"
+	if orig == rep1 || rep1 == rep2 || rep1 == aug1 || rep2 == aug1 {
+		t.Fatalf("expected distinct paths, got orig=%q rep1=%q rep2=%q aug1=%q", orig, rep1, rep2, aug1)
+	}
+}

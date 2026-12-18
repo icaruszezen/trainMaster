@@ -71,6 +71,8 @@ export type SplitConfig = {
    */
   use_folders: boolean
   group_by: GroupBy
+  /** 可选：锁定指定基线数据版本的 train/val/test 划分，新增图片 100% 仅进入 train。 */
+  pin_val_from_version_id?: number | null
 }
 
 export type Augmentation = {
@@ -79,6 +81,8 @@ export type Augmentation = {
   copies: number
   /** 只增强有目标的图片（负样本不增强）。 */
   only_with_objects: boolean
+  /** 跳过离线增强的审图版本 ID 列表（如 CI/CD 伪标签版本）。 */
+  skip_review_version_ids?: number[]
 }
 
 export type AliasMappingStat = {
@@ -104,6 +108,10 @@ export type DataVersionConfig = {
   /** 创建时冻结的别名 → 规范名映射快照。 */
   alias_map?: Record<string, string>
   augmentation: Augmentation | null
+  /** 人工底库重采样倍率（1–5）。 */
+  baseline_repeat_weight?: number
+  /** 不参与重采样的审图版本 ID（如 CI/CD 伪标签版本）。 */
+  repeat_exclude_version_ids?: number[]
 }
 
 export type DataVersionSource = {
@@ -268,6 +276,8 @@ export type CreateDataVersionInput = {
   ignore_labels: string[]
   apply_aliases?: boolean
   augmentation: Augmentation | null
+  baseline_repeat_weight?: number
+  repeat_exclude_version_ids?: number[]
 }
 
 /** 预览的输入：创建的输入去掉备注与类别列表的版本。 */

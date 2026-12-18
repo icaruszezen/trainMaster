@@ -42,6 +42,173 @@ type augmentResult struct {
 	err     error
 }
 
+// repeatBaselineImages creates distinct hard-linked (or copied on remote storage)
+// training entries for baseline train originals when Config.BaselineRepeatWeight > 1.
+// Distinct paths are required because Ultralytics BaseDataset.cache_labels keys by
+// im_file and would silently deduplicate duplicate lines in train.txt.
+func (b *build) repeatBaselineImages() error {
+	repeatExtra := max(0, b.job.Config.BaselineRepeatWeight-1)
+	if repeatExtra <= 0 {
+		return nil
+	}
+	excludeVers := map[int64]bool{}
+	for _, vid := range b.job.Config.RepeatExcludeVersionIDs {
+		excludeVers[vid] = true
+	}
+	var originals []*buildImage
+	var totalBytes int64
+	for _, img := range b.images {
+		if !img.inserted || img.split != SplitTrain {
+			continue
+		}
+		if img.annotation != nil && excludeVers[*img.annotation] {
+			continue
+		}
+		originals = append(originals, img)
+		totalBytes += img.size
+	}
+	if len(originals) == 0 {
+		return nil
+	}
+	if b.verDir.LocalDir() == "" && totalBytes > 0 {
+		b.space.force()
+		if err := b.space.before(totalBytes * int64(repeatExtra)); err != nil {
+			return err
+		}
+	}
+	ids := b.classIDs()
+	var batch []*buildCopy
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		summary, err := b.flushDockerStageSummary()
+		if err != nil {
+			return err
+		}
+		if summary != nil {
+			for _, c := range batch {
+				if mt, ok := summary.ModTimes[c.path]; ok {
+					c.modTime = dbTime(mt)
+				}
+			}
+		}
+		rows := make([]imageRow, len(batch))
+		for i, c := range batch {
+			rows[i] = b.copyRow(c)
+		}
+		if _, err := b.insertRows(rows); err != nil {
+			return err
+		}
+		for _, c := range batch {
+			b.copies = append(b.copies, c)
+			b.written += c.size
+			b.stats.Storage.GeneratedBytes += c.size
+		}
+		batch = batch[:0]
+		return nil
+	}
+
+	for _, img := range originals {
+		if err := b.ctx.Err(); err != nil {
+			return err
+		}
+		for k := 1; k <= repeatExtra; k++ {
+			repPath := b.namer.repeatPath(img.path, k)
+			sz, copied, mt, err := b.writeRepeatImage(img.path, repPath)
+			if err != nil {
+				return err
+			}
+			if copied {
+				b.space.wrote(sz)
+			}
+			if err := b.writeLabels(repPath, img.objects, img.width, img.height, ids); err != nil {
+				return err
+			}
+			batch = append(batch, &buildCopy{
+				orig:     img,
+				k:        k,
+				path:     repPath,
+				width:    img.width,
+				height:   img.height,
+				objects:  img.objects,
+				methods:  []string{"repeat"},
+				size:     sz,
+				modTime:  mt,
+				position: img.position + k,
+			})
+			if len(batch) >= insertBatch {
+				if err := flushBatch(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := flushBatch(); err != nil {
+		return err
+	}
+	return b.flushDockerStage(nil)
+}
+
+func (b *build) writeRepeatImage(srcRel, dstRel string) (int64, bool, time.Time, error) {
+	if b.verDir.LocalDir() != "" {
+		srcName := filepath.Join(b.verDir.LocalDir(), filepath.FromSlash(srcRel))
+		dstName := filepath.Join(b.verDir.LocalDir(), filepath.FromSlash(dstRel))
+		if err := os.Link(srcName, dstName); err == nil {
+			fi, err := os.Lstat(dstName)
+			if err != nil {
+				return 0, false, time.Time{}, err
+			}
+			return fi.Size(), false, dbTime(fi.ModTime()), nil
+		}
+		// Fallback to copying file bytes if hardlinking fails (e.g., filesystem limit).
+		raw, err := os.ReadFile(srcName)
+		if err != nil {
+			return 0, false, time.Time{}, fmt.Errorf("read repeat source image: %w", err)
+		}
+		if err := b.space.before(int64(len(raw))); err != nil {
+			return 0, false, time.Time{}, err
+		}
+		if err := os.WriteFile(dstName, raw, 0o644); err != nil {
+			return 0, false, time.Time{}, fmt.Errorf("write repeat image: %w", err)
+		}
+		fi, err := os.Lstat(dstName)
+		if err != nil {
+			return 0, false, time.Time{}, err
+		}
+		return fi.Size(), true, dbTime(fi.ModTime()), nil
+	}
+
+	f, err := b.verDir.Open(srcRel)
+	if err != nil {
+		return 0, false, time.Time{}, fmt.Errorf("open repeat source image: %w", err)
+	}
+	raw, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil {
+		return 0, false, time.Time{}, fmt.Errorf("read repeat source image: %w", err)
+	}
+	if err := b.space.before(int64(len(raw))); err != nil {
+		return 0, false, time.Time{}, err
+	}
+	if ok, mt, err := b.stageDockerBytesWithModTime(dstRel, raw, true); err != nil {
+		return 0, false, time.Time{}, fmt.Errorf("write repeat image: %w", err)
+	} else if ok {
+		return int64(len(raw)), true, dbTime(mt), nil
+	}
+	if err := b.mkdirFor(dstRel); err != nil {
+		return 0, false, time.Time{}, err
+	}
+	if err := b.verDir.CreateExclusive(b.ctx, dstRel, raw, 0o644); err != nil {
+		return 0, false, time.Time{}, fmt.Errorf("write repeat image: %w", err)
+	}
+	fi, err := b.verDir.Lstat(dstRel)
+	if err != nil {
+		return 0, false, time.Time{}, err
+	}
+	return fi.Size(), true, dbTime(fi.ModTime()), nil
+}
+
 // augmentImages makes the augmented copies of the train originals.
 func (b *build) augmentImages() error {
 	aug := b.job.Config.Augmentation
@@ -52,10 +219,16 @@ func (b *build) augmentImages() error {
 	for i, m := range aug.Methods {
 		methods[i] = augment.Method(m)
 	}
+	skipVers := map[int64]bool{}
+	for _, vid := range aug.SkipReviewVersionIDs {
+		skipVers[vid] = true
+	}
 	var originals []*buildImage
 	var bytes int64
 	for _, img := range b.images {
-		if img.inserted && img.split == SplitTrain && (len(img.objects) > 0 || !aug.OnlyWithObjects) {
+		if img.inserted && img.split == SplitTrain &&
+			(len(img.objects) > 0 || !aug.OnlyWithObjects) &&
+			(img.annotation == nil || !skipVers[*img.annotation]) {
 			originals = append(originals, img)
 			bytes += img.size
 		}
@@ -245,7 +418,8 @@ func (b *build) augmentOne(img *buildImage, methods []augment.Method, stems []st
 			continue // cannot differ from the original and the other copies
 		}
 		result, moved := augment.Apply(src, boxes, plan)
-		c := &buildCopy{orig: img, k: k + 1, path: stem + ext, methods: plan.Methods(), position: img.position + k + 1,
+		repeatOffset := max(0, b.job.Config.BaselineRepeatWeight-1)
+		c := &buildCopy{orig: img, k: k + 1, path: stem + ext, methods: plan.Methods(), position: img.position + repeatOffset + k + 1,
 			objects: []dataset.AnnotationObject{}}
 		c.width, c.height = result.Bounds().Dx(), result.Bounds().Dy()
 		for _, m := range moved {

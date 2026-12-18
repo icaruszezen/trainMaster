@@ -63,6 +63,20 @@ func normalizeInput(in CreateInput, forCreate bool) (createRequest, error) {
 		return req, errInvalidScope
 	}
 	req.config = Config{Split: in.Split, Scope: in.Scope, IncludeEmpty: in.IncludeEmpty}
+	if in.Split.PinValFromVersionID != nil {
+		if *in.Split.PinValFromVersionID <= 0 {
+			return req, &Error{Kind: ErrInvalid, Message: "锁定验证集的基线数据版本 ID 无效"}
+		}
+		v := *in.Split.PinValFromVersionID
+		req.config.Split.PinValFromVersionID = &v
+	}
+	if in.BaselineRepeatWeight < 0 || in.BaselineRepeatWeight > 5 {
+		return req, &Error{Kind: ErrInvalid, Message: "基线重采样倍率必须在 1 到 5 之间"}
+	}
+	if in.BaselineRepeatWeight > 1 {
+		req.config.BaselineRepeatWeight = in.BaselineRepeatWeight
+		req.config.RepeatExcludeVersionIDs = normalizePositiveIDs(in.RepeatExcludeVersionIDs)
+	}
 	if req.config.IgnoreLabels, err = normalizeIgnoreLabels(in.IgnoreLabels); err != nil {
 		return req, err
 	}
@@ -83,10 +97,31 @@ func normalizeInput(in CreateInput, forCreate bool) (createRequest, error) {
 			names[i] = string(m)
 		}
 		req.methods = methods
-		req.config.Augmentation = &Augmentation{Methods: names, Copies: in.Augmentation.Copies,
-			OnlyWithObjects: in.Augmentation.OnlyWithObjects}
+		req.config.Augmentation = &Augmentation{
+			Methods:              names,
+			Copies:               in.Augmentation.Copies,
+			OnlyWithObjects:      in.Augmentation.OnlyWithObjects,
+			SkipReviewVersionIDs: normalizePositiveIDs(in.Augmentation.SkipReviewVersionIDs),
+		}
 	}
 	return req, nil
+}
+
+func normalizePositiveIDs(raw []int64) []int64 {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(raw))
+	for _, id := range raw {
+		if id > 0 && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
 }
 
 // invalidFrom turns the user-facing error of another package (a note or

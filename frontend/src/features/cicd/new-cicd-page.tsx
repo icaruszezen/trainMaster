@@ -50,7 +50,11 @@ import { computeNodesQuery } from "@/features/training/compute-api"
 
 import { cicdKeys, createCICDPipeline } from "./api"
 import { CICD_LIST_PATH, cicdDetailPath } from "./paths"
-import type { AutomationMode, InitStrategy } from "./types"
+import type {
+  AutomationMode,
+  InitStrategy,
+  PreROIDomainPolicy,
+} from "./types"
 
 const INIT_STRATEGY_LABELS: Record<InitStrategy, string> = {
   base_finetune: "基线微调（始终从 M0 + 累积完整数据微调，稳健防漂移）",
@@ -61,6 +65,44 @@ const INIT_STRATEGY_LABELS: Record<InitStrategy, string> = {
 const AUTOMATION_MODE_LABELS: Record<AutomationMode, string> = {
   auto: "全自动无人值守",
   human_gate: "人工审核门禁（VLM 标完暂停复核）",
+}
+
+const PRE_ROI_POLICY_LABELS: Record<PreROIDomainPolicy, string> = {
+  align_yolo_original:
+    "YOLO 推理对齐原图域（推荐：消除 pre_roi 裁剪域断层，保留黑帧拦截与异常检测 ROI）",
+  keep_template: "沿用流水线模板原连线（保留上游 pre_roi 输入）",
+  disable_roi_crop: "全局跳过 pre_roi 图像裁剪（全部模型基于原图推理）",
+}
+
+/**
+ * 解析 CI/CD 训练覆盖参数 imgsz：支持单边长（如 "640"、"1280"）或
+ * 矩形 [高, 宽]（如 "640,1280"、"640x1280"、"[640, 1280]"），均须为 32–4096 之间 32 的倍数。
+ */
+export function parseCICDOverrideImgsz(
+  raw: string
+): number | [number, number] | undefined {
+  const trimmed = raw.trim().replace(/^\[|\]$/g, "").trim()
+  if (!trimmed) return undefined
+  const parts = trimmed
+    .split(/[,xX\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const validateDim = (s: string): number => {
+    const n = Number(s)
+    if (!Number.isInteger(n) || n < 32 || n > 4096 || n % 32 !== 0) {
+      throw new Error(
+        `训练参数 imgsz（${s}）必须是 32–4096 之间且为 32 的倍数（如 640、1280 或 640,1280）`
+      )
+    }
+    return n
+  }
+  if (parts.length === 1) {
+    return validateDim(parts[0])
+  }
+  if (parts.length === 2) {
+    return [validateDim(parts[0]), validateDim(parts[1])]
+  }
+  throw new Error("训练参数 imgsz 格式无效，请填写单边长（如 640）或 [高, 宽]（如 640,1280）")
 }
 
 function parseNumOr(raw: string, fallback: number): number {
@@ -113,6 +155,9 @@ export function NewCICDPage() {
   const [includeP1Target, setIncludeP1Target] = useState(false)
   const [chosenClasses, setChosenClasses] = useState<string[] | null>(null)
   const [autoSummarizeProfiles, setAutoSummarizeProfiles] = useState(true)
+  const [skipFirstPassRejected, setSkipFirstPassRejected] = useState(true)
+  const [skipPreviouslyMined, setSkipPreviouslyMined] = useState(true)
+  const [allowSoloGrayBand, setAllowSoloGrayBand] = useState(false)
   const [vlmPresetId, setVlmPresetId] = useState<string>("default")
   const [minConfidence, setMinConfidence] = useState("0.60")
   const [vlmVotes, setVlmVotes] = useState("1")
@@ -123,9 +168,17 @@ export function NewCICDPage() {
   const [chosenBaselineDvId, setChosenBaselineDvId] = useState<string | null>(
     null
   )
+  const [freezeBaselineVal, setFreezeBaselineVal] = useState(true)
+  const [protectBaselineAnnotations, setProtectBaselineAnnotations] =
+    useState(true)
+  const [skipPseudoAugmentation, setSkipPseudoAugmentation] = useState(true)
+  const [enableGranularityFilter, setEnableGranularityFilter] = useState(true)
+  const [maxP0PerRound, setMaxP0PerRound] = useState("100")
+  const [baselineRepeatWeight, setBaselineRepeatWeight] = useState("1")
   const [includeP2a, setIncludeP2a] = useState(false)
   const [includeP3OK, setIncludeP3OK] = useState(false)
   const [p3OKMax, setP3OKMax] = useState("200")
+  const [p3OKPosRatio, setP3OKPosRatio] = useState("1.0")
   const [splitTrain, setSplitTrain] = useState("80")
   const [splitVal, setSplitVal] = useState("20")
   const [initStrategy, setInitStrategy] =
@@ -135,6 +188,10 @@ export function NewCICDPage() {
   const [overrideImgsz, setOverrideImgsz] = useState("")
   const [overrideBatch, setOverrideBatch] = useState("")
   const [overrideLr0, setOverrideLr0] = useState("")
+  const [overrideRect, setOverrideRect] = useState(false)
+  const [preROIDomainPolicy, setPreROIDomainPolicy] =
+    useState<PreROIDomainPolicy>("align_yolo_original")
+  const [syncPrelabelImgsz, setSyncPrelabelImgsz] = useState(true)
   const [targetNodeId, setTargetNodeId] = useState<string>("auto")
   const [targetDevice, setTargetDevice] = useState("0")
 
@@ -144,6 +201,7 @@ export function NewCICDPage() {
   const [minNewP0, setMinNewP0] = useState("5")
   const [patienceRounds, setPatienceRounds] = useState("2")
   const [evalEnabled, setEvalEnabled] = useState(false)
+  const [disableAutoBaselineEval, setDisableAutoBaselineEval] = useState(false)
   const [chosenEvalDvId, setChosenEvalDvId] = useState<string | null>(null)
   const [evalSplit, setEvalSplit] = useState<string>("val")
   const [gateEnabled, setGateEnabled] = useState(true)
@@ -341,9 +399,27 @@ export function NewCICDPage() {
         paramsOverride[key] = n
       }
       addNumOverride("epochs", overrideEpochs)
-      addNumOverride("imgsz", overrideImgsz)
+      const parsedImgsz = parseCICDOverrideImgsz(overrideImgsz)
+      if (parsedImgsz !== undefined) {
+        paramsOverride.imgsz = parsedImgsz
+      }
       addNumOverride("batch", overrideBatch)
       addNumOverride("lr0", overrideLr0)
+      if (overrideRect) {
+        paramsOverride.rect = true
+      }
+
+      const maxP0Val = Math.max(0, Math.floor(parseNumOr(maxP0PerRound, 0)))
+      const repeatWeightVal = Math.floor(parseNumOr(baselineRepeatWeight, 1))
+      if (repeatWeightVal < 1 || repeatWeightVal > 5) {
+        throw new Error("人工底库重采样倍率必须在 1 到 5 之间")
+      }
+      const p3RatioVal = includeP3OK
+        ? Math.max(0, parseNumOr(p3OKPosRatio, 0))
+        : 0
+      if (p3RatioVal > 10) {
+        throw new Error("P3_OK 动态正负样本比例不能超过 10")
+      }
 
       const targetBuckets = includeP1Target
         ? ["p0_leak", "p1_suspect"]
@@ -374,13 +450,23 @@ export function NewCICDPage() {
           min_crop_px: 140,
           object_context: objectContext.trim(),
           disable_thinking: true,
+          skip_first_pass_rejected: skipFirstPassRejected,
+          skip_previously_mined: skipPreviouslyMined,
+          allow_solo_gray_band: allowSoloGrayBand,
         },
         data_config: {
           baseline_data_version_id:
             baselineDvId === "none" ? null : Number(baselineDvId),
+          freeze_baseline_val: baselineDvId !== "none" && freezeBaselineVal,
+          protect_baseline_annotations: protectBaselineAnnotations,
           include_p2_yolo_ok: includeP2a,
           include_p3_ok_negatives: includeP3OK,
           p3_ok_max_per_round: parseNumOr(p3OKMax, 200),
+          p3_ok_pos_ratio: p3RatioVal,
+          max_p0_per_round: maxP0Val,
+          baseline_repeat_weight: repeatWeightVal,
+          skip_pseudo_augmentation: skipPseudoAugmentation,
+          enable_granularity_filter: enableGranularityFilter,
           merge_iou_threshold: 0.5,
           split: {
             train: tr,
@@ -398,9 +484,12 @@ export function NewCICDPage() {
           template_id:
             trainTemplateId === "default" ? null : Number(trainTemplateId),
           params_override: paramsOverride,
+          pre_roi_domain_policy: preROIDomainPolicy,
+          sync_prelabel_imgsz: syncPrelabelImgsz,
         },
         evaluation_config: {
           enabled: evalEnabled,
+          disable_auto_baseline_eval: !evalEnabled && disableAutoBaselineEval,
           source: evalEnabled
             ? {
                 type: "data_version",
@@ -715,7 +804,7 @@ export function NewCICDPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-6">
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5">
             <div className="flex items-center gap-2">
               <Switch
                 id="cicd-inc-p1"
@@ -733,17 +822,58 @@ export function NewCICDPage() {
                 onCheckedChange={setAutoSummarizeProfiles}
               />
               <Label htmlFor="cicd-auto-prof" className="text-xs cursor-pointer">
-                启动时自动为缺特征且有标注样本的类别执行 VLM 特征总结
+                启动时自动从基线底库采样并总结缺失类别的视觉与尺度特征
+              </Label>
+            </div>
+            <div className="flex items-center gap-2">
+              <Switch
+                id="cicd-skip-fp-rej"
+                checked={skipFirstPassRejected}
+                onCheckedChange={setSkipFirstPassRejected}
+              />
+              <Label
+                htmlFor="cicd-skip-fp-rej"
+                className="text-xs cursor-pointer"
+              >
+                跳过一审 VLM 已否决的候选框（防 drop_rejected=false 误复标）
+              </Label>
+            </div>
+            <div className="flex items-center gap-2">
+              <Switch
+                id="cicd-skip-mined"
+                checked={skipPreviouslyMined}
+                onCheckedChange={setSkipPreviouslyMined}
+              />
+              <Label
+                htmlFor="cicd-skip-mined"
+                className="text-xs cursor-pointer"
+              >
+                已挖样本冷却（跳过前序轮次已沉淀入库的图片）
+              </Label>
+            </div>
+            <div className="flex items-center gap-2">
+              <Switch
+                id="cicd-allow-gray"
+                checked={allowSoloGrayBand}
+                onCheckedChange={setAllowSoloGrayBand}
+              />
+              <Label
+                htmlFor="cicd-allow-gray"
+                className="text-xs cursor-pointer"
+              >
+                允许单模型灰带（0.05–0.25）直通 P0（默认关闭以阻断自激放大）
               </Label>
             </div>
           </div>
 
           <div className="space-y-1.5">
-            <Label>工件与产线场景补充说明（可选，会同时注入特征总结与分类 Prompt）</Label>
+            <Label>
+              工件与产线场景补充说明（可选，留空时自动从所选 AI 流水线 VLM 节点继承）
+            </Label>
             <Input
               value={objectContext}
               onChange={(e) => setObjectContext(e.target.value)}
-              placeholder="例如：镀锌磁材平面与长侧面检测，需注意区分正常金属反光、固定倒角阴影与真实崩缺/黑斑脏污"
+              placeholder="留空则自动继承流水线 VLM 节点的领域上下文，如镀锌磁材多模态排错说明"
             />
           </div>
 
@@ -852,6 +982,110 @@ export function NewCICDPage() {
             </div>
           </div>
 
+          <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
+            <div className="text-xs font-medium text-foreground">
+              数据防污染、配额平衡与标注粒度保护
+            </div>
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+              {baselineDvId !== "none" && (
+                <div className="flex items-center gap-2">
+                  <Switch
+                    id="cicd-freeze-val"
+                    checked={freezeBaselineVal}
+                    onCheckedChange={setFreezeBaselineVal}
+                  />
+                  <Label
+                    htmlFor="cicd-freeze-val"
+                    className="text-xs cursor-pointer"
+                  >
+                    冻结基线人工 Val 验证集（新挖伪标签 100% 仅进 Train）
+                  </Label>
+                </div>
+              )}
+              <div className="flex items-center gap-2">
+                <Switch
+                  id="cicd-protect-gt"
+                  checked={protectBaselineAnnotations}
+                  onCheckedChange={setProtectBaselineAnnotations}
+                />
+                <Label
+                  htmlFor="cicd-protect-gt"
+                  className="text-xs cursor-pointer"
+                >
+                  基线人工真值写保护（禁止伪框覆盖人工标注）
+                </Label>
+              </div>
+              <div className="flex items-center gap-2">
+                <Switch
+                  id="cicd-skip-pseudo-aug"
+                  checked={skipPseudoAugmentation}
+                  onCheckedChange={setSkipPseudoAugmentation}
+                />
+                <Label
+                  htmlFor="cicd-skip-pseudo-aug"
+                  className="text-xs cursor-pointer"
+                >
+                  伪标签免离线扩增（仅扩增人工底库）
+                </Label>
+              </div>
+              <div className="flex items-center gap-2">
+                <Switch
+                  id="cicd-granularity-filter"
+                  checked={enableGranularityFilter}
+                  onCheckedChange={setEnableGranularityFilter}
+                />
+                <Label
+                  htmlFor="cicd-granularity-filter"
+                  className="text-xs cursor-pointer"
+                >
+                  启用图内去重、微噪点过滤与相邻同类碎片合并
+                </Label>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="space-y-1">
+                <Label className="text-xs">单轮 P0 合并配额上限（0 为不限）</Label>
+                <Input
+                  type="number"
+                  min="0"
+                  max="10000"
+                  value={maxP0PerRound}
+                  onChange={(e) => setMaxP0PerRound(e.target.value)}
+                  className="h-8 text-xs"
+                  title="按 VLM 置信度与风险分择优截断，防止单轮伪样本淹没人工底库"
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">人工底库重采样倍率（1–5）</Label>
+                <Input
+                  type="number"
+                  min="1"
+                  max="5"
+                  value={baselineRepeatWeight}
+                  onChange={(e) => setBaselineRepeatWeight(e.target.value)}
+                  className="h-8 text-xs"
+                  title=">1 时为人工底库训练集生成独立硬链接重采样副本，提升真值梯度占比"
+                />
+              </div>
+              {includeP3OK && (
+                <div className="space-y-1">
+                  <Label className="text-xs">P3_OK 动态负/正比例（0 为固定上限）</Label>
+                  <Input
+                    type="number"
+                    step="0.2"
+                    min="0"
+                    max="10"
+                    value={p3OKPosRatio}
+                    onChange={(e) => setP3OKPosRatio(e.target.value)}
+                    className="h-8 text-xs"
+                    title="按本轮实际合入正样本数动态配比 P3_OK 负样本，并受上方上限约束"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center gap-6">
             <div className="flex items-center gap-2">
               <Switch
@@ -880,6 +1114,7 @@ export function NewCICDPage() {
                   value={p3OKMax}
                   onChange={(e) => setP3OKMax(e.target.value)}
                   className="h-7 w-24 text-xs"
+                  title="单轮 P3_OK 最大上限（张）"
                 />
               )}
             </div>
@@ -946,12 +1181,12 @@ export function NewCICDPage() {
               />
             </div>
             <div className="space-y-1">
-              <Label className="text-xs">覆盖 Imgsz（可选）</Label>
+              <Label className="text-xs">覆盖 Imgsz（单值或 高,宽）</Label>
               <Input
-                type="number"
+                type="text"
                 value={overrideImgsz}
                 onChange={(e) => setOverrideImgsz(e.target.value)}
-                placeholder="如 640"
+                placeholder="如 640、1280 或 640,1280"
               />
             </div>
             <div className="space-y-1">
@@ -972,6 +1207,66 @@ export function NewCICDPage() {
                 onChange={(e) => setOverrideLr0(e.target.value)}
                 placeholder="如 0.002"
               />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 rounded-lg border bg-muted/20 p-3 md:grid-cols-2">
+            <div className="min-w-0 space-y-1.5">
+              <Label className="text-xs">
+                预标注 pre_roi 裁剪域与训练域对齐策略
+              </Label>
+              <Select
+                value={preROIDomainPolicy}
+                onValueChange={(v) =>
+                  setPreROIDomainPolicy(v as PreROIDomainPolicy)
+                }
+              >
+                <SelectTrigger
+                  className="h-9 w-full"
+                  title={PRE_ROI_POLICY_LABELS[preROIDomainPolicy]}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="align_yolo_original">
+                    {PRE_ROI_POLICY_LABELS.align_yolo_original}
+                  </SelectItem>
+                  <SelectItem value="keep_template">
+                    {PRE_ROI_POLICY_LABELS.keep_template}
+                  </SelectItem>
+                  <SelectItem value="disable_roi_crop">
+                    {PRE_ROI_POLICY_LABELS.disable_roi_crop}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex flex-col justify-center gap-2.5">
+              <div className="flex items-center gap-2">
+                <Switch
+                  id="cicd-rect-train"
+                  checked={overrideRect}
+                  onCheckedChange={setOverrideRect}
+                />
+                <Label
+                  htmlFor="cicd-rect-train"
+                  className="text-xs cursor-pointer"
+                >
+                  启用矩形批次训练（rect=true，保留窄条相机长宽比，自动兼容关闭 multi_scale）
+                </Label>
+              </div>
+              <div className="flex items-center gap-2">
+                <Switch
+                  id="cicd-sync-imgsz"
+                  checked={syncPrelabelImgsz}
+                  onCheckedChange={setSyncPrelabelImgsz}
+                />
+                <Label
+                  htmlFor="cicd-sync-imgsz"
+                  className="text-xs cursor-pointer"
+                >
+                  自动将训练 imgsz / rect 同步至预标注 YOLO 推理节点
+                </Label>
+              </div>
             </div>
           </div>
 
@@ -1103,6 +1398,29 @@ export function NewCICDPage() {
                 onCheckedChange={setEvalEnabled}
               />
             </div>
+
+            {!evalEnabled && baselineDvId !== "none" && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-sky-200/70 bg-sky-50/50 px-3 py-2 text-xs dark:border-sky-900/60 dark:bg-sky-950/20">
+                <span className="text-muted-foreground">
+                  {disableAutoBaselineEval
+                    ? "已显式关闭默认基线 Val 回归门控兜底（本任务将不自动执行退化拦截）。"
+                    : "未单独指定外部评估集时，系统将自动以基线数据版本的纯净 Val 子集作为默认黄金评估集，并开启防退化门控与早停。"}
+                </span>
+                <div className="flex items-center gap-2">
+                  <Switch
+                    id="cicd-disable-auto-eval"
+                    checked={disableAutoBaselineEval}
+                    onCheckedChange={setDisableAutoBaselineEval}
+                  />
+                  <Label
+                    htmlFor="cicd-disable-auto-eval"
+                    className="text-xs cursor-pointer"
+                  >
+                    关闭默认基线兜底
+                  </Label>
+                </div>
+              </div>
+            )}
 
             {evalEnabled && (
               <div className="space-y-3 border-t pt-3">

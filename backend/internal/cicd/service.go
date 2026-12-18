@@ -233,11 +233,11 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (PipelineDetail, e
 		return PipelineDetail{}, newError(ErrInvalid, "说明文字不能超过 %d 个字符", maxDescRunes)
 	}
 
-	vlmCfg, err := s.normalizeVLMRelabelConfig(ctx, in.VLMRelabelConfig, cl.Classes)
+	vlmCfg, err := s.normalizeVLMRelabelConfig(ctx, in.VLMRelabelConfig, cl.Classes, tmpl.Graph)
 	if err != nil {
 		return PipelineDetail{}, err
 	}
-	dataCfg, err := s.normalizeDataConfig(ctx, in.ProjectID, in.DataConfig)
+	dataCfg, baselineValCount, err := s.normalizeDataConfig(ctx, in.ProjectID, in.DataConfig)
 	if err != nil {
 		return PipelineDetail{}, err
 	}
@@ -245,11 +245,14 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (PipelineDetail, e
 	if err != nil {
 		return PipelineDetail{}, err
 	}
-	evalCfg, err := s.normalizeEvaluationConfig(ctx, in.EvaluationConfig)
+	loopCfg := normalizeLoopConfig(in.LoopConfig)
+	evalIn := in.EvaluationConfig
+	evalIn.AutoBaselineFallback = false
+	evalIn, loopCfg = ApplyAutoBaselineEvaluation(evalIn, loopCfg, dataCfg.BaselineDataVersionID, baselineValCount)
+	evalCfg, err := s.normalizeEvaluationConfig(ctx, evalIn)
 	if err != nil {
 		return PipelineDetail{}, err
 	}
-	loopCfg := normalizeLoopConfig(in.LoopConfig)
 	computeCfg, err := s.normalizeComputeConfig(ctx, in.ComputeConfig)
 	if err != nil {
 		return PipelineDetail{}, err
@@ -455,18 +458,40 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		if err != nil {
 			return PipelineDetail{}, err
 		}
-		vlmCfg, err := s.normalizeVLMRelabelConfig(ctx, *in.VLMRelabelConfig, cl.Classes)
+		vlmCfg, err := s.normalizeVLMRelabelConfig(ctx, *in.VLMRelabelConfig, cl.Classes, p.PipelineGraph)
 		if err != nil {
 			return PipelineDetail{}, err
 		}
 		p.VLMRelabelConfig = vlmCfg
 	}
+	prevDataCfg := p.DataConfig
+	prevEvalCfg := p.EvaluationConfig
+	prevWasAutoFallback := prevEvalCfg.Enabled && prevEvalCfg.AutoBaselineFallback
+	prevBaselineEvalID := p.BaselineEvaluationID
+	prevBaselineEvalSummary := p.BaselineEvalSummary
+
+	baselineValCount := 0
+	haveBaselineValCount := false
 	if in.DataConfig != nil {
-		dc, err := s.normalizeDataConfig(ctx, p.ProjectID, *in.DataConfig)
+		dcIn := *in.DataConfig
+		if dcIn.BaselineDataVersionID != nil && *dcIn.BaselineDataVersionID <= 0 {
+			dcIn.BaselineDataVersionID = nil
+		}
+		// When switching BaselineDataVersionID from A -> B while echoing A's
+		// BaselineSources unchanged, clear BaselineSources so normalizeDataConfig
+		// refreshes them from B instead of leaving A's sources paired with B's val split.
+		if prevDataCfg.BaselineDataVersionID != nil && *prevDataCfg.BaselineDataVersionID > 0 &&
+			dcIn.BaselineDataVersionID != nil && *dcIn.BaselineDataVersionID != *prevDataCfg.BaselineDataVersionID &&
+			baselineSourcesEqual(dcIn.BaselineSources, prevDataCfg.BaselineSources) {
+			dcIn.BaselineSources = nil
+		}
+		dc, bvc, err := s.normalizeDataConfig(ctx, p.ProjectID, dcIn)
 		if err != nil {
 			return PipelineDetail{}, err
 		}
 		p.DataConfig = dc
+		baselineValCount = bvc
+		haveBaselineValCount = true
 	}
 	if in.TrainingConfig != nil {
 		var refModel model.Model
@@ -479,21 +504,73 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		}
 		p.TrainingConfig = tc
 	}
-	if in.EvaluationConfig != nil {
-		ec, err := s.normalizeEvaluationConfig(ctx, *in.EvaluationConfig)
-		if err != nil {
-			return PipelineDetail{}, err
-		}
-		p.EvaluationConfig = ec
-	}
-	if in.DeliveryConfig != nil {
-		p.DeliveryConfig = *in.DeliveryConfig
-	}
 	if in.LoopConfig != nil {
 		p.LoopConfig = normalizeLoopConfig(*in.LoopConfig)
 		if p.Status == StatusDraft {
 			p.TargetMaxRounds = p.LoopConfig.MaxRounds
 		}
+	}
+	resolveBaselineValCount := func() (int, error) {
+		if haveBaselineValCount {
+			return baselineValCount, nil
+		}
+		if p.DataConfig.BaselineDataVersionID != nil && *p.DataConfig.BaselineDataVersionID > 0 && s.dataVersions != nil {
+			dv, derr := s.dataVersions.Get(ctx, *p.DataConfig.BaselineDataVersionID)
+			if derr != nil {
+				if !errors.Is(derr, dataversion.ErrNotFound) {
+					return 0, derr
+				}
+			} else if dv.Status == dataversion.StatusReady {
+				baselineValCount = dv.ValCount
+			}
+		}
+		haveBaselineValCount = true
+		return baselineValCount, nil
+	}
+	if in.EvaluationConfig != nil {
+		evalIn := *in.EvaluationConfig
+		if evalIn.Enabled && evalIn.AutoBaselineFallback {
+			// Keep AutoBaselineFallback only when round-tripping the server-managed
+			// fallback source; if the caller customized Source, treat it as an explicit eval.
+			if !p.EvaluationConfig.AutoBaselineFallback || !evalSourcesEqual(evalIn.Source, p.EvaluationConfig.Source) {
+				evalIn.AutoBaselineFallback = false
+			}
+		} else if !evalIn.Enabled {
+			evalIn.AutoBaselineFallback = false
+		}
+		if !evalIn.Enabled || evalIn.AutoBaselineFallback {
+			bvc := 0
+			if !evalIn.DisableAutoBaselineEval && p.DataConfig.BaselineDataVersionID != nil && *p.DataConfig.BaselineDataVersionID > 0 {
+				var berr error
+				bvc, berr = resolveBaselineValCount()
+				if berr != nil {
+					return PipelineDetail{}, berr
+				}
+			}
+			prevPatience := p.LoopConfig.PatienceRounds
+			evalIn, p.LoopConfig = ApplyAutoBaselineEvaluation(evalIn, p.LoopConfig, p.DataConfig.BaselineDataVersionID, bvc)
+			if prevWasAutoFallback {
+				p.LoopConfig.PatienceRounds = prevPatience
+			}
+		}
+		ec, err := s.normalizeEvaluationConfig(ctx, evalIn)
+		if err != nil {
+			return PipelineDetail{}, err
+		}
+		p.EvaluationConfig = ec
+	} else if in.DataConfig != nil {
+		if !p.EvaluationConfig.Enabled || p.EvaluationConfig.AutoBaselineFallback {
+			evalIn, nextLoop := ApplyAutoBaselineEvaluation(p.EvaluationConfig, p.LoopConfig, p.DataConfig.BaselineDataVersionID, baselineValCount)
+			ec, err := s.normalizeEvaluationConfig(ctx, evalIn)
+			if err != nil {
+				return PipelineDetail{}, err
+			}
+			p.EvaluationConfig = ec
+			p.LoopConfig = nextLoop
+		}
+	}
+	if in.DeliveryConfig != nil {
+		p.DeliveryConfig = *in.DeliveryConfig
 	}
 	if in.ComputeConfig != nil {
 		cc, err := s.normalizeComputeConfig(ctx, *in.ComputeConfig)
@@ -502,6 +579,11 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		}
 		p.ComputeConfig = cc
 	}
+
+	evalTargetChanged := prevEvalCfg.Enabled != p.EvaluationConfig.Enabled ||
+		(p.EvaluationConfig.Enabled && (!evalSourcesEqual(prevEvalCfg.Source, p.EvaluationConfig.Source) ||
+			!evalMetricOptionsEqual(prevEvalCfg.Options, p.EvaluationConfig.Options)))
+	clearBaselineEval := evalTargetChanged && (prevBaselineEvalID != nil || prevBaselineEvalSummary.HasData)
 
 	miningJSON, _ := json.Marshal(p.MiningDatasetIDs)
 	okSelJSON, _ := json.Marshal(p.OKSelection)
@@ -517,15 +599,21 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 			name = $2, description = $3, mining_dataset_ids = $4::jsonb, ok_selection = $5::jsonb,
 			vlm_relabel_config = $6::jsonb, data_config = $7::jsonb, training_config = $8::jsonb,
 			evaluation_config = $9::jsonb, delivery_config = $10::jsonb, loop_config = $11::jsonb,
-			compute_config = $12::jsonb, target_max_rounds = $13, updated_at = now()
+			compute_config = $12::jsonb, target_max_rounds = $13,
+			baseline_evaluation_id = CASE WHEN $14 THEN NULL ELSE baseline_evaluation_id END,
+			baseline_eval_summary = CASE WHEN $14 THEN '{}'::jsonb ELSE baseline_eval_summary END,
+			updated_at = now()
 		WHERE id = $1 AND status <> 'running'`,
 		id, p.Name, p.Description, miningJSON, okSelJSON,
-		vlmJSON, dataJSON, trainJSON, evalJSON, delivJSON, loopJSON, computeJSON, p.TargetMaxRounds)
+		vlmJSON, dataJSON, trainJSON, evalJSON, delivJSON, loopJSON, computeJSON, p.TargetMaxRounds, clearBaselineEval)
 	if err != nil {
 		return PipelineDetail{}, err
 	}
 	if tag.RowsAffected() == 0 {
 		return PipelineDetail{}, newError(ErrConflict, "任务正在运行中，请先暂停后再修改配置")
+	}
+	if clearBaselineEval && prevBaselineEvalID != nil && !prevBaselineEvalSummary.HasData && s.evaluations != nil {
+		_, _ = s.evaluations.Cancel(ctx, *prevBaselineEvalID)
 	}
 	return s.Get(ctx, id)
 }
@@ -1114,7 +1202,7 @@ func (s *Service) ensureProjectDatasets(ctx context.Context, projectID int64, da
 	return nil
 }
 
-func (s *Service) normalizeVLMRelabelConfig(ctx context.Context, in VLMRelabelConfig, projClasses []project.Class) (VLMRelabelConfig, error) {
+func (s *Service) normalizeVLMRelabelConfig(ctx context.Context, in VLMRelabelConfig, projClasses []project.Class, tmplGraph pipeline.Graph) (VLMRelabelConfig, error) {
 	out := in
 	validBuckets := []string{
 		prelabel.TriageBucketP0Leak,
@@ -1240,25 +1328,34 @@ func (s *Service) normalizeVLMRelabelConfig(ctx context.Context, in VLMRelabelCo
 	if out.ClassOverrides == nil {
 		out.ClassOverrides = map[string]VLMClassOverride{}
 	}
+	out.ObjectContext = strings.TrimSpace(out.ObjectContext)
+	if out.ObjectContext == "" {
+		out.ObjectContext = ExtractVLMObjectContextFromGraph(tmplGraph)
+	}
 	return out, nil
 }
 
-func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in DataConfig) (DataConfig, error) {
+func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in DataConfig) (DataConfig, int, error) {
 	out := in
+	baselineValCount := 0
+	if out.BaselineDataVersionID != nil && *out.BaselineDataVersionID <= 0 {
+		out.BaselineDataVersionID = nil
+	}
 	if out.BaselineDataVersionID != nil && *out.BaselineDataVersionID > 0 {
 		dv, err := s.dataVersions.Get(ctx, *out.BaselineDataVersionID)
 		if err != nil {
 			if errors.Is(err, dataversion.ErrNotFound) {
-				return DataConfig{}, newError(ErrInvalid, "所选基线数据版本不存在或已被删除")
+				return DataConfig{}, 0, newError(ErrInvalid, "所选基线数据版本不存在或已被删除")
 			}
-			return DataConfig{}, err
+			return DataConfig{}, 0, err
 		}
 		if dv.ProjectID != projectID {
-			return DataConfig{}, newError(ErrInvalid, "所选基线数据版本不属于当前项目")
+			return DataConfig{}, 0, newError(ErrInvalid, "所选基线数据版本不属于当前项目")
 		}
 		if dv.Status != dataversion.StatusReady {
-			return DataConfig{}, newError(ErrInvalid, "所选基线数据版本尚未生成就绪")
+			return DataConfig{}, 0, newError(ErrInvalid, "所选基线数据版本尚未生成就绪")
 		}
+		baselineValCount = dv.ValCount
 		if len(out.BaselineSources) == 0 {
 			for _, src := range dv.Sources {
 				vids := make([]int64, 0, len(src.Versions))
@@ -1297,22 +1394,22 @@ func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in D
 		}
 	}
 	if out.Split.Train < 1 || out.Split.Val < 1 || out.Split.Test < 0 || out.Split.Train+out.Split.Val+out.Split.Test != 100 {
-		return DataConfig{}, newError(ErrInvalid, "数据划分比例无效（训练集与验证集均需 ≥ 1%%，测试集 ≥ 0%%，且三者之和必须等于 100%%）")
+		return DataConfig{}, 0, newError(ErrInvalid, "数据划分比例无效（训练集与验证集均需 ≥ 1%%，测试集 ≥ 0%%，且三者之和必须等于 100%%）")
 	}
 	if out.Split.Seed < 0 {
-		return DataConfig{}, newError(ErrInvalid, "数据划分随机种子不能为负数")
+		return DataConfig{}, 0, newError(ErrInvalid, "数据划分随机种子不能为负数")
 	}
 	if out.Split.GroupBy == "" {
 		out.Split.GroupBy = dataversion.GroupByStem
 	}
 	if out.Split.GroupBy != dataversion.GroupByStem && out.Split.GroupBy != dataversion.GroupByFolder {
-		return DataConfig{}, newError(ErrInvalid, "数据划分分组方式必须是 stem 或 folder")
+		return DataConfig{}, 0, newError(ErrInvalid, "数据划分分组方式必须是 stem 或 folder")
 	}
 	if out.Scope == "" {
 		out.Scope = dataversion.ScopeAnnotated
 	}
 	if !slices.Contains(dataversion.Scopes, out.Scope) {
-		return DataConfig{}, newError(ErrInvalid, "数据范围 scope 无效，应为 annotated、background 或 all")
+		return DataConfig{}, 0, newError(ErrInvalid, "数据范围 scope 无效，应为 annotated、background 或 all")
 	}
 	if out.MergeIoUThreshold <= 0 || out.MergeIoUThreshold > 1 {
 		out.MergeIoUThreshold = 0.50
@@ -1320,13 +1417,25 @@ func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in D
 	if out.P3OKMaxPerRound <= 0 {
 		out.P3OKMaxPerRound = 200
 	}
+	if out.MaxP0PerRound < 0 {
+		return DataConfig{}, 0, newError(ErrInvalid, "单轮 P0 合并配额上限不能为负数")
+	}
+	if out.P3OKPosRatio < 0 || out.P3OKPosRatio > 10 {
+		return DataConfig{}, 0, newError(ErrInvalid, "P3_OK 动态正负样本比例必须在 0 到 10 之间")
+	}
+	if out.BaselineRepeatWeight < 0 || out.BaselineRepeatWeight > 5 {
+		return DataConfig{}, 0, newError(ErrInvalid, "人工底库重采样权重必须在 1 到 5 之间")
+	}
+	if out.MinBoxSidePx < 0 || out.MinBoxAreaPx < 0 {
+		return DataConfig{}, 0, newError(ErrInvalid, "最小目标框边长与面积阈值不能为负数")
+	}
 	if out.BaselineSources == nil {
 		out.BaselineSources = []dataversion.SourceInput{}
 	}
 	if out.IgnoreLabels == nil {
 		out.IgnoreLabels = []string{}
 	}
-	return out, nil
+	return out, baselineValCount, nil
 }
 
 func (s *Service) normalizeTrainingConfig(ctx context.Context, in TrainingConfig, initModel model.Model) (TrainingConfig, error) {
@@ -1383,12 +1492,125 @@ func (s *Service) normalizeTrainingConfig(ctx context.Context, in TrainingConfig
 			return TrainingConfig{}, newError(ErrInvalid, "训练覆盖参数无效：%s", err.Error())
 		}
 	}
+	out.PreROIDomainPolicy = strings.ToLower(strings.TrimSpace(out.PreROIDomainPolicy))
+	if out.PreROIDomainPolicy == "" {
+		out.PreROIDomainPolicy = PreROIDomainAlignYOLOOriginal
+	}
+	if out.PreROIDomainPolicy != PreROIDomainAlignYOLOOriginal &&
+		out.PreROIDomainPolicy != PreROIDomainKeepTemplate &&
+		out.PreROIDomainPolicy != PreROIDomainDisableCrop {
+		return TrainingConfig{}, newError(ErrInvalid, "预标注 ROI 域对齐策略无效，可选值为 align_yolo_original、keep_template 或 disable_roi_crop")
+	}
 	return out, nil
+}
+
+func boolPtrVal(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func baselineSourcesEqual(a, b []dataversion.SourceInput) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].DatasetID != b[i].DatasetID ||
+			a[i].IncludeBase != b[i].IncludeBase ||
+			a[i].Scope != b[i].Scope ||
+			!slices.Equal(a[i].VersionIDs, b[i].VersionIDs) {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalEvalSplits(splits []string) []string {
+	if len(splits) == 0 {
+		return []string{dataversion.SplitVal}
+	}
+	seen := make(map[string]bool, len(splits))
+	out := make([]string, 0, len(splits))
+	for _, s := range splits {
+		v := strings.ToLower(strings.TrimSpace(s))
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return []string{dataversion.SplitVal}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func evalDatasetSourcesEqual(a, b []evaluation.DatasetSourceInput) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		modeA := a[i].ImageMode
+		if modeA == "" {
+			modeA = evaluation.ImageModeAnnotated
+		}
+		modeB := b[i].ImageMode
+		if modeB == "" {
+			modeB = evaluation.ImageModeAnnotated
+		}
+		if a[i].DatasetID != b[i].DatasetID ||
+			boolPtrVal(a[i].IncludeBase, true) != boolPtrVal(b[i].IncludeBase, true) ||
+			modeA != modeB ||
+			boolPtrVal(a[i].IncludeEmpty, true) != boolPtrVal(b[i].IncludeEmpty, true) ||
+			!slices.Equal(a[i].VersionIDs, b[i].VersionIDs) {
+			return false
+		}
+	}
+	return true
+}
+
+func evalSourcesEqual(a, b evaluation.SourceInput) bool {
+	if a.Type != b.Type {
+		return false
+	}
+	switch a.Type {
+	case evaluation.SourceDataVersion:
+		return a.DataVersionID == b.DataVersionID &&
+			slices.Equal(canonicalEvalSplits(a.Splits), canonicalEvalSplits(b.Splits)) &&
+			len(a.Datasets) == 0 && len(b.Datasets) == 0
+	case evaluation.SourceDatasets:
+		return a.DataVersionID == b.DataVersionID &&
+			slices.Equal(a.Splits, b.Splits) &&
+			evalDatasetSourcesEqual(a.Datasets, b.Datasets)
+	default:
+		return a.DataVersionID == b.DataVersionID &&
+			slices.Equal(a.Splits, b.Splits) &&
+			evalDatasetSourcesEqual(a.Datasets, b.Datasets)
+	}
+}
+
+func evalMetricOptionsEqual(a, b evaluation.OptionsInput) bool {
+	oa, errA := evaluation.NormalizeOptions(a)
+	ob, errB := evaluation.NormalizeOptions(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	imgEq := (oa.ImgSize == nil && ob.ImgSize == nil) ||
+		(oa.ImgSize != nil && ob.ImgSize != nil && *oa.ImgSize == *ob.ImgSize)
+	return oa.Conf == ob.Conf &&
+		oa.IoU == ob.IoU &&
+		oa.NMSIoU == ob.NMSIoU &&
+		oa.MaxDet == ob.MaxDet &&
+		oa.Half == ob.Half &&
+		imgEq
 }
 
 func (s *Service) normalizeEvaluationConfig(ctx context.Context, in EvaluationConfig) (EvaluationConfig, error) {
 	out := in
 	if !out.Enabled {
+		out.AutoBaselineFallback = false
 		return out, nil
 	}
 	if out.Source.Type != evaluation.SourceDataVersion && out.Source.Type != evaluation.SourceDatasets {

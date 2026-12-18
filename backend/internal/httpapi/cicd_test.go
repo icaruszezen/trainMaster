@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -174,5 +175,97 @@ func TestCICDAndClassProfileHTTPChunkedAndErrorMapping(t *testing.T) {
 	h.ServeHTTP(recNul, reqNul)
 	if recNul.Code != http.StatusBadRequest {
 		t.Fatalf("GET vlm-items with NUL search status=%d body=%s, want 400", recNul.Code, recNul.Body.String())
+	}
+
+	// 6. PATCH /api/v1/cicd/{id} JSON round-trip for AutoBaselineFallback baseline DV switching
+	//    (A -> B val>0, B -> C val=0, C -> B, and baseline_data_version_id=0 clearing fallback).
+	insertDV := func(version, trainCount, valCount int) int64 {
+		t.Helper()
+		var dvID int64
+		srcJSON, _ := json.Marshal([]dataversion.Source{{
+			DatasetID: dsID, DatasetName: "ds_http", DirName: "ds_http", IncludeBase: true, Scope: dataversion.ScopeAnnotated,
+		}})
+		if err := db.Pool.QueryRow(ctx, `INSERT INTO data_versions (
+				project_id, version, dir_name, note, status, classes, config, sources, image_count, train_count, val_count, test_count
+			) VALUES ($1, $2, $3, 'dv', 'ready', '[{"name":"KeShang","color":"#ef4444"}]'::jsonb,
+				'{"split":{"train":80,"val":20,"test":0,"seed":42,"group_by":"stem"},"scope":"annotated"}'::jsonb,
+				$4::jsonb, $5, $6, $7, 0) RETURNING id`,
+			proj.ID, version, fmt.Sprintf("data-versions/http-auto/v%d", version), srcJSON, trainCount+valCount, trainCount, valCount).Scan(&dvID); err != nil {
+			t.Fatalf("insert data_version v%d: %v", version, err)
+		}
+		return dvID
+	}
+	dvA := insertDV(1, 80, 20)
+	dvB := insertDV(2, 85, 15)
+	dvC := insertDV(3, 100, 0)
+
+	createJSON := fmt.Sprintf(`{
+		"project_id": %d,
+		"name": "http_auto_baseline",
+		"pipeline_template_id": %d,
+		"mining_dataset_ids": [%d],
+		"initial_model_id": %d,
+		"data_config": {"baseline_data_version_id": %d}
+	}`, proj.ID, tmplID, dsID, modelID, dvA)
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/cicd/", bytes.NewBufferString(createJSON))
+	reqCreate.Header.Set("Content-Type", "application/json")
+	recCreate := httptest.NewRecorder()
+	h.ServeHTTP(recCreate, reqCreate)
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/cicd/ status=%d body=%s", recCreate.Code, recCreate.Body.String())
+	}
+	var autoPipe cicd.PipelineDetail
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &autoPipe); err != nil {
+		t.Fatal(err)
+	}
+	if !autoPipe.EvaluationConfig.Enabled || !autoPipe.EvaluationConfig.AutoBaselineFallback ||
+		autoPipe.EvaluationConfig.Source.DataVersionID != dvA {
+		t.Fatalf("POST create expected AutoBaselineFallback on A=%d, got %+v", dvA, autoPipe.EvaluationConfig)
+	}
+
+	patchCICD := func(body string) cicd.PipelineDetail {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/cicd/"+strconv.FormatInt(autoPipe.ID, 10), bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PATCH /api/v1/cicd/%d body=%s status=%d resp=%s", autoPipe.ID, body, rec.Code, rec.Body.String())
+		}
+		var out cicd.PipelineDetail
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// Switch A -> B (val_count > 0) with DataConfig-only JSON payload.
+	afterB := patchCICD(fmt.Sprintf(`{"data_config":{"baseline_data_version_id":%d}}`, dvB))
+	if !afterB.EvaluationConfig.Enabled || !afterB.EvaluationConfig.AutoBaselineFallback ||
+		afterB.EvaluationConfig.Source.DataVersionID != dvB {
+		t.Fatalf("PATCH A->B expected rebound to B=%d, got %+v", dvB, afterB.EvaluationConfig)
+	}
+
+	// Switch B -> C (val_count == 0) must clear Enabled, AutoBaselineFallback, and Source.
+	afterC := patchCICD(fmt.Sprintf(`{"data_config":{"baseline_data_version_id":%d}}`, dvC))
+	if afterC.EvaluationConfig.Enabled || afterC.EvaluationConfig.AutoBaselineFallback ||
+		afterC.EvaluationConfig.Source.DataVersionID != 0 || afterC.EvaluationConfig.Source.Type != "" {
+		t.Fatalf("PATCH B->C(val=0) expected cleared fallback, got %+v", afterC.EvaluationConfig)
+	}
+
+	// Switch C -> B re-activates AutoBaselineFallback on B.
+	afterReB := patchCICD(fmt.Sprintf(`{"data_config":{"baseline_data_version_id":%d}}`, dvB))
+	if !afterReB.EvaluationConfig.Enabled || !afterReB.EvaluationConfig.AutoBaselineFallback ||
+		afterReB.EvaluationConfig.Source.DataVersionID != dvB {
+		t.Fatalf("PATCH C->B expected re-activated fallback on B=%d, got %+v", dvB, afterReB.EvaluationConfig)
+	}
+
+	// Passing baseline_data_version_id: 0 must normalize to nil and clear AutoBaselineFallback.
+	afterZero := patchCICD(`{"data_config":{"baseline_data_version_id":0}}`)
+	if afterZero.DataConfig.BaselineDataVersionID != nil ||
+		afterZero.EvaluationConfig.Enabled || afterZero.EvaluationConfig.AutoBaselineFallback ||
+		afterZero.EvaluationConfig.Source.DataVersionID != 0 {
+		t.Fatalf("PATCH baseline_data_version_id=0 expected nil baseline and cleared fallback, got data=%+v eval=%+v",
+			afterZero.DataConfig, afterZero.EvaluationConfig)
 	}
 }
