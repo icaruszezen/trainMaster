@@ -468,6 +468,175 @@ print(json.dumps({"event": "done", "ok": True, "meta": out["meta"]}), flush=True
                     else:
                         self.assertNotIn("nms", predict_calls[0])
 
+    def test_evaluation_env_exposes_and_isolates_gpu(self) -> None:
+        with TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            base = {
+                "PATH": "/usr/bin:/bin",
+                "TM_NODE_TOKEN": "secret-token",
+            }
+            # 1. 未指定设备且宿主机无 CUDA_VISIBLE_DEVICES：不得强制设为空串屏蔽 GPU
+            env_auto, dev_auto = evaluation.evaluation_env(state_dir, None, base=base)
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", env_auto)
+            self.assertNotIn("TM_NODE_TOKEN", env_auto)
+            self.assertIsNone(dev_auto)
+
+            # 2. 未指定设备但宿主机已有 CUDA_VISIBLE_DEVICES：原样保留
+            env_keep, dev_keep = evaluation.evaluation_env(
+                state_dir, None, base={**base, "CUDA_VISIBLE_DEVICES": "2,3"}
+            )
+            self.assertEqual(env_keep["CUDA_VISIBLE_DEVICES"], "2,3")
+            self.assertIsNone(dev_keep)
+
+            # 3. 指定单卡 cuda:0 / cuda:2：通过 CUDA_VISIBLE_DEVICES 精确隔离并映射子进程逻辑设备为 cuda:0
+            env_g0, dev_g0 = evaluation.evaluation_env(state_dir, "cuda:0", base=base)
+            self.assertEqual(env_g0["CUDA_VISIBLE_DEVICES"], "0")
+            self.assertEqual(dev_g0, "cuda:0")
+
+            env_g2, dev_g2 = evaluation.evaluation_env(state_dir, "cuda:2", base=base)
+            self.assertEqual(env_g2["CUDA_VISIBLE_DEVICES"], "2")
+            self.assertEqual(dev_g2, "cuda:0")
+
+            # 4. 宿主机限定 CUDA_VISIBLE_DEVICES="2,3" 时请求 cuda:1：映射为物理卡 3 + 逻辑 cuda:0
+            env_mapped, dev_mapped = evaluation.evaluation_env(
+                state_dir, "cuda:1", base={**base, "CUDA_VISIBLE_DEVICES": "2,3"}
+            )
+            self.assertEqual(env_mapped["CUDA_VISIBLE_DEVICES"], "3")
+            self.assertEqual(dev_mapped, "cuda:0")
+
+            # 5. 指定 cpu：隔离显卡为空串并传 cpu
+            env_cpu, dev_cpu = evaluation.evaluation_env(state_dir, "cpu", base=base)
+            self.assertEqual(env_cpu["CUDA_VISIBLE_DEVICES"], "")
+            self.assertEqual(dev_cpu, "cpu")
+
+    def test_subprocess_raises_when_all_images_fail_inference(self) -> None:
+        import contextlib
+        import io
+        import os
+        import types
+        from unittest import mock
+
+        class _Arr:
+            def __init__(self, vals: list[Any]) -> None:
+                self._v = vals
+
+            def detach(self) -> _Arr:
+                return self
+
+            def cpu(self) -> _Arr:
+                return self
+
+            def tolist(self) -> list[Any]:
+                return list(self._v)
+
+        class _Boxes:
+            def __init__(self) -> None:
+                self.xyxy = _Arr([[10.0, 10.0, 60.0, 60.0]])
+                self.conf = _Arr([0.9])
+                self.cls = _Arr([0.0])
+
+            def __len__(self) -> int:
+                return 1
+
+        def _run_case(fail_paths: set[str]) -> dict[str, Any]:
+            class _YOLO:
+                def __init__(self, weights: str, task: str | None = None) -> None:
+                    self.task = task or "detect"
+                    self.names = {0: "scratch"}
+
+                def predict(self, source: list[str], **kwargs: Any) -> list[Any]:
+                    if any(p in fail_paths for p in source):
+                        raise ValueError("Invalid CUDA 'device=0' requested")
+                    return [
+                        types.SimpleNamespace(
+                            boxes=_Boxes(),
+                            obb=None,
+                            orig_shape=(100, 100),
+                            speed={"preprocess": 1.0, "inference": 2.0, "postprocess": 0.5},
+                        )
+                        for _ in source
+                    ]
+
+            fake_torch = types.ModuleType("torch")
+            fake_torch.__version__ = "2.6.0+cpu"  # type: ignore[attr-defined]
+            fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+
+            fake_ultra = types.ModuleType("ultralytics")
+            fake_ultra.__version__ = "8.4.198"  # type: ignore[attr-defined]
+            fake_ultra.__path__ = []  # type: ignore[attr-defined]
+            fake_ultra.YOLO = _YOLO  # type: ignore[attr-defined]
+            fake_nn = types.ModuleType("ultralytics.nn")
+            fake_nn.__path__ = []  # type: ignore[attr-defined]
+            fake_tasks = types.ModuleType("ultralytics.nn.tasks")
+            fake_tasks.SAFE_LOAD = True  # type: ignore[attr-defined]
+            fake_tasks._SafeLoad = type("_SafeLoad", (), {"SUPPORTED": True})  # type: ignore[attr-defined]
+            fake_nn.tasks = fake_tasks  # type: ignore[attr-defined]
+            fake_ultra.nn = fake_nn  # type: ignore[attr-defined]
+
+            with TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                weights_path = tmp_path / "best.pt"
+                weights_path.write_bytes(b"fake-pt")
+                img1 = tmp_path / "a.jpg"
+                img2 = tmp_path / "b.jpg"
+                img1.write_bytes(b"\xff\xd8\xff\xd9")
+                img2.write_bytes(b"\xff\xd8\xff\xd9")
+                resolved_fails = {str(tmp_path / name) for name in fail_paths}
+                fail_paths.clear()
+                fail_paths.update(resolved_fails)
+
+                manifest_path = tmp_path / "manifest.json"
+                manifest_path.write_text(
+                    json.dumps(
+                        [
+                            {
+                                "sample_id": 1,
+                                "width": 100,
+                                "height": 100,
+                                "local_path": str(img1),
+                                "gt_objects": [],
+                            },
+                            {
+                                "sample_id": 2,
+                                "width": 100,
+                                "height": 100,
+                                "local_path": str(img2),
+                                "gt_objects": [],
+                            },
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                out_path = tmp_path / "out.json"
+                spec = evaluation.EvaluationSpec(
+                    weights=str(weights_path),
+                    manifest_path=str(manifest_path),
+                    output_path=str(out_path),
+                    classes=({"name": "scratch", "color": "#2563eb"},),
+                    device="cuda:0",
+                )
+                patched_mods = {
+                    "torch": fake_torch,
+                    "ultralytics": fake_ultra,
+                    "ultralytics.nn": fake_nn,
+                    "ultralytics.nn.tasks": fake_tasks,
+                }
+                with (
+                    mock.patch.dict(sys.modules, patched_mods),
+                    mock.patch.dict(os.environ, {"ULTRALYTICS_SAFE_LOAD": "1"}),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    return evaluation.run_evaluation_subprocess(spec)
+
+        # 全部样本推理失败 -> 必须抛 RuntimeError，禁止以全 0 指标伪装成功
+        with self.assertRaisesRegex(RuntimeError, "全部 2 张评估样本推理均失败"):
+            _run_case({"a.jpg", "b.jpg"})
+
+        # 仅单张损坏样本失败，其余正常 -> 容错成功
+        meta = _run_case({"a.jpg"})
+        self.assertEqual(meta["total_images"], 2)
+        self.assertEqual(meta["timed_images"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
