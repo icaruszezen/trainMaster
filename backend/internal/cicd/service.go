@@ -233,11 +233,11 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (PipelineDetail, e
 		return PipelineDetail{}, newError(ErrInvalid, "说明文字不能超过 %d 个字符", maxDescRunes)
 	}
 
-	vlmCfg, err := s.normalizeVLMRelabelConfig(ctx, in.VLMRelabelConfig, cl.Classes)
+	vlmCfg, err := s.normalizeVLMRelabelConfig(ctx, in.VLMRelabelConfig, cl.Classes, tmpl.Graph)
 	if err != nil {
 		return PipelineDetail{}, err
 	}
-	dataCfg, err := s.normalizeDataConfig(ctx, in.ProjectID, in.DataConfig)
+	dataCfg, baselineValCount, err := s.normalizeDataConfig(ctx, in.ProjectID, in.DataConfig)
 	if err != nil {
 		return PipelineDetail{}, err
 	}
@@ -245,11 +245,12 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (PipelineDetail, e
 	if err != nil {
 		return PipelineDetail{}, err
 	}
-	evalCfg, err := s.normalizeEvaluationConfig(ctx, in.EvaluationConfig)
+	loopCfg := normalizeLoopConfig(in.LoopConfig)
+	evalIn, loopCfg := ApplyAutoBaselineEvaluation(in.EvaluationConfig, loopCfg, dataCfg.BaselineDataVersionID, baselineValCount)
+	evalCfg, err := s.normalizeEvaluationConfig(ctx, evalIn)
 	if err != nil {
 		return PipelineDetail{}, err
 	}
-	loopCfg := normalizeLoopConfig(in.LoopConfig)
 	computeCfg, err := s.normalizeComputeConfig(ctx, in.ComputeConfig)
 	if err != nil {
 		return PipelineDetail{}, err
@@ -455,18 +456,20 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		if err != nil {
 			return PipelineDetail{}, err
 		}
-		vlmCfg, err := s.normalizeVLMRelabelConfig(ctx, *in.VLMRelabelConfig, cl.Classes)
+		vlmCfg, err := s.normalizeVLMRelabelConfig(ctx, *in.VLMRelabelConfig, cl.Classes, p.PipelineGraph)
 		if err != nil {
 			return PipelineDetail{}, err
 		}
 		p.VLMRelabelConfig = vlmCfg
 	}
+	baselineValCount := 0
 	if in.DataConfig != nil {
-		dc, err := s.normalizeDataConfig(ctx, p.ProjectID, *in.DataConfig)
+		dc, bvc, err := s.normalizeDataConfig(ctx, p.ProjectID, *in.DataConfig)
 		if err != nil {
 			return PipelineDetail{}, err
 		}
 		p.DataConfig = dc
+		baselineValCount = bvc
 	}
 	if in.TrainingConfig != nil {
 		var refModel model.Model
@@ -479,8 +482,23 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		}
 		p.TrainingConfig = tc
 	}
+	if in.LoopConfig != nil {
+		p.LoopConfig = normalizeLoopConfig(*in.LoopConfig)
+		if p.Status == StatusDraft {
+			p.TargetMaxRounds = p.LoopConfig.MaxRounds
+		}
+	}
 	if in.EvaluationConfig != nil {
-		ec, err := s.normalizeEvaluationConfig(ctx, *in.EvaluationConfig)
+		evalIn := *in.EvaluationConfig
+		if !evalIn.Enabled && !evalIn.DisableAutoBaselineEval && p.DataConfig.BaselineDataVersionID != nil && *p.DataConfig.BaselineDataVersionID > 0 {
+			if baselineValCount <= 0 && s.dataVersions != nil {
+				if dv, derr := s.dataVersions.Get(ctx, *p.DataConfig.BaselineDataVersionID); derr == nil && dv.Status == dataversion.StatusReady {
+					baselineValCount = dv.ValCount
+				}
+			}
+			evalIn, p.LoopConfig = ApplyAutoBaselineEvaluation(evalIn, p.LoopConfig, p.DataConfig.BaselineDataVersionID, baselineValCount)
+		}
+		ec, err := s.normalizeEvaluationConfig(ctx, evalIn)
 		if err != nil {
 			return PipelineDetail{}, err
 		}
@@ -488,12 +506,6 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 	}
 	if in.DeliveryConfig != nil {
 		p.DeliveryConfig = *in.DeliveryConfig
-	}
-	if in.LoopConfig != nil {
-		p.LoopConfig = normalizeLoopConfig(*in.LoopConfig)
-		if p.Status == StatusDraft {
-			p.TargetMaxRounds = p.LoopConfig.MaxRounds
-		}
 	}
 	if in.ComputeConfig != nil {
 		cc, err := s.normalizeComputeConfig(ctx, *in.ComputeConfig)
@@ -1114,7 +1126,7 @@ func (s *Service) ensureProjectDatasets(ctx context.Context, projectID int64, da
 	return nil
 }
 
-func (s *Service) normalizeVLMRelabelConfig(ctx context.Context, in VLMRelabelConfig, projClasses []project.Class) (VLMRelabelConfig, error) {
+func (s *Service) normalizeVLMRelabelConfig(ctx context.Context, in VLMRelabelConfig, projClasses []project.Class, tmplGraph pipeline.Graph) (VLMRelabelConfig, error) {
 	out := in
 	validBuckets := []string{
 		prelabel.TriageBucketP0Leak,
@@ -1240,25 +1252,31 @@ func (s *Service) normalizeVLMRelabelConfig(ctx context.Context, in VLMRelabelCo
 	if out.ClassOverrides == nil {
 		out.ClassOverrides = map[string]VLMClassOverride{}
 	}
+	out.ObjectContext = strings.TrimSpace(out.ObjectContext)
+	if out.ObjectContext == "" {
+		out.ObjectContext = ExtractVLMObjectContextFromGraph(tmplGraph)
+	}
 	return out, nil
 }
 
-func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in DataConfig) (DataConfig, error) {
+func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in DataConfig) (DataConfig, int, error) {
 	out := in
+	baselineValCount := 0
 	if out.BaselineDataVersionID != nil && *out.BaselineDataVersionID > 0 {
 		dv, err := s.dataVersions.Get(ctx, *out.BaselineDataVersionID)
 		if err != nil {
 			if errors.Is(err, dataversion.ErrNotFound) {
-				return DataConfig{}, newError(ErrInvalid, "所选基线数据版本不存在或已被删除")
+				return DataConfig{}, 0, newError(ErrInvalid, "所选基线数据版本不存在或已被删除")
 			}
-			return DataConfig{}, err
+			return DataConfig{}, 0, err
 		}
 		if dv.ProjectID != projectID {
-			return DataConfig{}, newError(ErrInvalid, "所选基线数据版本不属于当前项目")
+			return DataConfig{}, 0, newError(ErrInvalid, "所选基线数据版本不属于当前项目")
 		}
 		if dv.Status != dataversion.StatusReady {
-			return DataConfig{}, newError(ErrInvalid, "所选基线数据版本尚未生成就绪")
+			return DataConfig{}, 0, newError(ErrInvalid, "所选基线数据版本尚未生成就绪")
 		}
+		baselineValCount = dv.ValCount
 		if len(out.BaselineSources) == 0 {
 			for _, src := range dv.Sources {
 				vids := make([]int64, 0, len(src.Versions))
@@ -1297,22 +1315,22 @@ func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in D
 		}
 	}
 	if out.Split.Train < 1 || out.Split.Val < 1 || out.Split.Test < 0 || out.Split.Train+out.Split.Val+out.Split.Test != 100 {
-		return DataConfig{}, newError(ErrInvalid, "数据划分比例无效（训练集与验证集均需 ≥ 1%%，测试集 ≥ 0%%，且三者之和必须等于 100%%）")
+		return DataConfig{}, 0, newError(ErrInvalid, "数据划分比例无效（训练集与验证集均需 ≥ 1%%，测试集 ≥ 0%%，且三者之和必须等于 100%%）")
 	}
 	if out.Split.Seed < 0 {
-		return DataConfig{}, newError(ErrInvalid, "数据划分随机种子不能为负数")
+		return DataConfig{}, 0, newError(ErrInvalid, "数据划分随机种子不能为负数")
 	}
 	if out.Split.GroupBy == "" {
 		out.Split.GroupBy = dataversion.GroupByStem
 	}
 	if out.Split.GroupBy != dataversion.GroupByStem && out.Split.GroupBy != dataversion.GroupByFolder {
-		return DataConfig{}, newError(ErrInvalid, "数据划分分组方式必须是 stem 或 folder")
+		return DataConfig{}, 0, newError(ErrInvalid, "数据划分分组方式必须是 stem 或 folder")
 	}
 	if out.Scope == "" {
 		out.Scope = dataversion.ScopeAnnotated
 	}
 	if !slices.Contains(dataversion.Scopes, out.Scope) {
-		return DataConfig{}, newError(ErrInvalid, "数据范围 scope 无效，应为 annotated、background 或 all")
+		return DataConfig{}, 0, newError(ErrInvalid, "数据范围 scope 无效，应为 annotated、background 或 all")
 	}
 	if out.MergeIoUThreshold <= 0 || out.MergeIoUThreshold > 1 {
 		out.MergeIoUThreshold = 0.50
@@ -1320,13 +1338,25 @@ func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in D
 	if out.P3OKMaxPerRound <= 0 {
 		out.P3OKMaxPerRound = 200
 	}
+	if out.MaxP0PerRound < 0 {
+		return DataConfig{}, 0, newError(ErrInvalid, "单轮 P0 合并配额上限不能为负数")
+	}
+	if out.P3OKPosRatio < 0 || out.P3OKPosRatio > 10 {
+		return DataConfig{}, 0, newError(ErrInvalid, "P3_OK 动态正负样本比例必须在 0 到 10 之间")
+	}
+	if out.BaselineRepeatWeight < 0 || out.BaselineRepeatWeight > 5 {
+		return DataConfig{}, 0, newError(ErrInvalid, "人工底库重采样权重必须在 1 到 5 之间")
+	}
+	if out.MinBoxSidePx < 0 || out.MinBoxAreaPx < 0 {
+		return DataConfig{}, 0, newError(ErrInvalid, "最小目标框边长与面积阈值不能为负数")
+	}
 	if out.BaselineSources == nil {
 		out.BaselineSources = []dataversion.SourceInput{}
 	}
 	if out.IgnoreLabels == nil {
 		out.IgnoreLabels = []string{}
 	}
-	return out, nil
+	return out, baselineValCount, nil
 }
 
 func (s *Service) normalizeTrainingConfig(ctx context.Context, in TrainingConfig, initModel model.Model) (TrainingConfig, error) {
@@ -1382,6 +1412,15 @@ func (s *Service) normalizeTrainingConfig(ctx context.Context, in TrainingConfig
 		if _, err := training.NormalizeParams(mergedParams, initMode); err != nil {
 			return TrainingConfig{}, newError(ErrInvalid, "训练覆盖参数无效：%s", err.Error())
 		}
+	}
+	out.PreROIDomainPolicy = strings.ToLower(strings.TrimSpace(out.PreROIDomainPolicy))
+	if out.PreROIDomainPolicy == "" {
+		out.PreROIDomainPolicy = PreROIDomainAlignYOLOOriginal
+	}
+	if out.PreROIDomainPolicy != PreROIDomainAlignYOLOOriginal &&
+		out.PreROIDomainPolicy != PreROIDomainKeepTemplate &&
+		out.PreROIDomainPolicy != PreROIDomainDisableCrop {
+		return TrainingConfig{}, newError(ErrInvalid, "预标注 ROI 域对齐策略无效，可选值为 align_yolo_original、keep_template 或 disable_roi_crop")
 	}
 	return out, nil
 }

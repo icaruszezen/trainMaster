@@ -19,16 +19,127 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
 )
 
+// ClassProfileSourceScope constrains class visual profile sampling and human
+// annotation scale statistics to specific baseline datasets / review versions
+// instead of scanning all historical/abandoned datasets under the project.
+type ClassProfileSourceScope struct {
+	DatasetID   int64   `json:"dataset_id"`
+	IncludeBase bool    `json:"include_base"`
+	VersionIDs  []int64 `json:"version_ids,omitempty"`
+}
+
+// ClassScaleStats summarizes human-annotated bounding box scale statistics for
+// one defect class so VLM prompts and CI/CD granularity filters align with real
+// annotation envelopes.
+type ClassScaleStats struct {
+	ClassName     string  `json:"class_name"`
+	Count         int     `json:"count"`
+	MedianWidth   float64 `json:"median_width"`
+	MedianHeight  float64 `json:"median_height"`
+	MedianArea    float64 `json:"median_area"`
+	P10MinSide    float64 `json:"p10_min_side"`
+	P10Area       float64 `json:"p10_area"`
+	P90MaxSide    float64 `json:"p90_max_side"`
+	P90Area       float64 `json:"p90_area"`
+	MedianAreaPct float64 `json:"median_area_pct,omitempty"`
+	ScaleSummary  string  `json:"scale_summary,omitempty"`
+}
+
+// ScaleBoxSample represents one labeled box measurement used to compute ClassScaleStats.
+type ScaleBoxSample struct {
+	Width     float64
+	Height    float64
+	ImgWidth  float64
+	ImgHeight float64
+}
+
+// ComputeScaleStatsFromBoxes computes robust percentile scale statistics and a
+// concise Chinese granularity guidance string from human-labeled boxes.
+func ComputeScaleStatsFromBoxes(className string, samples []ScaleBoxSample) ClassScaleStats {
+	st := ClassScaleStats{ClassName: strings.TrimSpace(className)}
+	if len(samples) == 0 {
+		return st
+	}
+	widths := make([]float64, 0, len(samples))
+	heights := make([]float64, 0, len(samples))
+	minSides := make([]float64, 0, len(samples))
+	maxSides := make([]float64, 0, len(samples))
+	areas := make([]float64, 0, len(samples))
+	areaPcts := make([]float64, 0, len(samples))
+	for _, s := range samples {
+		if s.Width <= 0 || s.Height <= 0 {
+			continue
+		}
+		widths = append(widths, s.Width)
+		heights = append(heights, s.Height)
+		minSides = append(minSides, math.Min(s.Width, s.Height))
+		maxSides = append(maxSides, math.Max(s.Width, s.Height))
+		area := s.Width * s.Height
+		areas = append(areas, area)
+		if s.ImgWidth > 0 && s.ImgHeight > 0 {
+			pct := (area / (s.ImgWidth * s.ImgHeight)) * 100.0
+			if pct > 0 && pct <= 100.0 {
+				areaPcts = append(areaPcts, pct)
+			}
+		}
+	}
+	if len(areas) == 0 {
+		return st
+	}
+	percentile := func(vals []float64, p float64) float64 {
+		cp := slices.Clone(vals)
+		sort.Float64s(cp)
+		if len(cp) == 1 {
+			return cp[0]
+		}
+		idx := p * float64(len(cp)-1)
+		lo := int(math.Floor(idx))
+		hi := int(math.Ceil(idx))
+		if lo == hi {
+			return cp[lo]
+		}
+		frac := idx - float64(lo)
+		return cp[lo]*(1-frac) + cp[hi]*frac
+	}
+	round1 := func(v float64) float64 { return math.Round(v*10) / 10 }
+	round2 := func(v float64) float64 { return math.Round(v*100) / 100 }
+
+	st.Count = len(areas)
+	st.MedianWidth = round1(percentile(widths, 0.50))
+	st.MedianHeight = round1(percentile(heights, 0.50))
+	st.MedianArea = round1(percentile(areas, 0.50))
+	st.P10MinSide = round1(percentile(minSides, 0.10))
+	st.P10Area = round1(percentile(areas, 0.10))
+	st.P90MaxSide = round1(percentile(maxSides, 0.90))
+	st.P90Area = round1(percentile(areas, 0.90))
+	if len(areaPcts) > 0 {
+		st.MedianAreaPct = round2(percentile(areaPcts, 0.50))
+	}
+	if st.MedianAreaPct > 0 {
+		st.ScaleSummary = fmt.Sprintf(
+			"标注尺度参考（基线人工统计 %d 框）：中位约 %.0f×%.0f px（占图面积约 %.2f%%，常见边长 %.0f~%.0f px），请按完整缺陷外包络粒度判断，避免将零散像素噪点误判为独立缺陷",
+			st.Count, st.MedianWidth, st.MedianHeight, st.MedianAreaPct, st.P10MinSide, st.P90MaxSide,
+		)
+	} else {
+		st.ScaleSummary = fmt.Sprintf(
+			"标注尺度参考（基线人工统计 %d 框）：中位约 %.0f×%.0f px（常见边长 %.0f~%.0f px），请按完整缺陷外包络粒度判断，避免将零散像素噪点误判为独立缺陷",
+			st.Count, st.MedianWidth, st.MedianHeight, st.P10MinSide, st.P90MaxSide,
+		)
+	}
+	return st
+}
+
 // SummarizeClassProfilesInput triggers VLM-based automatic summarization of
 // Chinese visual definitions & distinguishing tips from labeled project samples.
 type SummarizeClassProfilesInput struct {
-	ProjectID       int64    `json:"project_id"`
-	ClassNames      []string `json:"class_names,omitempty"`
-	VLMPresetID     *int64   `json:"vlm_preset_id,omitempty"`
-	SamplesPerClass int      `json:"samples_per_class,omitempty"`
-	ObjectContext   string   `json:"object_context,omitempty"`
-	OnlyMissing     bool     `json:"only_missing,omitempty"`
-	DisableThinking *bool    `json:"disable_thinking,omitempty"`
+	ProjectID       int64                     `json:"project_id"`
+	ClassNames      []string                  `json:"class_names,omitempty"`
+	SourceScopes    []ClassProfileSourceScope `json:"source_scopes,omitempty"`
+	VLMPresetID     *int64                    `json:"vlm_preset_id,omitempty"`
+	SamplesPerClass int                       `json:"samples_per_class,omitempty"`
+	ObjectContext   string                    `json:"object_context,omitempty"`
+	OnlyMissing     bool                      `json:"only_missing,omitempty"`
+	DisableThinking *bool                     `json:"disable_thinking,omitempty"`
 }
 
 // SummarizeClassProfilesResult reports per-class summarization outcomes plus
@@ -182,12 +293,14 @@ func (s *Service) SummarizeProjectClassProfiles(ctx context.Context, in Summariz
 		sysPrompt += "\n工件背景说明：" + objCtx
 	}
 
+	scaleStats, _ := s.ComputeClassScaleStats(ctx, in.ProjectID, pendingClasses, in.SourceScopes)
+
 	upserts := make([]project.UpsertClassProfileInput, 0, len(pendingClasses))
 	for _, className := range pendingClasses {
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
-		samples, serr := s.sampleLabeledBoxesForProjectClass(ctx, in.ProjectID, className, samplesPerClass)
+		samples, serr := s.sampleLabeledBoxesForProjectClass(ctx, in.ProjectID, className, samplesPerClass, in.SourceScopes)
 		if serr != nil {
 			res.FailedClasses[className] = serr.Error()
 			continue
@@ -232,6 +345,9 @@ func (s *Service) SummarizeProjectClassProfiles(ctx context.Context, in Summariz
 
 		userPrompt := fmt.Sprintf("缺陷类别代码：%s（共提供 %d 张来自该项目已标注数据集的真实红框样本图）。请总结该类别的中文名称、外观视觉特征与区分要点，输出严格 JSON。",
 			className, len(imgsB64))
+		if st, ok := scaleStats[className]; ok && st.ScaleSummary != "" {
+			userPrompt += "\n" + st.ScaleSummary
+		}
 		reply, cerr := s.callVLMAPIWithSystem(ctx, vlmCfg, sysPrompt, userPrompt, imgsB64, 500, disableThinking)
 		if cerr != nil {
 			res.FailedClasses[className] = cerr.Error()
@@ -285,83 +401,295 @@ func mapProjectError(err error) error {
 	return err
 }
 
+// ComputeClassScaleStats collects human-labeled bounding box scale statistics
+// per class, restricted to scopes when provided (falling back to all project
+// datasets when scopes is empty).
+func (s *Service) ComputeClassScaleStats(ctx context.Context, projectID int64, classNames []string, scopes []ClassProfileSourceScope) (map[string]ClassScaleStats, error) {
+	out := map[string]ClassScaleStats{}
+	if s.db == nil || len(classNames) == 0 {
+		return out, nil
+	}
+	classSet := make(map[string]bool, len(classNames))
+	for _, cn := range classNames {
+		if clean := strings.TrimSpace(cn); clean != "" {
+			classSet[clean] = true
+		}
+	}
+	if len(classSet) == 0 {
+		return out, nil
+	}
+
+	scoped := len(scopes) > 0
+	baseDatasetIDs := make([]int64, 0, len(scopes))
+	versionIDs := make([]int64, 0, len(scopes))
+	for _, sc := range scopes {
+		if sc.DatasetID <= 0 {
+			continue
+		}
+		if sc.IncludeBase && !slices.Contains(baseDatasetIDs, sc.DatasetID) {
+			baseDatasetIDs = append(baseDatasetIDs, sc.DatasetID)
+		}
+		for _, vid := range sc.VersionIDs {
+			if vid > 0 && !slices.Contains(versionIDs, vid) {
+				versionIDs = append(versionIDs, vid)
+			}
+		}
+	}
+
+	samplesByClass := make(map[string][]ScaleBoxSample, len(classSet))
+	const maxPerClass = 200
+
+	// 1. Collect from scoped review versions (fast SQL-only JSONB scan).
+	if len(versionIDs) > 0 {
+		vrows, verr := s.db.Query(ctx, `SELECT vi.width, vi.height, di.width, di.height, vi.objects
+			FROM dataset_version_images vi
+			JOIN dataset_versions dv ON dv.id = vi.version_id AND dv.status = 'ready' AND dv.deleted_at IS NULL
+			LEFT JOIN dataset_images di ON di.dataset_id = dv.dataset_id AND di.rel_path = vi.rel_path
+			WHERE vi.version_id = ANY($1::bigint[])
+			ORDER BY (vi.id % 97), vi.id
+			LIMIT 2000`, versionIDs)
+		if verr == nil {
+			for vrows.Next() {
+				var vw, vh, dw, dh *int
+				var objsRaw []byte
+				if vrows.Scan(&vw, &vh, &dw, &dh, &objsRaw) != nil {
+					continue
+				}
+				iw, ih := 0.0, 0.0
+				if vw != nil && vh != nil && *vw > 0 && *vh > 0 {
+					iw, ih = float64(*vw), float64(*vh)
+				} else if dw != nil && dh != nil && *dw > 0 && *dh > 0 {
+					iw, ih = float64(*dw), float64(*dh)
+				}
+				var objs []struct {
+					Name string `json:"name"`
+					Xmin int    `json:"xmin"`
+					Ymin int    `json:"ymin"`
+					Xmax int    `json:"xmax"`
+					Ymax int    `json:"ymax"`
+				}
+				if json.Unmarshal(objsRaw, &objs) != nil {
+					continue
+				}
+				for _, obj := range objs {
+					if !classSet[obj.Name] || len(samplesByClass[obj.Name]) >= maxPerClass {
+						continue
+					}
+					bw := float64(obj.Xmax - obj.Xmin)
+					bh := float64(obj.Ymax - obj.Ymin)
+					if bw < 2 || bh < 2 {
+						continue
+					}
+					samplesByClass[obj.Name] = append(samplesByClass[obj.Name], ScaleBoxSample{
+						Width: bw, Height: bh, ImgWidth: iw, ImgHeight: ih,
+					})
+				}
+			}
+			vrows.Close()
+		}
+	}
+
+	// 2. Collect from base VOC annotations (bounded per class for fast execution).
+	if s.datasets != nil && (!scoped || len(baseDatasetIDs) > 0) {
+		for cn := range classSet {
+			if len(samplesByClass[cn]) >= 40 {
+				continue
+			}
+			var q string
+			var args []any
+			if scoped {
+				q = `SELECT di.dataset_id, di.id, di.width, di.height
+					FROM dataset_images di
+					JOIN datasets d ON d.id = di.dataset_id AND d.deleted_at IS NULL
+					WHERE di.dataset_id = ANY($1::bigint[])
+						AND di.annotation_state = 'annotated'
+						AND di.label_counts ? $2
+						AND (di.label_counts->>$2)::int > 0
+					ORDER BY (di.id % 97), di.id
+					LIMIT 60`
+				args = []any{baseDatasetIDs, cn}
+			} else {
+				q = `SELECT di.dataset_id, di.id, di.width, di.height
+					FROM project_datasets pd
+					JOIN datasets d ON d.id = pd.dataset_id AND d.deleted_at IS NULL
+					JOIN dataset_images di ON di.dataset_id = d.id
+					WHERE pd.project_id = $1
+						AND di.annotation_state = 'annotated'
+						AND di.label_counts ? $2
+						AND (di.label_counts->>$2)::int > 0
+					ORDER BY (di.id % 97), di.id
+					LIMIT 60`
+				args = []any{projectID, cn}
+			}
+			rows, err := s.db.Query(ctx, q, args...)
+			if err != nil {
+				continue
+			}
+			type cand struct {
+				did, iid int64
+				w, h     *int
+			}
+			cands := make([]cand, 0, 60)
+			for rows.Next() {
+				var c cand
+				if rows.Scan(&c.did, &c.iid, &c.w, &c.h) == nil {
+					cands = append(cands, c)
+				}
+			}
+			rows.Close()
+			for _, c := range cands {
+				if len(samplesByClass[cn]) >= maxPerClass {
+					break
+				}
+				detail, gerr := s.datasets.GetImage(ctx, c.did, c.iid)
+				if gerr != nil {
+					continue
+				}
+				iw, ih := 0.0, 0.0
+				if c.w != nil && c.h != nil && *c.w > 0 && *c.h > 0 {
+					iw, ih = float64(*c.w), float64(*c.h)
+				} else if detail.Width != nil && detail.Height != nil && *detail.Width > 0 && *detail.Height > 0 {
+					iw, ih = float64(*detail.Width), float64(*detail.Height)
+				}
+				for _, obj := range detail.Objects {
+					if obj.Name != cn {
+						continue
+					}
+					bw := float64(obj.Xmax - obj.Xmin)
+					bh := float64(obj.Ymax - obj.Ymin)
+					if bw < 2 || bh < 2 {
+						continue
+					}
+					samplesByClass[cn] = append(samplesByClass[cn], ScaleBoxSample{
+						Width: bw, Height: bh, ImgWidth: iw, ImgHeight: ih,
+					})
+				}
+			}
+		}
+	}
+
+	for cn, list := range samplesByClass {
+		if len(list) > 0 {
+			out[cn] = ComputeScaleStatsFromBoxes(cn, list)
+		}
+	}
+	return out, nil
+}
+
 // sampleLabeledBoxesForProjectClass collects up to limit diverse labeled boxes
-// for className from the project's datasets (base VOC annotations first, then
-// ready dataset review versions as fallback).
-func (s *Service) sampleLabeledBoxesForProjectClass(ctx context.Context, projectID int64, className string, limit int) ([]sampledClassBox, error) {
+// for className from the given baseline scopes (or from all project datasets
+// when scopes is empty).
+func (s *Service) sampleLabeledBoxesForProjectClass(ctx context.Context, projectID int64, className string, limit int, scopes []ClassProfileSourceScope) ([]sampledClassBox, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	// Candidate pool size: fetch more than needed so we can diversify across datasets & directories.
 	poolLimit := max(limit*6, 24)
-	rows, err := s.db.Query(ctx, `SELECT di.dataset_id, d.name, di.id, di.rel_path
-		FROM project_datasets pd
-		JOIN datasets d ON d.id = pd.dataset_id AND d.deleted_at IS NULL
-		JOIN dataset_images di ON di.dataset_id = d.id
-		WHERE pd.project_id = $1
-			AND di.annotation_state = 'annotated'
-			AND di.label_counts ? $2
-			AND (di.label_counts->>$2)::int > 0
-		ORDER BY (di.id % 97), di.dataset_id, di.id
-		LIMIT $3`, projectID, className, poolLimit)
-	if err != nil {
-		return nil, err
-	}
-	type imgCand struct {
-		datasetID   int64
-		datasetName string
-		imageID     int64
-		relPath     string
-	}
-	cands := make([]imgCand, 0, poolLimit)
-	for rows.Next() {
-		var c imgCand
-		if rows.Scan(&c.datasetID, &c.datasetName, &c.imageID, &c.relPath) == nil {
-			cands = append(cands, c)
-		}
-	}
-	rows.Close()
-
-	collected := make([]sampledClassBox, 0, poolLimit)
-	for _, c := range cands {
-		detail, gerr := s.datasets.GetImage(ctx, c.datasetID, c.imageID)
-		if gerr != nil {
+	scoped := len(scopes) > 0
+	baseDatasetIDs := make([]int64, 0, len(scopes))
+	versionIDs := make([]int64, 0, len(scopes))
+	for _, sc := range scopes {
+		if sc.DatasetID <= 0 {
 			continue
 		}
-		var best *sampledClassBox
-		for _, obj := range detail.Objects {
-			if obj.Name != className {
-				continue
-			}
-			bw := float64(obj.Xmax - obj.Xmin)
-			bh := float64(obj.Ymax - obj.Ymin)
-			if bw < 2 || bh < 2 {
-				continue
-			}
-			area := bw * bh
-			// Prefer a clear, medium-to-large defect box on each image.
-			if best == nil || area > best.Area {
-				best = &sampledClassBox{
-					DatasetID:   c.datasetID,
-					DatasetName: c.datasetName,
-					ImageID:     c.imageID,
-					RelPath:     c.relPath,
-					FileName:    path.Base(c.relPath),
-					X1:          float64(obj.Xmin),
-					Y1:          float64(obj.Ymin),
-					X2:          float64(obj.Xmax),
-					Y2:          float64(obj.Ymax),
-					Area:        area,
-				}
-			}
+		if sc.IncludeBase && !slices.Contains(baseDatasetIDs, sc.DatasetID) {
+			baseDatasetIDs = append(baseDatasetIDs, sc.DatasetID)
 		}
-		if best != nil {
-			collected = append(collected, *best)
+		for _, vid := range sc.VersionIDs {
+			if vid > 0 && !slices.Contains(versionIDs, vid) {
+				versionIDs = append(versionIDs, vid)
+			}
 		}
 	}
 
-	// Fallback to ready dataset review versions if base VOC files have fewer than limit samples.
-	if len(collected) < limit {
+	collected := make([]sampledClassBox, 0, poolLimit)
+	if !scoped || len(baseDatasetIDs) > 0 {
+		var baseQuery string
+		var baseArgs []any
+		if scoped {
+			baseQuery = `SELECT di.dataset_id, d.name, di.id, di.rel_path
+				FROM datasets d
+				JOIN dataset_images di ON di.dataset_id = d.id
+				WHERE d.id = ANY($1::bigint[]) AND d.deleted_at IS NULL
+					AND di.annotation_state = 'annotated'
+					AND di.label_counts ? $2
+					AND (di.label_counts->>$2)::int > 0
+				ORDER BY (di.id % 97), di.dataset_id, di.id
+				LIMIT $3`
+			baseArgs = []any{baseDatasetIDs, className, poolLimit}
+		} else {
+			baseQuery = `SELECT di.dataset_id, d.name, di.id, di.rel_path
+				FROM project_datasets pd
+				JOIN datasets d ON d.id = pd.dataset_id AND d.deleted_at IS NULL
+				JOIN dataset_images di ON di.dataset_id = d.id
+				WHERE pd.project_id = $1
+					AND di.annotation_state = 'annotated'
+					AND di.label_counts ? $2
+					AND (di.label_counts->>$2)::int > 0
+				ORDER BY (di.id % 97), di.dataset_id, di.id
+				LIMIT $3`
+			baseArgs = []any{projectID, className, poolLimit}
+		}
+		rows, err := s.db.Query(ctx, baseQuery, baseArgs...)
+		if err != nil {
+			return nil, err
+		}
+		type imgCand struct {
+			datasetID   int64
+			datasetName string
+			imageID     int64
+			relPath     string
+		}
+		cands := make([]imgCand, 0, poolLimit)
+		for rows.Next() {
+			var c imgCand
+			if rows.Scan(&c.datasetID, &c.datasetName, &c.imageID, &c.relPath) == nil {
+				cands = append(cands, c)
+			}
+		}
+		rows.Close()
+
+		for _, c := range cands {
+			detail, gerr := s.datasets.GetImage(ctx, c.datasetID, c.imageID)
+			if gerr != nil {
+				continue
+			}
+			var best *sampledClassBox
+			for _, obj := range detail.Objects {
+				if obj.Name != className {
+					continue
+				}
+				bw := float64(obj.Xmax - obj.Xmin)
+				bh := float64(obj.Ymax - obj.Ymin)
+				if bw < 2 || bh < 2 {
+					continue
+				}
+				area := bw * bh
+				// Prefer a clear, medium-to-large defect box on each image.
+				if best == nil || area > best.Area {
+					best = &sampledClassBox{
+						DatasetID:   c.datasetID,
+						DatasetName: c.datasetName,
+						ImageID:     c.imageID,
+						RelPath:     c.relPath,
+						FileName:    path.Base(c.relPath),
+						X1:          float64(obj.Xmin),
+						Y1:          float64(obj.Ymin),
+						X2:          float64(obj.Xmax),
+						Y2:          float64(obj.Ymax),
+						Area:        area,
+					}
+				}
+			}
+			if best != nil {
+				collected = append(collected, *best)
+			}
+		}
+	}
+
+	// Fallback to ready dataset review versions if base VOC files have fewer than limit samples
+	// (strictly restricted to scoped versionIDs when SourceScopes is specified).
+	if len(collected) < limit && (!scoped || len(versionIDs) > 0) {
 		seenImg := map[int64]bool{}
 		seenIDs := make([]int64, 0, len(collected))
 		for _, b := range collected {
@@ -370,7 +698,27 @@ func (s *Service) sampleLabeledBoxesForProjectClass(ctx context.Context, project
 				seenIDs = append(seenIDs, b.ImageID)
 			}
 		}
-		vrows, verr := s.db.Query(ctx, `WITH latest_ver AS (
+		var verQuery string
+		var verArgs []any
+		if scoped {
+			verQuery = `WITH latest_ver AS (
+				SELECT DISTINCT ON (di.id)
+					di.dataset_id, d.name, di.id, di.rel_path, vi.objects
+				FROM dataset_versions dv
+				JOIN datasets d ON d.id = dv.dataset_id AND d.deleted_at IS NULL
+				JOIN dataset_version_images vi ON vi.version_id = dv.id AND vi.labels ? $2 AND (vi.labels->>$2)::int > 0
+				JOIN dataset_images di ON di.dataset_id = d.id AND di.rel_path = vi.rel_path
+				WHERE dv.id = ANY($1::bigint[]) AND dv.status = 'ready' AND dv.deleted_at IS NULL
+					AND NOT (di.id = ANY($4::bigint[]))
+				ORDER BY di.id, array_position($1::bigint[], dv.id)
+			)
+			SELECT dataset_id, name, id, rel_path, objects
+			FROM latest_ver
+			ORDER BY (id % 97), dataset_id, id
+			LIMIT $3`
+			verArgs = []any{versionIDs, className, poolLimit, seenIDs}
+		} else {
+			verQuery = `WITH latest_ver AS (
 				SELECT DISTINCT ON (di.id)
 					di.dataset_id, d.name, di.id, di.rel_path, vi.objects
 				FROM project_datasets pd
@@ -384,7 +732,10 @@ func (s *Service) sampleLabeledBoxesForProjectClass(ctx context.Context, project
 			SELECT dataset_id, name, id, rel_path, objects
 			FROM latest_ver
 			ORDER BY (id % 97), dataset_id, id
-			LIMIT $3`, projectID, className, poolLimit, seenIDs)
+			LIMIT $3`
+			verArgs = []any{projectID, className, poolLimit, seenIDs}
+		}
+		vrows, verr := s.db.Query(ctx, verQuery, verArgs...)
 		if verr == nil {
 			for vrows.Next() {
 				var (

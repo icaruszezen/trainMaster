@@ -282,6 +282,44 @@ export function CICDDetailPage() {
               ? ` · GPU: ${data.compute_config.target_device}`
               : ""}
           </p>
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            {data.data_config.baseline_data_version_id &&
+              data.data_config.freeze_baseline_val !== false && (
+                <Badge variant="secondary" className="text-[11px]">
+                  冻结基线 Val
+                </Badge>
+              )}
+            {data.data_config.protect_baseline_annotations !== false && (
+              <Badge variant="secondary" className="text-[11px]">
+                人工真值写保护
+              </Badge>
+            )}
+            {data.evaluation_config.auto_baseline_fallback && (
+              <Badge variant="secondary" className="text-[11px]">
+                默认基线 Val 回归门控
+              </Badge>
+            )}
+            {(data.data_config.max_p0_per_round ?? 0) > 0 && (
+              <Badge variant="outline" className="text-[11px]">
+                P0 配额 ≤ {data.data_config.max_p0_per_round}
+              </Badge>
+            )}
+            {(data.data_config.baseline_repeat_weight ?? 1) > 1 && (
+              <Badge variant="outline" className="text-[11px]">
+                底库重采样 ×{data.data_config.baseline_repeat_weight}
+              </Badge>
+            )}
+            {data.training_config.params_override?.rect === true && (
+              <Badge variant="outline" className="text-[11px]">
+                rect 矩形训练
+              </Badge>
+            )}
+            {data.training_config.pre_roi_domain_policy && (
+              <Badge variant="outline" className="text-[11px]">
+                ROI 策略：{data.training_config.pre_roi_domain_policy}
+              </Badge>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -631,6 +669,25 @@ export function CICDDetailPage() {
                         图 / <strong>{r.vlm_label_summary.accepted_boxes}</strong>{" "}
                         框（滤除 {r.vlm_label_summary.rejected_boxes}）
                       </div>
+                      {((r.vlm_label_summary.skipped_first_pass_boxes ?? 0) > 0 ||
+                        (r.vlm_label_summary.skipped_mined_images ?? 0) > 0 ||
+                        (r.vlm_label_summary.skipped_protected_images ?? 0) > 0) && (
+                        <div className="mt-0.5 text-[11px] text-muted-foreground">
+                          {[
+                            (r.vlm_label_summary.skipped_first_pass_boxes ?? 0) > 0
+                              ? `跳过一审否决 ${r.vlm_label_summary.skipped_first_pass_boxes} 框`
+                              : "",
+                            (r.vlm_label_summary.skipped_protected_images ?? 0) > 0
+                              ? `真值保护 ${r.vlm_label_summary.skipped_protected_images} 图`
+                              : "",
+                            (r.vlm_label_summary.skipped_mined_images ?? 0) > 0
+                              ? `冷却跳过 ${r.vlm_label_summary.skipped_mined_images} 图`
+                              : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </div>
+                      )}
                     </div>
                     <div>
                       <div className="text-muted-foreground">累积数据版本</div>
@@ -641,6 +698,25 @@ export function CICDDetailPage() {
                             ? `沉淀 ${r.dataset_summary.merged_images} 图`
                             : "—"}
                       </div>
+                      {((r.dataset_summary.p0_truncated_images ?? 0) > 0 ||
+                        (r.dataset_summary.dedup_dropped_boxes ?? 0) > 0 ||
+                        (r.dataset_summary.merged_fragment_boxes ?? 0) > 0) && (
+                        <div className="mt-0.5 text-[11px] text-muted-foreground">
+                          {[
+                            (r.dataset_summary.p0_truncated_images ?? 0) > 0
+                              ? `配额截断 ${r.dataset_summary.p0_truncated_images} 图`
+                              : "",
+                            (r.dataset_summary.dedup_dropped_boxes ?? 0) > 0
+                              ? `图内去重 ${r.dataset_summary.dedup_dropped_boxes} 框`
+                              : "",
+                            (r.dataset_summary.merged_fragment_boxes ?? 0) > 0
+                              ? `合并碎片 ${r.dataset_summary.merged_fragment_boxes}`
+                              : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </div>
+                      )}
                     </div>
                     <div>
                       <div className="text-muted-foreground">YOLO 训练指标</div>

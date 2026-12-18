@@ -5233,6 +5233,128 @@ class DomainGroupRunner:
 # 12. YOLORunner（模型仓库权重批量推理节点，复用 review_inference 的安全加载器）
 
 
+def _yolo_box_area_xyxy(box: Mapping[str, Any]) -> float:
+    w = max(0.0, float(box.get("x2", 0.0)) - float(box.get("x1", 0.0)))
+    h = max(0.0, float(box.get("y2", 0.0)) - float(box.get("y1", 0.0)))
+    return w * h
+
+
+def _yolo_box_iou_and_ioa_xyxy(a: Mapping[str, Any], b: Mapping[str, Any]) -> tuple[float, float]:
+    ix1 = max(float(a.get("x1", 0.0)), float(b.get("x1", 0.0)))
+    iy1 = max(float(a.get("y1", 0.0)), float(b.get("y1", 0.0)))
+    ix2 = min(float(a.get("x2", 0.0)), float(b.get("x2", 0.0)))
+    iy2 = min(float(a.get("y2", 0.0)), float(b.get("y2", 0.0)))
+    iw = ix2 - ix1
+    ih = iy2 - iy1
+    if iw <= 0.0 or ih <= 0.0:
+        return 0.0, 0.0
+    inter = iw * ih
+    area_a = _yolo_box_area_xyxy(a)
+    area_b = _yolo_box_area_xyxy(b)
+    if area_a <= 0.0 or area_b <= 0.0:
+        return 0.0, 0.0
+    union = area_a + area_b - inter
+    iou = inter / union if union > 0.0 else 0.0
+    ioa = inter / min(area_a, area_b)
+    return iou, ioa
+
+
+def _coerce_opt_bool(raw: Any) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
+def _should_dedup_end2end(use_end2end: bool, conf: float, params: Mapping[str, Any]) -> bool:
+    """Decide whether to apply class-agnostic NMS + containment suppression on YOLO outputs.
+
+    End-to-end YOLO26 heads (`nms=False`) suppress duplicates cleanly around standard thresholds,
+    but at low recall thresholds (< 0.25) multiple one-to-one queries often fire on the exact same
+    defect with slightly different classes or nested boxes.
+    """
+    explicit = _coerce_opt_bool(params.get("end2end_dedup"))
+    if explicit is not None:
+        return explicit
+    if not use_end2end:
+        return False
+    if _coerce_opt_bool(params.get("agnostic_nms")) is True:
+        return True
+    return conf < 0.25
+
+
+def _dedup_end2end_boxes(
+    boxes: list[dict[str, Any]],
+    masks_b64: list[str] | None = None,
+    *,
+    iou_thr: float = 0.45,
+    contain_thr: float = 0.80,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Class-agnostic NMS + high-containment (IoA >= contain_thr) suppression keeping masks aligned."""
+    if len(boxes) <= 1:
+        return list(boxes), list(masks_b64 or [])
+
+    eff_iou = iou_thr if 0.0 < iou_thr <= 1.0 else 0.45
+    eff_contain = contain_thr if 0.0 < contain_thr <= 1.0 else 0.0
+
+    order = sorted(
+        range(len(boxes)),
+        key=lambda i: (float(boxes[i].get("score", 0.0)), _yolo_box_area_xyxy(boxes[i])),
+        reverse=True,
+    )
+    kept_indices: list[int] = []
+    for idx in order:
+        cand = boxes[idx]
+        if _yolo_box_area_xyxy(cand) <= 0.0:
+            continue
+        suppressed = False
+        for kidx in kept_indices:
+            iou, ioa = _yolo_box_iou_and_ioa_xyxy(cand, boxes[kidx])
+            if iou >= eff_iou or (eff_contain > 0.0 and ioa >= eff_contain):
+                suppressed = True
+                break
+        if not suppressed:
+            kept_indices.append(idx)
+
+    kept_boxes = [boxes[i] for i in kept_indices]
+    src_masks = masks_b64 or []
+    kept_masks = (
+        [src_masks[i] if i < len(src_masks) else "" for i in kept_indices] if src_masks else []
+    )
+    return kept_boxes, kept_masks
+
+
+def _normalize_yolo_imgsz(raw: Any) -> int | list[int] | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        v = int(raw)
+        return v if v >= 32 else None
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.replace("x", ",").replace("X", ",").split(",") if p.strip()]
+        if len(parts) == 1:
+            with contextlib.suppress(ValueError):
+                v = int(float(parts[0]))
+                return v if v >= 32 else None
+        elif len(parts) == 2:
+            with contextlib.suppress(ValueError):
+                h, w = int(float(parts[0])), int(float(parts[1]))
+                if h >= 32 and w >= 32:
+                    return [h, w]
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        with contextlib.suppress(TypeError, ValueError):
+            h, w = int(raw[0]), int(raw[1])
+            if h >= 32 and w >= 32:
+                return [h, w]
+    return None
+
+
 class YOLORunner:
     """加载 TrainMaster 模型仓库中的 .pt 权重执行检测/分割推理，输出标准框与 max_conf 标量。"""
 
@@ -5301,9 +5423,12 @@ class YOLORunner:
         }
         if self.use_end2end:
             warm_kwargs["nms"] = False
-        imgsz = params.get("imgsz")
-        if imgsz:
+        imgsz = _normalize_yolo_imgsz(params.get("imgsz"))
+        if imgsz is not None:
             warm_kwargs["imgsz"] = imgsz
+        rect_flag = _coerce_opt_bool(params.get("rect"))
+        if rect_flag is not None:
+            warm_kwargs["rect"] = rect_flag
         self.model.predict(source=np.zeros((320, 320, 3), dtype=np.uint8), **warm_kwargs)
 
     def infer(
@@ -5336,9 +5461,12 @@ class YOLORunner:
         }
         if self.use_end2end:
             predict_kwargs["nms"] = False
-        imgsz = eff.get("imgsz")
-        if imgsz:
+        imgsz = _normalize_yolo_imgsz(eff.get("imgsz"))
+        if imgsz is not None:
             predict_kwargs["imgsz"] = imgsz
+        rect_flag = _coerce_opt_bool(eff.get("rect"))
+        if rect_flag is not None:
+            predict_kwargs["rect"] = rect_flag
         classes_filter = eff.get("classes")
         if isinstance(classes_filter, list) and classes_filter:
             predict_kwargs["classes"] = [int(c) for c in classes_filter]
@@ -5383,6 +5511,15 @@ class YOLORunner:
                         masks_b64.append(
                             base64.b64encode(png.tobytes()).decode("ascii") if ok_enc else ""
                         )
+
+        if _should_dedup_end2end(self.use_end2end, conf, eff):
+            contain_thr = _param_float(eff, "contain_thr", 0.80)
+            boxes, masks_b64 = _dedup_end2end_boxes(
+                boxes,
+                masks_b64 if masks_b64 else None,
+                iou_thr=iou,
+                contain_thr=contain_thr,
+            )
 
         max_conf = max((float(b["score"]) for b in boxes), default=0.0)
         res: dict[str, Any] = {

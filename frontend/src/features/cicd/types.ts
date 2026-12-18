@@ -41,6 +41,10 @@ export type PromotionStatus =
 
 export type AutomationMode = "auto" | "human_gate"
 export type InitStrategy = "base_finetune" | "chain_finetune" | "scratch"
+export type PreROIDomainPolicy =
+  | "align_yolo_original"
+  | "keep_template"
+  | "disable_roi_crop"
 
 export type OKPrefixSpec = {
   dataset_id: number
@@ -77,6 +81,9 @@ export type VLMRelabelConfig = {
   min_crop_px: number
   object_context: string
   disable_thinking: boolean
+  skip_first_pass_rejected?: boolean
+  skip_previously_mined?: boolean
+  allow_solo_gray_band?: boolean
 }
 
 export type DataSourceInput = {
@@ -89,10 +96,20 @@ export type DataSourceInput = {
 export type DataConfig = {
   baseline_data_version_id?: number | null
   baseline_sources?: DataSourceInput[]
+  freeze_baseline_val?: boolean
+  protect_baseline_annotations?: boolean
   include_p2_yolo_ok: boolean
   include_p3_ok_negatives: boolean
   p3_ok_max_per_round: number
+  p3_ok_pos_ratio?: number
+  max_p0_per_round?: number
+  baseline_repeat_weight?: number
+  skip_pseudo_augmentation?: boolean
   merge_iou_threshold: number
+  min_box_side_px?: number
+  min_box_area_px?: number
+  enable_granularity_filter?: boolean
+  fragment_merge_gap_px?: number
   split: SplitConfig
   scope: TrainingScope
   include_empty: boolean
@@ -106,6 +123,8 @@ export type TrainingConfig = {
   model_scale?: string
   template_id?: number | null
   params_override?: Record<string, unknown>
+  pre_roi_domain_policy?: PreROIDomainPolicy
+  sync_prelabel_imgsz?: boolean
 }
 
 export type RegressionGateConfig = {
@@ -132,6 +151,8 @@ export type EvalSourceInput = {
 
 export type EvaluationConfig = {
   enabled: boolean
+  disable_auto_baseline_eval?: boolean
+  auto_baseline_fallback?: boolean
   source: EvalSourceInput
   options: {
     conf?: number
@@ -180,14 +201,23 @@ export type VLMLabelSummary = {
   accepted_images: number
   new_images: number
   failed_images: number
+  skipped_first_pass_boxes?: number
+  skipped_protected_images?: number
+  skipped_mined_images?: number
+  skipped_solo_gray_images?: number
   class_counts: Record<string, number>
 }
 
 export type DatasetSummary = {
   merged_images: number
   p0_merged_images: number
+  p0_truncated_images?: number
   p2a_merged_images: number
   p3_ok_merged_images: number
+  skipped_protected_images?: number
+  dropped_tiny_boxes?: number
+  dedup_dropped_boxes?: number
+  merged_fragment_boxes?: number
   total_images: number
   train_count: number
   val_count: number

@@ -111,6 +111,13 @@ type VLMClassOverride struct {
 	DistinguishingTips string `json:"distinguishing_tips,omitempty"`
 }
 
+// Pre-ROI domain alignment policies for YOLO inference vs full-frame training.
+const (
+	PreROIDomainAlignYOLOOriginal = "align_yolo_original"
+	PreROIDomainKeepTemplate      = "keep_template"
+	PreROIDomainDisableCrop       = "disable_roi_crop"
+)
+
 // VLMRelabelConfig configures the post-triage VLM true-label classification step.
 type VLMRelabelConfig struct {
 	TargetBuckets         []string                    `json:"target_buckets"`  // default ["p0_leak"]
@@ -129,31 +136,87 @@ type VLMRelabelConfig struct {
 	MinCropPx             int                         `json:"min_crop_px"`          // default 140
 	ObjectContext         string                      `json:"object_context"`
 	DisableThinking       bool                        `json:"disable_thinking"`
+	SkipFirstPassRejected *bool                       `json:"skip_first_pass_rejected,omitempty"` // default true: skip boxes already rejected by first-pass VLM
+	SkipPreviouslyMined   *bool                       `json:"skip_previously_mined,omitempty"`    // default true: skip images already ingested in prior CI/CD rounds
+	AllowSoloGrayBand     bool                        `json:"allow_solo_gray_band,omitempty"`     // default false: demote solo YOLO gray-band to P1 in auto mode
+}
+
+// SkipFirstPassRejectedEnabled reports whether boxes rejected by a first-pass
+// VLM step (vlm_conflict / is_defect=false) are skipped during CI/CD second-pass classification.
+func (c VLMRelabelConfig) SkipFirstPassRejectedEnabled() bool {
+	return c.SkipFirstPassRejected == nil || *c.SkipFirstPassRejected
+}
+
+// SkipPreviouslyMinedEnabled reports whether images already ingested in prior
+// rounds are excluded from redundant VLM re-mining.
+func (c VLMRelabelConfig) SkipPreviouslyMinedEnabled() bool {
+	return c.SkipPreviouslyMined == nil || *c.SkipPreviouslyMined
 }
 
 // DataConfig configures how baseline datasets and newly mined review versions
 // combine into a frozen DataVersion each round.
 type DataConfig struct {
-	BaselineDataVersionID *int64                    `json:"baseline_data_version_id,omitempty"`
-	BaselineSources       []dataversion.SourceInput `json:"baseline_sources,omitempty"`
-	IncludeP2YoloOK       bool                      `json:"include_p2_yolo_ok"`
-	IncludeP3OKNegatives  bool                      `json:"include_p3_ok_negatives"`
-	P3OKMaxPerRound       int                       `json:"p3_ok_max_per_round"` // default 200 when IncludeP3OKNegatives is true
-	MergeIoUThreshold     float64                   `json:"merge_iou_threshold"` // default 0.50 for cross-round IoU dedup
-	Split                 dataversion.SplitConfig   `json:"split"`
-	Scope                 string                    `json:"scope"`         // default "annotated"
-	IncludeEmpty          bool                      `json:"include_empty"` // default true
-	IgnoreLabels          []string                  `json:"ignore_labels,omitempty"`
-	Augmentation          *dataversion.Augmentation `json:"augmentation,omitempty"`
+	BaselineDataVersionID      *int64                    `json:"baseline_data_version_id,omitempty"`
+	BaselineSources            []dataversion.SourceInput `json:"baseline_sources,omitempty"`
+	FreezeBaselineVal          *bool                     `json:"freeze_baseline_val,omitempty"`          // default true when BaselineDataVersionID is set
+	ProtectBaselineAnnotations *bool                     `json:"protect_baseline_annotations,omitempty"` // default true: protect human baseline annotations from mining overwrite
+	IncludeP2YoloOK            bool                      `json:"include_p2_yolo_ok"`
+	IncludeP3OKNegatives       bool                      `json:"include_p3_ok_negatives"`
+	P3OKMaxPerRound            int                       `json:"p3_ok_max_per_round"`       // default 200 when IncludeP3OKNegatives is true
+	P3OKPosRatio               float64                   `json:"p3_ok_pos_ratio,omitempty"` // >0 dynamically caps P3_OK by ceil(posCount * ratio)
+	MaxP0PerRound              int                       `json:"max_p0_per_round,omitempty"`
+	BaselineRepeatWeight       int                       `json:"baseline_repeat_weight,omitempty"`   // 1..5: oversample baseline human train images
+	SkipPseudoAugmentation     *bool                     `json:"skip_pseudo_augmentation,omitempty"` // default true: apply offline augmentation only to baseline human images
+	MergeIoUThreshold          float64                   `json:"merge_iou_threshold"`                // default 0.50 for cross-round & intra-image IoU dedup
+	MinBoxSidePx               int                       `json:"min_box_side_px,omitempty"`          // default 4
+	MinBoxAreaPx               int                       `json:"min_box_area_px,omitempty"`          // default 16
+	EnableGranularityFilter    *bool                     `json:"enable_granularity_filter,omitempty"`
+	FragmentMergeGapPx         int                       `json:"fragment_merge_gap_px,omitempty"` // default 12 when granularity filter enabled; <0 disables
+	Split                      dataversion.SplitConfig   `json:"split"`
+	Scope                      string                    `json:"scope"`         // default "annotated"
+	IncludeEmpty               bool                      `json:"include_empty"` // default true
+	IgnoreLabels               []string                  `json:"ignore_labels,omitempty"`
+	Augmentation               *dataversion.Augmentation `json:"augmentation,omitempty"`
+}
+
+func (c DataConfig) FreezeBaselineValEnabled() bool {
+	return c.BaselineDataVersionID != nil && *c.BaselineDataVersionID > 0 && (c.FreezeBaselineVal == nil || *c.FreezeBaselineVal)
+}
+
+func (c DataConfig) ProtectBaselineAnnotationsEnabled() bool {
+	return c.ProtectBaselineAnnotations == nil || *c.ProtectBaselineAnnotations
+}
+
+func (c DataConfig) SkipPseudoAugmentationEnabled() bool {
+	return c.SkipPseudoAugmentation == nil || *c.SkipPseudoAugmentation
+}
+
+func (c DataConfig) GranularityFilterEnabled() bool {
+	return c.EnableGranularityFilter == nil || *c.EnableGranularityFilter
 }
 
 // TrainingConfig configures per-round YOLO retraining.
 type TrainingConfig struct {
-	InitStrategy   string         `json:"init_strategy"` // base_finetune | chain_finetune | scratch
-	YOLOVersion    string         `json:"yolo_version,omitempty"`
-	ModelScale     string         `json:"model_scale,omitempty"`
-	TemplateID     *int64         `json:"template_id,omitempty"`
-	ParamsOverride map[string]any `json:"params_override,omitempty"`
+	InitStrategy       string         `json:"init_strategy"` // base_finetune | chain_finetune | scratch
+	YOLOVersion        string         `json:"yolo_version,omitempty"`
+	ModelScale         string         `json:"model_scale,omitempty"`
+	TemplateID         *int64         `json:"template_id,omitempty"`
+	ParamsOverride     map[string]any `json:"params_override,omitempty"`
+	PreROIDomainPolicy string         `json:"pre_roi_domain_policy,omitempty"` // align_yolo_original (default) | keep_template | disable_roi_crop
+	SyncPrelabelImgsz  *bool          `json:"sync_prelabel_imgsz,omitempty"`   // default true: sync training imgsz/rect onto prelabel YOLO node
+}
+
+func (c TrainingConfig) SyncPrelabelImgszEnabled() bool {
+	return c.SyncPrelabelImgsz == nil || *c.SyncPrelabelImgsz
+}
+
+func (c TrainingConfig) EffectivePreROIDomainPolicy() string {
+	switch c.PreROIDomainPolicy {
+	case PreROIDomainKeepTemplate, PreROIDomainDisableCrop, PreROIDomainAlignYOLOOriginal:
+		return c.PreROIDomainPolicy
+	default:
+		return PreROIDomainAlignYOLOOriginal
+	}
 }
 
 // RegressionGateConfig controls optional anti-regression rejection after evaluation.
@@ -168,10 +231,12 @@ type RegressionGateConfig struct {
 
 // EvaluationConfig configures optional golden evaluation & regression gating.
 type EvaluationConfig struct {
-	Enabled bool                    `json:"enabled"`
-	Source  evaluation.SourceInput  `json:"source"`
-	Options evaluation.OptionsInput `json:"options"`
-	Gate    RegressionGateConfig    `json:"gate"`
+	Enabled                 bool                    `json:"enabled"`
+	DisableAutoBaselineEval bool                    `json:"disable_auto_baseline_eval,omitempty"`
+	AutoBaselineFallback    bool                    `json:"auto_baseline_fallback,omitempty"`
+	Source                  evaluation.SourceInput  `json:"source"`
+	Options                 evaluation.OptionsInput `json:"options"`
+	Gate                    RegressionGateConfig    `json:"gate"`
 }
 
 // DeliveryConfig configures optional automatic ONNX delivery for promoted models.
@@ -222,26 +287,35 @@ type TriageSummary struct {
 }
 
 type VLMLabelSummary struct {
-	TargetImages   int            `json:"target_images"`
-	InputBoxes     int            `json:"input_boxes"`
-	AcceptedBoxes  int            `json:"accepted_boxes"`
-	RejectedBoxes  int            `json:"rejected_boxes"`
-	AcceptedImages int            `json:"accepted_images"`
-	NewImages      int            `json:"new_images"`
-	FailedImages   int            `json:"failed_images"`
-	ClassCounts    map[string]int `json:"class_counts"`
+	TargetImages           int            `json:"target_images"`
+	InputBoxes             int            `json:"input_boxes"`
+	AcceptedBoxes          int            `json:"accepted_boxes"`
+	RejectedBoxes          int            `json:"rejected_boxes"`
+	AcceptedImages         int            `json:"accepted_images"`
+	NewImages              int            `json:"new_images"`
+	FailedImages           int            `json:"failed_images"`
+	SkippedFirstPassBoxes  int            `json:"skipped_first_pass_boxes,omitempty"`
+	SkippedProtectedImages int            `json:"skipped_protected_images,omitempty"`
+	SkippedMinedImages     int            `json:"skipped_mined_images,omitempty"`
+	SkippedSoloGrayImages  int            `json:"skipped_solo_gray_images,omitempty"`
+	ClassCounts            map[string]int `json:"class_counts"`
 }
 
 type DatasetSummary struct {
-	MergedImages      int `json:"merged_images"`
-	P0MergedImages    int `json:"p0_merged_images"`
-	P2aMergedImages   int `json:"p2a_merged_images"`
-	P3OKMergedImages  int `json:"p3_ok_merged_images"`
-	TotalImages       int `json:"total_images"`
-	TrainCount        int `json:"train_count"`
-	ValCount          int `json:"val_count"`
-	TestCount         int `json:"test_count"`
-	DataVersionNumber int `json:"data_version_number"`
+	MergedImages           int `json:"merged_images"`
+	P0MergedImages         int `json:"p0_merged_images"`
+	P0TruncatedImages      int `json:"p0_truncated_images,omitempty"`
+	P2aMergedImages        int `json:"p2a_merged_images"`
+	P3OKMergedImages       int `json:"p3_ok_merged_images"`
+	SkippedProtectedImages int `json:"skipped_protected_images,omitempty"`
+	DroppedTinyBoxes       int `json:"dropped_tiny_boxes,omitempty"`
+	DedupDroppedBoxes      int `json:"dedup_dropped_boxes,omitempty"`
+	MergedFragmentBoxes    int `json:"merged_fragment_boxes,omitempty"`
+	TotalImages            int `json:"total_images"`
+	TrainCount             int `json:"train_count"`
+	ValCount               int `json:"val_count"`
+	TestCount              int `json:"test_count"`
+	DataVersionNumber      int `json:"data_version_number"`
 }
 
 type TrainingSummary struct {

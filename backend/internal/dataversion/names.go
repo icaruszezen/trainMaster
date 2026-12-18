@@ -82,6 +82,13 @@ func (n *pathNamer) copyStem(orig string, k int) string {
 	return n.assign(strings.TrimSuffix(orig, path.Ext(orig)) + "-aug" + strconv.Itoa(k))
 }
 
+// repeatPath assigns a distinct version path for resampled repeat copy k of
+// the original stored at orig: next to it, <stem>-rep<k><ext>.
+func (n *pathNamer) repeatPath(orig string, k int) string {
+	ext := path.Ext(orig)
+	return n.assign(strings.TrimSuffix(orig, ext)+"-rep"+strconv.Itoa(k)) + ext
+}
+
 // labelFileLines renders the objects of an image of width x height pixels (in
 // the class list, clipped) as Ultralytics label lines "class cx cy w h",
 // normalized, 6 decimals. A negative sample has an empty file.

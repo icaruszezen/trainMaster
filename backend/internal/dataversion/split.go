@@ -352,6 +352,35 @@ func splitImages(items []splitItem, cfg SplitConfig) []splitAssignment {
 	return out
 }
 
+// pinnedSplitKey uniquely identifies a baseline original image by (dataset_id, rel_path).
+type pinnedSplitKey struct {
+	DatasetID int64
+	RelPath   string
+}
+
+// splitImagesWithPinned preserves the exact split assignment (train/val/test)
+// of every image present in pinned, and routes all non-pinned images (e.g. newly
+// mined CI/CD pseudo-labeled samples) 100% into SplitTrain so validation metrics
+// remain strictly pure and comparable across rounds.
+func splitImagesWithPinned(items []splitItem, cfg SplitConfig, pinned map[pinnedSplitKey]splitAssignment) []splitAssignment {
+	if len(pinned) == 0 {
+		return splitImages(items, cfg)
+	}
+	out := make([]splitAssignment, len(items))
+	for i, it := range items {
+		if a, ok := pinned[pinnedSplitKey{DatasetID: it.DatasetID, RelPath: it.RelPath}]; ok {
+			by := a.By
+			if by != SplitByFolder {
+				by = SplitByRatio
+			}
+			out[i] = splitAssignment{Split: a.Split, By: by}
+		} else {
+			out[i] = splitAssignment{Split: SplitTrain, By: SplitByRatio}
+		}
+	}
+	return out
+}
+
 // splitCounts counts the assignments per split.
 func splitCounts(as []splitAssignment) SplitCounts {
 	var c SplitCounts

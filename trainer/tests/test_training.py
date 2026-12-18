@@ -1068,3 +1068,32 @@ def test_cache_manager_virtiofs_copy_immutability_stale_tmp_and_toctou_disk_rech
         wait_until(lambda: run.worker.tasks_run == 1)
     assert "训练节点磁盘空间不足" in job["error"]
     assert [r for r in platform.requests if r["path"].endswith(f"/{job_id}/dataset")] == []
+
+
+def test_build_train_kwargs_rect_training_disables_conflicting_multi_scale() -> None:
+    spec_rect = training.TrainingSpec(
+        init_mode="finetune",
+        data_yaml="/tmp/data.yaml",
+        project_dir="/tmp/runs",
+        base_weights="/tmp/base.pt",
+        params={"imgsz": [640, 1280], "rect": True, "multi_scale": 0.25, "epochs": 30},
+    )
+    kw = training._build_train_kwargs(
+        spec_rect, {"imgsz": 640, "rect": False, "multi_scale": 0.0, "epochs": 100}
+    )
+    assert kw["rect"] is True
+    assert kw["imgsz"] == [640, 1280]
+    assert kw["multi_scale"] == 0.0
+
+    spec_square = training.TrainingSpec(
+        init_mode="finetune",
+        data_yaml="/tmp/data.yaml",
+        project_dir="/tmp/runs",
+        base_weights="/tmp/base.pt",
+        params={"imgsz": 640, "rect": False, "multi_scale": 0.25},
+    )
+    kw_sq = training._build_train_kwargs(
+        spec_square, {"imgsz": 640, "rect": False, "multi_scale": 0.0}
+    )
+    assert kw_sq["rect"] is False
+    assert kw_sq["multi_scale"] == 0.25

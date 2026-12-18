@@ -2,11 +2,14 @@ package cicd
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/dataset"
 	"github.com/icaruszezen/trainmaster/backend/internal/dataversion"
+	"github.com/icaruszezen/trainmaster/backend/internal/evaluation"
 	"github.com/icaruszezen/trainmaster/backend/internal/pipeline"
+	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 )
 
 func TestDeviceNormalization(t *testing.T) {
@@ -190,5 +193,226 @@ func TestIsEmptyDeviceParamAndValidVOCFilter(t *testing.T) {
 	})
 	if len(filtered) != 1 || filtered[0].Name != "KeShang" {
 		t.Fatalf("unexpected filtered VOC boxes: %+v", filtered)
+	}
+}
+
+func TestExtractVLMObjectContextFromBuiltinPlaneGraph(t *testing.T) {
+	var planeGraph pipeline.Graph
+	for _, spec := range pipeline.BuiltinTemplateSpecs() {
+		if spec.Key == "builtin_yolo_leak_triage_plane" {
+			planeGraph = spec.Graph
+			break
+		}
+	}
+	if len(planeGraph.Nodes) == 0 {
+		t.Fatalf("builtin_yolo_leak_triage_plane template not found")
+	}
+	ctx := ExtractVLMObjectContextFromGraph(planeGraph)
+	if ctx == "" || ctx != strings.TrimSpace(prelabel.PlaneMultiModalVLMContext) {
+		t.Fatalf("expected PlaneMultiModalVLMContext inherited from template graph, got %q", ctx)
+	}
+	if empty := ExtractVLMObjectContextFromGraph(pipeline.Graph{}); empty != "" {
+		t.Fatalf("expected empty context for empty graph, got %q", empty)
+	}
+}
+
+func TestSanitizeAndDeduplicateVOCBoxes(t *testing.T) {
+	scaleBounds := map[string]prelabel.ClassScaleStats{
+		"KeShang": {
+			ClassName:  "KeShang",
+			Count:      20,
+			P10MinSide: 24,
+			P10Area:    600,
+			P90MaxSide: 90,
+		},
+	}
+	boxes := []ScoredVOCBox{
+		// Degenerate tiny 2x2 noise -> dropped
+		{Obj: dataset.AnnotationObject{Name: "KeShang", Xmin: 1, Ymin: 1, Xmax: 3, Ymax: 3}, Score: 0.9},
+		// Extreme micro-fragment (5x5=25 < 600*0.15=90 and maxSide 5 < 24*0.35=8.4) -> dropped by scale bound
+		{Obj: dataset.AnnotationObject{Name: "KeShang", Xmin: 10, Ymin: 10, Xmax: 15, Ymax: 15}, Score: 0.85},
+		// Two adjacent same-class fragments (gap = 6px <= 12px) -> clustered into one unified box [100,100,146,130]
+		{Obj: dataset.AnnotationObject{Name: "KeShang", Xmin: 100, Ymin: 100, Xmax: 120, Ymax: 130}, Score: 0.80},
+		{Obj: dataset.AnnotationObject{Name: "KeShang", Xmin: 126, Ymin: 102, Xmax: 146, Ymax: 128}, Score: 0.88},
+		// Cross-class overlapping duplicate on top of the clustered KeShang box -> suppressed by IoU/IoA
+		{Obj: dataset.AnnotationObject{Name: "Zang", Xmin: 105, Ymin: 102, Xmax: 142, Ymax: 128}, Score: 0.72},
+		// Tightly nested box inside a larger defect (IoA = 1.0 >= 0.80) -> suppressed
+		{Obj: dataset.AnnotationObject{Name: "MaDian", Xmin: 200, Ymin: 200, Xmax: 260, Ymax: 260}, Score: 0.91},
+		{Obj: dataset.AnnotationObject{Name: "LieWen", Xmin: 220, Ymin: 220, Xmax: 240, Ymax: 240}, Score: 0.65},
+	}
+	kept, droppedTiny, dedupDropped, mergedFrags := SanitizeAndDeduplicateVOCBoxes(boxes, VOCSanitizeOptions{
+		IoUThreshold:     0.50,
+		ContainThreshold: 0.80,
+		MinBoxSidePx:     4,
+		MinBoxAreaPx:     16,
+		ClusterGapPx:     12,
+		ClassScaleBounds: scaleBounds,
+	})
+	if droppedTiny != 2 {
+		t.Fatalf("expected droppedTiny=2, got %d", droppedTiny)
+	}
+	if mergedFrags != 1 {
+		t.Fatalf("expected mergedFrags=1, got %d", mergedFrags)
+	}
+	if dedupDropped != 2 {
+		t.Fatalf("expected dedupDropped=2 (cross-class overlap + nested box), got %d", dedupDropped)
+	}
+	if len(kept) != 2 {
+		t.Fatalf("expected 2 clean kept boxes, got %d: %+v", len(kept), kept)
+	}
+	if kept[0].Name != "MaDian" || kept[1].Name != "KeShang" || kept[1].Xmin != 100 || kept[1].Xmax != 146 {
+		t.Fatalf("unexpected cleaned boxes: %+v", kept)
+	}
+}
+
+func TestDynamicP3OKCapAndAutoBaselineEvaluation(t *testing.T) {
+	if got := ComputeDynamicP3OKCap(50, 200, 0); got != 200 {
+		t.Fatalf("ratio=0 expected fixed 200, got %d", got)
+	}
+	if got := ComputeDynamicP3OKCap(0, 200, 1.5); got != 0 {
+		t.Fatalf("posCount=0 with ratio>0 must return 0, got %d", got)
+	}
+	if got := ComputeDynamicP3OKCap(30, 200, 1.5); got != 45 {
+		t.Fatalf("30 * 1.5 expected 45, got %d", got)
+	}
+	if got := ComputeDynamicP3OKCap(500, 200, 1.0); got != 200 {
+		t.Fatalf("expected cap bounded by fixedMax 200, got %d", got)
+	}
+
+	baseID := int64(42)
+	evalCfg, loopCfg := ApplyAutoBaselineEvaluation(EvaluationConfig{}, LoopConfig{}, &baseID, 120)
+	if !evalCfg.Enabled || !evalCfg.AutoBaselineFallback || !evalCfg.Gate.Enabled ||
+		evalCfg.Source.Type != evaluation.SourceDataVersion || evalCfg.Source.DataVersionID != 42 ||
+		!slices.Equal(evalCfg.Source.Splits, []string{dataversion.SplitVal}) ||
+		loopCfg.PatienceRounds != 2 {
+		t.Fatalf("unexpected auto baseline eval fallback: eval=%+v loop=%+v", evalCfg, loopCfg)
+	}
+
+	// Explicit opt-out disables fallback.
+	evalOff, loopOff := ApplyAutoBaselineEvaluation(EvaluationConfig{DisableAutoBaselineEval: true}, LoopConfig{}, &baseID, 120)
+	if evalOff.Enabled || evalOff.AutoBaselineFallback || loopOff.PatienceRounds != 0 {
+		t.Fatalf("expected DisableAutoBaselineEval to prevent fallback: eval=%+v loop=%+v", evalOff, loopOff)
+	}
+
+	// Zero val count or nil baseline leaves evaluation disabled.
+	evalZero, _ := ApplyAutoBaselineEvaluation(EvaluationConfig{}, LoopConfig{}, &baseID, 0)
+	if evalZero.Enabled {
+		t.Fatalf("expected valCount=0 not to activate auto baseline eval")
+	}
+}
+
+func TestApplyCICDPipelineGuardsOnPlaneTemplate(t *testing.T) {
+	var planeGraph pipeline.Graph
+	for _, spec := range pipeline.BuiltinTemplateSpecs() {
+		if spec.Key == "builtin_yolo_leak_triage_plane" {
+			planeGraph = spec.Graph
+			break
+		}
+	}
+	swapped, _, err := SwapYOLOModelInGraph(planeGraph, nil, 9, "v9")
+	if err != nil {
+		t.Fatalf("SwapYOLOModelInGraph: %v", err)
+	}
+	val := pipeline.ValidateGraph(swapped)
+	if !val.Valid || !val.PrelabelCompatible {
+		t.Fatalf("plane template failed validation: %+v", val.Prelabel.Reasons)
+	}
+
+	rectTrue := true
+	guarded := ApplyCICDPipelineGuards(val.Prelabel.Steps, CICDPipelineGuardOptions{
+		AutomationMode:     AutomationAuto,
+		AllowSoloGrayBand:  false,
+		TriageDedupIoU:     0.50,
+		PreROIDomainPolicy: PreROIDomainAlignYOLOOriginal,
+		SyncPrelabelImgsz:  true,
+		TrainImgsz:         []int{640, 1280},
+		TrainRect:          &rectTrue,
+	})
+
+	var sawYOLO, sawDINO, sawMerge bool
+	for _, st := range guarded {
+		switch st.Model {
+		case prelabel.ModelYOLO:
+			sawYOLO = true
+			if st.ImageSourceStep != nil {
+				t.Fatalf("align_yolo_original must clear yolo ImageSourceStep, got %d", *st.ImageSourceStep)
+			}
+			if st.Params["solo_gray_band_to_p1"] != true {
+				t.Fatalf("expected solo_gray_band_to_p1=true on YOLO step in auto mode")
+			}
+			if sz, ok := st.Params["imgsz"].([]int); !ok || !slices.Equal(sz, []int{640, 1280}) {
+				t.Fatalf("expected synced imgsz=[640,1280], got %#v", st.Params["imgsz"])
+			}
+			if st.Params["rect"] != true {
+				t.Fatalf("expected synced rect=true on YOLO step, got %#v", st.Params["rect"])
+			}
+		case prelabel.ModelDINOv2:
+			sawDINO = true
+			// align_yolo_original MUST preserve pre_roi for DINOv2 anomaly detection!
+			if st.ImageSourceStep == nil {
+				t.Fatalf("align_yolo_original must preserve pre_roi ImageSourceStep on dino_c")
+			}
+		case prelabel.ModelResultMerge:
+			sawMerge = true
+			if st.Params["solo_gray_band_to_p1"] != true {
+				t.Fatalf("expected solo_gray_band_to_p1=true on merge_final in auto mode")
+			}
+			if st.Params["iou_threshold"] != 0.50 {
+				t.Fatalf("expected iou_threshold=0.50 on triage merge_final, got %#v", st.Params["iou_threshold"])
+			}
+		}
+	}
+	if !sawYOLO || !sawDINO || !sawMerge {
+		t.Fatalf("missing expected plane steps: yolo=%v dino=%v merge=%v", sawYOLO, sawDINO, sawMerge)
+	}
+
+	// keep_template preserves yolo ImageSourceStep; disable_roi_crop clears both yolo and dino_c.
+	kept := ApplyCICDPipelineGuards(val.Prelabel.Steps, CICDPipelineGuardOptions{
+		AutomationMode:     AutomationHumanGate,
+		PreROIDomainPolicy: PreROIDomainKeepTemplate,
+	})
+	for _, st := range kept {
+		if st.Model == prelabel.ModelYOLO {
+			if st.ImageSourceStep == nil {
+				t.Fatalf("keep_template should preserve pre_roi ImageSourceStep on yolo_1")
+			}
+			if st.Params["solo_gray_band_to_p1"] == true {
+				t.Fatalf("human_gate should not force solo_gray_band_to_p1")
+			}
+		}
+	}
+	disabledCrop := ApplyCICDPipelineGuards(val.Prelabel.Steps, CICDPipelineGuardOptions{
+		AutomationMode:     AutomationAuto,
+		PreROIDomainPolicy: PreROIDomainDisableCrop,
+	})
+	for _, st := range disabledCrop {
+		if (st.Model == prelabel.ModelYOLO || st.Model == prelabel.ModelDINOv2) && st.ImageSourceStep != nil {
+			t.Fatalf("disable_roi_crop must clear pre_roi ImageSourceStep on %s", st.Model)
+		}
+	}
+}
+
+func TestCountTargetCandidatesHonorsStageBFilters(t *testing.T) {
+	snaps := []prelabel.JobBucketImageSnapshot{
+		// 1: First-pass VLM rejected (drop_rejected=false -> Rejected=false, ReviewStatus=vlm_conflict)
+		{ImageID: 1, TriageBucket: prelabel.TriageBucketP0Leak, Boxes: []prelabel.Box{
+			{X1: 10, Y1: 10, X2: 50, Y2: 50, Score: 0.7, ReviewStatus: prelabel.ReviewStatusVLMConflict, VLM: &prelabel.VLMBoxVerdict{IsDefect: false}},
+		}},
+		// 2: Excluded (protected baseline or previously mined)
+		{ImageID: 2, TriageBucket: prelabel.TriageBucketP0Leak, Boxes: []prelabel.Box{
+			{X1: 10, Y1: 10, X2: 50, Y2: 50, Score: 0.8, SourceModel: prelabel.ModelDINOv2},
+		}},
+		// 3: Solo YOLO gray-band < 0.25
+		{ImageID: 3, TriageBucket: prelabel.TriageBucketP0Leak, Boxes: []prelabel.Box{
+			{X1: 10, Y1: 10, X2: 50, Y2: 50, Score: 0.12, SourceModel: prelabel.ModelYOLO},
+		}},
+		// 4: Genuine heterogeneous P0 leak candidate
+		{ImageID: 4, TriageBucket: prelabel.TriageBucketP0Leak, Boxes: []prelabel.Box{
+			{X1: 10, Y1: 10, X2: 50, Y2: 50, Score: 0.75, SourceModel: prelabel.ModelDINOv2},
+		}},
+	}
+	got := countTargetCandidates(snaps, []string{prelabel.TriageBucketP0Leak}, true, map[int64]bool{2: true}, true)
+	if got != 1 {
+		t.Fatalf("expected only image 4 to pass all Stage-B filters, got %d", got)
 	}
 }

@@ -220,12 +220,17 @@ func (s *Service) execClassProfiling(ctx context.Context, p Pipeline, r Round) {
 			}
 			if len(missingWithData) > 0 {
 				disableThinking := p.VLMRelabelConfig.DisableThinking
+				objCtx := strings.TrimSpace(p.VLMRelabelConfig.ObjectContext)
+				if objCtx == "" {
+					objCtx = ExtractVLMObjectContextFromGraph(p.PipelineGraph)
+				}
 				_, serr := s.prelabel.SummarizeProjectClassProfiles(ctx, prelabel.SummarizeClassProfilesInput{
 					ProjectID:       p.ProjectID,
 					ClassNames:      missingWithData,
+					SourceScopes:    BuildClassProfileSourceScopes(p.DataConfig.BaselineSources),
 					VLMPresetID:     p.VLMRelabelConfig.VLMPresetID,
 					SamplesPerClass: p.VLMRelabelConfig.SamplesPerClass,
-					ObjectContext:   p.VLMRelabelConfig.ObjectContext,
+					ObjectContext:   objCtx,
 					OnlyMissing:     true,
 					DisableThinking: &disableThinking,
 				})
@@ -350,6 +355,16 @@ func (s *Service) execPrelabeling(ctx context.Context, p Pipeline, r Round) {
 		}
 		projID := p.ProjectID
 		preferSvc := false
+		trainImgsz, trainRect := s.resolveEffectiveTrainingImgszAndRect(ctx, p.TrainingConfig)
+		guardedSteps := ApplyCICDPipelineGuards(val.Prelabel.Steps, CICDPipelineGuardOptions{
+			AutomationMode:     p.LoopConfig.AutomationMode,
+			AllowSoloGrayBand:  p.VLMRelabelConfig.AllowSoloGrayBand,
+			TriageDedupIoU:     p.DataConfig.MergeIoUThreshold,
+			PreROIDomainPolicy: p.TrainingConfig.EffectivePreROIDomainPolicy(),
+			SyncPrelabelImgsz:  p.TrainingConfig.SyncPrelabelImgszEnabled(),
+			TrainImgsz:         trainImgsz,
+			TrainRect:          trainRect,
+		})
 		job, err := s.prelabel.CreateJob(ctx, prelabel.CreateJobInput{
 			Name:                 fmt.Sprintf("[CI/CD #%d · 第%d轮] %s", p.ID, r.RoundNo, p.Name),
 			Description:          fmt.Sprintf("模型 CI/CD #%d 第 %d 轮 AI 流水线挖掘（输入模型 #%d）", p.ID, r.RoundNo, modelID),
@@ -357,7 +372,7 @@ func (s *Service) execPrelabeling(ctx context.Context, p Pipeline, r Round) {
 			PresetKey:            "cicd_pipeline",
 			PipelineTemplateID:   p.PipelineTemplateID,
 			PipelineTemplateName: p.PipelineTemplateName,
-			Pipeline:             val.Prelabel.Steps,
+			Pipeline:             guardedSteps,
 			DatasetIDs:           p.MiningDatasetIDs,
 			OKDatasetIDs:         p.OKSelection.OKDatasetIDs,
 			OKImageIDs:           p.OKSelection.OKImageIDs,
@@ -411,10 +426,29 @@ func (s *Service) execPrelabeling(ctx context.Context, p Pipeline, r Round) {
 			SET triage_summary = $2::jsonb, review_id = coalesce($3, review_id), updated_at = now()
 			WHERE id = $1 AND status = 'running'`, r.ID, triageJSON, revID)
 
-		// Check if any candidate images match target buckets with active boxes.
-		targetCount := countTargetCandidates(snaps, p.VLMRelabelConfig.TargetBuckets)
+		// Check if any candidate images match target buckets with eligible active boxes.
+		excludeImgIDs := map[int64]bool{}
+		if p.DataConfig.ProtectBaselineAnnotationsEnabled() {
+			protIDs, _ := s.loadProtectedBaselineImages(ctx, p.DataConfig)
+			for iid := range protIDs {
+				excludeImgIDs[iid] = true
+			}
+		}
+		if p.VLMRelabelConfig.SkipPreviouslyMinedEnabled() && r.RoundNo > 1 {
+			for iid := range s.loadPriorMinedImageIDs(ctx, p.ID, r.RoundNo) {
+				excludeImgIDs[iid] = true
+			}
+		}
+		skipSoloGray := p.LoopConfig.AutomationMode == AutomationAuto && !p.VLMRelabelConfig.AllowSoloGrayBand
+		targetCount := countTargetCandidates(
+			snaps,
+			p.VLMRelabelConfig.TargetBuckets,
+			p.VLMRelabelConfig.SkipFirstPassRejectedEnabled(),
+			excludeImgIDs,
+			skipSoloGray,
+		)
 		if targetCount == 0 {
-			s.markRoundConverged(ctx, p.ID, r.ID, fmt.Sprintf("第 %d 轮 AI 流水线未挖掘出新的目标漏检框（P0=0），迭代自动收敛", r.RoundNo))
+			s.markRoundConverged(ctx, p.ID, r.ID, fmt.Sprintf("第 %d 轮 AI 流水线未挖掘出新的有效目标漏检框（P0=0），迭代自动收敛", r.RoundNo))
 			return
 		}
 		if s.setRoundStage(ctx, p.ID, r.ID, StageVLMLabeling) {
@@ -429,7 +463,8 @@ func (s *Service) execVLMLabeling(ctx context.Context, p Pipeline, r Round) {
 		return
 	}
 
-	// Build enriched class semantic definitions from project_class_profiles + pipeline overrides.
+	// Build enriched class semantic definitions from project_class_profiles + pipeline overrides
+	// + baseline human annotation scale guidance.
 	profiles, _ := s.projects.ListClassProfiles(ctx, p.ProjectID)
 	profByName := map[string]struct {
 		display, desc, tips string
@@ -440,6 +475,15 @@ func (s *Service) execVLMLabeling(ctx context.Context, p Pipeline, r Round) {
 			desc:    prof.VisualDescription,
 			tips:    prof.DistinguishingTips,
 		}
+	}
+	var scaleStats map[string]prelabel.ClassScaleStats
+	if s.prelabel != nil && len(p.DataConfig.BaselineSources) > 0 {
+		scaleStats, _ = s.prelabel.ComputeClassScaleStats(
+			ctx,
+			p.ProjectID,
+			p.VLMRelabelConfig.EnabledClasses,
+			BuildClassProfileSourceScopes(p.DataConfig.BaselineSources),
+		)
 	}
 	classDefs := make([]prelabel.ClassSemanticDef, 0, len(p.VLMRelabelConfig.EnabledClasses))
 	for _, cn := range p.VLMRelabelConfig.EnabledClasses {
@@ -460,25 +504,64 @@ func (s *Service) execVLMLabeling(ctx context.Context, p Pipeline, r Round) {
 				def.DistinguishingTips = strings.TrimSpace(ov.DistinguishingTips)
 			}
 		}
+		if st, ok := scaleStats[cn]; ok && st.ScaleSummary != "" {
+			def.ScaleGuidance = st.ScaleSummary
+		}
 		classDefs = append(classDefs, def)
 	}
 
+	objCtx := strings.TrimSpace(p.VLMRelabelConfig.ObjectContext)
+	if objCtx == "" {
+		objCtx = ExtractVLMObjectContextFromGraph(p.PipelineGraph)
+	}
+
+	// Build excluded image IDs for baseline human GT protection and prior-round mined cooldown.
+	protectedIDs := map[int64]bool{}
+	if p.DataConfig.ProtectBaselineAnnotationsEnabled() {
+		protectedIDs, _ = s.loadProtectedBaselineImages(ctx, p.DataConfig)
+	}
+	priorMinedIDs := map[int64]bool{}
+	if r.RoundNo > 1 {
+		priorMinedIDs = s.loadPriorMinedImageIDs(ctx, p.ID, r.RoundNo)
+	}
+	excludeIDs := make([]int64, 0, len(protectedIDs)+len(priorMinedIDs))
+	excludeSeen := map[int64]bool{}
+	for iid := range protectedIDs {
+		if iid > 0 && !excludeSeen[iid] {
+			excludeSeen[iid] = true
+			excludeIDs = append(excludeIDs, iid)
+		}
+	}
+	if p.VLMRelabelConfig.SkipPreviouslyMinedEnabled() {
+		for iid := range priorMinedIDs {
+			if iid > 0 && !excludeSeen[iid] {
+				excludeSeen[iid] = true
+				excludeIDs = append(excludeIDs, iid)
+			}
+		}
+	}
+
+	skipFirstPass := p.VLMRelabelConfig.SkipFirstPassRejectedEnabled()
+	skipSoloGray := p.LoopConfig.AutomationMode == AutomationAuto && !p.VLMRelabelConfig.AllowSoloGrayBand
 	clsRes, err := s.prelabel.ClassifyJobTargets(ctx, prelabel.ClassifyJobTargetsInput{
-		JobID:              *r.PrelabelJobID,
-		TargetBuckets:      p.VLMRelabelConfig.TargetBuckets,
-		Classes:            classDefs,
-		VLMPresetID:        p.VLMRelabelConfig.VLMPresetID,
-		CloudPresetID:      p.VLMRelabelConfig.CloudPresetID,
-		CloudMode:          p.VLMRelabelConfig.CloudMode,
-		CloudConfThreshold: p.VLMRelabelConfig.CloudConfThreshold,
-		MinConfidence:      p.VLMRelabelConfig.MinConfidence,
-		Votes:              p.VLMRelabelConfig.Votes,
-		Workers:            p.VLMRelabelConfig.Workers,
-		CropExpand:         p.VLMRelabelConfig.CropExpand,
-		MinCropPx:          p.VLMRelabelConfig.MinCropPx,
-		ObjectContext:      p.VLMRelabelConfig.ObjectContext,
-		DisableThinking:    p.VLMRelabelConfig.DisableThinking,
-		PanelPrefix:        fmt.Sprintf("cicd_%d_r%d", p.ID, r.RoundNo),
+		JobID:                 *r.PrelabelJobID,
+		TargetBuckets:         p.VLMRelabelConfig.TargetBuckets,
+		Classes:               classDefs,
+		VLMPresetID:           p.VLMRelabelConfig.VLMPresetID,
+		CloudPresetID:         p.VLMRelabelConfig.CloudPresetID,
+		CloudMode:             p.VLMRelabelConfig.CloudMode,
+		CloudConfThreshold:    p.VLMRelabelConfig.CloudConfThreshold,
+		MinConfidence:         p.VLMRelabelConfig.MinConfidence,
+		Votes:                 p.VLMRelabelConfig.Votes,
+		Workers:               p.VLMRelabelConfig.Workers,
+		CropExpand:            p.VLMRelabelConfig.CropExpand,
+		MinCropPx:             p.VLMRelabelConfig.MinCropPx,
+		ObjectContext:         objCtx,
+		DisableThinking:       p.VLMRelabelConfig.DisableThinking,
+		PanelPrefix:           fmt.Sprintf("cicd_%d_r%d", p.ID, r.RoundNo),
+		SkipFirstPassRejected: &skipFirstPass,
+		ExcludeImageIDs:       excludeIDs,
+		SkipSoloGrayBand:      skipSoloGray,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -619,14 +702,23 @@ func (s *Service) execVLMLabeling(ctx context.Context, p Pipeline, r Round) {
 	}
 
 	vlmSummary := VLMLabelSummary{
-		TargetImages:   clsRes.TargetImages,
-		InputBoxes:     clsRes.InputBoxes,
-		AcceptedBoxes:  clsRes.AcceptedBoxes,
-		RejectedBoxes:  clsRes.RejectedBoxes,
-		AcceptedImages: clsRes.AcceptedImages,
-		NewImages:      newImagesCount,
-		FailedImages:   clsRes.FailedImages,
-		ClassCounts:    clsRes.ClassCounts,
+		TargetImages:          clsRes.TargetImages,
+		InputBoxes:            clsRes.InputBoxes,
+		AcceptedBoxes:         clsRes.AcceptedBoxes,
+		RejectedBoxes:         clsRes.RejectedBoxes,
+		AcceptedImages:        clsRes.AcceptedImages,
+		NewImages:             newImagesCount,
+		FailedImages:          clsRes.FailedImages,
+		SkippedFirstPassBoxes: clsRes.SkippedFirstPassBoxes,
+		SkippedSoloGrayImages: clsRes.SkippedSoloGrayImages,
+		ClassCounts:           clsRes.ClassCounts,
+	}
+	for _, eid := range clsRes.SkippedExcludedImageIDs {
+		if protectedIDs[eid] {
+			vlmSummary.SkippedProtectedImages++
+		} else {
+			vlmSummary.SkippedMinedImages++
+		}
 	}
 	vlmSumJSON, _ := json.Marshal(vlmSummary)
 	_, _ = s.db.Exec(ctx, `UPDATE cicd_rounds SET vlm_label_summary = $2::jsonb, updated_at = now() WHERE id = $1 AND status = 'running'`, r.ID, vlmSumJSON)
@@ -686,81 +778,224 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 		reviewBoxMap = rm
 	}
 
+	// Load protected baseline human-annotated images so mining never overwrites ground truth.
+	var protectedByDatasetRel map[int64]map[string]bool
+	if p.DataConfig.ProtectBaselineAnnotationsEnabled() {
+		_, protectedByDatasetRel = s.loadProtectedBaselineImages(ctx, p.DataConfig)
+	}
+	isProtectedImage := func(did int64, rel string) bool {
+		return protectedByDatasetRel[did] != nil && protectedByDatasetRel[did][rel]
+	}
+
+	// Build ingest-time VOC sanitization & granularity alignment options.
+	var classScaleBounds map[string]prelabel.ClassScaleStats
+	if p.DataConfig.GranularityFilterEnabled() && s.prelabel != nil && len(p.DataConfig.BaselineSources) > 0 {
+		classScaleBounds, _ = s.prelabel.ComputeClassScaleStats(
+			ctx,
+			p.ProjectID,
+			p.VLMRelabelConfig.EnabledClasses,
+			BuildClassProfileSourceScopes(p.DataConfig.BaselineSources),
+		)
+	}
+	clusterGap := 0
+	if p.DataConfig.GranularityFilterEnabled() {
+		if p.DataConfig.FragmentMergeGapPx > 0 {
+			clusterGap = p.DataConfig.FragmentMergeGapPx
+		} else if p.DataConfig.FragmentMergeGapPx == 0 {
+			clusterGap = 12
+		}
+	}
+	sanitizeOpts := VOCSanitizeOptions{
+		IoUThreshold:     p.DataConfig.MergeIoUThreshold,
+		ContainThreshold: 0.80,
+		MinBoxSidePx:     p.DataConfig.MinBoxSidePx,
+		MinBoxAreaPx:     p.DataConfig.MinBoxAreaPx,
+		ClusterGapPx:     clusterGap,
+		ClassScaleBounds: classScaleBounds,
+	}
+
 	// Collect per-dataset images to merge.
 	type mergeEntry struct {
-		relPath string
-		width   *int
-		height  *int
-		objects []dataset.AnnotationObject
-		kind    string // "p0", "p2a", "p3ok"
+		relPath   string
+		width     *int
+		height    *int
+		objects   []dataset.AnnotationObject
+		kind      string // "p0", "p2a", "p3ok"
+		riskScore float64
 	}
 	byDataset := map[int64]map[string]mergeEntry{}
-	addEntry := func(did int64, relPath string, w, h *int, objs []dataset.AnnotationObject, kind string) {
+	addEntry := func(did int64, relPath string, w, h *int, objs []dataset.AnnotationObject, kind string, riskScore float64) {
 		if byDataset[did] == nil {
 			byDataset[did] = map[string]mergeEntry{}
 		}
-		byDataset[did][relPath] = mergeEntry{relPath: relPath, width: w, height: h, objects: objs, kind: kind}
+		byDataset[did][relPath] = mergeEntry{relPath: relPath, width: w, height: h, objects: objs, kind: kind, riskScore: riskScore}
 	}
 
-	p0Count, p2aCount, p3okCount := 0, 0, 0
+	skippedProtected := 0
+	droppedTinyBoxes, dedupDroppedBoxes, mergedFragmentBoxes := 0, 0, 0
+
+	type p0Candidate struct {
+		datasetID int64
+		imageID   int64
+		relPath   string
+		objects   []dataset.AnnotationObject
+		maxConf   float64
+		riskScore float64
+	}
+	p0Candidates := make([]p0Candidate, 0, len(vlmItems))
 	for _, it := range vlmItems {
-		var objs []dataset.AnnotationObject
+		if isProtectedImage(it.DatasetID, it.RelPath) {
+			skippedProtected++
+			continue
+		}
+		var scored []ScoredVOCBox
+		maxConf := 0.0
 		if reviewBoxMap != nil {
-			objs = filterValidVOCBoxes(reviewBoxMap[it.ImageID])
+			for _, voc := range filterValidVOCBoxes(reviewBoxMap[it.ImageID]) {
+				scored = append(scored, ScoredVOCBox{Obj: voc, Score: 1.0})
+			}
+			if len(scored) > 0 {
+				maxConf = 1.0
+			}
 		} else {
 			for _, b := range it.ClassifiedBoxes {
 				if b.Rejected {
 					continue
 				}
 				if voc, ok := prelabelBoxToVOC(b); ok {
-					objs = append(objs, voc)
+					sc := b.Score
+					if b.VLM != nil && b.VLM.Confidence > sc {
+						sc = b.VLM.Confidence
+					}
+					if sc > maxConf {
+						maxConf = sc
+					}
+					scored = append(scored, ScoredVOCBox{Obj: voc, Score: sc})
 				}
 			}
 		}
+		objs, dt, dd, mf := SanitizeAndDeduplicateVOCBoxes(scored, sanitizeOpts)
+		droppedTinyBoxes += dt
+		dedupDroppedBoxes += dd
+		mergedFragmentBoxes += mf
 		if len(objs) == 0 {
 			continue
 		}
-		addEntry(it.DatasetID, it.RelPath, nil, nil, objs, "p0")
+		p0Candidates = append(p0Candidates, p0Candidate{
+			datasetID: it.DatasetID,
+			imageID:   it.ImageID,
+			relPath:   it.RelPath,
+			objects:   objs,
+			maxConf:   maxConf,
+			riskScore: it.RiskScore,
+		})
+	}
+
+	p0Truncated := 0
+	if p.DataConfig.MaxP0PerRound > 0 && len(p0Candidates) > p.DataConfig.MaxP0PerRound {
+		slices.SortStableFunc(p0Candidates, func(a, b p0Candidate) int {
+			if a.maxConf != b.maxConf {
+				if a.maxConf > b.maxConf {
+					return -1
+				}
+				return 1
+			}
+			if a.riskScore != b.riskScore {
+				if a.riskScore > b.riskScore {
+					return -1
+				}
+				return 1
+			}
+			if len(a.objects) != len(b.objects) {
+				if len(a.objects) > len(b.objects) {
+					return -1
+				}
+				return 1
+			}
+			if a.imageID < b.imageID {
+				return -1
+			}
+			if a.imageID > b.imageID {
+				return 1
+			}
+			return 0
+		})
+		p0Truncated = len(p0Candidates) - p.DataConfig.MaxP0PerRound
+		p0Candidates = p0Candidates[:p.DataConfig.MaxP0PerRound]
+	}
+
+	p0Count, p2aCount, p3okCount := 0, 0, 0
+	for _, cand := range p0Candidates {
+		addEntry(cand.datasetID, cand.relPath, nil, nil, cand.objects, "p0", cand.riskScore)
 		p0Count++
 	}
 
-	// Optionally include P2a high-conf YOLO boxes and/or sampled P3_OK clean negatives.
+	// Optionally include P2a high-conf YOLO boxes and/or dynamically rationed P3_OK clean negatives.
+	var p3Candidates []prelabel.JobBucketImageSnapshot
 	if (p.DataConfig.IncludeP2YoloOK || p.DataConfig.IncludeP3OKNegatives) && r.PrelabelJobID != nil {
 		if snaps, serr := s.prelabel.ListJobTargetSnapshots(ctx, *r.PrelabelJobID); serr == nil {
-			p3Cap := p.DataConfig.P3OKMaxPerRound
-			if p3Cap <= 0 {
-				p3Cap = 200
-			}
 			for _, sn := range snaps {
 				if byDataset[sn.DatasetID] != nil {
 					if _, exists := byDataset[sn.DatasetID][sn.RelPath]; exists {
 						continue
 					}
 				}
+				if isProtectedImage(sn.DatasetID, sn.RelPath) {
+					if (p.DataConfig.IncludeP2YoloOK && sn.TriageBucket == prelabel.TriageBucketP2YoloOK) ||
+						(p.DataConfig.IncludeP3OKNegatives && sn.TriageBucket == prelabel.TriageBucketP3OK) {
+						skippedProtected++
+					}
+					continue
+				}
 				if p.DataConfig.IncludeP2YoloOK && sn.TriageBucket == prelabel.TriageBucketP2YoloOK {
-					var objs []dataset.AnnotationObject
+					var scored []ScoredVOCBox
 					if reviewBoxMap != nil {
 						if reviewed, ok := reviewBoxMap[sn.ImageID]; ok {
-							objs = filterValidVOCBoxes(reviewed)
+							for _, voc := range filterValidVOCBoxes(reviewed) {
+								scored = append(scored, ScoredVOCBox{Obj: voc, Score: 1.0})
+							}
 						}
 					} else {
-						objs = make([]dataset.AnnotationObject, 0, len(sn.Boxes))
 						for _, b := range sn.Boxes {
 							if !b.Rejected {
 								if voc, ok := prelabelBoxToVOC(b); ok {
-									objs = append(objs, voc)
+									scored = append(scored, ScoredVOCBox{Obj: voc, Score: b.Score})
 								}
 							}
 						}
 					}
+					objs, dt, dd, mf := SanitizeAndDeduplicateVOCBoxes(scored, sanitizeOpts)
+					droppedTinyBoxes += dt
+					dedupDroppedBoxes += dd
+					mergedFragmentBoxes += mf
 					if len(objs) > 0 {
-						addEntry(sn.DatasetID, sn.RelPath, sn.Width, sn.Height, objs, "p2a")
+						addEntry(sn.DatasetID, sn.RelPath, sn.Width, sn.Height, objs, "p2a", sn.RiskScore)
 						p2aCount++
 					}
-				} else if p.DataConfig.IncludeP3OKNegatives && sn.TriageBucket == prelabel.TriageBucketP3OK && p3okCount < p3Cap {
-					addEntry(sn.DatasetID, sn.RelPath, sn.Width, sn.Height, []dataset.AnnotationObject{}, "p3ok")
-					p3okCount++
+				} else if p.DataConfig.IncludeP3OKNegatives && sn.TriageBucket == prelabel.TriageBucketP3OK {
+					p3Candidates = append(p3Candidates, sn)
 				}
+			}
+		}
+	}
+
+	p3Cap := 0
+	if p.DataConfig.IncludeP3OKNegatives && len(p3Candidates) > 0 {
+		p3Cap = ComputeDynamicP3OKCap(p0Count+p2aCount, p.DataConfig.P3OKMaxPerRound, p.DataConfig.P3OKPosRatio)
+		if p3Cap > 0 {
+			// Prefer the cleanest P3_OK images (lowest risk_score) first.
+			slices.SortStableFunc(p3Candidates, func(a, b prelabel.JobBucketImageSnapshot) int {
+				if a.RiskScore != b.RiskScore {
+					if a.RiskScore < b.RiskScore {
+						return -1
+					}
+					return 1
+				}
+				return strings.Compare(a.RelPath, b.RelPath)
+			})
+			for _, sn := range p3Candidates {
+				addEntry(sn.DatasetID, sn.RelPath, sn.Width, sn.Height, []dataset.AnnotationObject{}, "p3ok", sn.RiskScore)
+				p3okCount++
 			}
 		}
 	}
@@ -812,6 +1047,13 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 	}
 	slices.Sort(datasetIDs)
 
+	postMergeDedupOpts := VOCSanitizeOptions{
+		IoUThreshold:     p.DataConfig.MergeIoUThreshold,
+		ContainThreshold: 0.80,
+		MinBoxSidePx:     p.DataConfig.MinBoxSidePx,
+		MinBoxAreaPx:     p.DataConfig.MinBoxAreaPx,
+	}
+
 	mergedTotal := 0
 	actualP0, actualP2a, actualP3ok := 0, 0, 0
 	for _, did := range datasetIDs {
@@ -842,24 +1084,75 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 			delete(createdVersionIDs, dsKey)
 		}
 
-		targetPaths := make([]string, 0, len(entries))
-		for rel := range entries {
-			targetPaths = append(targetPaths, rel)
+		// Sort entries deterministically (p0/p2a first, then p3ok by lowest risk_score).
+		orderedEntries := make([]mergeEntry, 0, len(entries))
+		for _, e := range entries {
+			orderedEntries = append(orderedEntries, e)
+		}
+		slices.SortStableFunc(orderedEntries, func(a, b mergeEntry) int {
+			kindRank := func(k string) int {
+				switch k {
+				case "p0":
+					return 0
+				case "p2a":
+					return 1
+				default:
+					return 2
+				}
+			}
+			ra, rb := kindRank(a.kind), kindRank(b.kind)
+			if ra != rb {
+				if ra < rb {
+					return -1
+				}
+				return 1
+			}
+			if a.kind == "p3ok" && a.riskScore != b.riskScore {
+				if a.riskScore < b.riskScore {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.relPath, b.relPath)
+		})
+
+		targetPaths := make([]string, 0, len(orderedEntries))
+		for _, e := range orderedEntries {
+			targetPaths = append(targetPaths, e.relPath)
 		}
 		// Load previous effective boxes for these paths to prevent overwriting prior defects.
 		prevBoxesByPath := s.loadPriorAnnotationsForDataset(ctx, did, targetPaths, prevVersionsByDataset[did], baselineByDataset[did])
 
-		vImages := make([]dataset.VersionImage, 0, len(entries))
+		vImages := make([]dataset.VersionImage, 0, len(orderedEntries))
 		dsP0, dsP2a, dsP3ok := 0, 0, 0
-		for _, e := range entries {
+		for _, e := range orderedEntries {
 			prev := prevBoxesByPath[e.relPath]
 			// Never overwrite an image that already has defect boxes with an empty P3_OK negative!
-			if e.kind == "p3ok" && len(prev) > 0 {
-				continue
+			if e.kind == "p3ok" {
+				if len(prev) > 0 {
+					continue
+				}
+				if p3Cap > 0 && actualP3ok+dsP3ok >= p3Cap {
+					continue
+				}
 			}
 			finalObjs := e.objects
 			if len(prev) > 0 && len(e.objects) > 0 {
-				finalObjs = MergeBoxesIoU(prev, e.objects, p.DataConfig.MergeIoUThreshold)
+				merged := MergeBoxesIoU(prev, e.objects, p.DataConfig.MergeIoUThreshold)
+				scoredMerged := make([]ScoredVOCBox, 0, len(merged))
+				// Preserve incoming boxes at higher priority than stale prior pseudo boxes during intra-image dedup.
+				splitIdx := len(merged) - len(e.objects)
+				for idx, o := range merged {
+					sc := 0.8
+					if idx >= splitIdx {
+						sc = 1.0
+					}
+					scoredMerged = append(scoredMerged, ScoredVOCBox{Obj: o, Score: sc})
+				}
+				cleanFinal, dt, dd, _ := SanitizeAndDeduplicateVOCBoxes(scoredMerged, postMergeDedupOpts)
+				droppedTinyBoxes += dt
+				dedupDroppedBoxes += dd
+				finalObjs = cleanFinal
 			}
 			vImages = append(vImages, dataset.VersionImage{
 				Path:         e.relPath,
@@ -923,10 +1216,15 @@ func (s *Service) execMergingDataset(ctx context.Context, p Pipeline, allRounds 
 
 	dvIDsJSON, _ := json.Marshal(createdVersionIDs)
 	dsSum := DatasetSummary{
-		MergedImages:     mergedTotal,
-		P0MergedImages:   actualP0,
-		P2aMergedImages:  actualP2a,
-		P3OKMergedImages: actualP3ok,
+		MergedImages:           mergedTotal,
+		P0MergedImages:         actualP0,
+		P0TruncatedImages:      p0Truncated,
+		P2aMergedImages:        actualP2a,
+		P3OKMergedImages:       actualP3ok,
+		SkippedProtectedImages: skippedProtected,
+		DroppedTinyBoxes:       droppedTinyBoxes,
+		DedupDroppedBoxes:      dedupDroppedBoxes,
+		MergedFragmentBoxes:    mergedFragmentBoxes,
 	}
 	dsSumJSON, _ := json.Marshal(dsSum)
 	tag, _ := s.db.Exec(ctx, `UPDATE cicd_rounds
@@ -976,16 +1274,38 @@ func (s *Service) execBuildingDataVersion(ctx context.Context, p Pipeline, allRo
 			s.failRound(ctx, p.ID, r.ID, StageBuildingDataVersion, "没有可用于构建训练数据版本的数据源", "")
 			return
 		}
+		cicdVersionIDs := flattenRoundVersionIDs(cumVersions)
+		splitCfg := p.DataConfig.Split
+		if p.DataConfig.FreezeBaselineValEnabled() {
+			baseID := *p.DataConfig.BaselineDataVersionID
+			splitCfg.PinValFromVersionID = &baseID
+		}
+		var augCfg *dataversion.Augmentation
+		if p.DataConfig.Augmentation != nil {
+			cp := *p.DataConfig.Augmentation
+			cp.Methods = slices.Clone(p.DataConfig.Augmentation.Methods)
+			if p.DataConfig.SkipPseudoAugmentationEnabled() && len(cicdVersionIDs) > 0 {
+				cp.SkipReviewVersionIDs = cicdVersionIDs
+			}
+			augCfg = &cp
+		}
+		repeatWeight := p.DataConfig.BaselineRepeatWeight
+		var repeatExclude []int64
+		if repeatWeight > 1 && len(cicdVersionIDs) > 0 {
+			repeatExclude = cicdVersionIDs
+		}
 		dv, err := s.dataVersions.Create(ctx, dataversion.CreateInput{
-			ProjectID:    p.ProjectID,
-			Note:         fmt.Sprintf("[CI/CD #%d · 第%d轮] %s 自动累积数据版本", p.ID, r.RoundNo, p.Name),
-			ClassVersion: cl.Version,
-			Sources:      sources,
-			Split:        p.DataConfig.Split,
-			Scope:        p.DataConfig.Scope,
-			IncludeEmpty: p.DataConfig.IncludeEmpty || p.DataConfig.IncludeP3OKNegatives,
-			IgnoreLabels: ignoreLabels,
-			Augmentation: p.DataConfig.Augmentation,
+			ProjectID:               p.ProjectID,
+			Note:                    fmt.Sprintf("[CI/CD #%d · 第%d轮] %s 自动累积数据版本", p.ID, r.RoundNo, p.Name),
+			ClassVersion:            cl.Version,
+			Sources:                 sources,
+			Split:                   splitCfg,
+			Scope:                   p.DataConfig.Scope,
+			IncludeEmpty:            p.DataConfig.IncludeEmpty || p.DataConfig.IncludeP3OKNegatives,
+			IgnoreLabels:            ignoreLabels,
+			Augmentation:            augCfg,
+			BaselineRepeatWeight:    repeatWeight,
+			RepeatExcludeVersionIDs: repeatExclude,
 		})
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1467,7 +1787,13 @@ func computeTriageSummary(snaps []prelabel.JobBucketImageSnapshot) TriageSummary
 	return sum
 }
 
-func countTargetCandidates(snaps []prelabel.JobBucketImageSnapshot, targetBuckets []string) int {
+func countTargetCandidates(
+	snaps []prelabel.JobBucketImageSnapshot,
+	targetBuckets []string,
+	skipFirstPassRejected bool,
+	excludeImageIDs map[int64]bool,
+	skipSoloGrayBand bool,
+) int {
 	hasTriage := false
 	for _, sn := range snaps {
 		if sn.TriageBucket != "" {
@@ -1477,17 +1803,174 @@ func countTargetCandidates(snaps []prelabel.JobBucketImageSnapshot, targetBucket
 	}
 	cnt := 0
 	for _, sn := range snaps {
+		if excludeImageIDs[sn.ImageID] {
+			continue
+		}
 		if hasTriage && len(targetBuckets) > 0 && !slices.Contains(targetBuckets, sn.TriageBucket) {
 			continue
 		}
-		for _, b := range sn.Boxes {
-			if !b.Rejected {
-				cnt++
-				break
+		active, _ := prelabel.FilterSecondPassBoxes(sn.Boxes, skipFirstPassRejected)
+		if len(active) == 0 {
+			continue
+		}
+		if skipSoloGrayBand && prelabel.IsSoloYOLOGrayBandBoxes(active, 0.25) {
+			continue
+		}
+		cnt++
+	}
+	return cnt
+}
+
+func flattenRoundVersionIDs(byDataset map[int64][]int64) []int64 {
+	var out []int64
+	for _, vids := range byDataset {
+		for _, vid := range vids {
+			if vid > 0 && !slices.Contains(out, vid) {
+				out = append(out, vid)
 			}
 		}
 	}
-	return cnt
+	slices.Sort(out)
+	return out
+}
+
+func (s *Service) resolveEffectiveTrainingImgszAndRect(ctx context.Context, cfg TrainingConfig) (any, *bool) {
+	params := map[string]any{}
+	if cfg.TemplateID != nil && *cfg.TemplateID > 0 && s.training != nil {
+		if tpl, err := s.training.GetTemplate(ctx, *cfg.TemplateID); err == nil {
+			for k, v := range tpl.Params {
+				params[k] = v
+			}
+		}
+	}
+	for k, v := range cfg.ParamsOverride {
+		params[k] = v
+	}
+	var imgsz any
+	if v, ok := params["imgsz"]; ok && v != nil {
+		imgsz = v
+	}
+	var rectPtr *bool
+	if v, ok := params["rect"].(bool); ok {
+		cp := v
+		rectPtr = &cp
+	}
+	return imgsz, rectPtr
+}
+
+// loadProtectedBaselineImages collects every image that already carries human
+// ground-truth annotations in the pipeline's baseline DataVersion or baseline
+// sources so CI/CD mining never overwrites human labels with pseudo boxes.
+func (s *Service) loadProtectedBaselineImages(ctx context.Context, cfg DataConfig) (map[int64]bool, map[int64]map[string]bool) {
+	byID := map[int64]bool{}
+	byDatasetRel := map[int64]map[string]bool{}
+	if s.db == nil {
+		return byID, byDatasetRel
+	}
+	record := func(did, iid int64, rel string) {
+		if iid > 0 {
+			byID[iid] = true
+		}
+		if did > 0 && rel != "" {
+			if byDatasetRel[did] == nil {
+				byDatasetRel[did] = map[string]bool{}
+			}
+			byDatasetRel[did][rel] = true
+		}
+	}
+
+	if cfg.BaselineDataVersionID != nil && *cfg.BaselineDataVersionID > 0 {
+		rows, err := s.db.Query(ctx, `SELECT dvi.dataset_id, coalesce(di.id, 0), dvi.source_path
+			FROM data_version_images dvi
+			LEFT JOIN dataset_images di ON di.dataset_id = dvi.dataset_id AND di.rel_path = dvi.source_path
+			WHERE dvi.version_id = $1 AND dvi.augmented_from IS NULL`, *cfg.BaselineDataVersionID)
+		if err == nil {
+			for rows.Next() {
+				var did, iid int64
+				var rel string
+				if rows.Scan(&did, &iid, &rel) == nil {
+					record(did, iid, rel)
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	for _, bs := range cfg.BaselineSources {
+		if bs.DatasetID <= 0 {
+			continue
+		}
+		if bs.IncludeBase {
+			rows, err := s.db.Query(ctx, `SELECT id, rel_path FROM dataset_images
+				WHERE dataset_id = $1 AND annotation_state = 'annotated'`, bs.DatasetID)
+			if err == nil {
+				for rows.Next() {
+					var iid int64
+					var rel string
+					if rows.Scan(&iid, &rel) == nil {
+						record(bs.DatasetID, iid, rel)
+					}
+				}
+				rows.Close()
+			}
+		}
+		if len(bs.VersionIDs) > 0 {
+			rows, err := s.db.Query(ctx, `SELECT coalesce(di.id, 0), vi.rel_path
+				FROM dataset_version_images vi
+				LEFT JOIN dataset_images di ON di.dataset_id = $1 AND di.rel_path = vi.rel_path
+				WHERE vi.version_id = ANY($2::bigint[])`, bs.DatasetID, bs.VersionIDs)
+			if err == nil {
+				for rows.Next() {
+					var iid int64
+					var rel string
+					if rows.Scan(&iid, &rel) == nil {
+						record(bs.DatasetID, iid, rel)
+					}
+				}
+				rows.Close()
+			}
+		}
+	}
+	return byID, byDatasetRel
+}
+
+// loadPriorMinedImageIDs returns image IDs already accepted/ingested with defect
+// boxes in prior rounds of this CI/CD pipeline so redundant VLM re-mining is skipped.
+func (s *Service) loadPriorMinedImageIDs(ctx context.Context, cicdID int64, beforeRoundNo int) map[int64]bool {
+	out := map[int64]bool{}
+	if s.db == nil || beforeRoundNo <= 1 {
+		return out
+	}
+	rows, err := s.db.Query(ctx, `SELECT DISTINCT vi.image_id
+		FROM cicd_round_vlm_items vi
+		JOIN cicd_rounds cr ON cr.id = vi.round_id
+		WHERE cr.cicd_id = $1 AND cr.round_no < $2 AND vi.accepted_count > 0`, cicdID, beforeRoundNo)
+	if err == nil {
+		for rows.Next() {
+			var iid int64
+			if rows.Scan(&iid) == nil && iid > 0 {
+				out[iid] = true
+			}
+		}
+		rows.Close()
+	}
+	// Also include positive images persisted into prior rounds' dataset review versions (e.g. human-gate edits).
+	vrows, verr := s.db.Query(ctx, `SELECT DISTINCT di.id
+		FROM cicd_rounds cr,
+			jsonb_each_text(coalesce(cr.dataset_version_ids, '{}'::jsonb)) AS kv(ds_id, ver_id)
+		JOIN dataset_version_images dvi ON dvi.version_id = kv.ver_id::bigint AND dvi.object_count > 0
+		JOIN dataset_images di ON di.dataset_id = kv.ds_id::bigint AND di.rel_path = dvi.rel_path
+		WHERE cr.cicd_id = $1 AND cr.round_no < $2`, cicdID, beforeRoundNo)
+	if verr == nil {
+		for vrows.Next() {
+			var iid int64
+			if vrows.Scan(&iid) == nil && iid > 0 {
+				out[iid] = true
+			}
+		}
+		vrows.Close()
+	}
+	return out
 }
 
 func prelabelBoxToVOC(b prelabel.Box) (dataset.AnnotationObject, bool) {

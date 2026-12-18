@@ -174,3 +174,70 @@ func TestClassifyOneBoxTrueLabelConfidenceAndCloudFallback(t *testing.T) {
 		t.Fatalf("expected unmapped defect verdict (IsDefect=true, Type=\"\"), got v=%+v rec=%+v", v3, rec3)
 	}
 }
+
+func TestSecondPassFilterSoloGrayAndScaleStats(t *testing.T) {
+	// 1. First-pass VLM rejection filter (drop_rejected=false leaves Rejected=false).
+	boxes := []Box{
+		{X1: 10, Y1: 10, X2: 50, Y2: 50, Score: 0.70, ReviewStatus: ReviewStatusVLMConflict, VLM: &VLMBoxVerdict{IsDefect: false, ReviewStatus: ReviewStatusVLMConflict}},
+		{X1: 60, Y1: 10, X2: 90, Y2: 50, Score: 0.65, VLM: &VLMBoxVerdict{IsDefect: false}},
+		{X1: 100, Y1: 10, X2: 140, Y2: 50, Score: 0.55, ReviewStatus: ReviewStatusNeedsReview, VLM: &VLMBoxVerdict{IsDefect: false, ReviewStatus: ReviewStatusNeedsReview}},
+		{X1: 150, Y1: 10, X2: 190, Y2: 50, Score: 0.82, VLM: &VLMBoxVerdict{IsDefect: true, Confidence: 0.9}},
+		{X1: 200, Y1: 10, X2: 240, Y2: 50, Score: 0.50, Rejected: true},
+	}
+	kept, skipped := FilterSecondPassBoxes(boxes, true)
+	if skipped != 2 || len(kept) != 2 {
+		t.Fatalf("expected skipped=2 kept=2 (needs_review + confirmed), got skipped=%d kept=%d (%+v)", skipped, len(kept), kept)
+	}
+	keptAll, skippedOff := FilterSecondPassBoxes(boxes, false)
+	if skippedOff != 0 || len(keptAll) != 4 {
+		t.Fatalf("expected skipFirstPassRejected=false to keep all 4 non-rejected boxes, got skipped=%d kept=%d", skippedOff, len(keptAll))
+	}
+
+	// 2. Solo YOLO gray-band detection.
+	soloGray := []Box{
+		{X1: 10, Y1: 10, X2: 40, Y2: 40, Score: 0.14, SourceModel: ModelYOLO},
+		{X1: 50, Y1: 50, X2: 80, Y2: 80, Score: 0.22, SourceModel: ModelYOLO},
+	}
+	if !IsSoloYOLOGrayBandBoxes(soloGray, 0.25) {
+		t.Fatalf("expected solo YOLO <0.25 boxes to be flagged as solo gray band")
+	}
+	withHigh := append(append([]Box(nil), soloGray...), Box{X1: 90, Y1: 90, X2: 120, Y2: 120, Score: 0.35, SourceModel: ModelYOLO})
+	if IsSoloYOLOGrayBandBoxes(withHigh, 0.25) {
+		t.Fatalf("expected >=0.25 YOLO box not to be flagged as gray band")
+	}
+	withHetero := []Box{
+		{X1: 10, Y1: 10, X2: 40, Y2: 40, Score: 0.14, SourceModel: ModelYOLO, Sources: []string{ModelYOLO, ModelDINOv2}},
+	}
+	if IsSoloYOLOGrayBandBoxes(withHetero, 0.25) {
+		t.Fatalf("expected heterogeneous DINOv2-corroborated box not to be flagged as solo gray band")
+	}
+	if IsSoloYOLOGrayBandBoxes(nil, 0.25) {
+		t.Fatalf("expected empty boxes not to be flagged as solo gray band")
+	}
+
+	// 3. Human box scale stats & prompt rendering.
+	samples := []ScaleBoxSample{
+		{Width: 20, Height: 20, ImgWidth: 1000, ImgHeight: 500},
+		{Width: 40, Height: 30, ImgWidth: 1000, ImgHeight: 500},
+		{Width: 50, Height: 40, ImgWidth: 1000, ImgHeight: 500},
+		{Width: 60, Height: 50, ImgWidth: 1000, ImgHeight: 500},
+		{Width: 100, Height: 80, ImgWidth: 1000, ImgHeight: 500},
+	}
+	st := ComputeScaleStatsFromBoxes("KeShang", samples)
+	if st.Count != 5 || st.MedianWidth != 50 || st.MedianHeight != 40 || st.MedianArea != 2000 {
+		t.Fatalf("unexpected scale stats: %+v", st)
+	}
+	if st.ScaleSummary == "" || !strings.Contains(st.ScaleSummary, "50×40") {
+		t.Fatalf("expected ScaleSummary with median dimensions, got %q", st.ScaleSummary)
+	}
+	if empty := ComputeScaleStatsFromBoxes("KeShang", nil); empty.Count != 0 || empty.ScaleSummary != "" {
+		t.Fatalf("expected empty scale stats for nil input, got %+v", empty)
+	}
+
+	prompt := BuildTrueLabelUserPrompt([]ClassSemanticDef{
+		{ClassName: "KeShang", DisplayName: "磕伤", ScaleGuidance: st.ScaleSummary},
+	})
+	if !strings.Contains(prompt, "标注尺度参考") {
+		t.Fatalf("expected ScaleGuidance to be rendered in user prompt, got:\n%s", prompt)
+	}
+}

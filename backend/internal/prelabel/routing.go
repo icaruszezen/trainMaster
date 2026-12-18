@@ -582,6 +582,7 @@ func ComputeImageTriage(
 	sawAnomalySnap := false
 	sawIndependentCVSnap := false
 	isBlackFrame := false
+	soloGrayBandToP1 := false
 	cvBoxCount := 0
 
 	stepKeys := resolveStepOutputKeys(steps)
@@ -602,6 +603,9 @@ func ComputeImageTriage(
 		switch st.Model {
 		case ModelYOLO:
 			hasYOLO = true
+			if boolParam(st.Params, "solo_gray_band_to_p1", false) {
+				soloGrayBandToP1 = true
+			}
 			if c := floatParamVal(st.Params, "conf", 0); c > 0 && c < yoloHighThr {
 				yoloLowThr = c
 			}
@@ -611,6 +615,10 @@ func ComputeImageTriage(
 						yoloMaxConf = f
 					}
 				}
+			}
+		case ModelResultMerge:
+			if boolParam(st.Params, "solo_gray_band_to_p1", false) {
+				soloGrayBandToP1 = true
 			}
 		case ModelIfElse:
 			for _, cond := range ExtractCompiledConditions(st.Params) {
@@ -858,10 +866,17 @@ func ComputeImageTriage(
 
 	if hasYOLO && yoloMaxConf >= yoloLowThr {
 		// Bucket B: YOLO low-confidence gray band (0.05..0.25).
+		hasHeteroSupport := hasAnyCandidate || hasHeterogeneousBoxSource(finalBoxes)
 		if hasVLMTrue || (keptCount > 0 && !hasVLMConflict && !hasVLMNeedsReview) {
 			conf := maxVLMTrueConf
 			if conf <= 0 {
 				conf = clamp01(yoloMaxConf / math.Max(yoloHighThr, 0.01))
+			}
+			// Guard against gray-band self-exciting amplification in automated CI/CD:
+			// when solo_gray_band_to_p1 is active and no heterogeneous anomaly/CV detector
+			// corroborated the low-confidence YOLO hit, route to P1_SUSPECT instead of P0_LEAK.
+			if soloGrayBandToP1 && !hasHeteroSupport {
+				return TriageBucketP1Suspect, round4(0.66 + 0.13*clamp01(conf))
 			}
 			return TriageBucketP0Leak, round4(0.86 + 0.14*clamp01(conf))
 		}
@@ -927,6 +942,34 @@ func ComputeImageTriage(
 		p3Factor = clamp01(anomalyMaxRelRatio / 2.0)
 	}
 	return TriageBucketP3OK, round4(math.Min(0.19, 0.19*p3Factor))
+}
+
+func isHeterogeneousModelTag(tag string) bool {
+	switch strings.ToLower(strings.TrimSpace(tag)) {
+	case ModelDINOv2, ModelAnomalib, ModelMuSc, ModelOpenCV,
+		ModelGroundingDINO, ModelLLMDet, ModelYOLOE26, ModelWeVisOne,
+		ModelLocateAnything, ModelSAM2, ModelSAM3:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasHeterogeneousBoxSource(boxes []Box) bool {
+	for _, b := range boxes {
+		if b.Rejected {
+			continue
+		}
+		if isHeterogeneousModelTag(b.SourceModel) {
+			return true
+		}
+		for _, s := range b.Sources {
+			if isHeterogeneousModelTag(s) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // computeTriageForJob computes and persists triage_bucket & risk_score across
