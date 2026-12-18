@@ -1333,3 +1333,107 @@ func TestIntegrationUpdateBaselineSwitchRefreshesSourcesInvalidatesEvalAndExecEv
 			afterEvalSkip.Rounds[0].Stage, afterEvalSkip.Rounds[0].PromotionStatus, afterEvalSkip.Rounds[0].Error)
 	}
 }
+
+func TestIntegrationRejectsAllFailedEvaluationInBaselineAndCandidateEval(t *testing.T) {
+	e := newCICDTestEnv(t)
+	ctx := context.Background()
+	projID, dsID, modelID, tmplID, _ := e.seedProjectWithModelAndDataset(t, "eval_zero_ok_guard", 2)
+
+	var dvID int64
+	srcJSON, _ := json.Marshal([]dataversion.Source{{
+		DatasetID: dsID, DatasetName: "ds", DirName: "ds",
+		IncludeBase: true, Scope: dataversion.ScopeAnnotated,
+	}})
+	if err := e.db.Pool.QueryRow(ctx, `INSERT INTO data_versions (
+			project_id, version, dir_name, note, status, classes, config, sources, image_count, train_count, val_count, test_count
+		) VALUES ($1, 1, 'data-versions/zero-guard/v1', 'dv', 'ready', '[{"name":"KeShang","color":"#ef4444"}]'::jsonb,
+			'{"split":{"train":80,"val":20,"test":0,"seed":42,"group_by":"stem"},"scope":"annotated"}'::jsonb,
+			$2::jsonb, 10, 8, 2, 0) RETURNING id`,
+		projID, srcJSON).Scan(&dvID); err != nil {
+		t.Fatalf("insert data_version: %v", err)
+	}
+
+	created, err := e.svc.Create(ctx, CreateInput{
+		ProjectID:          projID,
+		Name:               "zero_eval_guard_pipeline",
+		PipelineTemplateID: tmplID,
+		MiningDatasetIDs:   []int64{dsID},
+		InitialModelID:     modelID,
+		DataConfig:         DataConfig{BaselineDataVersionID: &dvID},
+		LoopConfig:         LoopConfig{AutomationMode: AutomationAuto, MaxRounds: 2},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	allFailedSummary, _ := json.Marshal(evaluation.SummaryMetrics{
+		TotalImages:     235,
+		EvaluatedImages: 0,
+		FailedImages:    235,
+	})
+	insertAllFailedEval := func(name string) int64 {
+		t.Helper()
+		var evalID int64
+		if err := e.db.Pool.QueryRow(ctx, `INSERT INTO evaluations (
+				project_id, model_id, model_ref, name, description,
+				source_type, source_fingerprint, data_version_id, source_ref,
+				options, classes, status, stage, progress_done, progress_total, summary
+			) VALUES ($1, $2, '{}'::jsonb, $3, '', 'data_version', 'fp-zero', $4, '{}'::jsonb,
+				'{}'::jsonb, '[]'::jsonb, 'succeeded', '', 235, 235, $5::jsonb) RETURNING id`,
+			projID, modelID, name, dvID, allFailedSummary).Scan(&evalID); err != nil {
+			t.Fatalf("insert evaluation %s: %v", name, err)
+		}
+		return evalID
+	}
+
+	// 1. Baseline eval with 0/235 evaluated images must fail the round instead of saving an all-zero baseline.
+	baseEvalID := insertAllFailedEval("all-failed-baseline")
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE cicd_pipelines SET status = 'running', baseline_evaluation_id = $2 WHERE id = $1`,
+		created.ID, baseEvalID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Pool.Exec(ctx, `INSERT INTO cicd_rounds (
+			cicd_id, round_no, status, stage, input_model_id
+		) VALUES ($1, 1, 'running', 'baseline_eval', $2)`, created.ID, modelID); err != nil {
+		t.Fatal(err)
+	}
+	d1, err := e.svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.svc.execBaselineEval(ctx, d1.Pipeline, d1.Rounds[0])
+	afterBase, err := e.svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterBase.Status != StatusFailed || afterBase.Rounds[0].Status != RoundFailed || afterBase.BaselineEvalSummary.HasData {
+		t.Fatalf("expected all-failed baseline eval to fail pipeline without saving baseline_eval_summary, got status=%s round=%s has_data=%v err=%q",
+			afterBase.Status, afterBase.Rounds[0].Status, afterBase.BaselineEvalSummary.HasData, afterBase.Rounds[0].Error)
+	}
+
+	// 2. Candidate eval with 0/235 evaluated images must also fail the round instead of running gate on 0.
+	candEvalID := insertAllFailedEval("all-failed-candidate")
+	goodBaseSummary, _ := json.Marshal(EvalSummary{HasData: true, MAP50: 0.72})
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE cicd_pipelines SET status = 'running', baseline_eval_summary = $2::jsonb, error = '' WHERE id = $1`,
+		created.ID, goodBaseSummary); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE cicd_rounds
+		SET status = 'running', stage = 'evaluating', output_model_id = $2, evaluation_id = $3, error = ''
+		WHERE cicd_id = $1 AND round_no = 1`, created.ID, modelID, candEvalID); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := e.svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.svc.execEvaluating(ctx, d2.Pipeline, d2.Rounds, d2.Rounds[0])
+	afterCand, err := e.svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterCand.Status != StatusFailed || afterCand.Rounds[0].Status != RoundFailed || afterCand.Rounds[0].EvalSummary.HasData {
+		t.Fatalf("expected all-failed candidate eval to fail round, got status=%s round=%s eval_has_data=%v err=%q",
+			afterCand.Status, afterCand.Rounds[0].Status, afterCand.Rounds[0].EvalSummary.HasData, afterCand.Rounds[0].Error)
+	}
+}

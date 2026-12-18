@@ -45,7 +45,6 @@ from .model_export import (
     _clean_message,
     _is_out_of_memory,
     _join_detail,
-    export_env,
     fail_url_of,
     report_failure,
     require_safe_load,
@@ -53,8 +52,48 @@ from .model_export import (
     translate_load_error,
     verify_download,
 )
+from .review_inference import inference_env
 
 log = logging.getLogger(__name__)
+
+
+def _resolve_cuda_visible_devices(
+    requested_device: str | None,
+    existing_visible: str | None = None,
+) -> tuple[str | None, str | None]:
+    """根据请求的逻辑设备（cpu / cuda:N / N）计算子进程所需的 (CUDA_VISIBLE_DEVICES, spec_device)。"""
+    req = (requested_device or "").strip().lower()
+    if not req:
+        return None, None
+    if req == "cpu":
+        return "", "cpu"
+    idx_str = req.split(":", 1)[1] if req.startswith("cuda:") else req
+    if not idx_str.isdigit():
+        return None, req
+    idx = int(idx_str)
+    if existing_visible:
+        entries = [e.strip() for e in existing_visible.split(",") if e.strip()]
+        if 0 <= idx < len(entries):
+            return entries[idx], "cuda:0"
+    return str(idx), "cuda:0"
+
+
+def evaluation_env(
+    state_dir: Path,
+    requested_device: str | None = None,
+    base: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], str | None]:
+    """构造模型评估子进程的环境变量与有效 spec.device：
+    基于 inference_env 保留最小安全环境与节点 CUDA_VISIBLE_DEVICES（不采用 export_env 的强制置空），
+    并在指定单卡/CPU 时通过 CUDA_VISIBLE_DEVICES 精确隔离显卡，避免多卡冲突与误建 CUDA 上下文。
+    """
+    env = inference_env(state_dir, base)
+    cuda_vis, resolved_device = _resolve_cuda_visible_devices(
+        requested_device, env.get("CUDA_VISIBLE_DEVICES")
+    )
+    if cuda_vis is not None:
+        env["CUDA_VISIBLE_DEVICES"] = cuda_vis
+    return env, resolved_device
 
 KIND = "model_evaluation"
 WORK_DIR_PREFIX = "model-evaluation-"
@@ -680,6 +719,14 @@ def run_evaluation_subprocess(spec: EvaluationSpec) -> dict[str, Any]:
             }
         )
 
+    evaluated_ok = sum(1 for r in all_records if not r.get("inference_error"))
+    if total > 0 and evaluated_ok == 0:
+        first_err = next(
+            (str(r.get("inference_error")) for r in all_records if r.get("inference_error")),
+            "未知推理错误",
+        )
+        raise RuntimeError(f"全部 {total} 张评估样本推理均失败：{first_err}")
+
     _emit(
         {"event": "progress", "stage": "computing", "done": total, "total": total, "eta_seconds": 0}
     )
@@ -995,6 +1042,9 @@ class ModelEvaluationTask:
         spec_path = work_dir / "spec.json"
 
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        raw_device = str(options.get("device") or "").strip() or None
+        env, resolved_device = evaluation_env(self.state_dir, raw_device)
+        env[SAFE_LOAD_ENV] = "1"
         spec_payload = {
             "weights": str(weights_path),
             "manifest_path": str(manifest_path),
@@ -1007,7 +1057,7 @@ class ModelEvaluationTask:
             "batch": options.get("batch", 16),
             "max_det": options.get("max_det", 300),
             "half": options.get("half", False),
-            "device": options.get("device") or None,
+            "device": resolved_device,
             "low_conf": LOW_CONF,
             "store_min_conf": options.get("store_min_conf", 0.05),
         }
@@ -1015,8 +1065,6 @@ class ModelEvaluationTask:
 
         # 3. 启动隔离子进程执行推理与曲线计算
         self._report_progress("inferring", done=0, total=len(samples), force=True)
-        env = export_env(self.state_dir)
-        env[SAFE_LOAD_ENV] = "1"
         cmd = [*self.command, "--spec", str(spec_path)]
         proc = subprocess.Popen(
             cmd,

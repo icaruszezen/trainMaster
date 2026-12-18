@@ -312,6 +312,11 @@ func (s *Service) execBaselineEval(ctx context.Context, p Pipeline, r Round) {
 		if !s.isStillRunning(ctx, p.ID, r.ID) {
 			return
 		}
+		if ev.Summary.FailedImages > 0 && ev.Summary.EvaluatedImages == 0 {
+			s.failRound(ctx, p.ID, r.ID, StageBaselineEval,
+				fmt.Sprintf("基线模型评估样本全部推理失败（0/%d 张成功），无法建立回归门控基准", ev.Summary.TotalImages), "")
+			return
+		}
 		sum := evalSummaryFromEvaluation(ev)
 		sumJSON, _ := json.Marshal(sum)
 		_, _ = s.db.Exec(ctx, `UPDATE cicd_pipelines SET baseline_eval_summary = $2::jsonb, updated_at = now() WHERE id = $1 AND status = 'running'`, p.ID, sumJSON)
@@ -1619,6 +1624,11 @@ func (s *Service) execEvaluating(ctx context.Context, p Pipeline, allRounds []Ro
 		return
 	case evaluation.StatusSucceeded:
 		if !s.isStillRunning(ctx, p.ID, r.ID) {
+			return
+		}
+		if ev.Summary.FailedImages > 0 && ev.Summary.EvaluatedImages == 0 {
+			s.failRound(ctx, p.ID, r.ID, StageEvaluating,
+				fmt.Sprintf("候选模型评估样本全部推理失败（0/%d 张成功），无法用于回归门控", ev.Summary.TotalImages), "")
 			return
 		}
 		cand := evalSummaryFromEvaluation(ev)
