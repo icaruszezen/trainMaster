@@ -316,6 +316,52 @@ func TestDynamicP3OKCapAndAutoBaselineEvaluation(t *testing.T) {
 	if evalZero.Enabled {
 		t.Fatalf("expected valCount=0 not to activate auto baseline eval")
 	}
+
+	// Switching baseline DV A -> B (valCount > 0) while AutoBaselineFallback is true must
+	// rebind Source.DataVersionID to B without clobbering user gate thresholds or PatienceRounds.
+	evalCfg.Gate.MaxDrop = 0.025
+	baseB := int64(99)
+	rebound, reboundLoop := ApplyAutoBaselineEvaluation(evalCfg, LoopConfig{PatienceRounds: 0}, &baseB, 30)
+	if !rebound.Enabled || !rebound.AutoBaselineFallback || !rebound.Gate.Enabled ||
+		rebound.Source.Type != evaluation.SourceDataVersion || rebound.Source.DataVersionID != baseB ||
+		!slices.Equal(rebound.Source.Splits, []string{dataversion.SplitVal}) ||
+		rebound.Gate.MaxDrop != 0.025 || reboundLoop.PatienceRounds != 0 {
+		t.Fatalf("expected AutoBaselineFallback rebound to B=99 preserving gate/patience, got eval=%+v loop=%+v", rebound, reboundLoop)
+	}
+
+	// Switching baseline DV B -> C (valCount == 0) while AutoBaselineFallback is true must clear fallback cleanly.
+	baseC := int64(100)
+	clearedZero, _ := ApplyAutoBaselineEvaluation(rebound, reboundLoop, &baseC, 0)
+	if clearedZero.Enabled || clearedZero.AutoBaselineFallback ||
+		clearedZero.Source.Type != "" || clearedZero.Source.DataVersionID != 0 || len(clearedZero.Source.Splits) != 0 {
+		t.Fatalf("expected switching to valCount=0 to clear AutoBaselineFallback, got %+v", clearedZero)
+	}
+
+	// Removing baseline DV (nil) while AutoBaselineFallback is true must also clear fallback cleanly.
+	clearedNil, _ := ApplyAutoBaselineEvaluation(rebound, reboundLoop, nil, 0)
+	if clearedNil.Enabled || clearedNil.AutoBaselineFallback ||
+		clearedNil.Source.Type != "" || clearedNil.Source.DataVersionID != 0 || len(clearedNil.Source.Splits) != 0 {
+		t.Fatalf("expected nil baseline to clear AutoBaselineFallback, got %+v", clearedNil)
+	}
+
+	// Explicit custom evaluation (AutoBaselineFallback == false) must NEVER be modified or cleared.
+	explicitEval := EvaluationConfig{
+		Enabled: true,
+		Source: evaluation.SourceInput{
+			Type:          evaluation.SourceDataVersion,
+			DataVersionID: baseID,
+			Splits:        []string{dataversion.SplitVal},
+		},
+		Gate: RegressionGateConfig{Enabled: true, PrimaryMetric: "f1", MaxDrop: 0.02},
+	}
+	stillExplicitB, _ := ApplyAutoBaselineEvaluation(explicitEval, LoopConfig{}, &baseB, 30)
+	if !stillExplicitB.Enabled || stillExplicitB.AutoBaselineFallback || stillExplicitB.Source.DataVersionID != baseID {
+		t.Fatalf("explicit eval should not be rebound on baseline switch: %+v", stillExplicitB)
+	}
+	stillExplicitC, _ := ApplyAutoBaselineEvaluation(explicitEval, LoopConfig{}, &baseC, 0)
+	if !stillExplicitC.Enabled || stillExplicitC.AutoBaselineFallback || stillExplicitC.Source.DataVersionID != baseID {
+		t.Fatalf("explicit eval should not be cleared on valCount=0 baseline switch: %+v", stillExplicitC)
+	}
 }
 
 func TestApplyCICDPipelineGuardsOnPlaneTemplate(t *testing.T) {

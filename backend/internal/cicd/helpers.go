@@ -618,21 +618,30 @@ func BuildClassProfileSourceScopes(baselineSources []dataversion.SourceInput) []
 	return out
 }
 
-// ApplyAutoBaselineEvaluation activates default golden regression gating on the
-// baseline DataVersion's frozen val split when no explicit evaluation set is
-// configured and the user has not opted out.
+// ApplyAutoBaselineEvaluation activates or reconciles default golden regression
+// gating on the baseline DataVersion's frozen val split when no explicit
+// evaluation set is configured and the user has not opted out.
+// If evalCfg already carries AutoBaselineFallback, changing the baseline
+// DataVersion rebinds Source to the new ready val split, or clears the fallback
+// cleanly when the baseline is removed, opted out, or has val_count == 0.
 func ApplyAutoBaselineEvaluation(
 	evalCfg EvaluationConfig,
 	loopCfg LoopConfig,
 	baselineDVID *int64,
 	baselineValCount int,
 ) (EvaluationConfig, LoopConfig) {
-	if evalCfg.Enabled || evalCfg.DisableAutoBaselineEval {
+	if evalCfg.Enabled && !evalCfg.AutoBaselineFallback {
 		return evalCfg, loopCfg
 	}
-	if baselineDVID == nil || *baselineDVID <= 0 || baselineValCount <= 0 {
+	if evalCfg.DisableAutoBaselineEval || baselineDVID == nil || *baselineDVID <= 0 || baselineValCount <= 0 {
+		if evalCfg.AutoBaselineFallback {
+			evalCfg.Enabled = false
+			evalCfg.AutoBaselineFallback = false
+			evalCfg.Source = evaluation.SourceInput{}
+		}
 		return evalCfg, loopCfg
 	}
+	wasAutoFallback := evalCfg.Enabled && evalCfg.AutoBaselineFallback
 	evalCfg.Enabled = true
 	evalCfg.AutoBaselineFallback = true
 	evalCfg.Source = evaluation.SourceInput{
@@ -650,7 +659,7 @@ func ApplyAutoBaselineEvaluation(
 	if evalCfg.Gate.MinImproveDelta <= 0 {
 		evalCfg.Gate.MinImproveDelta = 0.002
 	}
-	if loopCfg.PatienceRounds == 0 {
+	if !wasAutoFallback && loopCfg.PatienceRounds == 0 {
 		loopCfg.PatienceRounds = 2
 	}
 	return evalCfg, loopCfg

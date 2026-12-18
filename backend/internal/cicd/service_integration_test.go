@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -927,5 +928,191 @@ func TestIntegrationStageBAutoEvalProtectionQuotaCooldownAndMultiDatasetP3OK(t *
 	}
 	if priorMined[ds2ImgIDs[0]] || priorMined[ds2ImgIDs[1]] {
 		t.Fatalf("empty P3_OK images must NOT be locked out by priorMined: %v", priorMined)
+	}
+}
+
+func TestIntegrationUpdateAutoBaselineFallbackTransitions(t *testing.T) {
+	e := newCICDTestEnv(t)
+	ctx := context.Background()
+	projID, dsID, modelID, tmplID, _ := e.seedProjectWithModelAndDataset(t, "auto_baseline_update_proj", 4)
+
+	insertReadyDV := func(version, trainCount, valCount int) int64 {
+		t.Helper()
+		var dvID int64
+		srcJSON, _ := json.Marshal([]dataversion.Source{{
+			DatasetID: dsID, DatasetName: "ds", DirName: "ds", IncludeBase: true, Scope: dataversion.ScopeAnnotated,
+		}})
+		if err := e.db.Pool.QueryRow(ctx, `INSERT INTO data_versions (
+				project_id, version, dir_name, note, status, classes, config, sources, image_count, train_count, val_count, test_count
+			) VALUES ($1, $2, $3, 'dv', 'ready', '[{"name":"KeShang","color":"#ef4444"}]'::jsonb,
+				'{"split":{"train":80,"val":20,"test":0,"seed":42,"group_by":"stem"},"scope":"annotated"}'::jsonb,
+				$4::jsonb, $5, $6, $7, 0) RETURNING id`,
+			projID, version, fmt.Sprintf("data-versions/auto-base/v%d", version), srcJSON, trainCount+valCount, trainCount, valCount).Scan(&dvID); err != nil {
+			t.Fatalf("insert data_version v%d: %v", version, err)
+		}
+		return dvID
+	}
+
+	dvA := insertReadyDV(1, 80, 20) // ready, val_count > 0
+	dvB := insertReadyDV(2, 85, 15) // ready, val_count > 0
+	dvC := insertReadyDV(3, 100, 0) // ready, val_count == 0
+
+	// Create pipeline with baseline DV A -> AutoBaselineFallback activates on A.
+	created, err := e.svc.Create(ctx, CreateInput{
+		ProjectID:          projID,
+		Name:               "auto_baseline_transitions",
+		PipelineTemplateID: tmplID,
+		MiningDatasetIDs:   []int64{dsID},
+		InitialModelID:     modelID,
+		DataConfig:         DataConfig{BaselineDataVersionID: &dvA},
+		LoopConfig:         LoopConfig{AutomationMode: AutomationAuto, MaxRounds: 3},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if !created.EvaluationConfig.Enabled || !created.EvaluationConfig.AutoBaselineFallback ||
+		created.EvaluationConfig.Source.Type != evaluation.SourceDataVersion ||
+		created.EvaluationConfig.Source.DataVersionID != dvA ||
+		!slices.Equal(created.EvaluationConfig.Source.Splits, []string{dataversion.SplitVal}) ||
+		created.LoopConfig.PatienceRounds != 2 {
+		t.Fatalf("unexpected initial auto baseline eval: eval=%+v loop=%+v", created.EvaluationConfig, created.LoopConfig)
+	}
+
+	// 1. Update switching BaselineDataVersionID A -> B (val_count > 0) with EvaluationConfig == nil
+	//    must rebind AutoBaselineFallback Source.DataVersionID from A to B.
+	dataB := created.DataConfig
+	dataB.BaselineDataVersionID = &dvB
+	updatedB, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &dataB})
+	if err != nil {
+		t.Fatalf("Update A -> B: %v", err)
+	}
+	if !updatedB.EvaluationConfig.Enabled || !updatedB.EvaluationConfig.AutoBaselineFallback ||
+		updatedB.EvaluationConfig.Source.Type != evaluation.SourceDataVersion ||
+		updatedB.EvaluationConfig.Source.DataVersionID != dvB ||
+		!slices.Equal(updatedB.EvaluationConfig.Source.Splits, []string{dataversion.SplitVal}) {
+		t.Fatalf("expected Update A->B to rebind AutoBaselineFallback to B=%d, got %+v", dvB, updatedB.EvaluationConfig)
+	}
+
+	// 2. Deliberately disable PatienceRounds (0), then switch B -> A (val_count > 0):
+	//    Source must rebind to A while preserving user's PatienceRounds == 0.
+	zeroPatience := updatedB.LoopConfig
+	zeroPatience.PatienceRounds = 0
+	if _, err := e.svc.Update(ctx, created.ID, UpdateInput{LoopConfig: &zeroPatience}); err != nil {
+		t.Fatalf("Update PatienceRounds=0: %v", err)
+	}
+	dataA := updatedB.DataConfig
+	dataA.BaselineDataVersionID = &dvA
+	updatedBackA, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &dataA})
+	if err != nil {
+		t.Fatalf("Update B -> A: %v", err)
+	}
+	if !updatedBackA.EvaluationConfig.Enabled || !updatedBackA.EvaluationConfig.AutoBaselineFallback ||
+		updatedBackA.EvaluationConfig.Source.DataVersionID != dvA ||
+		updatedBackA.LoopConfig.PatienceRounds != 0 {
+		t.Fatalf("expected B->A rebound to A=%d with PatienceRounds=0 preserved, got eval=%+v loop=%+v",
+			dvA, updatedBackA.EvaluationConfig, updatedBackA.LoopConfig)
+	}
+
+	// 3. Update switching BaselineDataVersionID A -> C (val_count == 0) with EvaluationConfig == nil
+	//    must clear Enabled, AutoBaselineFallback, and Source (not stay stuck on stale A).
+	dataC := updatedBackA.DataConfig
+	dataC.BaselineDataVersionID = &dvC
+	updatedC, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &dataC})
+	if err != nil {
+		t.Fatalf("Update A -> C (val_count=0): %v", err)
+	}
+	if updatedC.EvaluationConfig.Enabled || updatedC.EvaluationConfig.AutoBaselineFallback ||
+		updatedC.EvaluationConfig.Source.Type != "" ||
+		updatedC.EvaluationConfig.Source.DataVersionID != 0 ||
+		len(updatedC.EvaluationConfig.Source.Splits) != 0 {
+		t.Fatalf("expected Update A->C(val=0) to clear AutoBaselineFallback, got %+v", updatedC.EvaluationConfig)
+	}
+
+	// 4. Switching from C (val_count == 0) -> B (val_count > 0) must re-activate AutoBaselineFallback on B.
+	updatedCB, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &dataB})
+	if err != nil {
+		t.Fatalf("Update C -> B: %v", err)
+	}
+	if !updatedCB.EvaluationConfig.Enabled || !updatedCB.EvaluationConfig.AutoBaselineFallback ||
+		updatedCB.EvaluationConfig.Source.DataVersionID != dvB ||
+		!slices.Equal(updatedCB.EvaluationConfig.Source.Splits, []string{dataversion.SplitVal}) {
+		t.Fatalf("expected Update C->B to re-activate AutoBaselineFallback on B=%d, got %+v", dvB, updatedCB.EvaluationConfig)
+	}
+
+	// 5. Round-tripping both DataConfig (B -> A, then A -> C) and existing AutoBaselineFallback EvaluationConfig
+	//    must also rebind to A and clear on C cleanly.
+	echoEvalB := updatedCB.EvaluationConfig
+	updatedRoundTripA, err := e.svc.Update(ctx, created.ID, UpdateInput{
+		DataConfig:       &dataA,
+		EvaluationConfig: &echoEvalB,
+	})
+	if err != nil {
+		t.Fatalf("Update round-trip B -> A: %v", err)
+	}
+	if !updatedRoundTripA.EvaluationConfig.Enabled || !updatedRoundTripA.EvaluationConfig.AutoBaselineFallback ||
+		updatedRoundTripA.EvaluationConfig.Source.DataVersionID != dvA {
+		t.Fatalf("expected round-trip B->A to rebind Source to A=%d, got %+v", dvA, updatedRoundTripA.EvaluationConfig)
+	}
+	echoEvalA := updatedRoundTripA.EvaluationConfig
+	updatedRoundTripC, err := e.svc.Update(ctx, created.ID, UpdateInput{
+		DataConfig:       &dataC,
+		EvaluationConfig: &echoEvalA,
+	})
+	if err != nil {
+		t.Fatalf("Update round-trip A -> C: %v", err)
+	}
+	if updatedRoundTripC.EvaluationConfig.Enabled || updatedRoundTripC.EvaluationConfig.AutoBaselineFallback ||
+		updatedRoundTripC.EvaluationConfig.Source.DataVersionID != 0 {
+		t.Fatalf("expected round-trip A->C(val=0) to clear AutoBaselineFallback, got %+v", updatedRoundTripC.EvaluationConfig)
+	}
+
+	// 6. Explicit custom evaluation must NOT be touched when switching BaselineDataVersionID to B, C, or nil.
+	explicitEval := EvaluationConfig{
+		Enabled: true,
+		Source: evaluation.SourceInput{
+			Type:          evaluation.SourceDataVersion,
+			DataVersionID: dvA,
+			Splits:        []string{dataversion.SplitVal},
+		},
+		Gate: RegressionGateConfig{Enabled: true, PrimaryMetric: "map50", MaxDrop: 0.02},
+	}
+	withExplicit, err := e.svc.Update(ctx, created.ID, UpdateInput{
+		DataConfig:       &dataA,
+		EvaluationConfig: &explicitEval,
+	})
+	if err != nil {
+		t.Fatalf("Update explicit eval: %v", err)
+	}
+	if !withExplicit.EvaluationConfig.Enabled || withExplicit.EvaluationConfig.AutoBaselineFallback ||
+		withExplicit.EvaluationConfig.Source.DataVersionID != dvA {
+		t.Fatalf("unexpected explicit eval config: %+v", withExplicit.EvaluationConfig)
+	}
+	for _, nextDC := range []DataConfig{dataB, dataC, {BaselineDataVersionID: nil}} {
+		dc := nextDC
+		afterExplicit, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &dc})
+		if err != nil {
+			t.Fatalf("Update DataConfig with explicit eval: %v", err)
+		}
+		if !afterExplicit.EvaluationConfig.Enabled || afterExplicit.EvaluationConfig.AutoBaselineFallback ||
+			afterExplicit.EvaluationConfig.Source.DataVersionID != dvA {
+			t.Fatalf("explicit eval was unexpectedly mutated when updating DataConfig: %+v", afterExplicit.EvaluationConfig)
+		}
+	}
+
+	// 7. Explicit opt-out (DisableAutoBaselineEval=true) must prevent re-activation when switching to B.
+	optOutEval := EvaluationConfig{Enabled: false, DisableAutoBaselineEval: true}
+	afterOptOut, err := e.svc.Update(ctx, created.ID, UpdateInput{EvaluationConfig: &optOutEval})
+	if err != nil {
+		t.Fatalf("Update opt-out: %v", err)
+	}
+	if afterOptOut.EvaluationConfig.Enabled || afterOptOut.EvaluationConfig.AutoBaselineFallback || !afterOptOut.EvaluationConfig.DisableAutoBaselineEval {
+		t.Fatalf("unexpected opt-out eval config: %+v", afterOptOut.EvaluationConfig)
+	}
+	afterOptOutSwitch, err := e.svc.Update(ctx, created.ID, UpdateInput{DataConfig: &dataB})
+	if err != nil {
+		t.Fatalf("Update B after opt-out: %v", err)
+	}
+	if afterOptOutSwitch.EvaluationConfig.Enabled || afterOptOutSwitch.EvaluationConfig.AutoBaselineFallback {
+		t.Fatalf("DisableAutoBaselineEval=true should block auto fallback on B, got %+v", afterOptOutSwitch.EvaluationConfig)
 	}
 }

@@ -246,7 +246,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (PipelineDetail, e
 		return PipelineDetail{}, err
 	}
 	loopCfg := normalizeLoopConfig(in.LoopConfig)
-	evalIn, loopCfg := ApplyAutoBaselineEvaluation(in.EvaluationConfig, loopCfg, dataCfg.BaselineDataVersionID, baselineValCount)
+	evalIn := in.EvaluationConfig
+	evalIn.AutoBaselineFallback = false
+	evalIn, loopCfg = ApplyAutoBaselineEvaluation(evalIn, loopCfg, dataCfg.BaselineDataVersionID, baselineValCount)
 	evalCfg, err := s.normalizeEvaluationConfig(ctx, evalIn)
 	if err != nil {
 		return PipelineDetail{}, err
@@ -463,6 +465,7 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		p.VLMRelabelConfig = vlmCfg
 	}
 	baselineValCount := 0
+	haveBaselineValCount := false
 	if in.DataConfig != nil {
 		dc, bvc, err := s.normalizeDataConfig(ctx, p.ProjectID, *in.DataConfig)
 		if err != nil {
@@ -470,6 +473,7 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		}
 		p.DataConfig = dc
 		baselineValCount = bvc
+		haveBaselineValCount = true
 	}
 	if in.TrainingConfig != nil {
 		var refModel model.Model
@@ -488,15 +492,35 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 			p.TargetMaxRounds = p.LoopConfig.MaxRounds
 		}
 	}
+	resolveBaselineValCount := func() int {
+		if haveBaselineValCount {
+			return baselineValCount
+		}
+		if p.DataConfig.BaselineDataVersionID != nil && *p.DataConfig.BaselineDataVersionID > 0 && s.dataVersions != nil {
+			if dv, derr := s.dataVersions.Get(ctx, *p.DataConfig.BaselineDataVersionID); derr == nil && dv.Status == dataversion.StatusReady {
+				baselineValCount = dv.ValCount
+			}
+		}
+		haveBaselineValCount = true
+		return baselineValCount
+	}
 	if in.EvaluationConfig != nil {
 		evalIn := *in.EvaluationConfig
-		if !evalIn.Enabled && !evalIn.DisableAutoBaselineEval && p.DataConfig.BaselineDataVersionID != nil && *p.DataConfig.BaselineDataVersionID > 0 {
-			if baselineValCount <= 0 && s.dataVersions != nil {
-				if dv, derr := s.dataVersions.Get(ctx, *p.DataConfig.BaselineDataVersionID); derr == nil && dv.Status == dataversion.StatusReady {
-					baselineValCount = dv.ValCount
-				}
+		if evalIn.Enabled && evalIn.AutoBaselineFallback {
+			// Keep AutoBaselineFallback only when round-tripping the server-managed
+			// fallback source; if the caller customized Source, treat it as an explicit eval.
+			if !p.EvaluationConfig.AutoBaselineFallback || !evalSourcesEqual(evalIn.Source, p.EvaluationConfig.Source) {
+				evalIn.AutoBaselineFallback = false
 			}
-			evalIn, p.LoopConfig = ApplyAutoBaselineEvaluation(evalIn, p.LoopConfig, p.DataConfig.BaselineDataVersionID, baselineValCount)
+		} else if !evalIn.Enabled {
+			evalIn.AutoBaselineFallback = false
+		}
+		if !evalIn.Enabled || evalIn.AutoBaselineFallback {
+			bvc := 0
+			if !evalIn.DisableAutoBaselineEval && p.DataConfig.BaselineDataVersionID != nil && *p.DataConfig.BaselineDataVersionID > 0 {
+				bvc = resolveBaselineValCount()
+			}
+			evalIn, p.LoopConfig = ApplyAutoBaselineEvaluation(evalIn, p.LoopConfig, p.DataConfig.BaselineDataVersionID, bvc)
 		}
 		ec, err := s.normalizeEvaluationConfig(ctx, evalIn)
 		if err != nil {
@@ -504,18 +528,14 @@ func (s *Service) Update(ctx context.Context, id int64, in UpdateInput) (Pipelin
 		}
 		p.EvaluationConfig = ec
 	} else if in.DataConfig != nil {
-		if p.DataConfig.BaselineDataVersionID != nil && *p.DataConfig.BaselineDataVersionID > 0 {
-			if !p.EvaluationConfig.Enabled && !p.EvaluationConfig.DisableAutoBaselineEval && baselineValCount > 0 {
-				evalIn, nextLoop := ApplyAutoBaselineEvaluation(p.EvaluationConfig, p.LoopConfig, p.DataConfig.BaselineDataVersionID, baselineValCount)
-				if ec, err := s.normalizeEvaluationConfig(ctx, evalIn); err == nil {
-					p.EvaluationConfig = ec
-					p.LoopConfig = nextLoop
-				}
+		if !p.EvaluationConfig.Enabled || p.EvaluationConfig.AutoBaselineFallback {
+			evalIn, nextLoop := ApplyAutoBaselineEvaluation(p.EvaluationConfig, p.LoopConfig, p.DataConfig.BaselineDataVersionID, baselineValCount)
+			ec, err := s.normalizeEvaluationConfig(ctx, evalIn)
+			if err != nil {
+				return PipelineDetail{}, err
 			}
-		} else if p.EvaluationConfig.AutoBaselineFallback {
-			p.EvaluationConfig.Enabled = false
-			p.EvaluationConfig.AutoBaselineFallback = false
-			p.EvaluationConfig.Source = evaluation.SourceInput{}
+			p.EvaluationConfig = ec
+			p.LoopConfig = nextLoop
 		}
 	}
 	if in.DeliveryConfig != nil {
@@ -1276,6 +1296,9 @@ func (s *Service) normalizeVLMRelabelConfig(ctx context.Context, in VLMRelabelCo
 func (s *Service) normalizeDataConfig(ctx context.Context, projectID int64, in DataConfig) (DataConfig, int, error) {
 	out := in
 	baselineValCount := 0
+	if out.BaselineDataVersionID != nil && *out.BaselineDataVersionID <= 0 {
+		out.BaselineDataVersionID = nil
+	}
 	if out.BaselineDataVersionID != nil && *out.BaselineDataVersionID > 0 {
 		dv, err := s.dataVersions.Get(ctx, *out.BaselineDataVersionID)
 		if err != nil {
@@ -1439,9 +1462,17 @@ func (s *Service) normalizeTrainingConfig(ctx context.Context, in TrainingConfig
 	return out, nil
 }
 
+func evalSourcesEqual(a, b evaluation.SourceInput) bool {
+	return a.Type == b.Type &&
+		a.DataVersionID == b.DataVersionID &&
+		slices.Equal(a.Splits, b.Splits) &&
+		len(a.Datasets) == 0 && len(b.Datasets) == 0
+}
+
 func (s *Service) normalizeEvaluationConfig(ctx context.Context, in EvaluationConfig) (EvaluationConfig, error) {
 	out := in
 	if !out.Enabled {
+		out.AutoBaselineFallback = false
 		return out, nil
 	}
 	if out.Source.Type != evaluation.SourceDataVersion && out.Source.Type != evaluation.SourceDatasets {
