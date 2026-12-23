@@ -970,6 +970,7 @@ class PrelabelStepTask:
                     assignments = assign_domain_groups(
                         collected,
                         mode=dg_mode,
+                        folder_key_mode=str(params.get("folder_key_mode") or "full"),
                         clusters_per_folder=int(params.get("clusters_per_folder") or 3),
                         max_clusters=int(params.get("max_clusters") or 24),
                         min_cluster_size=int(params.get("min_cluster_size") or 12),
@@ -1015,16 +1016,18 @@ class PrelabelStepTask:
                             after = max(after, int(item["id"]))
                             all_items.append(item)
 
+                    folder_key_mode = str(params.get("folder_key_mode") or "full")
+
                     def _group_key_of(it: Mapping[str, Any]) -> str:
                         if group_by in ("", "none"):
                             return "all"
                         rel_or_name = str(it.get("rel_path") or it.get("file_name") or "")
                         if group_by == "folder":
-                            return extract_folder_key(rel_or_name)
+                            return extract_folder_key(rel_or_name, mode=folder_key_mode)
                         dg_val = str(it.get("domain_group") or "").strip()
                         if dg_val:
                             return dg_val
-                        return extract_folder_key(rel_or_name)
+                        return extract_folder_key(rel_or_name, mode=folder_key_mode)
 
                     groups: dict[str, list[dict[str, Any]]] = {}
                     for it in all_items:
@@ -1033,7 +1036,8 @@ class PrelabelStepTask:
                     ext_ok_by_group: dict[str, list[dict[str, Any]]] = {}
                     for om in ok_meta:
                         ogk = om.get("domain_group") or extract_folder_key(
-                            str(om.get("rel_path") or om.get("file_name") or "")
+                            str(om.get("rel_path") or om.get("file_name") or ""),
+                            mode=folder_key_mode,
                         )
                         ext_ok_by_group.setdefault(ogk, []).append(om)
 

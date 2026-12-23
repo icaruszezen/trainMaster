@@ -26,6 +26,11 @@ const (
 	// bright-field white-backlight camera_13/14 + broken short shards).
 	BluedPlaneVLMContext = "工业发蓝磁材样机正面四路相机检测图像：包含暗场黑底蓝白发光倒角边框视角（camera_11 纯黑背景、camera_12 灰黑玻璃盘背景，背景及边缘可能带有贯穿画面的亮色弧形或细直玻璃盘划痕及微尘）与明场纯白背光视角（camera_13 深蓝灰表面、camera_14 偏亮灰蓝表面），以及少量断片/半截件。注意：暗场工件四周均匀连续的蓝白色发光倒角细边框、背景玻璃盘上的弧形/直线细反光纹、纯黑/纯白空背景边缘均属于正常成像特征，不属于缺陷；请结合同域正常对照图严格区分真实缺陷（边缘崩缺/嗑伤、表面磕伤/凹坑、划痕/刀痕、裂纹、麻点、脏污、锈蚀、发蓝层剥落或色差异物）与正常倒角发光边/玻璃盘底纹。"
 
+	// BluedPlaneWholeImageHint provides focused whole-image safety-net inspection guidance for
+	// 0-box Bucket C images (so subtle surface pitting/rust spots or multi-part overlaps are not
+	// mistakenly dismissed as normal texture when no external OK reference exists).
+	BluedPlaneWholeImageHint = "发蓝工艺磁材正面整图复核（包含暗场黑底蓝白发光倒角与明场纯白背光两种视角）：请仔细检查工件整个表面与四条边缘、四角，重点排查：表面分散或成片黑点/麻点群、锈蚀/腐蚀斑块、边缘磕伤/缺口、角落压坑、明显划痕/裂纹、异物脏污及多件重叠异常。注意：暗场四周均匀连续的蓝白倒角细边框、背景玻璃盘细反光纹及均匀材质底色属于正常成像，不属于缺陷；但任何肉眼可见的成群黑点麻点、腐蚀斑、边角缺口、压坑或多件重叠堆叠均必须判定为 is_defect=true。"
+
 	// IndustrialBluedPlaneUncropPyCode intercepts pure-black trigger-failure frames and
 	// performs folder-aware tight ROI cropping only on uncropped / oversized frames
 	// (such as camera_12 2448x800 or 1310-1977x800 full-disk images), while passing
@@ -549,6 +554,7 @@ def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
             "scalars": {
                 "rectified": False,
                 "is_multipart": bool(is_multi),
+                "domain_subgroup": "multipart" if is_multi else "",
                 "camera_mode": mode,
                 "camera_hint": cam_hint,
                 "border_p50": round(bp50, 1),

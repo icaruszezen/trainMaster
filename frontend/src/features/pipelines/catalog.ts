@@ -703,6 +703,7 @@ export const FALLBACK_NODE_CATALOG: NodeSpec[] = [
     ],
     default_params: {
       mode: "folder_and_visual",
+      folder_key_mode: "full",
       clusters_per_folder: 3,
       max_clusters: 24,
       min_cluster_size: 12,

@@ -468,8 +468,19 @@ func TestBuiltinTemplatesAreValidAndExpectedCompatibility(t *testing.T) {
 			if vlmCParams["drop_rejected"] != false {
 				t.Errorf("vlm_c must have drop_rejected=false, got %+v", vlmCParams)
 			}
+			if vlmCParams["whole_image_mode"] != true {
+				t.Errorf("vlm_c must have whole_image_mode=true, got %+v", vlmCParams)
+			}
 			if ctxStr := strings.TrimSpace(stringParam(vlmCParams, "object_context", "")); !strings.Contains(ctxStr, "发蓝") {
 				t.Errorf("vlm_c object_context should describe blued-plane cameras, got %q", ctxStr)
+			}
+			dgParams := steps[byKey["domain_1"]].Params
+			if dgParams["folder_key_mode"] != "leaf" {
+				t.Errorf("domain_1 must have folder_key_mode=leaf, got %+v", dgParams)
+			}
+			dinoParams := dinoStep.Params
+			if dinoParams["calibration_mode"] != "p95" || dinoParams["musc_threshold_mode"] != "patch" {
+				t.Errorf("dino_c must have calibration_mode=p95 and musc_threshold_mode=patch, got %+v", dinoParams)
 			}
 			// rectify_c -> dino_c -> cv_bg_filter must strictly precede all VLM steps.
 			for _, preKey := range []string{"rectify_c", "dino_c", "cv_bg_filter"} {

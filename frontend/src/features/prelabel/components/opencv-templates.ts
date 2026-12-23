@@ -1808,6 +1808,7 @@ def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
             "scalars": {
                 "rectified": False,
                 "is_multipart": bool(is_multi),
+                "domain_subgroup": "multipart" if is_multi else "",
                 "camera_mode": mode,
                 "camera_hint": cam_hint,
                 "border_p50": round(bp50, 1),

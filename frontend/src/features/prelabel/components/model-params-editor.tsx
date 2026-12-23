@@ -292,6 +292,7 @@ export function ModelParamsEditor({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="p99">OK P99 分位自校准（推荐）</SelectItem>
+                <SelectItem value="p95">OK P95 分位自校准（抗伪 OK 污染 · 纯 NG 推荐）</SelectItem>
                 <SelectItem value="mean_sigma">OK 均值 + 3σ 自校准</SelectItem>
                 <SelectItem value="manual">手动指定固定阈值</SelectItem>
               </SelectContent>
@@ -1278,6 +1279,32 @@ export function ModelParamsEditor({
               </SelectContent>
             </Select>
           </div>
+          {mode !== "auto_visual" && (
+            <div className="grid gap-1.5 sm:col-span-2">
+              <Label className="text-xs">目录键提取方式 (folder_key_mode)</Label>
+              <Select
+                disabled={disabled}
+                value={
+                  String(params.folder_key_mode ?? "full").trim().toLowerCase() === "leaf"
+                    ? "leaf"
+                    : "full"
+                }
+                onValueChange={(v) => set("folder_key_mode", v)}
+              >
+                <SelectTrigger className="h-8 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="full">
+                    full（保留完整父目录路径 · 默认）
+                  </SelectItem>
+                  <SelectItem value="leaf">
+                    leaf（仅取末级目录名，跨日期/时段合并同一相机）
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          )}
           {mode !== "folder" && (
             <>
               {mode === "folder_and_visual" && (

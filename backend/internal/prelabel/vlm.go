@@ -314,6 +314,10 @@ func (s *Service) reviewWholeImageWithVLM(ctx context.Context, cfg VLMRuntimeCon
 }
 
 func (s *Service) reviewWholeImageWithVLMOpts(ctx context.Context, cfg VLMRuntimeConfig, targetImg, refImg image.Image, hint string, allowedLabels []string, multiImage bool) (ImageVerdict, error) {
+	return s.reviewWholeImageWithVLMFull(ctx, cfg, targetImg, refImg, hint, allowedLabels, multiImage, false)
+}
+
+func (s *Service) reviewWholeImageWithVLMFull(ctx context.Context, cfg VLMRuntimeConfig, targetImg, refImg image.Image, hint string, allowedLabels []string, multiImage, disableThinking bool) (ImageVerdict, error) {
 	var imgs [][]byte
 	if multiImage {
 		tBytes, err := encodeProportionalJPEG(targetImg, vlmDirectMaxSide)
@@ -334,7 +338,7 @@ func (s *Service) reviewWholeImageWithVLMOpts(ctx context.Context, cfg VLMRuntim
 		imgs = [][]byte{panelJPEG}
 	}
 	prompt := buildWholeImagePrompt(refImg != nil, multiImage, hint, allowedLabels)
-	bv, err := s.voteVLMBoxMulti(ctx, cfg, imgs, prompt, "defect", allowedLabels)
+	bv, err := s.voteVLMBoxMultiOpts(ctx, cfg, imgs, prompt, "defect", allowedLabels, disableThinking)
 	if err != nil {
 		return ImageVerdict{}, err
 	}
@@ -496,6 +500,10 @@ type rawVLMVerdict struct {
 }
 
 func (s *Service) voteVLMBoxMulti(ctx context.Context, cfg VLMRuntimeConfig, imagesJPEG [][]byte, prompt, fallbackLabel string, allowedLabels []string) (VLMBoxVerdict, error) {
+	return s.voteVLMBoxMultiOpts(ctx, cfg, imagesJPEG, prompt, fallbackLabel, allowedLabels, false)
+}
+
+func (s *Service) voteVLMBoxMultiOpts(ctx context.Context, cfg VLMRuntimeConfig, imagesJPEG [][]byte, prompt, fallbackLabel string, allowedLabels []string, disableThinking bool) (VLMBoxVerdict, error) {
 	votes := cfg.Votes
 	if votes < 1 {
 		votes = 1
@@ -508,7 +516,13 @@ func (s *Service) voteVLMBoxMulti(ctx context.Context, cfg VLMRuntimeConfig, ima
 	}
 	results := make([]rawVLMVerdict, 0, votes)
 	for i := 0; i < votes; i++ {
-		reply, err := s.callVLMAPIMulti(ctx, cfg, prompt, imgsB64, 2048)
+		var reply string
+		var err error
+		if disableThinking {
+			reply, err = s.callVLMAPIMultiOpts(ctx, cfg, prompt, imgsB64, 600, true)
+		} else {
+			reply, err = s.callVLMAPIMulti(ctx, cfg, prompt, imgsB64, 2048)
+		}
 		if err != nil {
 			return VLMBoxVerdict{}, err
 		}
@@ -903,6 +917,24 @@ func (s *Service) callVLMAPI(ctx context.Context, cfg VLMRuntimeConfig, prompt, 
 
 // callVLMAPIMulti sends a text + 0..N images request to OpenAI-compatible or Anthropic endpoints.
 func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, prompt string, imagesB64 []string, maxTokens int) (string, error) {
+	return s.callVLMAPIMultiOpts(ctx, cfg, prompt, imagesB64, maxTokens, false)
+}
+
+// callVLMAPIMultiOpts sends a text-first multimodal request with optional disableThinking flags
+// (automatically retrying without extra thinking keys if a strict OpenAI-compatible server returns 400/422).
+func (s *Service) callVLMAPIMultiOpts(ctx context.Context, cfg VLMRuntimeConfig, prompt string, imagesB64 []string, maxTokens int, disableThinking bool) (string, error) {
+	reply, statusCode, err := s.doVLMAPIMulti(ctx, cfg, prompt, imagesB64, maxTokens, disableThinking)
+	if err != nil && disableThinking && cfg.Protocol != ProtocolAnthropic && ctx.Err() == nil &&
+		(statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) {
+		reply2, _, err2 := s.doVLMAPIMulti(ctx, cfg, prompt, imagesB64, maxTokens, false)
+		if err2 == nil {
+			return reply2, nil
+		}
+	}
+	return reply, err
+}
+
+func (s *Service) doVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, prompt string, imagesB64 []string, maxTokens int, disableThinking bool) (string, int, error) {
 	if maxTokens <= 0 {
 		maxTokens = 768
 	}
@@ -963,20 +995,25 @@ func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, pro
 				},
 			})
 		}
-		bodyBytes, err = json.Marshal(map[string]any{
+		payload := map[string]any{
 			"model":       cfg.Model,
 			"temperature": 0.1,
 			"max_tokens":  maxTokens,
 			"messages":    []map[string]any{{"role": "user", "content": content}},
-		})
+		}
+		if disableThinking {
+			payload["enable_thinking"] = false
+			payload["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+		}
+		bodyBytes, err = json.Marshal(payload)
 	}
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", fmt.Errorf("构造 VLM 请求失败：%w", err)
+		return "", 0, fmt.Errorf("构造 VLM 请求失败：%w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if cfg.Protocol == ProtocolAnthropic {
@@ -990,15 +1027,15 @@ func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, pro
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("调用 VLM 接口失败：%w", err)
+		return "", 0, fmt.Errorf("调用 VLM 接口失败：%w", err)
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return "", fmt.Errorf("读取 VLM 响应失败：%w", err)
+		return "", resp.StatusCode, fmt.Errorf("读取 VLM 响应失败：%w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("VLM 接口返回 HTTP %d：%s", resp.StatusCode, truncateString(string(respBody), 300))
+		return "", resp.StatusCode, fmt.Errorf("VLM 接口返回 HTTP %d：%s", resp.StatusCode, truncateString(string(respBody), 300))
 	}
 
 	if cfg.Protocol == ProtocolAnthropic {
@@ -1009,7 +1046,7 @@ func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, pro
 			} `json:"content"`
 		}
 		if err := json.Unmarshal(respBody, &parsed); err != nil {
-			return "", fmt.Errorf("解析 Anthropic 响应失败：%w", err)
+			return "", resp.StatusCode, fmt.Errorf("解析 Anthropic 响应失败：%w", err)
 		}
 		var sb strings.Builder
 		for _, c := range parsed.Content {
@@ -1017,7 +1054,7 @@ func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, pro
 				sb.WriteString(c.Text)
 			}
 		}
-		return strings.TrimSpace(sb.String()), nil
+		return strings.TrimSpace(sb.String()), resp.StatusCode, nil
 	}
 
 	var parsed struct {
@@ -1030,10 +1067,10 @@ func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, pro
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return "", fmt.Errorf("解析 OpenAI 兼容响应失败：%w", err)
+		return "", resp.StatusCode, fmt.Errorf("解析 OpenAI 兼容响应失败：%w", err)
 	}
 	if len(parsed.Choices) == 0 {
-		return "", fmt.Errorf("VLM 响应中没有 choices 内容")
+		return "", resp.StatusCode, fmt.Errorf("VLM 响应中没有 choices 内容")
 	}
 	choice := parsed.Choices[0]
 	var textOut string
@@ -1052,16 +1089,16 @@ func (s *Service) callVLMAPIMulti(ctx context.Context, cfg VLMRuntimeConfig, pro
 		textOut = strings.TrimSpace(sb.String())
 	case nil:
 		if choice.FinishReason == "length" || strings.TrimSpace(choice.Message.ReasoningContent) != "" {
-			return "", fmt.Errorf("VLM 思考过程耗尽输出长度（finish_reason=%s），未产出最终 JSON，请换用非思考模式或精简提示词", choice.FinishReason)
+			return "", resp.StatusCode, fmt.Errorf("VLM 思考过程耗尽输出长度（finish_reason=%s），未产出最终 JSON，请换用非思考模式或精简提示词", choice.FinishReason)
 		}
-		return "", fmt.Errorf("VLM 响应内容为空")
+		return "", resp.StatusCode, fmt.Errorf("VLM 响应内容为空")
 	default:
-		return "", fmt.Errorf("无法识别 VLM 响应内容格式")
+		return "", resp.StatusCode, fmt.Errorf("无法识别 VLM 响应内容格式")
 	}
 	if textOut == "" && (choice.FinishReason == "length" || strings.TrimSpace(choice.Message.ReasoningContent) != "") {
-		return "", fmt.Errorf("VLM 思考过程耗尽输出长度（finish_reason=%s），未产出最终 JSON，请换用非思考模式或精简提示词", choice.FinishReason)
+		return "", resp.StatusCode, fmt.Errorf("VLM 思考过程耗尽输出长度（finish_reason=%s），未产出最终 JSON，请换用非思考模式或精简提示词", choice.FinishReason)
 	}
-	return textOut, nil
+	return textOut, resp.StatusCode, nil
 }
 
 // TestVLM checks connectivity to a saved preset or ad-hoc VLM endpoint.

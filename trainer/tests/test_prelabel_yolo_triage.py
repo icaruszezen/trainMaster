@@ -2172,3 +2172,159 @@ def test_blued_plane_uncrop_rectify_and_bg_filter_end_to_end() -> None:
     assert out_bg_bright["scalars"]["kept_count"] == 1
     assert out_bg_bright["scalars"]["dropped_bg"] == 1
     assert out_bg_bright["boxes"][0]["x1"] == 380
+
+
+def test_leaf_folder_key_merges_hourly_camera_folders() -> None:
+    """folder_key_mode='leaf' merges hourly parent dirs (2026-10-29-11..17/NG/camera_14_train) by camera."""
+    p1 = "2026-10-29-11/NG/camera_14_train/img1.jpg"
+    p2 = "2026-10-29-16/NG/camera_14_train/img2.jpg"
+    p3 = "2026-10-29-12/NG/camera_13_train/img3.jpg"
+    assert worker.extract_folder_key(p1, mode="full") == "2026-10-29-11/NG/camera_14_train"
+    assert worker.extract_folder_key(p1, mode="leaf") == "camera_14_train"
+    assert worker.extract_folder_key(p2, mode="leaf") == "camera_14_train"
+    assert worker.extract_folder_key(p3, mode="leaf") == "camera_13_train"
+    assert worker.extract_folder_key("standalone.jpg", mode="leaf") == "root"
+
+    items = [
+        {"id": 1, "rel_path": p1, "width": 839, "height": 313, "embedding": [1.0, 0.0]},
+        {"id": 2, "rel_path": p2, "width": 837, "height": 307, "embedding": [0.99, 0.01]},
+        {"id": 3, "rel_path": p3, "width": 863, "height": 291, "embedding": [0.0, 1.0]},
+    ]
+    groups = worker.assign_domain_groups(
+        items,
+        mode="folder_and_visual",
+        folder_key_mode="leaf",
+        clusters_per_folder=2,
+        max_clusters=16,
+        min_cluster_size=25,
+    )
+    assert groups[1] == "camera_14_train"
+    assert groups[2] == "camera_14_train"
+    assert groups[3] == "camera_13_train"
+
+
+def test_dinov2_memory_bank_token_level_loo_masks_self_tokens() -> None:
+    """When a bootstrapped image is scored against memory_bank, exclude_orig_idx masks its own tokens."""
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "tensor"):
+        pytest.skip("real PyTorch not installed")
+    dino = object.__new__(worker.DINOv2Runner)
+    dino.device = "cpu"
+    dino.params = {"method": "memory_bank"}
+
+    # 2 OK images in bank, 4 patches each (grid=2x2), dim=3.
+    # Image 0 has a unique defect patch [0, 0, 1] at position 3; Image 1 has only normal patches [1, 0, 0].
+    img0 = torch.tensor(
+        [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        dtype=torch.float32,
+    )
+    img1 = torch.tensor(
+        [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        dtype=torch.float32,
+    )
+    bank = torch.cat([img0, img1], dim=0)
+    tok_orig = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long)
+
+    # Without exclusion: img0 matches its own defect patch -> distance ~ 0!
+    dist_leaky = dino._score_from_patches(
+        img0,
+        2,
+        {"method": "memory_bank"},
+        bank,
+        None,
+        bank_token_orig_indices=tok_orig,
+        exclude_orig_idx=None,
+    )
+    assert float(dist_leaky.max()) < 1e-5
+
+    # With token-level LOO (exclude_orig_idx=0): defect patch only compares against img1 -> distance == 1.0!
+    dist_loo = dino._score_from_patches(
+        img0,
+        2,
+        {"method": "memory_bank"},
+        bank,
+        None,
+        bank_token_orig_indices=tok_orig,
+        exclude_orig_idx=0,
+    )
+    assert float(dist_loo[1, 1]) == pytest.approx(1.0, abs=1e-5)
+    assert float(dist_loo[0, 0]) == pytest.approx(0.0, abs=1e-5)
+
+
+def test_musc_patch_threshold_mode_survives_all_ng_small_batch_and_singleton() -> None:
+    """Patch-level MuSc threshold stays robust when >50% of images in a small Bucket-C batch are defective."""
+    np = pytest.importorskip("numpy")
+    # 5 images on realistic 37x37 DINOv2-S/14 grids (2 clean peaks 0.095-0.102, 3 defective peaks 0.165-0.178).
+    clean1 = np.full((37, 37), 0.03, dtype=np.float32)
+    clean1[0, 0] = 0.095
+    clean2 = np.full((37, 37), 0.03, dtype=np.float32)
+    clean2[0, 0] = 0.102
+    ng1 = np.full((37, 37), 0.03, dtype=np.float32)
+    ng1[2:4, 2:4] = 0.165
+    ng2 = np.full((37, 37), 0.03, dtype=np.float32)
+    ng2[5:7, 5:7] = 0.171
+    ng3 = np.full((37, 37), 0.03, dtype=np.float32)
+    ng3[1:3, 1:3] = 0.178
+    maps = [clean1, clean2, ng1, ng2, ng3]
+    peaks = [float(m.max()) for m in maps]
+
+    # Legacy peak mode shoots above max peak (p50=0.165 -> 0.165*1.25=0.206 > 0.178 -> 0% recall!).
+    thr_peak = worker._compute_musc_fallback_threshold(peaks, {"musc_threshold_mode": "peak"})
+    assert thr_peak > max(peaks)
+
+    # Patch mode cleanly separates the 3 NG defects (0.165-0.178) from the 2 clean images (0.095-0.102)!
+    thr_patch = worker._compute_musc_fallback_threshold(
+        peaks,
+        {"musc_threshold_mode": "patch", "musc_patch_percentile": 99.5, "musc_min_threshold": 0.12},
+        score_maps=maps,
+    )
+    assert 0.102 < thr_patch < 0.165
+
+    # All-clean batch stays protected by min_threshold=0.12 -> 0 FP!
+    thr_clean = worker._compute_musc_fallback_threshold(
+        [0.095, 0.102],
+        {"musc_threshold_mode": "patch", "musc_min_threshold": 0.12},
+        score_maps=[clean1, clean2],
+    )
+    assert thr_clean == pytest.approx(0.12, abs=1e-6)
+    assert max(0.095, 0.102) < thr_clean
+
+    # Singleton intra-image map also uses patch distribution instead of hardcoded 0.45!
+    thr_single = worker._compute_musc_fallback_threshold(
+        [float(ng1.max())],
+        {"musc_threshold_mode": "patch", "musc_min_threshold": 0.12, "score_threshold": 0.45},
+        score_maps=[ng1],
+    )
+    assert thr_single < 0.165
+
+
+def test_musc_patch_threshold_mode_pure_python_fallback() -> None:
+    """Patch-level MuSc threshold works even with plain Python 2D lists (no numpy required)."""
+    # 2 clean maps (peak ~0.10) + 3 defective maps (peaks 0.165-0.178 on 2/100 patches each).
+    clean = [[0.03] * 10 for _ in range(10)]
+    clean[0][0] = 0.098
+    ng = [[0.03] * 10 for _ in range(10)]
+    ng[0][0] = 0.172
+    ng[0][1] = 0.168
+    maps = [clean, clean, ng, ng, ng]
+    peaks = [0.098, 0.098, 0.172, 0.172, 0.172]
+    thr = worker._compute_musc_fallback_threshold(
+        peaks,
+        {"musc_threshold_mode": "patch", "musc_patch_percentile": 99.0, "musc_min_threshold": 0.12},
+        score_maps=maps,
+    )
+    assert 0.098 < thr <= 0.172
+
+
+def test_p95_calibration_mode_supported() -> None:
+    """industrial_ops.calibrate_ok_threshold & _resolve_calibration_mode support mode='p95'."""
+    from trainmaster_trainer.prelabel import industrial_ops
+
+    assert worker._resolve_calibration_mode({"calibration_mode": "p95"}) == "p95"
+    pytest.importorskip("numpy")
+    peaks = [0.10, 0.12, 0.14, 0.16, 0.18, 0.20, 0.22, 0.24, 0.26, 0.45]
+    cal_p95 = industrial_ops.calibrate_ok_threshold(peaks, mode="p95", multiplier=0.72)
+    cal_p99 = industrial_ops.calibrate_ok_threshold(peaks, mode="p99", multiplier=0.72)
+    assert cal_p95["method"] == "p95"
+    assert cal_p95["threshold"] == pytest.approx(cal_p95["ok_peak_p95"], abs=1e-6)
+    assert cal_p95["effective_threshold"] < cal_p99["effective_threshold"]
