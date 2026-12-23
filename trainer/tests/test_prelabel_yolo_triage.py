@@ -1105,6 +1105,9 @@ def test_builtin_plane_opencv_scripts_parse_and_stay_synced_between_go_and_ts() 
     pairs = [
         ("IndustrialPlaneCam8RoiPreprocessPyCode", "plane_cam8_roi_preprocess"),
         ("IndustrialWhiteBgBoxFilterPyCode", "white_bg_box_filter"),
+        ("IndustrialBluedPlaneUncropPyCode", "blued_plane_uncrop_preprocess"),
+        ("IndustrialBluedPlaneRectifyPyCode", "blued_plane_rectify"),
+        ("IndustrialBluedPlaneBgBoxFilterPyCode", "blued_plane_bg_box_filter"),
     ]
     for go_const, ts_key in pairs:
         m_go = re.search(rf"{go_const}\s*=\s*`([^`]+)`", merge_go, re.S)
@@ -1987,3 +1990,185 @@ def test_yolo_end2end_low_conf_dedup_and_imgsz_normalization() -> None:
     assert worker._normalize_yolo_imgsz(16) is None
     assert worker._normalize_yolo_imgsz(True) is None
     assert worker._normalize_yolo_imgsz(None) is None
+
+
+def test_tm_cv_context_receives_rel_path_file_name_and_domain_group(tmp_path: Path) -> None:
+    """OpenCVRunner & worker._invoke_runner_infer propagate rel_path, file_name, and domain_group into tm_cv.Context."""
+    from trainmaster_trainer.prelabel import tm_cv
+
+    ctx_default = tm_cv.Context(image_id=1, width=100, height=50)
+    assert ctx_default.rel_path == ""
+    assert ctx_default.file_name == ""
+    assert ctx_default.domain_group == ""
+
+    ctx_meta = tm_cv.Context(
+        image_id=2,
+        width=100,
+        height=50,
+        rel_path="2026-10-29-11/NG/camera_12_train/Image_01.jpg",
+        file_name="Image_01.jpg",
+        domain_group="camera_12_train__c0",
+    )
+    assert ctx_meta.rel_path == "2026-10-29-11/NG/camera_12_train/Image_01.jpg"
+    assert ctx_meta.file_name == "Image_01.jpg"
+    assert ctx_meta.domain_group == "camera_12_train__c0"
+
+    seen: dict[str, Any] = {}
+
+    class _FakeRunner:
+        def infer(
+            self,
+            img_path: str,
+            input_boxes: list[dict[str, Any]] | None = None,
+            *,
+            params: dict[str, Any] | None = None,
+            ok_paths: list[str] | None = None,
+            points: list[list[float]] | None = None,
+            role: str = "target",
+            image_id: Any = None,
+            rel_path: str = "",
+            file_name: str = "",
+            domain_group: str = "",
+        ) -> dict[str, Any]:
+            seen.update(
+                {
+                    "img_path": img_path,
+                    "role": role,
+                    "image_id": image_id,
+                    "rel_path": rel_path,
+                    "file_name": file_name,
+                    "domain_group": domain_group,
+                }
+            )
+            return {"ok": True, "boxes": []}
+
+    out = worker._invoke_runner_infer(
+        _FakeRunner(),
+        str(tmp_path / "x.jpg"),
+        [],
+        params=None,
+        ok_paths=None,
+        points=None,
+        role="target",
+        image_id=99,
+        rel_path="2026-10-29-14/NG/camera_14_train/img.jpg",
+        file_name="img.jpg",
+        domain_group="camera_14_train__c1",
+    )
+    assert out["ok"] is True
+    assert seen["rel_path"] == "2026-10-29-14/NG/camera_14_train/img.jpg"
+    assert seen["file_name"] == "img.jpg"
+    assert seen["domain_group"] == "camera_14_train__c1"
+
+
+def test_blued_plane_uncrop_rectify_and_bg_filter_end_to_end() -> None:
+    """Verify folder-aware uncrop, 2D affine rectification, composed inverse mapping, and bimodal bg filter."""
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import re
+
+    from trainmaster_trainer.prelabel import tm_cv
+
+    repo_root = Path(__file__).resolve().parents[2]
+    merge_go = (repo_root / "backend/internal/prelabel/merge.go").read_text(encoding="utf-8")
+
+    def _compile_real(const_name: str):
+        m = re.search(rf"{const_name}\s*=\s*`([^`]+)`", merge_go, re.S)
+        assert m is not None, f"missing {const_name}"
+        ns: dict[str, Any] = {"tm_cv": tm_cv}
+        sys.modules["tm_cv"] = tm_cv
+        exec(compile(m.group(1), f"<{const_name}>", "exec"), ns)  # noqa: S102
+        return ns["run"]
+
+    run_uncrop = _compile_real("IndustrialBluedPlaneUncropPyCode")
+    run_rectify = _compile_real("IndustrialBluedPlaneRectifyPyCode")
+    run_bg_filter = _compile_real("IndustrialBluedPlaneBgBoxFilterPyCode")
+
+    # 1. Pure black trigger-failure frame -> intercepted with is_black_frame=True
+    black = np.full((300, 900, 3), 3, dtype=np.uint8)
+    out_blk = run_uncrop(
+        {"image": black},
+        {},
+        tm_cv.Context(rel_path="2026-10-29-11/NG/camera_11_train/blk.jpg"),
+    )
+    assert out_blk["scalars"]["is_black_frame"] is True
+    assert "image" not in out_blk
+
+    # 2. Uncropped camera_12 dark-field image (1600x800) with tilted blue-rimmed magnet + glass scratch + left vignette
+    cam12_full = np.full((800, 1600, 3), 24, dtype=np.uint8)
+    # Left vertical vignette strip (bright gray, no blue rim)
+    cam12_full[:, :120] = (42, 42, 42)
+    # Thin bright curved glass scratch across top
+    cv2.line(cam12_full, (0, 120), (1599, 105), (180, 180, 180), 2)
+    # Tilted (-2.5 deg) magnet bar centered at (920, 560), size 820x250, dark gray body + bright bluish rim
+    bar_canvas = np.zeros((800, 1600, 3), dtype=np.uint8)
+    cv2.rectangle(bar_canvas, (510, 435), (1330, 685), (44, 42, 41), -1)
+    cv2.rectangle(bar_canvas, (510, 435), (1330, 685), (170, 140, 115), 4)
+    rot_m = cv2.getRotationMatrix2D((920.0, 560.0), 2.5, 1.0)
+    bar_rot = cv2.warpAffine(bar_canvas, rot_m, (1600, 800))
+    fg_mask = np.any(bar_rot > 0, axis=2)
+    cam12_full[fg_mask] = bar_rot[fg_mask]
+
+    ctx_c12 = tm_cv.Context(rel_path="2026-10-29-11/NG/camera_12_train/full.jpg")
+    out_c12_crop = run_uncrop({"image": cam12_full}, {}, ctx_c12)
+    assert out_c12_crop["scalars"]["is_black_frame"] is False
+    assert out_c12_crop["scalars"]["roi_applied"] is True
+    assert out_c12_crop["scalars"]["camera_hint"] == "camera_12"
+    cropped_img = out_c12_crop["image"]
+    assert cropped_img.shape[0] < 420 and cropped_img.shape[1] < 1050
+
+    out_c12_rect = run_rectify({"image": cropped_img}, {"pad_px": 10}, ctx_c12)
+    assert out_c12_rect["scalars"]["rectified"] is True
+    assert abs(abs(out_c12_rect["scalars"]["tilt_deg"]) - 2.5) < 0.7
+    total_tf = tm_cv.compose_transforms(
+        out_c12_crop["coord_transform"], out_c12_rect["coord_transform"]
+    )
+    # Verify exact inverse mapping of center point from rectified space back to (920, 560) in original 1600x800 frame
+    rh, rw = out_c12_rect["image"].shape[:2]
+    inv_m = np.linalg.inv(np.asarray(total_tf["matrix"], dtype=np.float64))
+    orig_pt = inv_m @ np.array([rw / 2.0, rh / 2.0, 1.0], dtype=np.float64)
+    ox, oy = orig_pt[0] / orig_pt[2], orig_pt[1] / orig_pt[2]
+    assert abs(ox - 920.0) < 8.0 and abs(oy - 560.0) < 8.0
+
+    # 3. Tilted camera_14 bright-field cropped image (860x310): passthrough in uncrop, straightened in rectify
+    cam14 = np.full((310, 860, 3), 255, dtype=np.uint8)
+    box_pts = cv2.boxPoints(((430.0, 155.0), (800.0, 230.0), 3.2)).astype(np.int32)
+    cv2.fillPoly(cam14, [box_pts], (88, 82, 76))
+    ctx_c14 = tm_cv.Context(rel_path="2026-10-29-15/NG/camera_14_train/tilt.jpg")
+    out_c14_pre = run_uncrop({"image": cam14}, {}, ctx_c14)
+    assert out_c14_pre["scalars"]["roi_applied"] is False
+    assert "image" not in out_c14_pre
+    out_c14_rect = run_rectify({"image": cam14}, {"pad_px": 10}, ctx_c14)
+    assert out_c14_rect["scalars"]["rectified"] is True
+    assert abs(out_c14_rect["scalars"]["tilt_deg"] - 3.2) < 0.6
+
+    # 4. Bimodal background box filter: drops empty glass-scratch/white-margin boxes, keeps interior boxes
+    out_bg_dark = run_bg_filter(
+        {
+            "image": cam12_full,
+            "boxes": [
+                {"x1": 860, "y1": 520, "x2": 940, "y2": 580, "label": "Other", "score": 0.72},
+                {"x1": 200, "y1": 90, "x2": 320, "y2": 140, "label": "Other", "score": 0.65},
+            ],
+        },
+        {},
+        ctx_c12,
+    )
+    assert out_bg_dark["scalars"]["kept_count"] == 1
+    assert out_bg_dark["scalars"]["dropped_bg"] == 1
+    assert out_bg_dark["boxes"][0]["x1"] == 860
+
+    out_bg_bright = run_bg_filter(
+        {
+            "image": cam14,
+            "boxes": [
+                {"x1": 380, "y1": 120, "x2": 450, "y2": 180, "label": "Other", "score": 0.81},
+                {"x1": 2, "y1": 2, "x2": 22, "y2": 18, "label": "Other", "score": 0.55},
+            ],
+        },
+        {},
+        ctx_c14,
+    )
+    assert out_bg_bright["scalars"]["kept_count"] == 1
+    assert out_bg_bright["scalars"]["dropped_bg"] == 1
+    assert out_bg_bright["boxes"][0]["x1"] == 380

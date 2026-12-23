@@ -5608,6 +5608,9 @@ def _invoke_runner_infer(
     input_coord_transform: dict[str, Any] | None = None,
     role: str | None = None,
     image_id: Any = None,
+    rel_path: str | None = None,
+    file_name: str | None = None,
+    domain_group: str | None = None,
 ) -> dict[str, Any]:
     sig = inspect.signature(runner.infer)
     kwargs: dict[str, Any] = {
@@ -5628,6 +5631,12 @@ def _invoke_runner_infer(
         kwargs["role"] = role
     if "image_id" in sig.parameters and image_id is not None:
         kwargs["image_id"] = image_id
+    if "rel_path" in sig.parameters and rel_path is not None:
+        kwargs["rel_path"] = rel_path
+    if "file_name" in sig.parameters and file_name is not None:
+        kwargs["file_name"] = file_name
+    if "domain_group" in sig.parameters and domain_group is not None:
+        kwargs["domain_group"] = domain_group
     return runner.infer(img_path, input_boxes, **kwargs)
 
 
@@ -5759,6 +5768,9 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
                                 else None,
                                 role=it.get("role"),
                                 image_id=it.get("id"),
+                                rel_path=it.get("rel_path"),
+                                file_name=it.get("file_name"),
+                                domain_group=it.get("domain_group"),
                             )
                             r["id"] = it.get("id")
                             results.append(r)
@@ -5786,6 +5798,9 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
                 else None
             )
             req_role = req.get("role")
+            req_rel_path = req.get("rel_path")
+            req_file_name = req.get("file_name")
+            req_domain_group = req.get("domain_group")
         except Exception as exc:
             return fail(f"推理请求格式无效：{exc}")
         try:
@@ -5802,6 +5817,9 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
                 input_coord_transform=req_input_tf,
                 role=str(req_role) if req_role else None,
                 image_id=item_id,
+                rel_path=str(req_rel_path) if req_rel_path else None,
+                file_name=str(req_file_name) if req_file_name else None,
+                domain_group=str(req_domain_group) if req_domain_group else None,
             )
             res["id"] = item_id
             emit(res)

@@ -110,6 +110,11 @@ func (s *Service) claimInvoke(ctx context.Context, nodeID int64) (any, error) {
 			}
 			if req.DatasetID > 0 && req.ImageID > 0 {
 				t.ImageURL = fmt.Sprintf("/api/v1/compute/agent/prelabel/dataset-images/%d/%d/file", req.DatasetID, req.ImageID)
+				var rel string
+				if tx.QueryRow(ctx, "SELECT rel_path FROM dataset_images WHERE id = $1 AND dataset_id = $2", req.ImageID, req.DatasetID).Scan(&rel) == nil && rel != "" {
+					t.RelPath = rel
+					t.FileName = filepath.Base(rel)
+				}
 			}
 			if req.ReferenceB64 == "" && req.ReferenceImageID > 0 {
 				var refDS int64

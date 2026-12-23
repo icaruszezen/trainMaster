@@ -1,7 +1,8 @@
 """TrainMaster OpenCV 节点标准化运行时工具库与输入输出契约校验器（零 Torch 依赖）。
 
 用户在 AI 流水线的 OpenCV 节点中可通过 `import tm_cv` 使用本模块：
-- Context：提供 image_id / width / height / role / ok_paths / ok_reference_path / state 与便捷读图方法
+- Context：提供 image_id / rel_path / file_name / domain_group / width / height / role / ok_paths /
+  ok_reference_path / state 与便捷读图方法
 - 坐标变换助手：roi_crop / resize / warp_affine / warp_perspective / rotate / compose_transforms
   均返回标准 coord_transform（3×3 前向齐次矩阵），使下游 AI 节点的框/点/掩码/热图自动逆映射回原图坐标系
 - 视觉标注助手：make_box / boxes_from_mask / boxes_from_contours / read_image / draw_boxes
@@ -55,6 +56,9 @@ class Context:
     ok_reference_path: str | None = None
     state: dict[str, Any] = field(default_factory=dict)
     calibration: dict[str, Any] | None = None
+    rel_path: str = ""
+    file_name: str = ""
+    domain_group: str = ""
 
     def read_image(self, path: str) -> Any:
         """读取任意本地路径图片为 BGR uint8 NumPy 数组。"""

@@ -87,6 +87,7 @@ describe("pipeline presentation metadata & classification", () => {
       "builtin_vlm_direct_sam2",
       "builtin_yolo_leak_triage",
       "builtin_yolo_leak_triage_plane",
+      "builtin_yolo_leak_triage_blued_plane",
     ]
 
     for (const key of expectedBuiltinKeys) {

@@ -360,6 +360,9 @@ class PrelabelWorkerProcess:
         heatmap_path: str | None = None,
         input_coord_transform: Mapping[str, Any] | None = None,
         role: str | None = None,
+        rel_path: str | None = None,
+        file_name: str | None = None,
+        domain_group: str | None = None,
     ) -> dict[str, Any]:
         req: dict[str, Any] = {"id": item_id, "path": path, "boxes": boxes or []}
         if points:
@@ -378,6 +381,12 @@ class PrelabelWorkerProcess:
             req["input_coord_transform"] = dict(input_coord_transform)
         if role:
             req["role"] = role
+        if rel_path:
+            req["rel_path"] = str(rel_path)
+        if file_name:
+            req["file_name"] = str(file_name)
+        if domain_group:
+            req["domain_group"] = str(domain_group)
         return self._roundtrip(req, timeout=self.image_timeout)
 
     def infer_batch(
@@ -796,6 +805,9 @@ class PrelabelStepTask:
                                 [],
                                 ok_reference_path=ok_reference_path,
                                 role="ok_sample",
+                                rel_path=str(om.get("rel_path") or "") or None,
+                                file_name=str(om.get("file_name") or "") or None,
+                                domain_group=str(om.get("domain_group") or "") or None,
                             )
                         except Exception as exc:
                             ok_res = {"ok": False, "error": str(exc)}
@@ -1556,6 +1568,21 @@ class PrelabelStepTask:
                                     if model_key == "opencv"
                                     else None,
                                     role="target" if model_key == "opencv" else None,
+                                    rel_path=(
+                                        str(item.get("rel_path") or "") or None
+                                        if model_key == "opencv"
+                                        else None
+                                    ),
+                                    file_name=(
+                                        str(item.get("file_name") or "") or None
+                                        if model_key == "opencv"
+                                        else None
+                                    ),
+                                    domain_group=(
+                                        str(item.get("domain_group") or "") or None
+                                        if model_key == "opencv"
+                                        else None
+                                    ),
                                 )
                             except Exception as exc:
                                 res = {"id": item_id, "ok": False, "error": str(exc)}
@@ -1804,6 +1831,21 @@ class PrelabelInvokeTask:
                     points=self.task.get("points") or None,
                     ok_reference_path=ok_reference_path if model_key == "opencv" else None,
                     role="target" if model_key == "opencv" else None,
+                    rel_path=(
+                        str(self.task.get("rel_path") or "") or None
+                        if model_key == "opencv"
+                        else None
+                    ),
+                    file_name=(
+                        str(self.task.get("file_name") or "") or None
+                        if model_key == "opencv"
+                        else None
+                    ),
+                    domain_group=(
+                        str(self.task.get("domain_group") or "") or None
+                        if model_key == "opencv"
+                        else None
+                    ),
                 )
             finally:
                 worker.close()
