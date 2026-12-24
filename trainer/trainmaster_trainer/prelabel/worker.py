@@ -987,79 +987,32 @@ class DINOv2Runner:
         ok_paths: list[str],
         *,
         device: str | None = None,
+        source_model: str = "dinov2",
     ) -> None:
-        import timm
-        import torch
+        from . import backbones
 
         self.device = _pick_device(device)
-        self.params = params
-        backbone_key = str(params.get("backbone", "dinov2_vits14")).strip().lower()
+        self.params = dict(params or {})
+        self.source_model = source_model
+        default_backbone = "dinov3_vits16" if source_model == "dinov3" else "dinov2_vits14"
+        backbone_key = backbones.normalize_backbone_key(
+            self.params.get("backbone"), default=default_backbone
+        )
         self.backbone_key = backbone_key
+        default_resize = "letterbox" if source_model == "dinov3" else "stretch"
+        self.resize_mode = str(self.params.get("resize_mode") or default_resize).strip().lower()
+        if self.resize_mode not in ("letterbox", "stretch"):
+            self.resize_mode = default_resize
 
-        backbone_map: dict[str, tuple[str, str, int]] = {
-            "dinov2_vits14": ("dinov2_vits14_pretrain.pth", "vit_small_patch14_dinov2.lvd142m", 14),
-            "dinov3_vits16": (
-                "dinov3_vits16_pretrain.pth",
-                "vit_small_patch16_dinov3.lvd1689m",
-                16,
-            ),
-            "dinov3_vitb16": (
-                "dinov3_vitb16_pretrain.pth",
-                "vit_base_patch16_dinov3.lvd1689m",
-                16,
-            ),
-        }
-        ckpt_name, timm_name, patch_size = backbone_map.get(
-            backbone_key, backbone_map["dinov2_vits14"]
+        req_size_raw = self.params.get("image_size") or self.params.get("img_size")
+        req_size = int(req_size_raw) if req_size_raw else None
+        self.model, bspec, self.img_size, self.weight_path = backbones.load_dino_backbone(
+            models_dir,
+            backbone_key,
+            img_size=req_size,
+            device=self.device,
         )
-        ckpt = models_dir / ckpt_name
-        if not ckpt.is_file():
-            # Fall back to standard DINOv2 ViT-S/14 if an optional DINOv3 file is absent.
-            fallback_ckpt = models_dir / "dinov2_vits14_pretrain.pth"
-            if backbone_key != "dinov2_vits14" and fallback_ckpt.is_file():
-                log.warning(
-                    "可选骨干权重 %s 不存在，自动回退至 dinov2_vits14_pretrain.pth", ckpt_name
-                )
-                ckpt = fallback_ckpt
-                timm_name = "vit_small_patch14_dinov2.lvd142m"
-                patch_size = 14
-            else:
-                raise RuntimeError(f"缺少 DINOv2/v3 权重文件：{ckpt}")
-
-        self.patch_size = patch_size
-        req_size = int(
-            params.get("image_size") or params.get("img_size") or (518 if patch_size == 14 else 512)
-        )
-        self.img_size = max(224, (req_size // patch_size) * patch_size)
-
-        try:
-            self.model = timm.create_model(
-                timm_name, pretrained=False, num_classes=0, img_size=self.img_size
-            )
-        except Exception as exc:
-            fallback_ckpt = models_dir / "dinov2_vits14_pretrain.pth"
-            if not fallback_ckpt.is_file():
-                raise RuntimeError(
-                    f"当前 timm 不支持骨干 {timm_name}（{exc}），且回退权重 {fallback_ckpt} 不存在"
-                ) from exc
-            log.warning(
-                "timm 创建 %s 失败（%s），自动回退至 dinov2_vits14_pretrain.pth", timm_name, exc
-            )
-            ckpt = fallback_ckpt
-            self.patch_size = 14
-            self.img_size = max(224, (self.img_size // 14) * 14)
-            self.model = timm.create_model(
-                "vit_small_patch14_dinov2.lvd142m",
-                pretrained=False,
-                num_classes=0,
-                img_size=self.img_size,
-            )
-
-        state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
-        if isinstance(state, dict) and "state_dict" in state:
-            state = state["state_dict"]
-        _load_state_dict_with_pos_embed(self.model, state)
-        self.model.eval().to(self.device)
+        self.patch_size = bspec.patch_size
         self.memory_bank: Any = None
         self.memory_bank_token_orig_indices: Any = None
         self.subspace: dict[str, Any] | None = None
@@ -1071,18 +1024,75 @@ class DINOv2Runner:
         if ok_paths:
             self.fit_ok(ok_paths)
 
-    def _extract_tokens(self, bgr: Any) -> tuple[Any, int]:
-        import torch
-        import torch.nn.functional as F
+    def _extract_tokens_with_geom(self, bgr: Any) -> tuple[Any, int, dict[str, Any]]:
+        from . import backbones
 
-        tensor = _preprocess_imagenet_tensor(bgr, self.img_size, self.device)
-        with torch.no_grad():
-            feats = self.model.forward_features(tensor)
-            grid = self.img_size // self.patch_size
-            n_patches = grid * grid
-            patches = feats[:, -n_patches:, :].squeeze(0)
-            patches = F.normalize(patches.float(), dim=-1)
+        return backbones.extract_patch_tokens(
+            self.model,
+            bgr,
+            img_size=self.img_size,
+            patch_size=self.patch_size,
+            device=self.device,
+            resize_mode=self.resize_mode,
+        )
+
+    def _extract_tokens(self, bgr: Any) -> tuple[Any, int]:
+        patches, grid, _ = self._extract_tokens_with_geom(bgr)
         return patches, grid
+
+    def _extract_tokens_compat(self, bgr: Any) -> tuple[Any, int, dict[str, Any]]:
+        """提取 patch token 与几何元数据；兼容单测中通过 monkeypatch 覆写 _extract_tokens 的场景。"""
+        resize_mode = getattr(self, "resize_mode", "stretch")
+        if "_extract_tokens" in self.__dict__ or resize_mode != "letterbox":
+            patches, grid = self._extract_tokens(bgr)
+            h0, w0 = int(bgr.shape[0]), int(bgr.shape[1])
+            return (
+                patches,
+                grid,
+                {
+                    "mode": "stretch",
+                    "orig_h": h0,
+                    "orig_w": w0,
+                    "img_size": int(getattr(self, "img_size", 518)),
+                },
+            )
+        return self._extract_tokens_with_geom(bgr)
+
+    def _valid_mask_2d(self, grid: int, geom: Mapping[str, Any]) -> Any:
+        if getattr(self, "resize_mode", "stretch") != "letterbox":
+            return None
+        from . import backbones
+
+        return backbones.letterbox_valid_patch_mask(grid, geom)
+
+    def _finalize_score_map(
+        self,
+        dist: Any,
+        grid: int,
+        geom: Mapping[str, Any],
+        bgr_proc: Any,
+        de_reflection: bool,
+    ) -> Any:
+        if getattr(self, "resize_mode", "stretch") == "letterbox":
+            from . import backbones
+
+            valid_mask = backbones.letterbox_valid_patch_mask(grid, geom)
+            dist = dist * valid_mask.astype(dist.dtype)
+            dist = backbones.unmap_heatmap_to_orig(dist, geom)
+        if de_reflection:
+            refl_mask = _build_de_reflection_mask(bgr_proc, grid)
+            if dist.shape[0] == refl_mask.shape[0] and dist.shape[1] == refl_mask.shape[1]:
+                dist = dist * refl_mask
+            else:
+                import cv2
+
+                refl_resized = cv2.resize(
+                    refl_mask,
+                    (dist.shape[1], dist.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+                dist = dist * refl_resized
+        return dist
 
     def _match_nearest_ok(
         self,
@@ -1091,13 +1101,18 @@ class DINOv2Runner:
         ok_orig_indices: Sequence[int],
         *,
         exclude_orig_idx: int | None = None,
+        valid_mask_1d: Any = None,
     ) -> tuple[int | None, float | None, int | None]:
         """返回 (在原 ok_paths 中的索引, 余弦相似度, 在去重后 ok_kept_paths 中的位置)。"""
         import numpy as np
 
         if ok_globals is None or len(ok_orig_indices) == 0:
             return None, None, None
-        g = patches.detach().cpu().numpy().mean(axis=0).astype(np.float32)
+        p_np = patches.detach().cpu().numpy().astype(np.float32)
+        if valid_mask_1d is not None and bool(np.any(valid_mask_1d)):
+            g = p_np[valid_mask_1d].mean(axis=0).astype(np.float32)
+        else:
+            g = p_np.mean(axis=0).astype(np.float32)
         n = float(np.linalg.norm(g))
         if n > 1e-6:
             g = g / n
@@ -1124,7 +1139,9 @@ class DINOv2Runner:
         banks: list[Any] = []
         bank_token_ids: list[Any] = []
         per_ok_patches: list[Any] = []
-        per_ok_refl_masks: list[Any] = []
+        per_ok_valid_patches: list[Any] = []
+        per_ok_geoms: list[dict[str, Any]] = []
+        per_ok_bgrs: list[Any] = []
         global_vecs: list[Any] = []
         kept_orig_indices: list[int] = []
         kept_paths: list[str] = []
@@ -1133,23 +1150,37 @@ class DINOv2Runner:
             try:
                 bgr = _read_bgr(p)
                 bgr_f = industrial_ops.apply_aug_filter(bgr, aug_filter, aug_kernel)
-                patches, grid_last = self._extract_tokens(bgr_f)
+                patches, grid_last, geom = self._extract_tokens_compat(bgr_f)
                 p_cpu = patches.cpu()
-                banks.append(p_cpu)
-                bank_token_ids.append(
-                    torch.full((p_cpu.shape[0],), int(orig_idx), dtype=torch.long)
-                )
                 p_np = p_cpu.numpy()
+                vm_2d = self._valid_mask_2d(grid_last, geom)
+                if vm_2d is not None:
+                    vm_1d = vm_2d.reshape(-1)
+                    valid_cpu = p_cpu[torch.from_numpy(vm_1d)]
+                    valid_np = p_np[vm_1d]
+                else:
+                    valid_cpu = p_cpu
+                    valid_np = p_np
+                banks.append(valid_cpu)
+                bank_token_ids.append(
+                    torch.full((valid_cpu.shape[0],), int(orig_idx), dtype=torch.long)
+                )
                 per_ok_patches.append(p_np)
-                if use_de_refl:
-                    per_ok_refl_masks.append(_build_de_reflection_mask(bgr_f, grid_last))
-                gv = p_np.mean(axis=0).astype(np.float32)
+                per_ok_valid_patches.append(valid_np)
+                per_ok_geoms.append(geom)
+                per_ok_bgrs.append(bgr_f if use_de_refl else None)
+                gv = valid_np.mean(axis=0).astype(np.float32)
                 gn = float(np.linalg.norm(gv))
                 global_vecs.append(gv / gn if gn > 1e-6 else gv)
                 kept_orig_indices.append(orig_idx)
                 kept_paths.append(p)
             except Exception as exc:
-                log.warning("DINOv2 skipping unreadable OK sample %s: %s", p, exc)
+                log.warning(
+                    "%s skipping unreadable OK sample %s: %s",
+                    getattr(self, "source_model", "dinov2"),
+                    p,
+                    exc,
+                )
         if not banks:
             raise RuntimeError("没有可用的 OK 正样本图片用于构建 DINOv2 / SubspaceAD 特征库")
         bank = torch.cat(banks, dim=0)
@@ -1178,9 +1209,11 @@ class DINOv2Runner:
                     if method == "subspacead":
                         s_map = score_subspacead_pca(p_np, subspace).reshape(grid_last, grid_last)
                     else:
-                        # Leave-one-out against other OK patches aligned with inference bank size & device.
+                        # Leave-one-out against other OK valid patches aligned with inference bank size & device.
                         others = [
-                            per_ok_patches[j] for j in range(len(per_ok_patches)) if j != idx_i
+                            per_ok_valid_patches[j]
+                            for j in range(len(per_ok_valid_patches))
+                            if j != idx_i
                         ]
                         other_mat = np.concatenate(others, axis=0)
                         if other_mat.shape[0] > max_bank:
@@ -1196,8 +1229,9 @@ class DINOv2Runner:
                             .cpu()
                             .numpy()
                         )
-                    if use_de_refl and idx_i < len(per_ok_refl_masks):
-                        s_map = s_map * per_ok_refl_masks[idx_i]
+                    s_map = self._finalize_score_map(
+                        s_map, grid_last, per_ok_geoms[idx_i], per_ok_bgrs[idx_i], use_de_refl
+                    )
                     ok_peaks.append(float(np.max(s_map)))
 
         eff_cal_mode = "manual" if (cal_mode == "manual" or loo_unavailable) else cal_mode
@@ -1208,7 +1242,7 @@ class DINOv2Runner:
             multiplier=thr_mult,
             user_threshold=user_thr_f,
             ok_dedup_removed=dedup_removed,
-            model="dinov2",
+            model=getattr(self, "source_model", "dinov2"),
             algorithm=method,
             backbone=self.backbone_key,
             image_size=self.img_size,
@@ -1326,12 +1360,17 @@ class DINOv2Runner:
         aug_filter = str(eff.get("aug_filter", "none"))
         aug_kernel = _param_int(eff, "aug_filter_kernel", 3)
         bgr_proc = industrial_ops.apply_aug_filter(bgr_orig, aug_filter, aug_kernel)
-        patches_init, grid = self._extract_tokens(bgr_proc)
+        patches_init, grid, geom = self._extract_tokens_compat(bgr_proc)
+        init_vm_2d = self._valid_mask_2d(grid, geom)
         exclude_ok_idx = eff.get("_exclude_ok_index")
         if not isinstance(exclude_ok_idx, int):
             exclude_ok_idx = None
         nearest_ok_idx, nearest_ok_score, nearest_pos = self._match_nearest_ok(
-            patches_init, ok_globals, ok_orig_indices, exclude_orig_idx=exclude_ok_idx
+            patches_init,
+            ok_globals,
+            ok_orig_indices,
+            exclude_orig_idx=exclude_ok_idx,
+            valid_mask_1d=init_vm_2d.reshape(-1) if init_vm_2d is not None else None,
         )
 
         # Optional alignment to nearest OK reference (with inverse coordinate mapping)
@@ -1350,7 +1389,7 @@ class DINOv2Runner:
                     bgr_orig, ref_bgr, align_impl
                 )
                 if did_align:
-                    patches, grid = self._extract_tokens(
+                    patches, grid, geom = self._extract_tokens_compat(
                         industrial_ops.apply_aug_filter(aligned_bgr, aug_filter, aug_kernel)
                     )
             except Exception:
@@ -1366,8 +1405,9 @@ class DINOv2Runner:
             bank_token_orig_indices=bank_tok_orig,
             exclude_orig_idx=exclude_ok_idx,
         )
-        if bool(eff.get("de_reflection", False)):
-            dist = dist * _build_de_reflection_mask(bgr_proc, grid)
+        dist = self._finalize_score_map(
+            dist, grid, geom, bgr_proc, bool(eff.get("de_reflection", False))
+        )
 
         cal_mode = _resolve_calibration_mode(eff)
         thr_mult = _param_float(eff, "threshold_multiplier", 1.0)
@@ -1397,7 +1437,7 @@ class DINOv2Runner:
             contain_thr=_param_float(eff, "contain_thr", 0.85),
             max_boxes=_param_int(eff, "max_boxes", 10),
             default_label=str(eff.get("default_label", "defect")),
-            source_model="dinov2",
+            source_model=getattr(self, "source_model", "dinov2"),
         )
         if did_align and affine_m is not None:
             dist, boxes, masks_b64 = industrial_ops.invert_aligned_map_and_boxes(
@@ -1442,19 +1482,25 @@ class DINOv2Runner:
         use_de_refl = bool(self.params.get("de_reflection", False))
         unique_paths, orig_indices, _ = industrial_ops.dedupe_ok_paths(candidate_paths)
 
-        extracted: list[tuple[int, str, Any, int, Any | None]] = []
+        extracted: list[tuple[int, str, Any, int, dict[str, Any], Any | None]] = []
         all_patches: list[Any] = []
         for p, orig_idx in zip(unique_paths, orig_indices, strict=True):
             try:
                 bgr = _read_bgr(p)
                 bgr_f = industrial_ops.apply_aug_filter(bgr, aug_filter, aug_kernel)
-                patches, grid = self._extract_tokens(bgr_f)
+                patches, grid, geom = self._extract_tokens_compat(bgr_f)
                 p_np = patches.cpu().numpy()
-                refl_mask = _build_de_reflection_mask(bgr_f, grid) if use_de_refl else None
-                extracted.append((orig_idx, p, p_np, grid, refl_mask))
-                all_patches.append(p_np)
+                vm_2d = self._valid_mask_2d(grid, geom)
+                valid_np = p_np[vm_2d.reshape(-1)] if vm_2d is not None else p_np
+                extracted.append((orig_idx, p, p_np, grid, geom, bgr_f if use_de_refl else None))
+                all_patches.append(valid_np)
             except Exception as exc:
-                log.warning("DINOv2 bootstrap_ok skipping %s: %s", p, exc)
+                log.warning(
+                    "%s bootstrap_ok skipping %s: %s",
+                    getattr(self, "source_model", "dinov2"),
+                    p,
+                    exc,
+                )
         if not extracted:
             raise RuntimeError("伪 OK 自举池中没有可读图像")
 
@@ -1465,10 +1511,9 @@ class DINOv2Runner:
         ev = float(pca_ev if pca_ev is not None else self.params.get("pca_ev", 0.99))
         sub = fit_subspacead_pca(stacked, pca_ev=ev)
         scored: list[tuple[float, int, str]] = []
-        for orig_idx, p, p_np, grid, refl_mask in extracted:
+        for orig_idx, p, p_np, grid, geom, bgr_f in extracted:
             s_map = score_subspacead_pca(p_np, sub).reshape(grid, grid)
-            if refl_mask is not None:
-                s_map = s_map * refl_mask
+            s_map = self._finalize_score_map(s_map, grid, geom, bgr_f, use_de_refl)
             peak = float(np.max(s_map))
             scored.append((peak, orig_idx, p))
         scored.sort(key=lambda item: item[0])
@@ -1505,19 +1550,25 @@ class DINOv2Runner:
         aug_kernel = _param_int(eff, "aug_filter_kernel", 3)
         r_list = eff.get("r_list") or [1, 3, 5]
 
-        valid_entries: list[tuple[int, dict[str, Any], int, int, Any, Any, Any]] = []
+        valid_entries: list[
+            tuple[int, dict[str, Any], int, int, Any, Any, Any, int, dict[str, Any]]
+        ] = []
         errors: dict[int, str] = {}
         for idx, it in enumerate(items):
             try:
                 bgr = _read_bgr(str(it["path"]))
                 h, w = int(bgr.shape[0]), int(bgr.shape[1])
                 bgr_f = industrial_ops.apply_aug_filter(bgr, aug_filter, aug_kernel)
-                patches, grid = self._extract_tokens(bgr_f)
+                patches, grid, geom = self._extract_tokens_compat(bgr_f)
                 p_np = patches.cpu().numpy()
-                gv = p_np.mean(axis=0).astype(np.float32)
+                vm_2d = self._valid_mask_2d(grid, geom)
+                valid_np = p_np[vm_2d.reshape(-1)] if vm_2d is not None else p_np
+                gv = valid_np.mean(axis=0).astype(np.float32)
                 gn = float(np.linalg.norm(gv))
                 cls_f = gv / gn if gn > 1e-6 else gv
-                valid_entries.append((idx, it, w, h, p_np.reshape(grid, grid, -1), cls_f, bgr_f))
+                valid_entries.append(
+                    (idx, it, w, h, p_np.reshape(grid, grid, -1), cls_f, bgr_f, grid, geom)
+                )
             except Exception as exc:
                 errors[idx] = str(exc)
 
@@ -1529,10 +1580,9 @@ class DINOv2Runner:
             maps = musc_score_batch(grids, clss, r_list=r_list, device=self.device)
             peaks: list[float] = []
             valid_maps: list[Any] = []
+            use_de_refl = bool(eff.get("de_reflection", False))
             for pos, entry in enumerate(valid_entries):
-                m = maps[pos]
-                if bool(eff.get("de_reflection", False)):
-                    m = m * _build_de_reflection_mask(entry[6], m.shape[0])
+                m = self._finalize_score_map(maps[pos], entry[7], entry[8], entry[6], use_de_refl)
                 score_maps[entry[0]] = m
                 valid_maps.append(m)
                 peaks.append(float(np.max(m)))
@@ -1545,7 +1595,7 @@ class DINOv2Runner:
             if idx in errors:
                 results.append({"id": it.get("id"), "ok": False, "error": errors[idx]})
                 continue
-            _, _, w, h, _, _, _ = valid_by_idx[idx]
+            _, _, w, h, _, _, _, _, _ = valid_by_idx[idx]
             item_eff = _merge_params(eff, it.get("params"))
             boxes, masks_b64, heatmap_b64, max_score = (
                 industrial_ops.extract_boxes_from_raw_heatmap(
@@ -1620,16 +1670,20 @@ class DINOv2Runner:
                     per_item_results.append({"id": it.get("id"), "ok": False, "error": str(exc)})
             return per_item_results
 
-        extracted: list[tuple[dict[str, Any], int, int, Any, int] | tuple[dict[str, Any], str]] = []
+        extracted: list[
+            tuple[dict[str, Any], int, int, Any, int, dict[str, Any]] | tuple[dict[str, Any], str]
+        ] = []
         all_patches: list[Any] = []
         for it in items:
             try:
                 bgr = _read_bgr(str(it["path"]))
                 h, w = int(bgr.shape[0]), int(bgr.shape[1])
-                patches, grid = self._extract_tokens(bgr)
+                patches, grid, geom = self._extract_tokens_compat(bgr)
                 p_np = patches.detach().cpu().numpy()
-                extracted.append((it, w, h, p_np, grid))
-                all_patches.append(p_np)
+                vm_2d = self._valid_mask_2d(grid, geom)
+                valid_np = p_np[vm_2d.reshape(-1)] if vm_2d is not None else p_np
+                extracted.append((it, w, h, p_np, grid, geom))
+                all_patches.append(valid_np)
             except Exception as exc:
                 extracted.append((it, str(exc)))
 
@@ -1648,10 +1702,11 @@ class DINOv2Runner:
                 it, err = rec
                 results.append({"id": it.get("id"), "ok": False, "error": err})
                 continue
-            it, w, h, p_np, grid = rec
+            it, w, h, p_np, grid, geom = rec
             item_eff = _merge_params(eff, it.get("params"))
             assert subspace is not None
             dist = score_subspacead_pca(p_np, subspace).reshape(grid, grid)
+            dist = self._finalize_score_map(dist, grid, geom, None, False)
             boxes, heatmap_b64, max_score = _heatmap_to_boxes_and_png(
                 dist,
                 w,
@@ -1660,7 +1715,7 @@ class DINOv2Runner:
                 min_area=_param_int(item_eff, "min_area", 120),
                 max_boxes=_param_int(item_eff, "max_boxes", 3),
                 default_label=str(item_eff.get("default_label", "defect")),
-                source_model="dinov2",
+                source_model=getattr(self, "source_model", "dinov2"),
             )
             raw_hm_b64, raw_hm_shape = industrial_ops.encode_raw_heatmap_b64(dist)
             results.append(
@@ -5713,7 +5768,12 @@ def build_runner(spec: dict[str, Any]) -> Any:
     ok_paths = list(spec.get("ok_paths") or [])
     device = spec.get("device")
     if model_key == "dinov2":
-        return DINOv2Runner(models_dir, params, ok_paths, device=device)
+        return DINOv2Runner(models_dir, params, ok_paths, device=device, source_model="dinov2")
+    if model_key == "dinov3":
+        merged = dict(params)
+        merged.setdefault("backbone", "dinov3_vits16")
+        merged.setdefault("resize_mode", "letterbox")
+        return DINOv2Runner(models_dir, merged, ok_paths, device=device, source_model="dinov3")
     if model_key == "anomalib":
         return AnomalibRunner(models_dir, params, ok_paths, device=device)
     if model_key == "musc":

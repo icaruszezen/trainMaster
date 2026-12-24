@@ -20,6 +20,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/inference"
 	"github.com/icaruszezen/trainmaster/backend/internal/labeltaxonomy"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
+	"github.com/icaruszezen/trainmaster/backend/internal/okpool"
 	"github.com/icaruszezen/trainmaster/backend/internal/pipeline"
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
@@ -98,6 +99,10 @@ type Options struct {
 	// compute-node callbacks under /api/v1/compute/agent/prelabel. If nil,
 	// those routes are not mounted.
 	Prelabel *prelabel.Service
+	// OKPools serves /api/v1/projects/{projectID}/ok-pools (two-stage OK
+	// sample repositories, DINO LOO audits, and immutable snapshots) and
+	// compute-node callbacks under /api/v1/compute/agent/ok-audits.
+	OKPools *okpool.Service
 	// Pipelines serves /api/v1/pipelines (visual node-based AI workflow templates).
 	// If nil, those routes are not mounted.
 	Pipelines *pipeline.Service
@@ -145,6 +150,7 @@ type server struct {
 	inference       *inference.Service
 	reviews         *review.Service
 	prelabel        *prelabel.Service
+	okPools         *okpool.Service
 	pipelines       *pipeline.Service
 	cicd            *cicd.Service
 	training        *training.Service
@@ -166,7 +172,7 @@ type server struct {
 func NewHandler(o Options) http.Handler {
 	s := &server{log: o.Logger, db: o.DB, storage: o.Storage, storageNodes: o.StorageNodes,
 		datasets: o.Datasets, labelTaxonomies: o.LabelTaxonomies, compute: o.Compute,
-		models: o.Models, inference: o.Inference, reviews: o.Reviews, prelabel: o.Prelabel, pipelines: o.Pipelines, cicd: o.CICD, training: o.Training, evaluations: o.Evaluations,
+		models: o.Models, inference: o.Inference, reviews: o.Reviews, prelabel: o.Prelabel, okPools: o.OKPools, pipelines: o.Pipelines, cicd: o.CICD, training: o.Training, evaluations: o.Evaluations,
 		reviewerTool: o.ReviewerTool, host: o.Host,
 		nodeToken: o.NodeToken, localTrainerMode: o.LocalTrainerMode, startedAt: o.StartedAt,
 		trainerPackage: trainerpkg.New(o.TrainerPackageDir), dataVersions: o.DataVersions}

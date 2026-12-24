@@ -7,6 +7,7 @@ export type PipelineNodeType =
   | "start"
   | "end"
   | "dinov2"
+  | "dinov3"
   | "anomalib"
   | "musc"
   | "llmdet"
@@ -245,6 +246,7 @@ export type ConditionRule = {
 export function isPrelabelModelType(t: PipelineNodeType): t is PrelabelModelKey {
   return (
     t === "dinov2" ||
+    t === "dinov3" ||
     t === "anomalib" ||
     t === "musc" ||
     t === "llmdet" ||

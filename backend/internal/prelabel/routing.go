@@ -643,7 +643,7 @@ func ComputeImageTriage(
 					}
 				}
 			}
-		case ModelDINOv2, ModelAnomalib, ModelMuSc:
+		case ModelDINOv2, ModelDINOv3, ModelAnomalib, ModelMuSc:
 			anomalyRootByStep[stepKey] = stepKey
 			if len(raw) > 0 && !isStepSnapshotSkipped(stepOuts, stepKey) {
 				sawAnomalySnap = true
@@ -830,7 +830,7 @@ func ComputeImageTriage(
 			for _, src := range b.Sources {
 				ls := strings.ToLower(strings.TrimSpace(src))
 				switch ls {
-				case ModelDINOv2, ModelAnomalib, ModelMuSc:
+				case ModelDINOv2, ModelDINOv3, ModelAnomalib, ModelMuSc:
 					hasAnomalySrc = true
 				case ModelOpenCV:
 					hasCVSrc = true
@@ -993,7 +993,7 @@ func ComputeImageTriage(
 
 func isHeterogeneousModelTag(tag string) bool {
 	switch strings.ToLower(strings.TrimSpace(tag)) {
-	case ModelDINOv2, ModelAnomalib, ModelMuSc, ModelOpenCV,
+	case ModelDINOv2, ModelDINOv3, ModelAnomalib, ModelMuSc, ModelOpenCV,
 		ModelGroundingDINO, ModelLLMDet, ModelYOLOE26, ModelWeVisOne,
 		ModelLocateAnything, ModelSAM2, ModelSAM3:
 		return true

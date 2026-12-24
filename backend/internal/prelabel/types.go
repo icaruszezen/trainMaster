@@ -17,6 +17,7 @@ const (
 // Supported model identifiers.
 const (
 	ModelDINOv2         = "dinov2"
+	ModelDINOv3         = "dinov3"
 	ModelAnomalib       = "anomalib"
 	ModelMuSc           = "musc"
 	ModelLLMDet         = "llmdet"

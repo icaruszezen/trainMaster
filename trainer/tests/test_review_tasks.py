@@ -225,6 +225,7 @@ def test_review_inference_end_to_end(platform, tmp_path, fake_ml, caplog):
             "prelabel_invoke",
             "prelabel_step",
             "prelabel_weight_download",
+            "ok_pool_audit",
         ],
         "wait_seconds": 25,
     }

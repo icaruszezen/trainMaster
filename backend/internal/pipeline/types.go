@@ -37,6 +37,7 @@ const (
 	NodeStart          = "start"
 	NodeEnd            = "end"
 	NodeDINOv2         = prelabel.ModelDINOv2
+	NodeDINOv3         = prelabel.ModelDINOv3
 	NodeAnomalib       = prelabel.ModelAnomalib
 	NodeMuSc           = prelabel.ModelMuSc
 	NodeLLMDet         = prelabel.ModelLLMDet

@@ -617,7 +617,7 @@ func ValidateGraph(raw Graph) ValidationResult {
 					b = InputBinding{Mode: BindNone}
 				}
 				req := inp.Required
-				if (n.Type == NodeDINOv2 || n.Type == NodeAnomalib) && inp.Key == "ok_samples" {
+				if (n.Type == NodeDINOv2 || n.Type == NodeDINOv3 || n.Type == NodeAnomalib) && inp.Key == "ok_samples" {
 					req = prelabel.StepRequiresOKSamples(n.Type, n.Params)
 				}
 				if n.Type == NodeSAM3 && inp.Key == "boxes" {

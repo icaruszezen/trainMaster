@@ -679,7 +679,7 @@ class PrelabelStepTask:
 
             group_by = str(params.get("group_by", "none") or "none").strip().lower()
             auto_bootstrap_ok = bool(params.get("auto_bootstrap_ok", False))
-            use_grouped_anomaly_mode = model_key in ("dinov2", "anomalib") and (
+            use_grouped_anomaly_mode = model_key in ("dinov2", "dinov3", "anomalib") and (
                 group_by not in ("", "none") or auto_bootstrap_ok
             )
 
@@ -758,7 +758,7 @@ class PrelabelStepTask:
                 last_flush = time.monotonic()
 
             use_batch_mode = model_key == "musc" or (
-                model_key == "dinov2"
+                model_key in ("dinov2", "dinov3")
                 and str(params.get("method", "subspacead")).strip().lower() != "memory_bank"
                 and bool(params.get("batch_zero_shot"))
                 and not ok_paths

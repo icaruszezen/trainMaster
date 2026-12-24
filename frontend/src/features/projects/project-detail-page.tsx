@@ -31,6 +31,8 @@ import { Progress } from "@/components/ui/progress"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
 import { ProjectDataVersions } from "@/features/data-versions/project-data-versions"
+import { okPoolsQuery } from "@/features/ok-pools/api"
+import { ProjectOKPools } from "@/features/ok-pools/project-ok-pools"
 import { watchImport } from "@/features/datasets/import-watch"
 import { LoadError } from "@/features/datasets/load-error"
 import { projectEvaluationsQuery } from "@/features/evaluation/api"
@@ -141,7 +143,12 @@ function ProjectDetail({ id }: { id: number }) {
   const labels = useQuery(projectLabelsQuery(id))
   const trainingJobs = useQuery(projectTrainingJobsQuery(id))
   const evaluations = useQuery(projectEvaluationsQuery(id))
+  const okPools = useQuery(okPoolsQuery(id))
   const [tab, setTab] = useDetailTab()
+  const okVerifiedTotal = (okPools.data?.items ?? []).reduce(
+    (sum, p) => sum + p.verified_count,
+    0
+  )
 
   const [addOpen, setAddOpen] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -213,6 +220,14 @@ function ProjectDetail({ id }: { id: number }) {
               {formatNumber(project.dataset_count)}
             </span>
           </TabsTrigger>
+          <TabsTrigger value="ok-pools" className="px-3">
+            OK 样本库
+            {okPools.data && (
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {formatNumber(okVerifiedTotal)}
+              </span>
+            )}
+          </TabsTrigger>
           <TabsTrigger value="classes" className="px-3">
             类别
             {classes.data && (
@@ -255,6 +270,9 @@ function ProjectDetail({ id }: { id: number }) {
             project={project}
             onAddDatasets={() => setAddOpen(true)}
           />
+        </TabsContent>
+        <TabsContent value="ok-pools">
+          <ProjectOKPools key={project.id} projectId={project.id} />
         </TabsContent>
         <TabsContent value="classes">
           <ProjectClasses

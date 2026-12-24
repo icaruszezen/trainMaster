@@ -394,8 +394,10 @@ export function getTemplateScenario(tpl: PipelineTemplate): PipelineScenarioKey 
     tpl.validation?.prelabel?.needs_ok_samples ||
     nodeTypes.has("anomalib") ||
     nodeTypes.has("dinov2") ||
+    nodeTypes.has("dinov3") ||
     modelKeys.has("anomalib") ||
-    modelKeys.has("dinov2")
+    modelKeys.has("dinov2") ||
+    modelKeys.has("dinov3")
   ) {
     return "ok_anomaly"
   }

@@ -203,6 +203,7 @@ def test_probe_capabilities(tmp_path: Path) -> None:
     )
     assert set(caps.keys()) == {
         "dinov2",
+        "dinov3",
         "anomalib",
         "musc",
         "llmdet",

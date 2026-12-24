@@ -12,6 +12,7 @@ export type AiConfigTab = "services" | "models" | "llm"
 
 const PRELABEL_MODEL_KEYS = new Set<string>([
   "dinov2",
+  "dinov3",
   "anomalib",
   "musc",
   "llmdet",

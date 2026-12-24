@@ -176,14 +176,42 @@ export function ModelParamsEditor({
     ? "grid gap-2.5 grid-cols-2"
     : "grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
 
-  if (model === "dinov2" || model === "anomalib") {
-    const isDino = model === "dinov2"
-    const method = String(params.method ?? "subspacead")
+  if (model === "dinov2" || model === "dinov3" || model === "anomalib") {
+    const isDino = model === "dinov2" || model === "dinov3"
+    const isDinoV3 = model === "dinov3"
+    const method = String(
+      params.method ?? (isDinoV3 ? "memory_bank" : "subspacead")
+    )
+    const backbone = String(
+      params.backbone ?? (isDinoV3 ? "dinov3_vits16" : "dinov2_vits14")
+    )
+    const isPatch16 = isDino && backbone.startsWith("dinov3")
+    const defaultImgSize = isPatch16 ? 512 : 518
+    const resizeMode = String(
+      params.resize_mode ?? (isDinoV3 ? "letterbox" : "stretch")
+    )
     const batchZeroShot = Boolean(params.batch_zero_shot ?? false)
     const calMode = String(params.calibration_mode ?? "p99")
     const boxSource = String(params.box_source ?? (isDino ? "heat" : "mask"))
     const augFilter = String(params.aug_filter ?? "none")
     const alignImpl = String(params.align_impl ?? "none")
+    const imgSizeOptions = isPatch16
+      ? [
+          { value: "448", label: "448（高速）" },
+          { value: "512", label: "512（推荐默认）" },
+          { value: "576", label: "576（中小缺陷增强）" },
+          { value: "640", label: "640（细小缺陷高精度）" },
+          { value: "704", label: "704（极细缺陷 · 高显存）" },
+        ]
+      : [
+          { value: "448", label: "448（高速）" },
+          { value: "518", label: "518（推荐默认）" },
+          { value: "560", label: "560（中小缺陷增强）" },
+          { value: "616", label: "616（细小缺陷高精度）" },
+          { value: "686", label: "686（极细缺陷 · 高显存）" },
+        ]
+    const curImgSize = String(params.image_size ?? defaultImgSize)
+    const hasCurImgSize = imgSizeOptions.some((o) => o.value === curImgSize)
     return (
       <div className="grid gap-3">
         <div className={gridClass}>
@@ -216,16 +244,45 @@ export function ModelParamsEditor({
                 <Label className="text-xs">视觉骨干网络</Label>
                 <Select
                   disabled={disabled}
-                  value={String(params.backbone ?? "dinov2_vits14")}
-                  onValueChange={(v) => set("backbone", v)}
+                  value={backbone}
+                  onValueChange={(v) => {
+                    if (disabled) return
+                    const nextPatch16 = v.startsWith("dinov3")
+                    const curSizeNum = Number(params.image_size ?? defaultImgSize)
+                    const nextSize = nextPatch16
+                      ? curSizeNum % 16 === 0
+                        ? curSizeNum
+                        : 512
+                      : curSizeNum % 14 === 0
+                        ? curSizeNum
+                        : 518
+                    onChange({ ...params, backbone: v, image_size: nextSize })
+                  }}
                 >
                   <SelectTrigger className="h-8 w-full min-w-0 text-xs">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="dinov2_vits14">DINOv2 ViT-S/14（默认内置）</SelectItem>
-                    <SelectItem value="dinov3_vits16">DINOv3 ViT-S/16（需可选权重）</SelectItem>
+                    <SelectItem value="dinov2_vitb14">DINOv2 ViT-B/14（高精度）</SelectItem>
+                    <SelectItem value="dinov3_vits16">DINOv3 ViT-S/16（lvd1689m）</SelectItem>
                     <SelectItem value="dinov3_vitb16">DINOv3 ViT-B/16（需可选权重）</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="text-xs">缩放方式 (resize_mode)</Label>
+                <Select
+                  disabled={disabled}
+                  value={resizeMode}
+                  onValueChange={(v) => set("resize_mode", v)}
+                >
+                  <SelectTrigger className="h-8 w-full min-w-0 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="letterbox">Letterbox（保纵横比 · 推荐）</SelectItem>
+                    <SelectItem value="stretch">直接拉伸（Stretch）</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -257,18 +314,21 @@ export function ModelParamsEditor({
             <Label className="text-xs">输入尺寸 (image_size)</Label>
             <Select
               disabled={disabled}
-              value={String(params.image_size ?? 518)}
+              value={curImgSize}
               onValueChange={(v) => set("image_size", Number(v))}
             >
               <SelectTrigger className="h-8 w-full min-w-0 text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="448">448（高速）</SelectItem>
-                <SelectItem value="518">518（推荐默认）</SelectItem>
-                <SelectItem value="560">560（中小缺陷增强）</SelectItem>
-                <SelectItem value="616">616（细小缺陷高精度）</SelectItem>
-                <SelectItem value="686">686（极细缺陷 · 高显存）</SelectItem>
+                {!hasCurImgSize && (
+                  <SelectItem value={curImgSize}>{curImgSize}（自定义）</SelectItem>
+                )}
+                {imgSizeOptions.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>

@@ -26,6 +26,7 @@ import (
 	"github.com/icaruszezen/trainmaster/backend/internal/inference"
 	"github.com/icaruszezen/trainmaster/backend/internal/labeltaxonomy"
 	"github.com/icaruszezen/trainmaster/backend/internal/model"
+	"github.com/icaruszezen/trainmaster/backend/internal/okpool"
 	"github.com/icaruszezen/trainmaster/backend/internal/pipeline"
 	"github.com/icaruszezen/trainmaster/backend/internal/prelabel"
 	"github.com/icaruszezen/trainmaster/backend/internal/project"
@@ -134,6 +135,10 @@ func run() error {
 		DB: db.Pool, Storage: store, Logger: log,
 		Datasets: datasets, Projects: projects, Models: models, Reviews: reviews,
 	})
+	okPoolSvc := okpool.NewService(okpool.Options{
+		DB: db.Pool, Storage: store, Logger: log,
+		Datasets: datasets, Projects: projects, Models: models,
+	})
 	pipelineSvc := pipeline.NewService(pipeline.Options{
 		DB: db.Pool, Logger: log,
 	})
@@ -159,6 +164,10 @@ func run() error {
 		return interrupted(ctx, log, err)
 	}
 	defer prelabelSvc.Stop()
+	if err := okPoolSvc.Start(ctx); err != nil {
+		return interrupted(ctx, log, err)
+	}
+	defer okPoolSvc.Stop()
 	if err := pipelineSvc.Start(ctx); err != nil {
 		return interrupted(ctx, log, err)
 	}
@@ -206,6 +215,7 @@ func run() error {
 		Inference:         inferenceSvc,
 		Reviews:           reviews,
 		Prelabel:          prelabelSvc,
+		OKPools:           okPoolSvc,
 		Pipelines:         pipelineSvc,
 		CICD:              cicdSvc,
 		DataVersions:      dataVersions,

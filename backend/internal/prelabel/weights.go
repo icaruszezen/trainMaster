@@ -50,6 +50,10 @@ func validateWeightTarget(modelKey, targetPath string) (WeightFileSpec, error) {
 			if alt == clean {
 				cp := w
 				cp.Path = clean
+				lowerAlt := strings.ToLower(clean)
+				if strings.HasSuffix(lowerAlt, ".pth") || strings.HasSuffix(lowerAlt, ".pt") || strings.HasSuffix(lowerAlt, ".safetensors") || strings.HasSuffix(lowerAlt, ".bin") {
+					cp.IsDir = false
+				}
 				return cp, nil
 			}
 		}

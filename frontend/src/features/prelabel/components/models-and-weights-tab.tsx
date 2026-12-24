@@ -123,6 +123,7 @@ export function ModelsAndWeightsTab({
                       </Badge>
                       {(m.produces_heatmaps ||
                         m.key === "dinov2" ||
+                        m.key === "dinov3" ||
                         m.key === "anomalib" ||
                         m.key === "musc") && (
                         <Badge
