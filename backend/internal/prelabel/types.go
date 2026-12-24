@@ -1021,6 +1021,8 @@ type InvokeTask struct {
 	Params         map[string]any      `json:"params"`
 	ImageURL       string              `json:"image_url,omitempty"`
 	ImageB64       string              `json:"image_b64,omitempty"`
+	RelPath        string              `json:"rel_path,omitempty"`
+	FileName       string              `json:"file_name,omitempty"`
 	ReferenceURL   string              `json:"reference_url,omitempty"`
 	ReferenceB64   string              `json:"reference_b64,omitempty"`
 	OKImages       []StepTaskImage     `json:"ok_images,omitempty"`

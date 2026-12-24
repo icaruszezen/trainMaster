@@ -110,6 +110,11 @@ func (s *Service) claimInvoke(ctx context.Context, nodeID int64) (any, error) {
 			}
 			if req.DatasetID > 0 && req.ImageID > 0 {
 				t.ImageURL = fmt.Sprintf("/api/v1/compute/agent/prelabel/dataset-images/%d/%d/file", req.DatasetID, req.ImageID)
+				var rel string
+				if tx.QueryRow(ctx, "SELECT rel_path FROM dataset_images WHERE id = $1 AND dataset_id = $2", req.ImageID, req.DatasetID).Scan(&rel) == nil && rel != "" {
+					t.RelPath = rel
+					t.FileName = filepath.Base(rel)
+				}
 			}
 			if req.ReferenceB64 == "" && req.ReferenceImageID > 0 {
 				var refDS int64
@@ -367,6 +372,23 @@ func extractStepOutputImage(stepOuts map[string]json.RawMessage, srcStep int) st
 	return ""
 }
 
+func extractStepDomainSubgroup(stepOuts map[string]json.RawMessage, srcStep int) string {
+	if srcStep < 0 || len(stepOuts) == 0 {
+		return ""
+	}
+	if v, ok := extractConditionValue(stepOuts, nil, srcStep, "domain_subgroup"); ok {
+		if s := strings.TrimSpace(fmt.Sprint(v)); s != "" && s != "<nil>" {
+			return s
+		}
+	}
+	if v, ok := extractConditionValue(stepOuts, nil, srcStep, "is_multipart"); ok {
+		if b, okB := toBoolValue(v); okB && b {
+			return "multipart"
+		}
+	}
+	return ""
+}
+
 func extractStepCumulativeTransform(stepOuts map[string]json.RawMessage, srcStep int) *CoordTransform {
 	if srcStep < 0 || len(stepOuts) == 0 {
 		return nil
@@ -604,6 +626,19 @@ func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, 
 					it.Points = ForwardMapPoints(it.Points, activeTF)
 					if curStep.Model == ModelOpenCV {
 						it.InputCoordTransform = activeTF
+					}
+				}
+			}
+			// Isolate geometry/multi-part outliers flagged by upstream OpenCV preprocessing
+			// (e.g. scalars.domain_subgroup="multipart" or scalars.is_multipart=true) so they
+			// never contaminate single-part anomaly calibration or MuSc batches.
+			if curStep.Model == ModelDINOv2 || curStep.Model == ModelAnomalib || curStep.Model == ModelMuSc {
+				if sub := extractStepDomainSubgroup(stepOuts, *curStep.ImageSourceStep); sub != "" {
+					suffix := "__" + sub
+					if it.DomainGroup == "" {
+						it.DomainGroup = sub
+					} else if !strings.HasSuffix(it.DomainGroup, suffix) {
+						it.DomainGroup += suffix
 					}
 				}
 			}

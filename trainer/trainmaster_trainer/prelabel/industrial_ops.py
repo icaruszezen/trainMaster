@@ -353,7 +353,7 @@ def calibrate_ok_threshold(
     cal_mode = str(mode or "p99").strip().lower()
     if cal_mode == "fixed":
         cal_mode = "manual"
-    if cal_mode not in ("p99", "mean_sigma", "manual"):
+    if cal_mode not in ("p99", "p95", "mean_sigma", "manual"):
         cal_mode = "p99"
     mult = float(multiplier if multiplier and multiplier > 0 else 1.0)
 
@@ -399,6 +399,8 @@ def calibrate_ok_threshold(
 
     if cal_mode == "mean_sigma":
         base_thr = max(mean + 3.0 * std, 1e-4)
+    elif cal_mode == "p95":
+        base_thr = max(p95, 1e-4)
     elif cal_mode == "manual" and user_threshold is not None and user_threshold > 0:
         base_thr = float(user_threshold)
     else:

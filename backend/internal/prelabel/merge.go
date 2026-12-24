@@ -21,6 +21,807 @@ import (
 // Shared built-in OpenCV Python scripts aligned with AUTOLABEL_PIPELINE_NEW.md.
 // Exported so both prelabel workflow presets and visual pipeline builtins stay in exact sync.
 const (
+	// BluedPlaneVLMContext provides industrial domain context for 4-camera blued-steel / magnet
+	// front-plane inspection (dark-field blue-rim camera_11/12 with glass-disk scratches +
+	// bright-field white-backlight camera_13/14 + broken short shards).
+	BluedPlaneVLMContext = "工业发蓝磁材样机正面四路相机检测图像：包含暗场黑底蓝白发光倒角边框视角（camera_11 纯黑背景、camera_12 灰黑玻璃盘背景，背景及边缘可能带有贯穿画面的亮色弧形或细直玻璃盘划痕及微尘）与明场纯白背光视角（camera_13 深蓝灰表面、camera_14 偏亮灰蓝表面），以及少量断片/半截件。注意：暗场工件四周均匀连续的蓝白色发光倒角细边框、背景玻璃盘上的弧形/直线细反光纹、纯黑/纯白空背景边缘均属于正常成像特征，不属于缺陷；请结合同域正常对照图严格区分真实缺陷（边缘崩缺/嗑伤、表面磕伤/凹坑、划痕/刀痕、裂纹、麻点、脏污、锈蚀、发蓝层剥落或色差异物）与正常倒角发光边/玻璃盘底纹。"
+
+	// BluedPlaneWholeImageHint provides focused whole-image safety-net inspection guidance for
+	// 0-box Bucket C images (so subtle surface pitting/rust spots or multi-part overlaps are not
+	// mistakenly dismissed as normal texture when no external OK reference exists).
+	BluedPlaneWholeImageHint = "发蓝工艺磁材正面整图复核（包含暗场黑底蓝白发光倒角与明场纯白背光两种视角）：请仔细检查工件整个表面与四条边缘、四角，重点排查：表面分散或成片黑点/麻点群、锈蚀/腐蚀斑块、边缘磕伤/缺口、角落压坑、明显划痕/裂纹、异物脏污及多件重叠异常。注意：暗场四周均匀连续的蓝白倒角细边框、背景玻璃盘细反光纹及均匀材质底色属于正常成像，不属于缺陷；但任何肉眼可见的成群黑点麻点、腐蚀斑、边角缺口、压坑或多件重叠堆叠均必须判定为 is_defect=true。"
+
+	// IndustrialBluedPlaneUncropPyCode intercepts pure-black trigger-failure frames and
+	// performs folder-aware tight ROI cropping only on uncropped / oversized frames
+	// (such as camera_12 2448x800 or 1310-1977x800 full-disk images), while passing
+	// already-cropped views through zero-copy and protecting multi-part overlapping images.
+	IndustrialBluedPlaneUncropPyCode = `import cv2
+import numpy as np
+import tm_cv
+
+
+def _p_float(params: dict, key: str, default: float) -> float:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _p_int(params: dict, key: str, default: int) -> int:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    return int(round(float(val)))
+
+
+def _detect_camera_mode(img: np.ndarray, rel_path: str, bright_bg_thr: float) -> tuple[str, str, float]:
+    rp = str(rel_path or "").lower()
+    gray = img if len(img.shape) == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+    bp50 = float(np.median(border))
+    if "camera_13" in rp:
+        return "bright_white", "camera_13", bp50
+    if "camera_14" in rp:
+        return "bright_white", "camera_14", bp50
+    if "camera_11" in rp:
+        return "dark_blue_rim", "camera_11", bp50
+    if "camera_12" in rp:
+        return "dark_blue_rim", "camera_12", bp50
+    if bp50 >= bright_bg_thr:
+        return "bright_white", "auto_bright", bp50
+    return "dark_blue_rim", "auto_dark", bp50
+
+
+def _score_dark_candidates(mask: np.ndarray, blue_rim: np.ndarray, w: int, h: int, img_area: float):
+    found = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cnts = found[0] if len(found) == 2 else found[1]
+    valid = []
+    best_c = None
+    best_sc = -1.0
+    is_tall_frame = h >= 500
+    is_real_scale = max(w, h) >= 600
+    min_area = max(min(15000.0, 0.02 * img_area), 0.015 * img_area)
+    min_short = min(100.0, max(16.0, 0.12 * float(min(w, h))))
+
+    for c in cnts:
+        area = float(cv2.contourArea(c))
+        if area < min_area:
+            continue
+        (_, _), (rw, rh), _ = cv2.minAreaRect(c)
+        long_s = max(float(rw), float(rh))
+        short_s = max(1.0, min(float(rw), float(rh)))
+        aspect = long_s / short_s
+        if short_s < min_short or aspect > 6.5:
+            continue
+        rect_fill = area / max(1.0, float(rw) * float(rh))
+        if rect_fill < 0.62:
+            continue
+        bx, by, bw, bh = cv2.boundingRect(c)
+        if (w >= 1300 or is_tall_frame) and area > 0.65 * img_area:
+            continue
+        if is_tall_frame and bh >= int(0.88 * h) and (bx <= 5 or (bx + bw) >= w - 5):
+            continue
+        x1 = max(0, bx - 10)
+        y1 = max(0, by - 10)
+        x2 = min(w, bx + bw + 10)
+        y2 = min(h, by + bh + 10)
+        rim_support = float(np.count_nonzero(blue_rim[y1:y2, x1:x2])) / max(1.0, 2.0 * float(bw + bh))
+        if bx <= 2 and by <= 2 and bw < 260 and rim_support < 1.2:
+            continue
+        if is_tall_frame and (bx <= 5 or (bx + bw) >= w - 5) and rim_support < 1.5 and rect_fill < 0.78:
+            continue
+        size_bonus = 1.0
+        if is_real_scale:
+            size_bonus = 1.5 if (170.0 <= short_s <= 380.0 and 220.0 <= long_s <= 1150.0) else 0.7
+        valid.append((c, area, rect_fill, rim_support))
+        sc = area * (rect_fill ** 2) * (0.4 + min(3.0, rim_support)) * size_bonus
+        if sc > best_sc:
+            best_sc = sc
+            best_c = c
+    return best_c, valid
+
+
+def _extract_workpiece_contour(img: np.ndarray, mode: str):
+    h, w = img.shape[:2]
+    gray = img if len(img.shape) == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    img_area = float(h * w)
+    is_real_scale = max(w, h) >= 600
+
+    if mode == "bright_white":
+        border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+        thr = min(225, max(180, int(float(np.median(border)) - 30.0)))
+        mask = (gray < thr).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+        found = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cnts = found[0] if len(found) == 2 else found[1]
+        min_area = max(min(4000.0, 0.03 * img_area), 0.02 * img_area)
+        valid = [c for c in cnts if float(cv2.contourArea(c)) >= min_area]
+        if not valid:
+            return None, False
+        main = max(valid, key=cv2.contourArea)
+        (_, _), (rw, rh), _ = cv2.minAreaRect(main)
+        long_s = max(float(rw), float(rh))
+        short_s = max(1.0, min(float(rw), float(rh)))
+        rect_fill = float(cv2.contourArea(main)) / max(1.0, float(rw) * float(rh))
+        areas = sorted((float(cv2.contourArea(c)) for c in valid), reverse=True)
+        is_multi = (len(areas) >= 2 and areas[1] > 0.25 * areas[0]) or (
+            is_real_scale and long_s > 1100.0 and ((long_s / short_s) > 4.0 or rect_fill < 0.72)
+        )
+        return main, is_multi
+
+    if len(img.shape) == 3 and img.shape[2] >= 3:
+        b_ch, _, r_ch = cv2.split(img[:, :, :3])
+    else:
+        b_ch, r_ch = gray, gray
+
+    med_g = cv2.medianBlur(gray, 11)
+    med_b = cv2.medianBlur(b_ch, 11)
+    border_g = np.concatenate([med_g[0, :], med_g[-1, :], med_g[:, 0], med_g[:, -1]])
+    border_b = np.concatenate([med_b[0, :], med_b[-1, :], med_b[:, 0], med_b[:, -1]])
+    bg_gray = min(float(np.percentile(border_g, 25)), float(np.percentile(med_g, 20)))
+    bg_blue = min(float(np.percentile(border_b, 25)), float(np.percentile(med_b, 20)))
+
+    blue_diff = b_ch.astype(np.int16) - r_ch.astype(np.int16)
+    blue_rim = ((blue_diff >= 8) & (gray > (bg_gray + 12.0))).astype(np.uint8) * 255
+    blue_rim = cv2.morphologyEx(blue_rim, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2)))
+
+    rim_closed = cv2.morphologyEx(blue_rim, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25)))
+    found_r = cv2.findContours(rim_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    rcnts = found_r[0] if len(found_r) == 2 else found_r[1]
+    rim_filled = np.zeros((h, w), dtype=np.uint8)
+    rim_min_area = max(min(12000.0, 0.02 * img_area), 0.012 * img_area)
+    for rc in rcnts:
+        if float(cv2.contourArea(rc)) >= rim_min_area:
+            cv2.drawContours(rim_filled, [rc], -1, 255, thickness=cv2.FILLED)
+    rim_filled = cv2.morphologyEx(rim_filled, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11)))
+    best_c, valid_meta = _score_dark_candidates(rim_filled, blue_rim, w, h, img_area)
+
+    if best_c is None:
+        delta = 10.0 if bg_gray < 16.0 else 9.0
+        body = ((med_g > (bg_gray + delta)) | (med_b > (bg_blue + delta))).astype(np.uint8) * 255
+        body = cv2.morphologyEx(body, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11)))
+        body = cv2.morphologyEx(body, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+        best_c, valid_meta = _score_dark_candidates(body, blue_rim, w, h, img_area)
+
+    if best_c is None:
+        return None, False
+
+    body_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(body_mask, [best_c], -1, 255, thickness=cv2.FILLED)
+    near_body = cv2.dilate(body_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+    bright_rim = ((gray > (bg_gray + 26.0)) | (blue_diff >= 10)).astype(np.uint8) * 255
+    bright_rim_clean = cv2.morphologyEx(bright_rim, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    refined = cv2.bitwise_or(body_mask, cv2.bitwise_and(bright_rim_clean, near_body))
+    refined = cv2.morphologyEx(refined, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
+    found_2 = cv2.findContours(refined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    rcnts2 = found_2[0] if len(found_2) == 2 else found_2[1]
+    main = max(rcnts2, key=cv2.contourArea) if rcnts2 else best_c
+
+    (_, _), (rw, rh), _ = cv2.minAreaRect(main)
+    long_s = max(float(rw), float(rh))
+    short_s = max(1.0, min(float(rw), float(rh)))
+    rect_fill = float(cv2.contourArea(main)) / max(1.0, float(rw) * float(rh))
+    strong_parts = [m for m in valid_meta if m[2] >= 0.72 and m[3] >= 1.5]
+    best_area = float(cv2.contourArea(best_c))
+    second_strong = sorted((m[1] for m in strong_parts), reverse=True)[1] if len(strong_parts) >= 2 else 0.0
+    is_multi = (
+        is_real_scale and long_s > 1060.0 and ((long_s / short_s) > 3.6 or rect_fill < 0.80)
+    ) or (second_strong > 0.30 * best_area)
+    return main, is_multi
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    """发蓝正面分文件夹前处理：拦截纯黑异常帧 + 仅对未裁剪大图执行紧致 ROI 裁剪（已裁剪与多件图零拷贝透传）。"""
+    img = inputs["image"]
+    h, w = img.shape[:2]
+    gray = img if len(img.shape) == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    mean_luma = float(np.mean(gray))
+    p99_luma = float(np.percentile(gray, 99))
+
+    black_thr = _p_float(params, "black_frame_luma_thresh", 10.0)
+    black_p99_thr = _p_float(params, "black_frame_p99_thresh", 35.0)
+    if mean_luma < black_thr and p99_luma < black_p99_thr:
+        return {
+            "boxes": [],
+            "max_score": 0.0,
+            "scalars": {
+                "is_black_frame": True,
+                "roi_applied": False,
+                "mean_luma": round(mean_luma, 2),
+                "p99_luma": round(p99_luma, 2),
+            },
+        }
+
+    bright_bg_thr = _p_float(params, "bright_bg_thresh", 180.0)
+    min_trigger_h = _p_int(params, "min_trigger_height", 420)
+    min_trigger_w = _p_int(params, "min_trigger_width", 1150)
+    max_fg_frac = _p_float(params, "max_fg_area_frac", 0.55)
+    max_crop_frac = _p_float(params, "max_crop_area_frac", 0.82)
+    pad_x = max(0, _p_int(params, "pad_x", 28))
+    pad_y = max(0, _p_int(params, "pad_y", 24))
+    min_roi_w = max(16, _p_int(params, "min_roi_w", 64))
+    min_roi_h = max(16, _p_int(params, "min_roi_h", 32))
+
+    rel_path = getattr(ctx, "rel_path", "") or ""
+    mode, cam_hint, bp50 = _detect_camera_mode(img, rel_path, bright_bg_thr)
+    cnt, is_multi = _extract_workpiece_contour(img, mode)
+
+    if cnt is not None and not is_multi:
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        fg_area_frac = float(bw * bh) / float(max(1, w * h))
+        x1 = max(0, bx - pad_x)
+        y1 = max(0, by - pad_y)
+        x2 = min(w, bx + bw + pad_x)
+        y2 = min(h, by + bh + pad_y)
+        rw, rh = x2 - x1, y2 - y1
+        crop_area_frac = float(rw * rh) / float(max(1, w * h))
+        needs_crop = (
+            h >= min_trigger_h or w >= min_trigger_w or fg_area_frac < max_fg_frac
+        ) and crop_area_frac < max_crop_frac
+        if needs_crop and rw >= min_roi_w and rh >= min_roi_h:
+            cropped, coord_tf = tm_cv.roi_crop(img, x1, y1, x2, y2)
+            return {
+                "image": cropped,
+                "coord_transform": coord_tf,
+                "boxes": [],
+                "max_score": 0.0,
+                "scalars": {
+                    "is_black_frame": False,
+                    "roi_applied": True,
+                    "is_multipart": False,
+                    "camera_mode": mode,
+                    "camera_hint": cam_hint,
+                    "mean_luma": round(mean_luma, 2),
+                    "border_p50": round(bp50, 1),
+                    "roi_w": int(cropped.shape[1]),
+                    "roi_h": int(cropped.shape[0]),
+                },
+            }
+
+    return {
+        "boxes": [],
+        "max_score": 0.0,
+        "scalars": {
+            "is_black_frame": False,
+            "roi_applied": False,
+            "is_multipart": bool(is_multi),
+            "camera_mode": mode,
+            "camera_hint": cam_hint,
+            "mean_luma": round(mean_luma, 2),
+            "border_p50": round(bp50, 1),
+        },
+    }
+`
+
+	// IndustrialBluedPlaneRectifyPyCode performs folder-aware 2D affine straightening and tight-padded
+	// workpiece cropping right before DINOv2 anomaly detection, emitting a standard 3x3 coord_transform
+	// that the backend automatically composes with any upstream ROI crop and inverts back to original
+	// image coordinates for every DINOv2 box and heatmap.
+	IndustrialBluedPlaneRectifyPyCode = `import math
+
+import cv2
+import numpy as np
+import tm_cv
+
+
+def _p_float(params: dict, key: str, default: float) -> float:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _p_int(params: dict, key: str, default: int) -> int:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    return int(round(float(val)))
+
+
+def _detect_camera_mode(img: np.ndarray, rel_path: str, bright_bg_thr: float) -> tuple[str, str, float]:
+    rp = str(rel_path or "").lower()
+    gray = img if len(img.shape) == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+    bp50 = float(np.median(border))
+    if "camera_13" in rp:
+        return "bright_white", "camera_13", bp50
+    if "camera_14" in rp:
+        return "bright_white", "camera_14", bp50
+    if "camera_11" in rp:
+        return "dark_blue_rim", "camera_11", bp50
+    if "camera_12" in rp:
+        return "dark_blue_rim", "camera_12", bp50
+    if bp50 >= bright_bg_thr:
+        return "bright_white", "auto_bright", bp50
+    return "dark_blue_rim", "auto_dark", bp50
+
+
+def _score_dark_candidates(mask: np.ndarray, blue_rim: np.ndarray, w: int, h: int, img_area: float):
+    found = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cnts = found[0] if len(found) == 2 else found[1]
+    valid = []
+    best_c = None
+    best_sc = -1.0
+    is_tall_frame = h >= 500
+    is_real_scale = max(w, h) >= 600
+    min_area = max(min(15000.0, 0.02 * img_area), 0.015 * img_area)
+    min_short = min(100.0, max(16.0, 0.12 * float(min(w, h))))
+
+    for c in cnts:
+        area = float(cv2.contourArea(c))
+        if area < min_area:
+            continue
+        (_, _), (rw, rh), _ = cv2.minAreaRect(c)
+        long_s = max(float(rw), float(rh))
+        short_s = max(1.0, min(float(rw), float(rh)))
+        aspect = long_s / short_s
+        if short_s < min_short or aspect > 6.5:
+            continue
+        rect_fill = area / max(1.0, float(rw) * float(rh))
+        if rect_fill < 0.62:
+            continue
+        bx, by, bw, bh = cv2.boundingRect(c)
+        if (w >= 1300 or is_tall_frame) and area > 0.65 * img_area:
+            continue
+        if is_tall_frame and bh >= int(0.88 * h) and (bx <= 5 or (bx + bw) >= w - 5):
+            continue
+        x1 = max(0, bx - 10)
+        y1 = max(0, by - 10)
+        x2 = min(w, bx + bw + 10)
+        y2 = min(h, by + bh + 10)
+        rim_support = float(np.count_nonzero(blue_rim[y1:y2, x1:x2])) / max(1.0, 2.0 * float(bw + bh))
+        if bx <= 2 and by <= 2 and bw < 260 and rim_support < 1.2:
+            continue
+        if is_tall_frame and (bx <= 5 or (bx + bw) >= w - 5) and rim_support < 1.5 and rect_fill < 0.78:
+            continue
+        size_bonus = 1.0
+        if is_real_scale:
+            size_bonus = 1.5 if (170.0 <= short_s <= 380.0 and 220.0 <= long_s <= 1150.0) else 0.7
+        valid.append((c, area, rect_fill, rim_support))
+        sc = area * (rect_fill ** 2) * (0.4 + min(3.0, rim_support)) * size_bonus
+        if sc > best_sc:
+            best_sc = sc
+            best_c = c
+    return best_c, valid
+
+
+def _extract_workpiece(img: np.ndarray, mode: str):
+    h, w = img.shape[:2]
+    gray = img if len(img.shape) == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    img_area = float(h * w)
+    is_real_scale = max(w, h) >= 600
+
+    if mode == "bright_white":
+        bg_bgr = (255, 255, 255)
+        border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+        thr = min(225, max(180, int(float(np.median(border)) - 30.0)))
+        mask = (gray < thr).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+        found = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cnts = found[0] if len(found) == 2 else found[1]
+        min_area = max(min(4000.0, 0.03 * img_area), 0.02 * img_area)
+        valid = [c for c in cnts if float(cv2.contourArea(c)) >= min_area]
+        if not valid:
+            return None, bg_bgr, False
+        main = max(valid, key=cv2.contourArea)
+        (_, _), (rw, rh), _ = cv2.minAreaRect(main)
+        long_s = max(float(rw), float(rh))
+        short_s = max(1.0, min(float(rw), float(rh)))
+        rect_fill = float(cv2.contourArea(main)) / max(1.0, float(rw) * float(rh))
+        areas = sorted((float(cv2.contourArea(c)) for c in valid), reverse=True)
+        is_multi = (len(areas) >= 2 and areas[1] > 0.25 * areas[0]) or (
+            is_real_scale and long_s > 1100.0 and ((long_s / short_s) > 4.0 or rect_fill < 0.72)
+        )
+        return main, bg_bgr, is_multi
+
+    if len(img.shape) == 3 and img.shape[2] >= 3:
+        b_ch, _, r_ch = cv2.split(img[:, :, :3])
+        border_bgr = np.concatenate([img[0, :, :3], img[-1, :, :3], img[:, 0, :3], img[:, -1, :3]], axis=0)
+        bg_bgr = (
+            int(round(float(np.percentile(border_bgr[:, 0], 25)))),
+            int(round(float(np.percentile(border_bgr[:, 1], 25)))),
+            int(round(float(np.percentile(border_bgr[:, 2], 25)))),
+        )
+    else:
+        b_ch, r_ch = gray, gray
+        b_val = int(round(float(np.percentile(gray, 20))))
+        bg_bgr = (b_val, b_val, b_val)
+
+    med_g = cv2.medianBlur(gray, 11)
+    med_b = cv2.medianBlur(b_ch, 11)
+    border_g = np.concatenate([med_g[0, :], med_g[-1, :], med_g[:, 0], med_g[:, -1]])
+    border_b = np.concatenate([med_b[0, :], med_b[-1, :], med_b[:, 0], med_b[:, -1]])
+    bg_gray = min(float(np.percentile(border_g, 25)), float(np.percentile(med_g, 20)))
+    bg_blue = min(float(np.percentile(border_b, 25)), float(np.percentile(med_b, 20)))
+
+    blue_diff = b_ch.astype(np.int16) - r_ch.astype(np.int16)
+    blue_rim = ((blue_diff >= 8) & (gray > (bg_gray + 12.0))).astype(np.uint8) * 255
+    blue_rim = cv2.morphologyEx(blue_rim, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2)))
+
+    rim_closed = cv2.morphologyEx(blue_rim, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25)))
+    found_r = cv2.findContours(rim_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    rcnts = found_r[0] if len(found_r) == 2 else found_r[1]
+    rim_filled = np.zeros((h, w), dtype=np.uint8)
+    rim_min_area = max(min(12000.0, 0.02 * img_area), 0.012 * img_area)
+    for rc in rcnts:
+        if float(cv2.contourArea(rc)) >= rim_min_area:
+            cv2.drawContours(rim_filled, [rc], -1, 255, thickness=cv2.FILLED)
+    rim_filled = cv2.morphologyEx(rim_filled, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11)))
+    best_c, valid_meta = _score_dark_candidates(rim_filled, blue_rim, w, h, img_area)
+
+    if best_c is None:
+        delta = 10.0 if bg_gray < 16.0 else 9.0
+        body = ((med_g > (bg_gray + delta)) | (med_b > (bg_blue + delta))).astype(np.uint8) * 255
+        body = cv2.morphologyEx(body, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11)))
+        body = cv2.morphologyEx(body, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+        best_c, valid_meta = _score_dark_candidates(body, blue_rim, w, h, img_area)
+
+    if best_c is None:
+        return None, bg_bgr, False
+
+    body_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(body_mask, [best_c], -1, 255, thickness=cv2.FILLED)
+    near_body = cv2.dilate(body_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+    bright_rim = ((gray > (bg_gray + 26.0)) | (blue_diff >= 10)).astype(np.uint8) * 255
+    bright_rim_clean = cv2.morphologyEx(bright_rim, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    refined = cv2.bitwise_or(body_mask, cv2.bitwise_and(bright_rim_clean, near_body))
+    refined = cv2.morphologyEx(refined, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
+    found_2 = cv2.findContours(refined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    rcnts2 = found_2[0] if len(found_2) == 2 else found_2[1]
+    main = max(rcnts2, key=cv2.contourArea) if rcnts2 else best_c
+
+    (_, _), (rw, rh), _ = cv2.minAreaRect(main)
+    long_s = max(float(rw), float(rh))
+    short_s = max(1.0, min(float(rw), float(rh)))
+    rect_fill = float(cv2.contourArea(main)) / max(1.0, float(rw) * float(rh))
+    strong_parts = [m for m in valid_meta if m[2] >= 0.72 and m[3] >= 1.5]
+    best_area = float(cv2.contourArea(best_c))
+    second_strong = sorted((m[1] for m in strong_parts), reverse=True)[1] if len(strong_parts) >= 2 else 0.0
+    is_multi = (
+        is_real_scale and long_s > 1060.0 and ((long_s / short_s) > 3.6 or rect_fill < 0.80)
+    ) or (second_strong > 0.30 * best_area)
+    return main, bg_bgr, is_multi
+
+
+def _estimate_robust_angle(cnt: np.ndarray, max_angle_deg: float) -> tuple[tuple[float, float], float]:
+    (cx, cy), (rw, rh), ang = cv2.minAreaRect(cnt)
+    if rw < rh:
+        long_s, short_s = float(rh), float(rw)
+        tilt_deg = float(ang) - 90.0
+    else:
+        long_s, short_s = float(rw), float(rh)
+        tilt_deg = float(ang)
+    while tilt_deg > 45.0:
+        tilt_deg -= 90.0
+    while tilt_deg < -45.0:
+        tilt_deg += 90.0
+
+    # Short/broken shards may have a slanted fracture edge; use weighted median of hull edges within max_angle_deg.
+    if long_s / max(1.0, short_s) < 1.8:
+        hull = cv2.convexHull(cnt).reshape(-1, 2)
+        cand_angles = []
+        cand_weights = []
+        n = len(hull)
+        for i in range(n):
+            p1 = hull[i]
+            p2 = hull[(i + 1) % n]
+            dx = float(p2[0] - p1[0])
+            dy = float(p2[1] - p1[1])
+            seg_len = math.hypot(dx, dy)
+            if seg_len < 30.0:
+                continue
+            a = math.degrees(math.atan2(dy, dx))
+            while a > 45.0:
+                a -= 90.0
+            while a < -45.0:
+                a += 90.0
+            if abs(a) <= max_angle_deg:
+                cand_angles.append(a)
+                cand_weights.append(seg_len)
+        if cand_angles:
+            order = np.argsort(cand_angles)
+            cw = np.cumsum([cand_weights[i] for i in order])
+            mid_idx = int(np.searchsorted(cw, 0.5 * float(cw[-1])))
+            tilt_deg = float(cand_angles[order[min(mid_idx, len(order) - 1)]])
+        elif abs(tilt_deg) > max_angle_deg:
+            tilt_deg = 0.0
+
+    if abs(tilt_deg) > max_angle_deg:
+        tilt_deg = 0.0
+    return (float(cx), float(cy)), float(tilt_deg)
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    """发蓝正面目标对象矫正（进 DINOv2 前）：按文件夹成像特性提取工件轮廓，做 2D 仿射旋转摆正 + 紧致外接裁剪并输出可逆 3×3 变换矩阵。"""
+    img = inputs["image"]
+    bright_bg_thr = _p_float(params, "bright_bg_thresh", 180.0)
+    pad_px = max(0, _p_int(params, "pad_px", 10))
+    max_angle_deg = max(1.0, _p_float(params, "max_angle_deg", 15.0))
+    min_angle_deg = max(0.0, _p_float(params, "min_angle_deg", 0.15))
+
+    rel_path = getattr(ctx, "rel_path", "") or ""
+    mode, cam_hint, bp50 = _detect_camera_mode(img, rel_path, bright_bg_thr)
+    cnt, bg_bgr, is_multi = _extract_workpiece(img, mode)
+
+    if cnt is None or is_multi:
+        # Emit input image verbatim without extra coord_transform so upstream ROI transform (if any) is preserved cleanly.
+        return {
+            "image": img,
+            "boxes": [],
+            "max_score": 0.0,
+            "scalars": {
+                "rectified": False,
+                "is_multipart": bool(is_multi),
+                "domain_subgroup": "multipart" if is_multi else "",
+                "camera_mode": mode,
+                "camera_hint": cam_hint,
+                "border_p50": round(bp50, 1),
+                "tilt_deg": 0.0,
+            },
+        }
+
+    (cx, cy), tilt_deg = _estimate_robust_angle(cnt, max_angle_deg=max_angle_deg)
+    applied_angle = 0.0 if abs(tilt_deg) < min_angle_deg else tilt_deg
+
+    m = cv2.getRotationMatrix2D((cx, cy), applied_angle, 1.0)
+    pts = cnt.reshape(-1, 2).astype(np.float64)
+    rot_pts = np.hstack([pts, np.ones((pts.shape[0], 1), dtype=np.float64)]) @ m.T
+    min_x = float(np.min(rot_pts[:, 0])) - float(pad_px)
+    max_x = float(np.max(rot_pts[:, 0])) + float(pad_px)
+    min_y = float(np.min(rot_pts[:, 1])) - float(pad_px)
+    max_y = float(np.max(rot_pts[:, 1])) + float(pad_px)
+
+    out_w = max(32, int(math.ceil(max_x - min_x)))
+    out_h = max(32, int(math.ceil(max_y - min_y)))
+    m[0, 2] -= min_x
+    m[1, 2] -= min_y
+
+    rect_img, coord_tf = tm_cv.warp_affine(
+        img,
+        m,
+        dsize=(out_w, out_h),
+        border_mode=cv2.BORDER_CONSTANT,
+        border_value=bg_bgr,
+    )
+    return {
+        "image": rect_img,
+        "coord_transform": coord_tf,
+        "boxes": [],
+        "max_score": 0.0,
+        "scalars": {
+            "rectified": True,
+            "is_multipart": False,
+            "camera_mode": mode,
+            "camera_hint": cam_hint,
+            "border_p50": round(bp50, 1),
+            "tilt_deg": round(tilt_deg, 2),
+            "applied_angle_deg": round(applied_angle, 2),
+            "rect_w": int(rect_img.shape[1]),
+            "rect_h": int(rect_img.shape[0]),
+        },
+    }
+`
+
+	// IndustrialBluedPlaneBgBoxFilterPyCode drops candidate boxes falling overwhelmingly in empty
+	// background margins on both bright-field white-backlight views (camera_13/14) and dark-field
+	// black/glass-disk views (camera_11/12), while protecting chamfer/edge chips via a dilated workpiece mask.
+	IndustrialBluedPlaneBgBoxFilterPyCode = `import cv2
+import numpy as np
+import tm_cv
+
+
+def _p_float(params: dict, key: str, default: float) -> float:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _p_int(params: dict, key: str, default: int) -> int:
+    val = params.get(key)
+    if val is None or val == "":
+        return default
+    return int(round(float(val)))
+
+
+def _box_float(box: dict, key: str, default: float = 0.0) -> float:
+    val = box.get(key)
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _detect_camera_mode(img: np.ndarray, rel_path: str, bright_bg_thr: float) -> tuple[str, float]:
+    rp = str(rel_path or "").lower()
+    gray = img if len(img.shape) == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+    bp50 = float(np.median(border))
+    if "camera_13" in rp or "camera_14" in rp:
+        return "bright_white", bp50
+    if "camera_11" in rp or "camera_12" in rp:
+        return "dark_blue_rim", bp50
+    return ("bright_white" if bp50 >= bright_bg_thr else "dark_blue_rim"), bp50
+
+
+def _build_dark_part_mask(img: np.ndarray, edge_pad: int) -> np.ndarray | None:
+    h, w = img.shape[:2]
+    gray = img if len(img.shape) == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    img_area = float(h * w)
+    if len(img.shape) == 3 and img.shape[2] >= 3:
+        b_ch, _, r_ch = cv2.split(img[:, :, :3])
+    else:
+        b_ch, r_ch = gray, gray
+
+    med_g = cv2.medianBlur(gray, 11)
+    med_b = cv2.medianBlur(b_ch, 11)
+    border_g = np.concatenate([med_g[0, :], med_g[-1, :], med_g[:, 0], med_g[:, -1]])
+    border_b = np.concatenate([med_b[0, :], med_b[-1, :], med_b[:, 0], med_b[:, -1]])
+    bg_gray = min(float(np.percentile(border_g, 25)), float(np.percentile(med_g, 20)))
+    bg_blue = min(float(np.percentile(border_b, 25)), float(np.percentile(med_b, 20)))
+    blue_diff = b_ch.astype(np.int16) - r_ch.astype(np.int16)
+    blue_rim = ((blue_diff >= 8) & (gray > (bg_gray + 12.0))).astype(np.uint8) * 255
+    blue_rim = cv2.morphologyEx(blue_rim, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2)))
+
+    rim_closed = cv2.morphologyEx(blue_rim, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25)))
+    found_r = cv2.findContours(rim_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    rcnts = found_r[0] if len(found_r) == 2 else found_r[1]
+    rim_filled = np.zeros((h, w), dtype=np.uint8)
+    rim_min_area = max(min(12000.0, 0.02 * img_area), 0.012 * img_area)
+    for rc in rcnts:
+        if float(cv2.contourArea(rc)) >= rim_min_area:
+            cv2.drawContours(rim_filled, [rc], -1, 255, thickness=cv2.FILLED)
+    rim_filled = cv2.morphologyEx(rim_filled, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11)))
+
+    delta = 10.0 if bg_gray < 16.0 else 9.0
+    body = ((med_g > (bg_gray + delta)) | (med_b > (bg_blue + delta))).astype(np.uint8) * 255
+    body = cv2.morphologyEx(body, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11)))
+    body = cv2.morphologyEx(body, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+
+    is_tall_frame = h >= 500
+    min_area = max(min(15000.0, 0.02 * img_area), 0.015 * img_area)
+    min_short = min(100.0, max(16.0, 0.12 * float(min(w, h))))
+
+    def collect_valid(m: np.ndarray) -> list:
+        found = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cnts = found[0] if len(found) == 2 else found[1]
+        out = []
+        for c in cnts:
+            area = float(cv2.contourArea(c))
+            if area < min_area:
+                continue
+            (_, _), (rw, rh), _ = cv2.minAreaRect(c)
+            short_s = max(1.0, min(float(rw), float(rh)))
+            if short_s < min_short:
+                continue
+            rect_fill = area / max(1.0, float(rw) * float(rh))
+            if rect_fill < 0.55:
+                continue
+            bx, by, bw, bh = cv2.boundingRect(c)
+            if (w >= 1300 or is_tall_frame) and area > 0.65 * img_area:
+                continue
+            if is_tall_frame and bh >= int(0.88 * h) and (bx <= 5 or (bx + bw) >= w - 5):
+                continue
+            x1 = max(0, bx - 10)
+            y1 = max(0, by - 10)
+            x2 = min(w, bx + bw + 10)
+            y2 = min(h, by + bh + 10)
+            rim_support = float(np.count_nonzero(blue_rim[y1:y2, x1:x2])) / max(1.0, 2.0 * float(bw + bh))
+            if bx <= 2 and by <= 2 and bw < 260 and rim_support < 1.2:
+                continue
+            if is_tall_frame and (bx <= 5 or (bx + bw) >= w - 5) and rim_support < 1.5 and rect_fill < 0.78:
+                continue
+            out.append(c)
+        return out
+
+    valid = collect_valid(rim_filled)
+    if not valid:
+        valid = collect_valid(body)
+    if not valid:
+        return None
+    part_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(part_mask, valid, -1, 255, thickness=cv2.FILLED)
+    if edge_pad > 0:
+        k = (edge_pad * 2) | 1
+        part_mask = cv2.dilate(part_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
+    return part_mask
+
+
+def run(inputs: dict, params: dict, ctx: tm_cv.Context) -> dict:
+    """发蓝正面双模态空背景偏移框后滤：明场滤纯白空背景偏移框，暗场滤纯黑/玻璃盘划痕区空背景偏移框。"""
+    img = inputs["image"]
+    boxes = list(inputs.get("boxes") or [])
+    if not boxes:
+        return {
+            "boxes": [],
+            "max_score": 0.0,
+            "scalars": {"kept_count": 0, "dropped_bg": 0},
+        }
+
+    gray = img if len(img.shape) == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape[:2]
+    bright_bg_thr = _p_float(params, "bright_bg_thresh", 180.0)
+    luma_thr = _p_float(params, "white_luma_thresh", 235.0)
+    frac_thr = _p_float(params, "white_frac_thresh", 0.88)
+    std_thr = _p_float(params, "std_thresh", 18.0)
+    fg_luma_thr = _p_float(params, "fg_luma_thresh", 220.0)
+    max_fg_overlap = _p_float(params, "max_fg_overlap", 0.15)
+    edge_pad = max(0, _p_int(params, "edge_protect_pad", 6))
+    close_ksize = _p_int(params, "close_ksize", 9)
+
+    rel_path = getattr(ctx, "rel_path", "") or ""
+    mode, _ = _detect_camera_mode(img, rel_path, bright_bg_thr)
+
+    part_mask = None
+    dark_mask_computed = False
+    kept: list[dict] = []
+    dropped = 0
+    for b in boxes:
+        bx1 = _box_float(b, "x1", 0.0)
+        by1 = _box_float(b, "y1", 0.0)
+        bx2 = _box_float(b, "x2", 0.0)
+        by2 = _box_float(b, "y2", 0.0)
+        if bx1 > bx2:
+            bx1, bx2 = bx2, bx1
+        if by1 > by2:
+            by1, by2 = by2, by1
+        x1 = max(0, min(w - 1, int(round(bx1))))
+        y1 = max(0, min(h - 1, int(round(by1))))
+        x2 = max(x1 + 1, min(w, int(round(bx2))))
+        y2 = max(y1 + 1, min(h, int(round(by2))))
+        patch = gray[y1:y2, x1:x2]
+        if patch.size == 0:
+            dropped += 1
+            continue
+
+        if mode == "bright_white":
+            white_frac = float(np.mean(patch > luma_thr))
+            luma_std = float(np.std(patch))
+            if white_frac > frac_thr and luma_std < std_thr:
+                if part_mask is None:
+                    fg_bin = (gray < fg_luma_thr).astype(np.uint8) * 255
+                    if close_ksize >= 3:
+                        k = close_ksize | 1
+                        fg_bin = cv2.morphologyEx(fg_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
+                    found = cv2.findContours(fg_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    contours = found[0] if len(found) == 2 else found[1]
+                    part_mask = np.zeros((h, w), dtype=np.uint8)
+                    min_area = max(16, int(0.0005 * h * w))
+                    valid = [c for c in contours if cv2.contourArea(c) >= min_area]
+                    if valid:
+                        cv2.drawContours(part_mask, valid, -1, 255, thickness=cv2.FILLED)
+                    if edge_pad > 0:
+                        kp = (edge_pad * 2) | 1
+                        part_mask = cv2.dilate(part_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (kp, kp)))
+                fg_overlap = float(np.mean(part_mask[y1:y2, x1:x2] > 0))
+                if fg_overlap < max_fg_overlap:
+                    dropped += 1
+                    continue
+        else:
+            if not dark_mask_computed:
+                part_mask = _build_dark_part_mask(img, edge_pad)
+                dark_mask_computed = True
+            if part_mask is not None:
+                fg_overlap = float(np.mean(part_mask[y1:y2, x1:x2] > 0))
+                if fg_overlap < max_fg_overlap:
+                    dropped += 1
+                    continue
+
+        kept.append(dict(b))
+
+    max_sc = max((_box_float(b, "score", 0.0) for b in kept), default=0.0)
+    return {
+        "boxes": kept,
+        "max_score": round(max_sc, 4),
+        "scalars": {
+            "kept_count": len(kept),
+            "dropped_bg": dropped,
+            "camera_mode": mode,
+        },
+    }
+`
+
 	// PlaneMultiModalVLMContext provides industrial domain context for multi-modal plane +
 	// long-side galvanized magnet inspection (including bright-field plane, dark-field blue-light
 	// plane, white-background silhouette long-side, and white-background double-strip mirror

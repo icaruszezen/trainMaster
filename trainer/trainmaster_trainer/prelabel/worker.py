@@ -166,6 +166,8 @@ def _resolve_calibration_mode(params: dict[str, Any]) -> str:
         return "manual"
     if mode == "mean_sigma":
         return "mean_sigma"
+    if mode == "p95":
+        return "p95"
     return "p99"
 
 
@@ -569,14 +571,63 @@ def _linear_percentile(sorted_vals: Sequence[float], q: float) -> float:
 def _compute_musc_fallback_threshold(
     peaks: Sequence[float],
     params: Mapping[str, Any] | None = None,
+    *,
+    score_maps: Sequence[Any] | None = None,
 ) -> float:
-    """Compute adaptive MuSc fallback threshold anchored to the batch peak distribution.
+    """Compute adaptive MuSc fallback threshold anchored to batch distribution.
 
-    DINOv2-S/14 / ViT-B/14 cosine-distance peaks typically fall in [0.10, 0.35], so a fixed
-    0.35/0.45 floor silently yields 0% recall on small subdomains. With >=2 finite peaks,
-    use max(p80, p50 * 1.25) with a tiny positive safety floor (or explicit musc_min_threshold).
+    Two modes are supported via ``musc_threshold_mode``:
+    - ``"peak"`` (default, backward-compatible): uses image-level peak distribution
+      ``max(p80, p50 * 1.25, min_floor)`` when >= 2 images exist, else ``score_threshold``.
+    - ``"patch"``: uses flattened patch-level distribution across all score maps
+      ``max(p_hi, p95 * p95_mult, min_floor)`` (defaults: p99.5, p95*1.5, min_floor=0.12).
+      Because >=95% of patches remain normal surface even on an all-NG batch (or even a
+      single image under intra-image spatial MuSc), patch-level calibration stays robust
+      when >50% of images in the small Bucket-C batch are defective.
     """
     eff = dict(params) if params else {}
+    thr_mode = str(eff.get("musc_threshold_mode", "peak") or "peak").strip().lower()
+    if thr_mode == "patch" and score_maps:
+        patch_pct = max(50.0, min(99.99, _param_float(eff, "musc_patch_percentile", 99.5)))
+        p95_mult = max(0.0, _param_float(eff, "musc_patch_p95_mult", 1.5))
+        min_floor = max(1e-4, _param_float(eff, "musc_min_threshold", 0.12))
+        try:
+            import numpy as np
+
+            arrays = []
+            for m in score_maps:
+                arr = np.asarray(m, dtype=np.float64).ravel()
+                arr = arr[np.isfinite(arr)]
+                if arr.size > 0:
+                    arrays.append(arr)
+            if arrays:
+                all_vals = np.concatenate(arrays, axis=0)
+                p95 = float(np.percentile(all_vals, 95.0))
+                p_hi = float(np.percentile(all_vals, patch_pct))
+                return max(p_hi, p95 * p95_mult, min_floor)
+        except Exception:
+            flat: list[float] = []
+            for m in score_maps:
+                if hasattr(m, "ravel"):
+                    seq = m.ravel().tolist()
+                elif isinstance(m, (list, tuple)):
+                    seq = [
+                        float(v)
+                        for row in m
+                        for v in (row if isinstance(row, (list, tuple)) else [row])
+                    ]
+                else:
+                    seq = []
+                for v in seq:
+                    fv = float(v)
+                    if math.isfinite(fv):
+                        flat.append(fv)
+            if flat:
+                flat.sort()
+                p95 = _linear_percentile(flat, 95.0)
+                p_hi = _linear_percentile(flat, patch_pct)
+                return max(p_hi, p95 * p95_mult, min_floor)
+
     finite_peaks = sorted(float(p) for p in peaks if math.isfinite(float(p)))
     if len(finite_peaks) >= 2:
         p50 = _linear_percentile(finite_peaks, 50.0)
@@ -1010,6 +1061,7 @@ class DINOv2Runner:
         _load_state_dict_with_pos_embed(self.model, state)
         self.model.eval().to(self.device)
         self.memory_bank: Any = None
+        self.memory_bank_token_orig_indices: Any = None
         self.subspace: dict[str, Any] | None = None
         self.ok_sample_count: int = 0
         self.ok_global_feats: Any = None
@@ -1070,6 +1122,7 @@ class DINOv2Runner:
         unique_paths, orig_indices, dedup_removed = industrial_ops.dedupe_ok_paths(ok_paths)
 
         banks: list[Any] = []
+        bank_token_ids: list[Any] = []
         per_ok_patches: list[Any] = []
         per_ok_refl_masks: list[Any] = []
         global_vecs: list[Any] = []
@@ -1083,6 +1136,9 @@ class DINOv2Runner:
                 patches, grid_last = self._extract_tokens(bgr_f)
                 p_cpu = patches.cpu()
                 banks.append(p_cpu)
+                bank_token_ids.append(
+                    torch.full((p_cpu.shape[0],), int(orig_idx), dtype=torch.long)
+                )
                 p_np = p_cpu.numpy()
                 per_ok_patches.append(p_np)
                 if use_de_refl:
@@ -1097,12 +1153,15 @@ class DINOv2Runner:
         if not banks:
             raise RuntimeError("没有可用的 OK 正样本图片用于构建 DINOv2 / SubspaceAD 特征库")
         bank = torch.cat(banks, dim=0)
+        bank_tok_orig = torch.cat(bank_token_ids, dim=0)
         max_bank = int(self.params.get("max_memory_tokens", 12000))
         if bank.shape[0] > max_bank:
             idx = torch.linspace(0, bank.shape[0] - 1, max_bank).long()
             bank = bank[idx]
+            bank_tok_orig = bank_tok_orig[idx]
         subspace = fit_subspacead_pca(bank.numpy(), pca_ev=pca_ev)
         bank_dev = bank.to(self.device)
+        bank_tok_orig_dev = bank_tok_orig.to(self.device)
         ok_globals = np.stack(global_vecs, axis=0).astype(np.float32)
 
         # Leave-one-out / in-distribution OK peak calibration (Spec Stage 2.2)
@@ -1161,6 +1220,7 @@ class DINOv2Runner:
             calib["ok_count"] = len(kept_paths)
         return {
             "bank": bank_dev,
+            "bank_token_orig_indices": bank_tok_orig_dev,
             "subspace": subspace,
             "ok_used": len(kept_paths),
             "ok_globals": ok_globals,
@@ -1173,6 +1233,7 @@ class DINOv2Runner:
         pca_ev = float(self.params.get("pca_ev", 0.99))
         fitted = self._build_bank_and_subspace(ok_paths, pca_ev)
         self.memory_bank = fitted["bank"]
+        self.memory_bank_token_orig_indices = fitted["bank_token_orig_indices"]
         self.subspace = fitted["subspace"]
         self.ok_sample_count = int(fitted["ok_used"])
         self.ok_global_feats = fitted["ok_globals"]
@@ -1183,6 +1244,7 @@ class DINOv2Runner:
 
     def clear_ok(self) -> None:
         self.memory_bank = None
+        self.memory_bank_token_orig_indices = None
         self.subspace = None
         self.ok_sample_count = 0
         self.ok_global_feats = None
@@ -1197,6 +1259,9 @@ class DINOv2Runner:
         eff: dict[str, Any],
         bank: Any,
         subspace: dict[str, Any] | None,
+        *,
+        bank_token_orig_indices: Any = None,
+        exclude_orig_idx: int | None = None,
     ) -> Any:
         import torch
 
@@ -1221,6 +1286,10 @@ class DINOv2Runner:
             )
         with torch.no_grad():
             sim = torch.matmul(patches, bank.T)
+            if exclude_orig_idx is not None and bank_token_orig_indices is not None:
+                self_mask = bank_token_orig_indices == int(exclude_orig_idx)
+                if bool(self_mask.any()) and not bool(self_mask.all()):
+                    sim = sim.masked_fill(self_mask.unsqueeze(0), -2.0)
             max_sim, _ = sim.max(dim=-1)
             return (1.0 - max_sim).clamp(0.0, 2.0).reshape(grid, grid).cpu().numpy()
 
@@ -1238,6 +1307,7 @@ class DINOv2Runner:
         h, w = int(bgr_orig.shape[0]), int(bgr_orig.shape[1])
 
         bank = self.memory_bank
+        bank_tok_orig = getattr(self, "memory_bank_token_orig_indices", None)
         subspace = self.subspace
         ok_globals = self.ok_global_feats
         ok_orig_indices = self.ok_orig_indices
@@ -1246,6 +1316,7 @@ class DINOv2Runner:
         if ok_paths:
             fitted = self._build_bank_and_subspace(ok_paths, float(eff.get("pca_ev", 0.99)))
             bank = fitted["bank"]
+            bank_tok_orig = fitted["bank_token_orig_indices"]
             subspace = fitted["subspace"]
             ok_globals = fitted["ok_globals"]
             ok_orig_indices = fitted["ok_orig_indices"]
@@ -1286,7 +1357,15 @@ class DINOv2Runner:
                 affine_m = None
                 did_align = False
 
-        dist = self._score_from_patches(patches, grid, eff, bank, subspace)
+        dist = self._score_from_patches(
+            patches,
+            grid,
+            eff,
+            bank,
+            subspace,
+            bank_token_orig_indices=bank_tok_orig,
+            exclude_orig_idx=exclude_ok_idx,
+        )
         if bool(eff.get("de_reflection", False)):
             dist = dist * _build_de_reflection_mask(bgr_proc, grid)
 
@@ -1449,14 +1528,17 @@ class DINOv2Runner:
             clss = np.stack([e[5] for e in valid_entries], axis=0)
             maps = musc_score_batch(grids, clss, r_list=r_list, device=self.device)
             peaks: list[float] = []
+            valid_maps: list[Any] = []
             for pos, entry in enumerate(valid_entries):
                 m = maps[pos]
                 if bool(eff.get("de_reflection", False)):
                     m = m * _build_de_reflection_mask(entry[6], m.shape[0])
                 score_maps[entry[0]] = m
+                valid_maps.append(m)
                 peaks.append(float(np.max(m)))
-            adaptive_thr = _compute_musc_fallback_threshold(peaks, eff)
+            adaptive_thr = _compute_musc_fallback_threshold(peaks, eff, score_maps=valid_maps)
 
+        calibration_degraded = len(valid_entries) < 2
         results: list[dict[str, Any]] = []
         valid_by_idx = {e[0]: e for e in valid_entries}
         for idx, it in enumerate(items):
@@ -1499,7 +1581,11 @@ class DINOv2Runner:
                     "raw_heatmap_shape": raw_hm_shape,
                     "max_score": max_score,
                     "fallback": "musc",
-                    "scalars": {"effective_threshold": round(float(adaptive_thr), 6)},
+                    "scalars": {
+                        "effective_threshold": round(float(adaptive_thr), 6),
+                        "calibration_degraded": calibration_degraded,
+                        "musc_batch_size": len(valid_entries),
+                    },
                 }
             )
         return results
@@ -1889,7 +1975,9 @@ class AnomalibRunner:
         self.img_size = max(224, (req_size // 14) * 14)
         self.model = _load_dinov2_vitb14_backbone(models_dir, self.img_size, self.device)
         self.memory_bank: Any = None
+        self.memory_bank_token_orig_indices: Any = None
         self.anomalydino_bank: Any = None
+        self.anomalydino_token_orig_indices: Any = None
         self.dinomaly_subspace: dict[str, Any] | None = None
         self.cfa_center: Any = None
         self.cfa_radius: float = 0.2
@@ -2052,7 +2140,9 @@ class AnomalibRunner:
 
         max_bank = int(self.params.get("coreset_size", 15000))
         pc_bank: Any = None
+        pc_tok_orig: Any = None
         ad_bank: Any = None
+        ad_tok_orig: Any = None
         dinomaly_sub: dict[str, Any] | None = None
         cfa_center: Any = None
         center_norm: Any = None
@@ -2060,9 +2150,17 @@ class AnomalibRunner:
 
         if need_pc_bank or need_cfa:
             full_single = np.concatenate(single_banks, axis=0)
+            full_single_ids = np.concatenate(
+                [
+                    np.full((sb.shape[0],), int(oi), dtype=np.int64)
+                    for sb, oi in zip(single_banks, kept_orig_indices, strict=True)
+                ],
+                axis=0,
+            )
             if need_pc_bank:
                 core_idx = _greedy_coreset_indices(full_single, min(max_bank, full_single.shape[0]))
                 pc_bank = torch.from_numpy(full_single[core_idx]).to(self.device)
+                pc_tok_orig = torch.from_numpy(full_single_ids[core_idx]).to(self.device)
             if need_cfa:
                 center_np = full_single.mean(axis=0, keepdims=True)
                 center_norm = center_np / np.maximum(
@@ -2074,10 +2172,19 @@ class AnomalibRunner:
 
         if need_anomalydino and dino_fg_per_ok:
             full_fg = np.concatenate(dino_fg_per_ok, axis=0)
+            full_fg_ids = np.concatenate(
+                [
+                    np.full((fg_arr.shape[0],), int(oi), dtype=np.int64)
+                    for fg_arr, oi in zip(dino_fg_per_ok, kept_orig_indices, strict=True)
+                ],
+                axis=0,
+            )
             if full_fg.shape[0] > max_bank:
                 fg_idx = np.linspace(0, full_fg.shape[0] - 1, max_bank).astype(np.int64)
                 full_fg = full_fg[fg_idx]
+                full_fg_ids = full_fg_ids[fg_idx]
             ad_bank = torch.from_numpy(full_fg).to(self.device)
+            ad_tok_orig = torch.from_numpy(full_fg_ids).to(self.device)
 
         if need_multi and multi_banks:
             full_multi = np.concatenate(multi_banks, axis=0)
@@ -2197,7 +2304,9 @@ class AnomalibRunner:
         return {
             "algorithm": target_alg,
             "memory_bank": pc_bank,
+            "memory_bank_token_orig_indices": pc_tok_orig,
             "anomalydino_bank": ad_bank,
+            "anomalydino_token_orig_indices": ad_tok_orig,
             "dinomaly_subspace": dinomaly_sub,
             "cfa_center": cfa_center,
             "cfa_radius": max(radius, 0.1),
@@ -2211,7 +2320,9 @@ class AnomalibRunner:
     def fit_ok(self, ok_paths: list[str], *, algorithm: str | None = None) -> int:
         fitted = self._fit_all_structures(ok_paths, algorithm=algorithm)
         self.memory_bank = fitted["memory_bank"]
+        self.memory_bank_token_orig_indices = fitted["memory_bank_token_orig_indices"]
         self.anomalydino_bank = fitted["anomalydino_bank"]
+        self.anomalydino_token_orig_indices = fitted["anomalydino_token_orig_indices"]
         self.dinomaly_subspace = fitted["dinomaly_subspace"]
         self.cfa_center = fitted["cfa_center"]
         self.cfa_radius = fitted["cfa_radius"]
@@ -2226,7 +2337,9 @@ class AnomalibRunner:
 
     def clear_ok(self) -> None:
         self.memory_bank = None
+        self.memory_bank_token_orig_indices = None
         self.anomalydino_bank = None
+        self.anomalydino_token_orig_indices = None
         self.dinomaly_subspace = None
         self.cfa_center = None
         self.cfa_radius = 0.2
@@ -2340,14 +2453,17 @@ class AnomalibRunner:
             clss = np.stack([e[5] for e in valid_entries], axis=0)
             maps = musc_score_batch(grids, clss, r_list=r_list, device=self.device)
             peaks: list[float] = []
+            valid_maps: list[Any] = []
             for pos, entry in enumerate(valid_entries):
                 m = maps[pos]
                 if bool(eff.get("de_reflection", False)):
                     m = m * _build_de_reflection_mask(entry[6], m.shape[0])
                 score_maps[entry[0]] = m
+                valid_maps.append(m)
                 peaks.append(float(np.max(m)))
-            adaptive_thr = _compute_musc_fallback_threshold(peaks, eff)
+            adaptive_thr = _compute_musc_fallback_threshold(peaks, eff, score_maps=valid_maps)
 
+        calibration_degraded = len(valid_entries) < 2
         results: list[dict[str, Any]] = []
         valid_by_idx = {e[0]: e for e in valid_entries}
         for idx, it in enumerate(items):
@@ -2390,7 +2506,11 @@ class AnomalibRunner:
                     "raw_heatmap_shape": raw_hm_shape,
                     "max_score": max_score,
                     "fallback": "musc",
-                    "scalars": {"effective_threshold": round(float(adaptive_thr), 6)},
+                    "scalars": {
+                        "effective_threshold": round(float(adaptive_thr), 6),
+                        "calibration_degraded": calibration_degraded,
+                        "musc_batch_size": len(valid_entries),
+                    },
                 }
             )
         return results
@@ -2400,9 +2520,20 @@ class AnomalibRunner:
         algorithm: str,
         bgr: Any,
         state: dict[str, Any],
+        *,
+        exclude_orig_idx: int | None = None,
     ) -> Any:
         import numpy as np
         import torch
+
+        def _mask_self_sim(sim: Any, tok_ids: Any, k_want: int) -> tuple[Any, int]:
+            n_cols = int(sim.shape[-1])
+            if exclude_orig_idx is not None and tok_ids is not None:
+                self_mask = tok_ids == int(exclude_orig_idx)
+                valid_cnt = int((~self_mask).sum().item())
+                if valid_cnt > 0 and valid_cnt < n_cols:
+                    return sim.masked_fill(self_mask.unsqueeze(0), -2.0), min(k_want, valid_cnt)
+            return sim, min(k_want, n_cols)
 
         alg = self._normalize_algorithm(algorithm)
 
@@ -2415,7 +2546,7 @@ class AnomalibRunner:
             if bank is not None:
                 with torch.no_grad():
                     sim = torch.matmul(patches, bank.T)
-                    k = min(3, int(bank.shape[0]))
+                    sim, k = _mask_self_sim(sim, state.get("memory_bank_token_orig_indices"), 3)
                     topk_sim, _ = torch.topk(sim, k=k, dim=-1)
                     ref_map = (
                         (1.0 - topk_sim.mean(dim=-1))
@@ -2448,7 +2579,7 @@ class AnomalibRunner:
             bank = state["anomalydino_bank"]
             with torch.no_grad():
                 sim = torch.matmul(patches, bank.T)
-                k = min(3, int(bank.shape[0]))
+                sim, k = _mask_self_sim(sim, state.get("anomalydino_token_orig_indices"), 3)
                 topk_sim, _ = torch.topk(sim, k=k, dim=-1)
                 dist = (1.0 - topk_sim.mean(dim=-1)).clamp(0.0, 2.0).cpu().numpy()
             # Dampen background noise outside foreground object mask.
@@ -2469,6 +2600,7 @@ class AnomalibRunner:
                 c_dist = torch.norm(patches - center, dim=-1)
                 excess = torch.clamp((c_dist - radius) / max(radius, 0.15), 0.0, 2.0)
                 sim = torch.matmul(patches, bank.T)
+                sim, _ = _mask_self_sim(sim, state.get("memory_bank_token_orig_indices"), 1)
                 nn_dist = (1.0 - sim.max(dim=-1).values).clamp(0.0, 2.0)
                 combined = (0.5 * excess + 0.5 * nn_dist).reshape(grid, grid).cpu().numpy()
             return combined.astype(np.float32)
@@ -2478,7 +2610,7 @@ class AnomalibRunner:
         bank = state["memory_bank"]
         with torch.no_grad():
             sim = torch.matmul(patches, bank.T)
-            k = min(5, int(bank.shape[0]))
+            sim, k = _mask_self_sim(sim, state.get("memory_bank_token_orig_indices"), 5)
             topk_sim, _ = torch.topk(sim, k=k, dim=-1)
             dists = (1.0 - topk_sim).clamp(0.0, 2.0)
             nearest = dists[:, 0]
@@ -2503,7 +2635,9 @@ class AnomalibRunner:
 
         state: dict[str, Any] = {
             "memory_bank": self.memory_bank,
+            "memory_bank_token_orig_indices": getattr(self, "memory_bank_token_orig_indices", None),
             "anomalydino_bank": self.anomalydino_bank,
+            "anomalydino_token_orig_indices": getattr(self, "anomalydino_token_orig_indices", None),
             "dinomaly_subspace": self.dinomaly_subspace,
             "cfa_center": self.cfa_center,
             "cfa_radius": self.cfa_radius,
@@ -2519,7 +2653,13 @@ class AnomalibRunner:
             self.fit_ok(self._fitted_ok_paths, algorithm=alg)
             state = {
                 "memory_bank": self.memory_bank,
+                "memory_bank_token_orig_indices": getattr(
+                    self, "memory_bank_token_orig_indices", None
+                ),
                 "anomalydino_bank": self.anomalydino_bank,
+                "anomalydino_token_orig_indices": getattr(
+                    self, "anomalydino_token_orig_indices", None
+                ),
                 "dinomaly_subspace": self.dinomaly_subspace,
                 "cfa_center": self.cfa_center,
                 "cfa_radius": self.cfa_radius,
@@ -2534,13 +2674,13 @@ class AnomalibRunner:
         bgr_proc = industrial_ops.apply_aug_filter(bgr_orig, aug_filter, aug_kernel)
 
         # Match nearest OK reference once per NG image via DINOv2 global embeddings.
+        exclude_ok_idx = eff.get("_exclude_ok_index")
+        if not isinstance(exclude_ok_idx, int):
+            exclude_ok_idx = None
         nearest_ok_idx = None
         nearest_ok_score = None
         nearest_pos = None
         if state.get("ok_globals") is not None and len(state.get("ok_orig_indices") or []) > 0:
-            exclude_ok_idx = eff.get("_exclude_ok_index")
-            if not isinstance(exclude_ok_idx, int):
-                exclude_ok_idx = None
             p_init, _ = self._extract_tokens(bgr_proc, multi_layer=False)
             nearest_ok_idx, nearest_ok_score, nearest_pos = self._match_nearest_ok(
                 p_init,
@@ -2571,7 +2711,7 @@ class AnomalibRunner:
                 affine_m = None
                 did_align = False
 
-        dist = self._score_by_algorithm(alg, score_bgr, state)
+        dist = self._score_by_algorithm(alg, score_bgr, state, exclude_orig_idx=exclude_ok_idx)
         if bool(eff.get("de_reflection", False)):
             dist = dist * _build_de_reflection_mask(score_bgr, dist.shape[0])
 
@@ -4845,13 +4985,24 @@ class SAM3Runner:
 # 11. DomainGroup 自动工况分组（纯 Python/NumPy 聚类 + DINOv2-S/14 全局视觉向量）
 
 
-def extract_folder_key(file_name: str) -> str:
-    """从数据集图像相对路径中提取规范化目录键（如 NG/camera_4_train/a.jpg -> NG/camera_4_train）。"""
+def extract_folder_key(file_name: str, mode: str = "full") -> str:
+    """从数据集图像相对路径中提取规范化目录键。
+
+    - mode="full"（默认）：保留完整父目录（如 NG/camera_14_train/a.jpg -> NG/camera_14_train）
+    - mode="leaf"：仅取末级父目录名（如 2026-10-29-11/NG/camera_14_train/a.jpg -> camera_14_train），
+      适用于按日期/小时分目录但相机机位名位于末级目录的工业采样集，避免同一相机被时段目录切碎。
+    """
     norm = str(file_name or "").replace("\\", "/").strip("/")
     if not norm or "/" not in norm:
         return "root"
     parent = norm.rsplit("/", 1)[0].strip("/")
-    return parent or "root"
+    if not parent:
+        return "root"
+    norm_mode = str(mode or "full").strip().lower()
+    if norm_mode in ("leaf", "last", "last_dir"):
+        leaf = parent.rsplit("/", 1)[-1].strip()
+        return leaf or "root"
+    return parent
 
 
 def _l2_normalize_vec(vec: Sequence[float]) -> list[float]:
@@ -4984,6 +5135,7 @@ def assign_domain_groups(
     items: Sequence[Mapping[str, Any]],
     *,
     mode: str = "folder_and_visual",
+    folder_key_mode: str = "full",
     clusters_per_folder: int = 3,
     max_clusters: int = 24,
     min_cluster_size: int = 12,
@@ -4997,7 +5149,9 @@ def assign_domain_groups(
         return {}
 
     if norm_mode == "folder":
-        return {it["id"]: extract_folder_key(_item_rel_path(it)) for it in items}
+        return {
+            it["id"]: extract_folder_key(_item_rel_path(it), mode=folder_key_mode) for it in items
+        }
 
     def build_features(sub_items: Sequence[Mapping[str, Any]]) -> list[list[float]]:
         ws = [math.log(max(1.0, float(it.get("width") or 1))) for it in sub_items]
@@ -5055,7 +5209,7 @@ def assign_domain_groups(
     # folder_and_visual: partition by folder first, then cluster distinct specs within each folder.
     by_folder: dict[str, list[Mapping[str, Any]]] = {}
     for it in items:
-        fk = extract_folder_key(_item_rel_path(it))
+        fk = extract_folder_key(_item_rel_path(it), mode=folder_key_mode)
         by_folder.setdefault(fk, []).append(it)
 
     n_folders = max(1, len(by_folder))
@@ -5608,6 +5762,9 @@ def _invoke_runner_infer(
     input_coord_transform: dict[str, Any] | None = None,
     role: str | None = None,
     image_id: Any = None,
+    rel_path: str | None = None,
+    file_name: str | None = None,
+    domain_group: str | None = None,
 ) -> dict[str, Any]:
     sig = inspect.signature(runner.infer)
     kwargs: dict[str, Any] = {
@@ -5628,6 +5785,12 @@ def _invoke_runner_infer(
         kwargs["role"] = role
     if "image_id" in sig.parameters and image_id is not None:
         kwargs["image_id"] = image_id
+    if "rel_path" in sig.parameters and rel_path is not None:
+        kwargs["rel_path"] = rel_path
+    if "file_name" in sig.parameters and file_name is not None:
+        kwargs["file_name"] = file_name
+    if "domain_group" in sig.parameters and domain_group is not None:
+        kwargs["domain_group"] = domain_group
     return runner.infer(img_path, input_boxes, **kwargs)
 
 
@@ -5759,6 +5922,9 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
                                 else None,
                                 role=it.get("role"),
                                 image_id=it.get("id"),
+                                rel_path=it.get("rel_path"),
+                                file_name=it.get("file_name"),
+                                domain_group=it.get("domain_group"),
                             )
                             r["id"] = it.get("id")
                             results.append(r)
@@ -5786,6 +5952,9 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
                 else None
             )
             req_role = req.get("role")
+            req_rel_path = req.get("rel_path")
+            req_file_name = req.get("file_name")
+            req_domain_group = req.get("domain_group")
         except Exception as exc:
             return fail(f"推理请求格式无效：{exc}")
         try:
@@ -5802,6 +5971,9 @@ def serve(spec_text: str, stdin: IO[bytes], out: IO[str]) -> int:
                 input_coord_transform=req_input_tf,
                 role=str(req_role) if req_role else None,
                 image_id=item_id,
+                rel_path=str(req_rel_path) if req_rel_path else None,
+                file_name=str(req_file_name) if req_file_name else None,
+                domain_group=str(req_domain_group) if req_domain_group else None,
             )
             res["id"] = item_id
             emit(res)

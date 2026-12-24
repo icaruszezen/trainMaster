@@ -579,10 +579,16 @@ func ComputeImageTriage(
 	anomalyCalibThr := 0.0
 	anomalyMaxRelRatio := 0.0
 	anomalyHadRawBoxes := false
+	anomalyCalibDegraded := false
 	sawAnomalySnap := false
 	sawIndependentCVSnap := false
 	isBlackFrame := false
+	isMultipartFrame := false
 	soloGrayBandToP1 := false
+	hasVLMWholeImageDefect := false
+	hasVLMWholeImageOK := false
+	hasVLMStepError := false
+	maxVLMWholeImageConf := 0.0
 	cvBoxCount := 0
 
 	stepKeys := resolveStepOutputKeys(steps)
@@ -659,6 +665,11 @@ func ComputeImageTriage(
 						}
 					}
 				}
+				if cd, okCD := extractConditionValue(stepOuts, nil, stepKey, "calibration_degraded"); okCD {
+					if b, okB := toBoolValue(cd); okB && b {
+						anomalyCalibDegraded = true
+					}
+				}
 				cnt := 0
 				rootMaxBoxScore := 0.0
 				if bs, ok := extractStepBoxes(stepOuts, stepKey); ok {
@@ -682,6 +693,11 @@ func ComputeImageTriage(
 				if bf, okBF := extractConditionValue(stepOuts, nil, stepKey, "is_black_frame"); okBF {
 					if b, okB := toBoolValue(bf); okB && b {
 						isBlackFrame = true
+					}
+				}
+				if mp, okMP := extractConditionValue(stepOuts, nil, stepKey, "is_multipart"); okMP {
+					if b, okB := toBoolValue(mp); okB && b {
+						isMultipartFrame = true
 					}
 				}
 				isAnomalyPostFilter := false
@@ -744,6 +760,28 @@ func ComputeImageTriage(
 					anomalyMaxBoxScoreByRoot[rootKey] = keptMaxBoxScore
 				}
 			}
+		case ModelVLM:
+			if len(raw) > 0 && !isStepSnapshotSkipped(stepOuts, stepKey) {
+				var vsnap struct {
+					ImageVerdict *ImageVerdict `json:"image_verdict"`
+					Error        string        `json:"error"`
+				}
+				if json.Unmarshal(raw, &vsnap) == nil {
+					if strings.TrimSpace(vsnap.Error) != "" {
+						hasVLMStepError = true
+					}
+					if vsnap.ImageVerdict != nil {
+						if vsnap.ImageVerdict.IsDefect {
+							hasVLMWholeImageDefect = true
+							if vsnap.ImageVerdict.Confidence > maxVLMWholeImageConf {
+								maxVLMWholeImageConf = vsnap.ImageVerdict.Confidence
+							}
+						} else {
+							hasVLMWholeImageOK = true
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -776,7 +814,7 @@ func ComputeImageTriage(
 	hasVLMConflict := false
 	hasVLMRejected := false
 	hasVLMNeedsReview := false
-	hasVLMError := false
+	hasVLMError := hasVLMStepError
 	maxVLMTrueConf := 0.0
 	hasAnyCandidate := anomalyBoxCount > 0 || cvBoxCount > 0
 	dualConsensus := anomalyBoxCount > 0 && cvBoxCount > 0
@@ -923,14 +961,23 @@ func ComputeImageTriage(
 			highAnomalyEscalate = anomalyMaxScore >= 0.75
 		}
 	}
-	if hasVLMConflict || hasVLMNeedsReview || hasVLMError || imageStatus == ImageFailed || isBlackFrame || dualConsensus || highAnomalyEscalate {
+	if hasVLMConflict || hasVLMNeedsReview || hasVLMError || hasVLMWholeImageDefect || imageStatus == ImageFailed || isBlackFrame || isMultipartFrame || dualConsensus || highAnomalyEscalate || (anomalyCalibDegraded && !hasVLMWholeImageOK) {
 		sev := clamp01(anomalyMaxScore)
 		if anomalyCalibThr > 0 {
 			sev = clamp01(anomalyMaxRelRatio / 2.0)
 		}
+		if hasVLMWholeImageDefect && maxVLMWholeImageConf > sev {
+			sev = clamp01(maxVLMWholeImageConf)
+		}
 		base := 0.55 + 0.24*sev
 		if isBlackFrame && base < 0.56 {
 			base = 0.56
+		}
+		if isMultipartFrame && base < 0.58 {
+			base = 0.58
+		}
+		if hasVLMWholeImageDefect && base < 0.62 {
+			base = 0.62
 		}
 		if dualConsensus && base < 0.70 {
 			base = 0.70

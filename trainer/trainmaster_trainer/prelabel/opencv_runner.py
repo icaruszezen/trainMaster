@@ -345,6 +345,9 @@ class OpenCVRunner:
         input_coord_transform: Mapping[str, Any] | None = None,
         role: str = "target",
         image_id: Any = None,
+        rel_path: str = "",
+        file_name: str = "",
+        domain_group: str = "",
     ) -> dict[str, Any]:
         merged = dict(self.base_params)
         if params:
@@ -429,6 +432,9 @@ class OpenCVRunner:
             ok_reference_path=ref_path,
             state=self.state,
             calibration=eff_cal,
+            rel_path=str(rel_path or ""),
+            file_name=str(file_name or ""),
+            domain_group=str(domain_group or ""),
         )
 
         log_buf = io.StringIO()

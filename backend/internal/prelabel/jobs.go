@@ -2114,12 +2114,15 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 	}
 	var okPool []okRefCandidate
 	var refImg image.Image
+	hasRealOKPool := false
 	if useOKRef {
 		okPool = s.loadOKRefPool(ctx, jobID, okSrcStep)
+		hasRealOKPool = len(okPool) > 0
 		if len(okPool) == 0 && usePseudoOKRef {
 			okPool = s.loadPseudoOKRefPool(ctx, jobID, okSrcStep)
 		}
 		if j.ReferenceDatasetID != nil && j.ReferenceImageID != nil {
+			hasRealOKPool = true
 			for i := range okPool {
 				if okPool[i].imageID == *j.ReferenceImageID {
 					refImg = okPool[i].img
@@ -2335,6 +2338,23 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 			)
 			localIn, localAcc, localRej, localNeedsRev := len(activeIn), 0, 0, 0
 
+			wholeHint := strings.TrimSpace(hint)
+			if wholeHint == "" {
+				wholeHint = objectContext
+			}
+			wholeMulti := multiImage || reviewProtocol == "context_3img" || reviewProtocol == "strict_3img"
+			resolveWholeRef := func() image.Image {
+				if !useOKRef || !hasRealOKPool {
+					return nil
+				}
+				if len(okPool) > 0 || it.nearestOKImageID != nil {
+					if r, _, _, _, _ := s.resolveNearestOKForTargetInDomain(ctx, jobID, okSrcStep, okPool, targetImg, it.nearestOKDatasetID, it.nearestOKImageID, it.domainGroup, it.datasetID, it.imageID); r != nil {
+						return r
+					}
+				}
+				return refImg
+			}
+
 			switch vlmMode {
 			case "detect", "ground", "point":
 				detectedBoxes, pts, derr := s.detectWithVLM(ctx, cfg, targetImg, refImg, vlmMode, detectPrompt, hint, coordFormat, allowedLabels, maxBoxes)
@@ -2347,7 +2367,7 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 					localAcc = len(detectedBoxes)
 				}
 			case "whole_image":
-				v, verr := s.reviewWholeImageWithVLMOpts(ctx, cfg, targetImg, refImg, hint, allowedLabels, multiImage)
+				v, verr := s.reviewWholeImageWithVLMFull(ctx, cfg, targetImg, resolveWholeRef(), wholeHint, allowedLabels, wholeMulti, disableThinking)
 				if verr != nil {
 					imgErr = verr.Error()
 				} else {
@@ -2356,7 +2376,7 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 				outBoxes = []Box{}
 			default:
 				if len(activeIn) == 0 && wholeImageMode {
-					v, verr := s.reviewWholeImageWithVLMOpts(ctx, cfg, targetImg, refImg, hint, allowedLabels, multiImage)
+					v, verr := s.reviewWholeImageWithVLMFull(ctx, cfg, targetImg, resolveWholeRef(), wholeHint, allowedLabels, wholeMulti, disableThinking)
 					if verr != nil {
 						imgErr = verr.Error()
 					} else {
@@ -2476,8 +2496,15 @@ func (s *Service) runVLMStep(ctx context.Context, jobID int64, stepIdx int, rele
 			}
 			stepSnap, _ := json.Marshal(stepSnapMap)
 			if imgErr != "" {
-				_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images SET status = 'failed', last_step_index = $2, error = $3, updated_at = now() WHERE id = $1`,
-					it.id, stepIdx, truncateString(imgErr, maxErrorRunes))
+				truncErr := truncateString(imgErr, maxErrorRunes)
+				stepSnapMap["error"] = truncErr
+				errSnap, _ := json.Marshal(stepSnapMap)
+				_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images
+					SET status = 'failed', last_step_index = $2, error = $3,
+						step_outputs = jsonb_set(coalesce(step_outputs, '{}'::jsonb), ARRAY[$4], $5::jsonb, true),
+						updated_at = now()
+					WHERE id = $1`,
+					it.id, stepIdx, truncErr, stepKey, errSnap)
 			} else {
 				_, _ = s.db.Exec(ctx, `UPDATE prelabel_job_images
 					SET status = 'done', last_step_index = $2, error = '', boxes = $3,

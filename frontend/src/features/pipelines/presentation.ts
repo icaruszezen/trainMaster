@@ -200,6 +200,19 @@ export const BUILTIN_PRESENTATION: Record<string, BuiltinPresentationSpec> = {
       { label: "VLM 三图审核", accent: "violet", kind: "model" },
     ],
   },
+  builtin_yolo_leak_triage_blued_plane: {
+    scenario: "yolo_triage",
+    shortTitle: "YOLO 发蓝正面专版漏检挖掘（仿射矫正）",
+    tagline:
+      "分文件夹未裁剪 ROI + 桶 A 0.75 保守门控 + 进 DINOv2 前仿射摆正与逆矩阵还原 + 双模态背景后滤。",
+    stepSummary: [
+      { label: "未裁剪 ROI", accent: "cyan", kind: "control" },
+      { label: "64 簇分域", accent: "cyan", kind: "model" },
+      { label: "YOLO 0.75 门控", accent: "indigo", kind: "branch" },
+      { label: "仿射摆正→DINOv2", accent: "orange", kind: "model" },
+      { label: "VLM 复核", accent: "violet", kind: "model" },
+    ],
+  },
   builtin_yolo_leak_triage_plane: {
     scenario: "yolo_triage",
     spotlightRank: 2,

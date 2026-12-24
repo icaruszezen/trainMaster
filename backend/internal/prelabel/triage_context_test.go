@@ -1140,3 +1140,178 @@ func TestComputeImageTriageSoloGrayBandDemotionInAutoCICD(t *testing.T) {
 		t.Fatalf("expected default human triage Bucket B to remain p0_leak, got %s", b3)
 	}
 }
+
+func TestBluedPlaneTriageBucketAGateRectifyAndPostFilter(t *testing.T) {
+	var preset *WorkflowPreset
+	for i := range RecommendedPresets {
+		if RecommendedPresets[i].Key == "yolo_leak_triage_blued_plane" {
+			preset = &RecommendedPresets[i]
+			break
+		}
+	}
+	if preset == nil {
+		t.Fatal("missing yolo_leak_triage_blued_plane in RecommendedPresets")
+	}
+	rawSteps := make([]PipelineStep, len(preset.Steps))
+	for i, ps := range preset.Steps {
+		rawSteps[i] = PipelineStep{
+			NodeKey:             ps.NodeKey,
+			Title:               ps.Title,
+			Model:               ps.Model,
+			Params:              ps.Params,
+			ImageSourceStep:     ps.ImageSourceStep,
+			OKSamplesSourceStep: ps.OKSamplesSourceStep,
+			ProcessOKSamples:    ps.ProcessOKSamples,
+			BoxesSourceStep:     ps.BoxesSourceStep,
+			MasksSourceStep:     ps.MasksSourceStep,
+			HeatmapSourceStep:   ps.HeatmapSourceStep,
+			PointsSourceStep:    ps.PointsSourceStep,
+			MergeSourceSteps:    ps.MergeSourceSteps,
+			MergeSourceLabels:   ps.MergeSourceLabels,
+			RouteGuards:         ps.RouteGuards,
+			Disabled:            ps.Disabled,
+		}
+	}
+	steps, err := normalizePipeline(rawSteps)
+	if err != nil {
+		t.Fatalf("normalizePipeline(yolo_leak_triage_blued_plane): %v", err)
+	}
+	if !PipelineEnablesTriage(steps) {
+		t.Fatal("yolo_leak_triage_blued_plane must enable 5-tier AI triage")
+	}
+	snap := func(m map[string]any) json.RawMessage {
+		b, _ := json.Marshal(m)
+		return b
+	}
+
+	// 1. Bucket A high-confidence (>= 0.75) bypasses VLM straight to P2a_YOLO_OK.
+	bAHigh, _ := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.82}),
+		"13": snap(map[string]any{"model": ModelVLM, "skipped": true}),
+	}, []Box{{X1: 10, Y1: 10, X2: 50, Y2: 50, Label: "KeShang", Score: 0.82, SourceModel: ModelYOLO}}, nil, ImageDone)
+	if bAHigh != TriageBucketP2YoloOK {
+		t.Fatalf("Bucket A >=0.75 bypass got %q, want %q", bAHigh, TriageBucketP2YoloOK)
+	}
+
+	// 2. Bucket A mid-confidence (0.25 <= conf < 0.75, e.g. 0.68) stays in Bucket A for VLM review.
+	bAMidFP, _ := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0": snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4": snap(map[string]any{"model": ModelYOLO, "max_conf": 0.68}),
+	}, []Box{{X1: 10, Y1: 10, X2: 50, Y2: 50, Label: "KeShang", Score: 0.68, ReviewStatus: ReviewStatusVLMConflict, VLM: &VLMBoxVerdict{IsDefect: false, Confidence: 0.80, ReviewStatus: ReviewStatusVLMConflict}}}, nil, ImageDone)
+	if bAMidFP != TriageBucketP2YoloFP {
+		t.Fatalf("Bucket A mid-conf (0.68) VLM conflict got %q, want %q", bAMidFP, TriageBucketP2YoloFP)
+	}
+
+	// 3. Bucket C: rectify_c (step 10) -> dino_c (step 11) -> cv_bg_filter (step 12) -> vlm_c (step 15)
+	dinoBox := Box{X1: 20, Y1: 20, X2: 45, Y2: 45, Label: "Other", Score: 0.68, SourceModel: ModelDINOv2}
+	bCConfirm, _ := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"10": snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"rectified": true, "tilt_deg": 3.1}}),
+		"11": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.34, "boxes": []Box{dinoBox}, "scalars": map[string]any{"effective_threshold": 0.25}}),
+		"12": snap(map[string]any{"model": ModelOpenCV, "max_score": 0.68, "boxes": []Box{dinoBox}}),
+	}, []Box{{X1: 20, Y1: 20, X2: 45, Y2: 45, Label: "Other", Score: 0.85, SourceModel: ModelDINOv2, ReviewStatus: ReviewStatusVLMLabeled, VLM: &VLMBoxVerdict{IsDefect: true, Confidence: 0.85}}}, nil, ImageDone)
+	if bCConfirm != TriageBucketP0Leak {
+		t.Fatalf("Bucket C VLM confirmed got %q, want %q", bCConfirm, TriageBucketP0Leak)
+	}
+
+	// 4. Bucket C empty-background box filtered out by cv_bg_filter -> cleanly drops to P3_OK.
+	bCDropped, _ := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"10": snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"rectified": true}}),
+		"11": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.34, "boxes": []Box{dinoBox}, "scalars": map[string]any{"effective_threshold": 0.25}}),
+		"12": snap(map[string]any{"model": ModelOpenCV, "max_score": 0.0, "boxes": []Box{}, "scalars": map[string]any{"kept_count": 0, "dropped_bg": 1}}),
+	}, []Box{}, nil, ImageDone)
+	if bCDropped != TriageBucketP3OK {
+		t.Fatalf("Bucket C filtered background box got %q, want %q", bCDropped, TriageBucketP3OK)
+	}
+
+	// 5. Pure-black frame -> P1_SUSPECT.
+	bBlack, _ := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": true}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "skipped": true}),
+		"11": snap(map[string]any{"model": ModelDINOv2, "skipped": true}),
+	}, []Box{}, nil, ImageDone)
+	if bBlack != TriageBucketP1Suspect {
+		t.Fatalf("pure-black frame got %q, want %q", bBlack, TriageBucketP1Suspect)
+	}
+
+	// 6. Bucket C 0-box image flagged by whole-image VLM -> MUST escalate to P1_SUSPECT (never P3_OK)!
+	bWholeDefect, rWholeDefect := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"10": snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"rectified": true}}),
+		"11": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.17, "boxes": []Box{}, "scalars": map[string]any{"effective_threshold": 0.22}}),
+		"12": snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"skipped_empty_boxes": true}}),
+		"15": snap(map[string]any{"model": ModelVLM, "boxes": []Box{}, "image_verdict": map[string]any{"is_defect": true, "label": "麻点", "confidence": 0.95}}),
+	}, []Box{}, nil, ImageDone)
+	if bWholeDefect != TriageBucketP1Suspect || rWholeDefect < 0.70 {
+		t.Fatalf("Bucket C whole-image VLM defect got (%q, %.4f), want (%q, >=0.70)", bWholeDefect, rWholeDefect, TriageBucketP1Suspect)
+	}
+
+	// 7. Bucket C degraded singleton (calibration_degraded=true) WITHOUT whole-image VLM OK clearance -> P1_SUSPECT;
+	//    WITH explicit whole-image VLM is_defect=false clearance -> safely stays in P3_OK.
+	bDegradedNoVLM, _ := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"11": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.15, "boxes": []Box{}, "scalars": map[string]any{"effective_threshold": 0.45, "calibration_degraded": true}}),
+	}, []Box{}, nil, ImageDone)
+	if bDegradedNoVLM != TriageBucketP1Suspect {
+		t.Fatalf("degraded singleton without VLM clearance got %q, want %q", bDegradedNoVLM, TriageBucketP1Suspect)
+	}
+
+	bDegradedVLMClear, _ := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"11": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.10, "boxes": []Box{}, "scalars": map[string]any{"effective_threshold": 0.13, "calibration_degraded": true}}),
+		"15": snap(map[string]any{"model": ModelVLM, "boxes": []Box{}, "image_verdict": map[string]any{"is_defect": false, "label": "OK", "confidence": 0.98}}),
+	}, []Box{}, nil, ImageDone)
+	if bDegradedVLMClear != TriageBucketP3OK {
+		t.Fatalf("degraded singleton explicitly cleared by whole-image VLM got %q, want %q", bDegradedVLMClear, TriageBucketP3OK)
+	}
+
+	// 8. Upstream OpenCV multipart/domain_subgroup isolation helper.
+	outsSub := map[string]json.RawMessage{
+		"10": snap(map[string]any{"model": ModelOpenCV, "scalars": map[string]any{"is_multipart": true, "domain_subgroup": "multipart"}}),
+	}
+	if got := extractStepDomainSubgroup(outsSub, 10); got != "multipart" {
+		t.Fatalf("extractStepDomainSubgroup explicit got %q, want multipart", got)
+	}
+	outsLegacyMP := map[string]json.RawMessage{
+		"10": snap(map[string]any{"model": ModelOpenCV, "scalars": map[string]any{"is_multipart": true}}),
+	}
+	if got := extractStepDomainSubgroup(outsLegacyMP, 10); got != "multipart" {
+		t.Fatalf("extractStepDomainSubgroup is_multipart fallback got %q, want multipart", got)
+	}
+	outsSingle := map[string]json.RawMessage{
+		"10": snap(map[string]any{"model": ModelOpenCV, "scalars": map[string]any{"is_multipart": false, "rectified": true}}),
+	}
+	if got := extractStepDomainSubgroup(outsSingle, 10); got != "" {
+		t.Fatalf("extractStepDomainSubgroup single-part got %q, want empty", got)
+	}
+
+	// 9. Bucket C multi-part stacked capture (is_multipart=true) MUST stay in P1_SUSPECT, NEVER P3_OK!
+	bMultipart, _ := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"10": snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"rectified": false, "is_multipart": true, "domain_subgroup": "multipart"}}),
+		"11": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.13, "boxes": []Box{}, "scalars": map[string]any{"effective_threshold": 0.15, "calibration_degraded": true}}),
+		"15": snap(map[string]any{"model": ModelVLM, "boxes": []Box{}, "image_verdict": map[string]any{"is_defect": false, "label": "OK", "confidence": 0.95}}),
+	}, []Box{}, nil, ImageDone)
+	if bMultipart != TriageBucketP1Suspect {
+		t.Fatalf("Bucket C multi-part frame got %q, want %q", bMultipart, TriageBucketP1Suspect)
+	}
+
+	// 10. Bucket C VLM whole-image error recorded in step_outputs MUST escalate to P1_SUSPECT even after merge_final resets status='done'!
+	bVLMErr, _ := ComputeImageTriage(steps, map[string]json.RawMessage{
+		"0":  snap(map[string]any{"model": ModelOpenCV, "boxes": []Box{}, "scalars": map[string]any{"is_black_frame": false}}),
+		"4":  snap(map[string]any{"model": ModelYOLO, "max_conf": 0.0}),
+		"11": snap(map[string]any{"model": ModelDINOv2, "max_score": 0.13, "boxes": []Box{}, "scalars": map[string]any{"effective_threshold": 0.15}}),
+		"15": snap(map[string]any{"model": ModelVLM, "boxes": []Box{}, "error": "VLM JSON parse error"}),
+	}, []Box{}, nil, ImageDone)
+	if bVLMErr != TriageBucketP1Suspect {
+		t.Fatalf("Bucket C VLM step error got %q, want %q", bVLMErr, TriageBucketP1Suspect)
+	}
+}

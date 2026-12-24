@@ -55,7 +55,7 @@ func TestSwapYOLOModelInBuiltinTriageTemplates(t *testing.T) {
 	specs := pipeline.BuiltinTemplateSpecs()
 	checked := 0
 	for _, spec := range specs {
-		if spec.Key != "builtin_yolo_leak_triage" && spec.Key != "builtin_yolo_leak_triage_plane" {
+		if spec.Key != "builtin_yolo_leak_triage" && spec.Key != "builtin_yolo_leak_triage_plane" && spec.Key != "builtin_yolo_leak_triage_blued_plane" {
 			continue
 		}
 		checked++
@@ -84,8 +84,8 @@ func TestSwapYOLOModelInBuiltinTriageTemplates(t *testing.T) {
 			t.Fatalf("%s: compiled steps did not contain model_id=42", spec.Key)
 		}
 	}
-	if checked != 2 {
-		t.Fatalf("expected to check 2 builtin YOLO triage templates, checked %d", checked)
+	if checked != 3 {
+		t.Fatalf("expected to check 3 builtin YOLO triage templates, checked %d", checked)
 	}
 }
 
