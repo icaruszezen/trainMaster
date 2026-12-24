@@ -43,6 +43,21 @@ MODEL_SPECS: dict[str, LocalModelSpec] = {
         required_modules=("torch", "timm", "cv2", "numpy"),
         weight_paths=(WeightRequirement("dinov2_vits14_pretrain.pth"),),
     ),
+    "dinov3": LocalModelSpec(
+        key="dinov3",
+        venv="prelabel-core",
+        required_modules=("torch", "timm", "safetensors", "cv2", "numpy"),
+        weight_paths=(
+            WeightRequirement(
+                "dinov3-vits16/model.safetensors",
+                alternatives=(
+                    "dinov3_vits16_timm/model.safetensors",
+                    "dinov3-vits16/pytorch_model.bin",
+                    "dinov3_vits16_pretrain.pth",
+                ),
+            ),
+        ),
+    ),
     "anomalib": LocalModelSpec(
         key="anomalib",
         venv="prelabel-anomalib",

@@ -987,79 +987,32 @@ class DINOv2Runner:
         ok_paths: list[str],
         *,
         device: str | None = None,
+        source_model: str = "dinov2",
     ) -> None:
-        import timm
-        import torch
+        from . import backbones
 
         self.device = _pick_device(device)
-        self.params = params
-        backbone_key = str(params.get("backbone", "dinov2_vits14")).strip().lower()
+        self.params = dict(params or {})
+        self.source_model = source_model
+        default_backbone = "dinov3_vits16" if source_model == "dinov3" else "dinov2_vits14"
+        backbone_key = backbones.normalize_backbone_key(
+            self.params.get("backbone"), default=default_backbone
+        )
         self.backbone_key = backbone_key
+        default_resize = "letterbox" if source_model == "dinov3" else "stretch"
+        self.resize_mode = str(self.params.get("resize_mode") or default_resize).strip().lower()
+        if self.resize_mode not in ("letterbox", "stretch"):
+            self.resize_mode = default_resize
 
-        backbone_map: dict[str, tuple[str, str, int]] = {
-            "dinov2_vits14": ("dinov2_vits14_pretrain.pth", "vit_small_patch14_dinov2.lvd142m", 14),
-            "dinov3_vits16": (
-                "dinov3_vits16_pretrain.pth",
-                "vit_small_patch16_dinov3.lvd1689m",
-                16,
-            ),
-            "dinov3_vitb16": (
-                "dinov3_vitb16_pretrain.pth",
-                "vit_base_patch16_dinov3.lvd1689m",
-                16,
-            ),
-        }
-        ckpt_name, timm_name, patch_size = backbone_map.get(
-            backbone_key, backbone_map["dinov2_vits14"]
+        req_size_raw = self.params.get("image_size") or self.params.get("img_size")
+        req_size = int(req_size_raw) if req_size_raw else None
+        self.model, bspec, self.img_size, self.weight_path = backbones.load_dino_backbone(
+            models_dir,
+            backbone_key,
+            img_size=req_size,
+            device=self.device,
         )
-        ckpt = models_dir / ckpt_name
-        if not ckpt.is_file():
-            # Fall back to standard DINOv2 ViT-S/14 if an optional DINOv3 file is absent.
-            fallback_ckpt = models_dir / "dinov2_vits14_pretrain.pth"
-            if backbone_key != "dinov2_vits14" and fallback_ckpt.is_file():
-                log.warning(
-                    "可选骨干权重 %s 不存在，自动回退至 dinov2_vits14_pretrain.pth", ckpt_name
-                )
-                ckpt = fallback_ckpt
-                timm_name = "vit_small_patch14_dinov2.lvd142m"
-                patch_size = 14
-            else:
-                raise RuntimeError(f"缺少 DINOv2/v3 权重文件：{ckpt}")
-
-        self.patch_size = patch_size
-        req_size = int(
-            params.get("image_size") or params.get("img_size") or (518 if patch_size == 14 else 512)
-        )
-        self.img_size = max(224, (req_size // patch_size) * patch_size)
-
-        try:
-            self.model = timm.create_model(
-                timm_name, pretrained=False, num_classes=0, img_size=self.img_size
-            )
-        except Exception as exc:
-            fallback_ckpt = models_dir / "dinov2_vits14_pretrain.pth"
-            if not fallback_ckpt.is_file():
-                raise RuntimeError(
-                    f"当前 timm 不支持骨干 {timm_name}（{exc}），且回退权重 {fallback_ckpt} 不存在"
-                ) from exc
-            log.warning(
-                "timm 创建 %s 失败（%s），自动回退至 dinov2_vits14_pretrain.pth", timm_name, exc
-            )
-            ckpt = fallback_ckpt
-            self.patch_size = 14
-            self.img_size = max(224, (self.img_size // 14) * 14)
-            self.model = timm.create_model(
-                "vit_small_patch14_dinov2.lvd142m",
-                pretrained=False,
-                num_classes=0,
-                img_size=self.img_size,
-            )
-
-        state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
-        if isinstance(state, dict) and "state_dict" in state:
-            state = state["state_dict"]
-        _load_state_dict_with_pos_embed(self.model, state)
-        self.model.eval().to(self.device)
+        self.patch_size = bspec.patch_size
         self.memory_bank: Any = None
         self.memory_bank_token_orig_indices: Any = None
         self.subspace: dict[str, Any] | None = None
@@ -1071,17 +1024,20 @@ class DINOv2Runner:
         if ok_paths:
             self.fit_ok(ok_paths)
 
-    def _extract_tokens(self, bgr: Any) -> tuple[Any, int]:
-        import torch
-        import torch.nn.functional as F
+    def _extract_tokens_with_geom(self, bgr: Any) -> tuple[Any, int, dict[str, Any]]:
+        from . import backbones
 
-        tensor = _preprocess_imagenet_tensor(bgr, self.img_size, self.device)
-        with torch.no_grad():
-            feats = self.model.forward_features(tensor)
-            grid = self.img_size // self.patch_size
-            n_patches = grid * grid
-            patches = feats[:, -n_patches:, :].squeeze(0)
-            patches = F.normalize(patches.float(), dim=-1)
+        return backbones.extract_patch_tokens(
+            self.model,
+            bgr,
+            img_size=self.img_size,
+            patch_size=self.patch_size,
+            device=self.device,
+            resize_mode=self.resize_mode,
+        )
+
+    def _extract_tokens(self, bgr: Any) -> tuple[Any, int]:
+        patches, grid, _ = self._extract_tokens_with_geom(bgr)
         return patches, grid
 
     def _match_nearest_ok(
@@ -1326,7 +1282,7 @@ class DINOv2Runner:
         aug_filter = str(eff.get("aug_filter", "none"))
         aug_kernel = _param_int(eff, "aug_filter_kernel", 3)
         bgr_proc = industrial_ops.apply_aug_filter(bgr_orig, aug_filter, aug_kernel)
-        patches_init, grid = self._extract_tokens(bgr_proc)
+        patches_init, grid, geom = self._extract_tokens_with_geom(bgr_proc)
         exclude_ok_idx = eff.get("_exclude_ok_index")
         if not isinstance(exclude_ok_idx, int):
             exclude_ok_idx = None
@@ -1350,7 +1306,7 @@ class DINOv2Runner:
                     bgr_orig, ref_bgr, align_impl
                 )
                 if did_align:
-                    patches, grid = self._extract_tokens(
+                    patches, grid, geom = self._extract_tokens_with_geom(
                         industrial_ops.apply_aug_filter(aligned_bgr, aug_filter, aug_kernel)
                     )
             except Exception:
@@ -1366,8 +1322,24 @@ class DINOv2Runner:
             bank_token_orig_indices=bank_tok_orig,
             exclude_orig_idx=exclude_ok_idx,
         )
+        if self.resize_mode == "letterbox":
+            from . import backbones
+
+            valid_mask = backbones.letterbox_valid_patch_mask(grid, geom)
+            dist = dist * valid_mask.astype(dist.dtype)
+            dist = backbones.unmap_heatmap_to_orig(dist, geom)
         if bool(eff.get("de_reflection", False)):
-            dist = dist * _build_de_reflection_mask(bgr_proc, grid)
+            if dist.shape[0] == grid and dist.shape[1] == grid:
+                dist = dist * _build_de_reflection_mask(bgr_proc, grid)
+            else:
+                import cv2
+
+                refl_mask = cv2.resize(
+                    _build_de_reflection_mask(bgr_proc, grid),
+                    (dist.shape[1], dist.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+                dist = dist * refl_mask
 
         cal_mode = _resolve_calibration_mode(eff)
         thr_mult = _param_float(eff, "threshold_multiplier", 1.0)
@@ -1397,7 +1369,7 @@ class DINOv2Runner:
             contain_thr=_param_float(eff, "contain_thr", 0.85),
             max_boxes=_param_int(eff, "max_boxes", 10),
             default_label=str(eff.get("default_label", "defect")),
-            source_model="dinov2",
+            source_model=self.source_model,
         )
         if did_align and affine_m is not None:
             dist, boxes, masks_b64 = industrial_ops.invert_aligned_map_and_boxes(
@@ -5713,7 +5685,12 @@ def build_runner(spec: dict[str, Any]) -> Any:
     ok_paths = list(spec.get("ok_paths") or [])
     device = spec.get("device")
     if model_key == "dinov2":
-        return DINOv2Runner(models_dir, params, ok_paths, device=device)
+        return DINOv2Runner(models_dir, params, ok_paths, device=device, source_model="dinov2")
+    if model_key == "dinov3":
+        merged = dict(params)
+        merged.setdefault("backbone", "dinov3_vits16")
+        merged.setdefault("resize_mode", "letterbox")
+        return DINOv2Runner(models_dir, merged, ok_paths, device=device, source_model="dinov3")
     if model_key == "anomalib":
         return AnomalibRunner(models_dir, params, ok_paths, device=device)
     if model_key == "musc":

@@ -8,6 +8,7 @@ import {
 
 describe("parseDetailTab", () => {
   it("reads the tab from the address bar", () => {
+    expect(parseDetailTab("ok-pools")).toBe("ok-pools")
     expect(parseDetailTab("classes")).toBe("classes")
     expect(parseDetailTab("data-versions")).toBe("data-versions")
     expect(parseDetailTab("training-jobs")).toBe("training-jobs")
@@ -28,6 +29,7 @@ describe("parseDetailTab", () => {
   it("round-trips the links it builds", () => {
     const tabs: DetailTab[] = [
       "datasets",
+      "ok-pools",
       "classes",
       "data-versions",
       "training-jobs",

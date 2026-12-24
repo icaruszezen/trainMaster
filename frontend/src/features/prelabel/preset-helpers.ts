@@ -105,7 +105,12 @@ export function resolvePresetSteps(
 }
 
 export function modelProducesHeatmaps(model: PrelabelStepModelKey): boolean {
-  return model === "dinov2" || model === "anomalib" || model === "musc"
+  return (
+    model === "dinov2" ||
+    model === "dinov3" ||
+    model === "anomalib" ||
+    model === "musc"
+  )
 }
 
 export function modelProducesMasks(model: PrelabelStepModelKey): boolean {
@@ -128,7 +133,7 @@ export function stepUsesBatchMode(
   if (model === "anomalib") {
     return Boolean(params?.auto_bootstrap_ok) || hasGrouping
   }
-  if (model === "dinov2") {
+  if (model === "dinov2" || model === "dinov3") {
     if (Boolean(params?.auto_bootstrap_ok) || hasGrouping) {
       return true
     }
@@ -146,7 +151,7 @@ export function stepNeedsOKSamples(
     if (params?.auto_bootstrap_ok) return false
     return String(params?.algorithm ?? "patchcore").toLowerCase() !== "winclip"
   }
-  if (model === "dinov2") {
+  if (model === "dinov2" || model === "dinov3") {
     if (params?.auto_bootstrap_ok) return false
     const method = String(params?.method ?? "subspacead").toLowerCase()
     return method === "memory_bank" || !params?.batch_zero_shot

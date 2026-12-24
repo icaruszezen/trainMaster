@@ -45,6 +45,9 @@ func (s *server) projectRoutes(r chi.Router) {
 		if s.models != nil {
 			r.Get("/models", s.listProjectModels)
 		}
+		if s.okPools != nil {
+			s.projectOKPoolRoutes(r)
+		}
 	})
 }
 

@@ -5,6 +5,7 @@
  */
 export type DetailTab =
   | "datasets"
+  | "ok-pools"
   | "classes"
   | "data-versions"
   | "training-jobs"
@@ -25,6 +26,7 @@ export function parseDetailTab(value: string | null): DetailTab {
     case "classes":
     case "labels":
       return "classes"
+    case "ok-pools":
     case "data-versions":
     case "training-jobs":
     case "models":

@@ -128,6 +128,7 @@ def test_export_end_to_end(platform, tmp_path, fake_ml, caplog):
         "prelabel_invoke",
         "prelabel_step",
         "prelabel_weight_download",
+        "ok_pool_audit",
     ]
     assert claim == {"node_key": NODE_KEY, "kinds": kinds, "wait_seconds": 25}
     messages = [r.getMessage() for r in caplog.records]
@@ -242,6 +243,7 @@ def test_claim_uses_long_timeout():
             "prelabel_invoke",
             "prelabel_step",
             "prelabel_weight_download",
+            "ok_pool_audit",
         ],
         "wait_seconds": 25,
     }
@@ -745,6 +747,7 @@ def test_missing_capabilities_are_rechecked(platform, tmp_path, caplog):
             "prelabel_invoke",
             "prelabel_step",
             "prelabel_weight_download",
+            "ok_pool_audit",
         ]
         installed.add("onnx")
         clock.now += 300  # 下一次检查时 model_export 也可以领取
@@ -759,6 +762,7 @@ def test_missing_capabilities_are_rechecked(platform, tmp_path, caplog):
                     "prelabel_invoke",
                     "prelabel_step",
                     "prelabel_weight_download",
+                    "ok_pool_audit",
                 ]
             )
         )
@@ -793,6 +797,7 @@ def test_review_inference_needs_torch_and_ultralytics_only():
         "prelabel_invoke": ("torch", "ultralytics"),
         "prelabel_step": ("torch", "ultralytics"),
         "prelabel_weight_download": ("torch", "ultralytics"),
+        "ok_pool_audit": ("torch", "ultralytics"),
     }
 
 

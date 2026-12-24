@@ -32,11 +32,11 @@ func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 }
 
 func TestCatalogAndPresets(t *testing.T) {
-	if len(ModelCatalog) != 14 {
-		t.Fatalf("ModelCatalog has %d entries, want 14", len(ModelCatalog))
+	if len(ModelCatalog) != 15 {
+		t.Fatalf("ModelCatalog has %d entries, want 15", len(ModelCatalog))
 	}
 	allModels := []string{
-		ModelDINOv2, ModelAnomalib, ModelMuSc,
+		ModelDINOv2, ModelDINOv3, ModelAnomalib, ModelMuSc,
 		ModelLLMDet, ModelGroundingDINO, ModelYOLOE26, ModelWeVisOne, ModelLocateAnything,
 		ModelSAM2, ModelSAM3, ModelVLM, ModelOpenCV, ModelYOLO, ModelDomainGroup,
 	}
@@ -46,7 +46,7 @@ func TestCatalogAndPresets(t *testing.T) {
 			t.Errorf("missing model %q in catalog", key)
 			continue
 		}
-		wantHeatmap := key == ModelDINOv2 || key == ModelAnomalib || key == ModelMuSc || key == ModelOpenCV
+		wantHeatmap := key == ModelDINOv2 || key == ModelDINOv3 || key == ModelAnomalib || key == ModelMuSc || key == ModelOpenCV
 		if spec.ProducesHeatmaps != wantHeatmap {
 			t.Errorf("model %q ProducesHeatmaps=%v want %v", key, spec.ProducesHeatmaps, wantHeatmap)
 		}

@@ -176,8 +176,8 @@ export function ModelParamsEditor({
     ? "grid gap-2.5 grid-cols-2"
     : "grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
 
-  if (model === "dinov2" || model === "anomalib") {
-    const isDino = model === "dinov2"
+  if (model === "dinov2" || model === "dinov3" || model === "anomalib") {
+    const isDino = model === "dinov2" || model === "dinov3"
     const method = String(params.method ?? "subspacead")
     const batchZeroShot = Boolean(params.batch_zero_shot ?? false)
     const calMode = String(params.calibration_mode ?? "p99")

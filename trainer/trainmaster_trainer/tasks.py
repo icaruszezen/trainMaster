@@ -54,6 +54,7 @@ REQUIRED_MODULES: dict[str, tuple[str, ...]] = {
     prelabel_mod.KIND_INVOKE: ("torch", "ultralytics"),
     prelabel_mod.KIND_STEP: ("torch", "ultralytics"),
     prelabel_mod.KIND_WEIGHT_DOWNLOAD: ("torch", "ultralytics"),
+    prelabel_mod.KIND_OK_AUDIT: ("torch", "ultralytics"),
 }
 # 轻量视觉脚本节点（仅安装 OpenCV + NumPy，无 PyTorch/Ultralytics）也可领取预标注调用/步骤以执行 OpenCV 节点。
 ALT_REQUIRED_MODULES: dict[str, tuple[str, ...]] = {
@@ -67,6 +68,7 @@ WORK_DIR_PATTERNS = (
     f"{training_mod.WORK_DIR_PREFIX}*",
     f"{evaluation_mod.WORK_DIR_PREFIX}*",
     f"{prelabel_mod.WORK_DIR_PREFIX}*",
+    f"{prelabel_mod.OK_AUDIT_WORK_PREFIX}*",
 )
 
 
@@ -467,6 +469,16 @@ class TaskWorker:
                 node_key=self.node_key,
                 state_dir=self.state_dir,
                 data_dir=self.data_dir,
+            )
+        if kind == prelabel_mod.KIND_OK_AUDIT:
+            return prelabel_mod.OKPoolAuditTask(
+                task,
+                client=self.client,
+                node_key=self.node_key,
+                state_dir=self.state_dir,
+                data_dir=self.data_dir,
+                progress_interval=self.progress_interval,
+                device_selector=self.prelabel_device_selector,
             )
         return None
 

@@ -633,7 +633,12 @@ export function autoLayoutGraph(
   for (const n of next.nodes) {
     if (!visited.has(n.id)) continue
     const l = layer.get(n.id) ?? 0
-    if (n.type === "dinov2" || n.type === "anomalib" || n.type === "musc") {
+    if (
+      n.type === "dinov2" ||
+      n.type === "dinov3" ||
+      n.type === "anomalib" ||
+      n.type === "musc"
+    ) {
       maxAnomalyLayer = Math.max(maxAnomalyLayer, l)
     } else if (n.type === "vlm" && Boolean(n.params?.use_pseudo_ok_ref)) {
       pseudoOkVlmIds.push(n.id)
@@ -1659,6 +1664,8 @@ export function isNodeInputRequired(
   // Mode-aware required overrides matching backend/internal/pipeline/validate.go.
   if (node.type === "dinov2" && inp.key === "ok_samples") {
     isRequired = stepNeedsOKSamples("dinov2", node.params)
+  } else if (node.type === "dinov3" && inp.key === "ok_samples") {
+    isRequired = stepNeedsOKSamples("dinov3", node.params)
   } else if (node.type === "anomalib" && inp.key === "ok_samples") {
     isRequired = stepNeedsOKSamples("anomalib", node.params)
   } else if (node.type === "sam3" && inp.key === "boxes") {

@@ -110,6 +110,7 @@ export function ServiceApiDialog({ service, onOpenChange }: Props) {
   const proxyBase = resolveServiceProxyUrl(service)
   const needsOK =
     service.model === "dinov2" ||
+    service.model === "dinov3" ||
     service.model === "anomalib" ||
     service.model === "musc"
 

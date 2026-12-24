@@ -632,7 +632,7 @@ func (s *Service) ListStepImages(ctx context.Context, jobID int64, stepIdx int, 
 			// Isolate geometry/multi-part outliers flagged by upstream OpenCV preprocessing
 			// (e.g. scalars.domain_subgroup="multipart" or scalars.is_multipart=true) so they
 			// never contaminate single-part anomaly calibration or MuSc batches.
-			if curStep.Model == ModelDINOv2 || curStep.Model == ModelAnomalib || curStep.Model == ModelMuSc {
+			if curStep.Model == ModelDINOv2 || curStep.Model == ModelDINOv3 || curStep.Model == ModelAnomalib || curStep.Model == ModelMuSc {
 				if sub := extractStepDomainSubgroup(stepOuts, *curStep.ImageSourceStep); sub != "" {
 					suffix := "__" + sub
 					if it.DomainGroup == "" {

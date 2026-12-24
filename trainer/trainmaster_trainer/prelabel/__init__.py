@@ -8,6 +8,7 @@
 - anomalib        (prelabel-anomalib): Anomalib 工业异常检测（PatchCore / CFA / AnomalyDINO）
 """
 
+from .ok_audit import KIND_OK_AUDIT, OK_AUDIT_WORK_PREFIX, OKPoolAuditTask
 from .registry import (
     LOCAL_MODELS,
     MODEL_SPECS,
@@ -35,10 +36,13 @@ from .tasks import (
 
 __all__ = [
     "KIND_INVOKE",
+    "KIND_OK_AUDIT",
     "KIND_STEP",
     "KIND_WEIGHT_DOWNLOAD",
     "LOCAL_MODELS",
     "MODEL_SPECS",
+    "OK_AUDIT_WORK_PREFIX",
+    "OKPoolAuditTask",
     "SERVE_WORK_PREFIX",
     "WORK_DIR_PREFIX",
     "PrelabelInvokeTask",

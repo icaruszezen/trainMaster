@@ -61,6 +61,58 @@ var ModelCatalog = []ModelSpec{
 		},
 	},
 	{
+		Key:               ModelDINOv3,
+		Name:              "DINOv3 异常检测与特征骨干",
+		Category:          "anomaly",
+		Description:       "基于 Meta DINOv3 ViT-S/16（lvd1689m，支持 safetensors 目录与保纵横比 letterbox 预处理），提供高精度局部缺陷定位、OK 样本库离群净化及与 DINOv2 互补的双骨干建模底座。",
+		Execution:         "trainer",
+		Venv:              "prelabel-core",
+		License:           "DINOv3",
+		NeedsOKSamples:    true,
+		SupportsBatchMode: true,
+		ProducesBoxes:     true,
+		ProducesHeatmaps:  true,
+		Weights: []WeightFileSpec{
+			{
+				Path:         "dinov3-vits16",
+				IsDir:        true,
+				Alternatives: []string{"dinov3_vits16_timm", "dinov3_vits16_pretrain.pth"},
+				Description:  "DINOv3 ViT-S/16 预训练权重目录（含 model.safetensors 与 config.json）",
+				ApproxSize:   "83 MB",
+				HFRepo:       "timm/vit_small_patch16_dinov3.lvd1689m",
+			},
+		},
+		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download timm/vit_small_patch16_dinov3.lvd1689m --local-dir /data/prelabel/models/dinov3-vits16",
+		DefaultParams: map[string]any{
+			"method":               "memory_bank",
+			"backbone":             "dinov3_vits16",
+			"resize_mode":          "letterbox",
+			"image_size":           512,
+			"pca_ev":               0.99,
+			"batch_zero_shot":      false,
+			"auto_calibrate":       true,
+			"calibration_mode":     "p99",
+			"threshold_multiplier": 1.0,
+			"box_source":           "heat",
+			"heat_ratio":           0.55,
+			"peak_window":          3,
+			"aug_filter":           "none",
+			"aug_filter_kernel":    5,
+			"align_impl":           "none",
+			"group_by":             "none",
+			"auto_bootstrap_ok":    false,
+			"bootstrap_keep_ratio": 0.70,
+			"bootstrap_min_ok":     20,
+			"bootstrap_max_ok":     60,
+			"bootstrap_fallback":   "musc",
+			"de_reflection":        false,
+			"max_boxes":            3,
+			"score_threshold":      0.45,
+			"min_area":             120,
+			"default_label":        "defect",
+		},
+	},
+	{
 		Key:              ModelAnomalib,
 		Name:             "Anomalib 工业异常检测",
 		Category:         "anomaly",
@@ -2167,6 +2219,7 @@ func OpenCVDefaultParams() map[string]any {
 // LocalModelKeys lists models that run on training nodes.
 var LocalModelKeys = []string{
 	ModelDINOv2,
+	ModelDINOv3,
 	ModelAnomalib,
 	ModelMuSc,
 	ModelLLMDet,
@@ -2261,13 +2314,13 @@ func StepUsesBatchMode(model string, params map[string]any) bool {
 	if model == ModelMuSc || model == ModelDomainGroup {
 		return true
 	}
-	if model == ModelDINOv2 || model == ModelAnomalib {
+	if model == ModelDINOv2 || model == ModelDINOv3 || model == ModelAnomalib {
 		groupBy := strings.ToLower(strings.TrimSpace(strParam(params, "group_by", "none")))
 		if (groupBy != "" && groupBy != "none") || boolParam(params, "auto_bootstrap_ok", false) {
 			return true
 		}
 	}
-	if model == ModelDINOv2 {
+	if model == ModelDINOv2 || model == ModelDINOv3 {
 		method := strings.ToLower(strings.TrimSpace(strParam(params, "method", "subspacead")))
 		return method != "memory_bank" && boolParam(params, "batch_zero_shot", false)
 	}
@@ -2282,10 +2335,10 @@ func StepRequiresOKSamples(model string, params map[string]any) bool {
 	if !ok || !spec.NeedsOKSamples {
 		return false
 	}
-	if (model == ModelDINOv2 || model == ModelAnomalib) && boolParam(params, "auto_bootstrap_ok", false) {
+	if (model == ModelDINOv2 || model == ModelDINOv3 || model == ModelAnomalib) && boolParam(params, "auto_bootstrap_ok", false) {
 		return false
 	}
-	if model == ModelDINOv2 {
+	if model == ModelDINOv2 || model == ModelDINOv3 {
 		method := strings.ToLower(strings.TrimSpace(strParam(params, "method", "subspacead")))
 		if method != "memory_bank" && boolParam(params, "batch_zero_shot", false) {
 			return false

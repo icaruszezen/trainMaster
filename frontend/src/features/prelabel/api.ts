@@ -4,6 +4,7 @@ import { apiGet, apiSend, apiUpload, type ListResponse } from "@/lib/api"
 
 export type PrelabelModelKey =
   | "dinov2"
+  | "dinov3"
   | "anomalib"
   | "musc"
   | "llmdet"
@@ -836,6 +837,7 @@ export type ServeNodeSummary = {
 
 export const MODEL_LABELS: Record<PrelabelModelKey, string> = {
   dinov2: "DINOv2 / SubspaceAD",
+  dinov3: "DINOv3",
   anomalib: "Anomalib",
   musc: "MuSc 零 OK 互评",
   llmdet: "LLMDet",

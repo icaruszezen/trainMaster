@@ -407,6 +407,7 @@ export function ServicesTab({
                         </strong>
                       </span>
                       {(svc.model === "dinov2" ||
+                        svc.model === "dinov3" ||
                         svc.model === "anomalib" ||
                         svc.model === "musc") && (
                         <span className="inline-flex items-center gap-1">
