@@ -3,9 +3,13 @@ package okpool
 import (
 	"context"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"path"
 	"testing"
+	"time"
 
 	"github.com/icaruszezen/trainmaster/backend/internal/compute"
 	"github.com/icaruszezen/trainmaster/backend/internal/database/dbtest"
@@ -62,12 +66,13 @@ func TestIntegrationOKPoolLifecycle(t *testing.T) {
 		{"2026-11-10-14/NG/camera_12_train/p2_fp_1.jpg", "none"},
 	}
 	var imgIDs []int64
+	now := time.Now().UTC()
 	for i, img := range seedImages {
 		var id int64
 		if err := db.Pool.QueryRow(ctx, `INSERT INTO dataset_images
-			(dataset_id, rel_path, format, size_bytes, width, height, annotation_state, sort_key)
-			VALUES ($1, $2, 'jpeg', 1024, 900, 300, $3, $4) RETURNING id`,
-			ds.ID, img.rel, img.state, img.rel).Scan(&id); err != nil {
+			(dataset_id, rel_path, size_bytes, mod_time, width, height, annotation_state, sort_key)
+			VALUES ($1, $2, 1024, $3, 900, 300, $4, $5) RETURNING id`,
+			ds.ID, img.rel, now, img.state, dataset.ImageSortKey(img.rel)).Scan(&id); err != nil {
 			t.Fatalf("seed image %d: %v", i, err)
 		}
 		imgIDs = append(imgIDs, id)
@@ -84,24 +89,35 @@ func TestIntegrationOKPoolLifecycle(t *testing.T) {
 		VALUES ('Review 23', $1, '{}', '{}', 'ready', 'prelabel') RETURNING id`, proj.ID).Scan(&r2ID); err != nil {
 		t.Fatalf("seed review 2: %v", err)
 	}
+	for _, rid := range []int64{r1ID, r2ID} {
+		if _, err := db.Pool.Exec(ctx, `INSERT INTO review_datasets (review_id, dataset_id, position, folder, dataset_name)
+			VALUES ($1, $2, 0, 'ds1', $3)`, rid, ds.ID, ds.Name); err != nil {
+			t.Fatalf("seed review_dataset %d: %v", rid, err)
+		}
+	}
 	// imgIDs[2]: p3_ok in BOTH r1 & r2 (consensus)
 	// imgIDs[3]: p3_ok in r1 only (excluded by intersection, included by union)
 	// imgIDs[4]: p2_yolo_fp in BOTH r1 & r2
+	posByReview := map[int64]int{}
 	for _, row := range []struct {
 		rid    int64
-		iid    int64
+		idx    int
 		bucket string
 	}{
-		{r1ID, imgIDs[2], "p3_ok"},
-		{r2ID, imgIDs[2], "p3_ok"},
-		{r1ID, imgIDs[3], "p3_ok"},
-		{r1ID, imgIDs[4], "p2_yolo_fp"},
-		{r2ID, imgIDs[4], "p2_yolo_fp"},
+		{r1ID, 2, "p3_ok"},
+		{r2ID, 2, "p3_ok"},
+		{r1ID, 3, "p3_ok"},
+		{r1ID, 4, "p2_yolo_fp"},
+		{r2ID, 4, "p2_yolo_fp"},
 	} {
+		pos := posByReview[row.rid]
+		posByReview[row.rid] = pos + 1
+		rel := seedImages[row.idx].rel
+		fn := path.Base(rel)
 		if _, err := db.Pool.Exec(ctx, `INSERT INTO review_images
-			(review_id, dataset_id, image_id, rel_path, status, ai_metadata)
-			VALUES ($1, $2, $3, 'x.jpg', 'pending', jsonb_build_object('triage_bucket', $4::text))`,
-			row.rid, ds.ID, row.iid, row.bucket); err != nil {
+			(review_id, dataset_id, image_id, position, rel_path, file_name, package_path, annotation_path, image_version, status, ai_metadata)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'v1', 'pending', jsonb_build_object('triage_bucket', $9::text))`,
+			row.rid, ds.ID, imgIDs[row.idx], pos, rel, fn, "ds1/"+rel, fmt.Sprintf("ds1/ann_%d.xml", pos), row.bucket); err != nil {
 			t.Fatalf("seed review_image: %v", err)
 		}
 	}
@@ -160,6 +176,7 @@ func TestIntegrationOKPoolLifecycle(t *testing.T) {
 		Name:         "csn-t40-test",
 		Hostname:     "test",
 		AgentVersion: "0.9.0",
+		Hardware:     &compute.Hardware{},
 	}, "127.0.0.1")
 	if err != nil {
 		t.Fatalf("register compute node: %v", err)
@@ -224,7 +241,10 @@ func TestIntegrationOKPoolLifecycle(t *testing.T) {
 		t.Fatalf("expected highest LOO item first with heatmap, got %+v", stagingList.Items[0])
 	}
 
-	// 7. PromoteSafeStaging promotes only the low-risk item (loo_rank_pct <= 80).
+	// 7. PromoteSafeStaging rejects empty criteria, then promotes only the low-risk item (loo_rank_pct <= 80).
+	if _, err := svc.PromoteSafeStaging(ctx, proj.ID, pool.ID, PromoteSafeInput{}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for empty PromoteSafeStaging, got %v", err)
+	}
 	maxPct := 80.0
 	promo, err := svc.PromoteSafeStaging(ctx, proj.ID, pool.ID, PromoteSafeInput{
 		MaxLOORankPct:     &maxPct,
@@ -263,6 +283,77 @@ func TestIntegrationOKPoolLifecycle(t *testing.T) {
 	}
 	if diff.AddedCount != 1 || diff.RemovedCount != 0 || diff.UnchangedCount != 3 {
 		t.Fatalf("unexpected diff: %+v", diff)
+	}
+
+	// 8b. Reassign domain of one item -> snapshot v3 diff must show -1 from old domain and +1 in new domain.
+	if _, err := svc.BatchItems(ctx, proj.ID, pool.ID, BatchActionInput{
+		ItemIDs:   []int64{claimed.Items[1].ItemID},
+		Action:    "set_domain",
+		DomainKey: "camera_13_train",
+	}); err != nil {
+		t.Fatalf("BatchItems set_domain: %v", err)
+	}
+	snap3, err := svc.CreateSnapshot(ctx, proj.ID, pool.ID, CreateSnapshotInput{Description: "调整域归属"})
+	if err != nil {
+		t.Fatalf("CreateSnapshot v3: %v", err)
+	}
+	diffMove, err := svc.DiffSnapshots(ctx, proj.ID, pool.ID, snap2.ID, snap3.ID)
+	if err != nil {
+		t.Fatalf("DiffSnapshots move: %v", err)
+	}
+	if diffMove.AddedCount != 1 || diffMove.RemovedCount != 1 || diffMove.UnchangedCount != 3 {
+		t.Fatalf("unexpected domain-move diff: %+v", diffMove)
+	}
+	if diffMove.PerDomain["camera_12_train"].Removed != 1 || diffMove.PerDomain["camera_13_train"].Added != 1 {
+		t.Fatalf("unexpected domain-move per_domain: %+v", diffMove.PerDomain)
+	}
+
+	// 8c. MaxPerDomain on repeat import skips existing items and imports new items up to limit.
+	impRepeat, err := svc.ImportFromDataset(ctx, proj.ID, pool.ID, ImportDatasetInput{
+		DatasetID:       ds.ID,
+		AnnotationState: "none",
+		MaxPerDomain:    1,
+	})
+	if err != nil {
+		t.Fatalf("repeat ImportFromDataset: %v", err)
+	}
+	// imgIDs[3] (camera_12_train/p3_2.jpg) was not imported by intersection earlier, so it MUST be imported now.
+	if impRepeat.Imported != 1 {
+		t.Fatalf("expected 1 newly imported item on repeat with MaxPerDomain=1, got %+v", impRepeat)
+	}
+
+	// 8d. Audit cancel + CompleteAudit TOCTOU protection, plus explicit TopKHeatmaps=0.
+	zero := 0
+	audit2, err := svc.CreateAudit(ctx, proj.ID, pool.ID, CreateAuditInput{
+		Scope:        ScopeAll,
+		Backbone:     "dinov3_vits16",
+		TopKHeatmaps: &zero,
+		TargetNodeID: &node.NodeID,
+	})
+	if err != nil {
+		t.Fatalf("CreateAudit #2: %v", err)
+	}
+	// Duplicate concurrent audit must return ErrConflict.
+	if _, err := svc.CreateAudit(ctx, proj.ID, pool.ID, CreateAuditInput{Scope: ScopeAll}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for concurrent audit, got %v", err)
+	}
+	claimed2, err := svc.ClaimAudit(ctx, node.NodeID)
+	if err != nil || claimed2 == nil {
+		t.Fatalf("ClaimAudit #2: (%+v, %v)", claimed2, err)
+	}
+	if gotTopK, ok := claimed2.Options["top_k_heatmaps"].(float64); !ok || gotTopK != 0 {
+		t.Fatalf("expected top_k_heatmaps=0, got %#v", claimed2.Options["top_k_heatmaps"])
+	}
+	if _, err := svc.CancelAudit(ctx, proj.ID, pool.ID, audit2.ID); err != nil {
+		t.Fatalf("CancelAudit: %v", err)
+	}
+	if err := svc.CompleteAudit(ctx, node.NodeID, audit2.ID, AuditCompleteInput{
+		Items: []AuditCompleteItem{{ItemID: claimed2.Items[0].ItemID, IsDedupKept: true}},
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict completing canceled audit, got %v", err)
+	}
+	if err := svc.FailAudit(ctx, node.NodeID, audit2.ID, AuditFailInput{Error: "late fail", Retryable: true}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict failing canceled audit, got %v", err)
 	}
 
 	// 9. EnsureUploadDataset creates dedicated project OK dataset once and reuses it.

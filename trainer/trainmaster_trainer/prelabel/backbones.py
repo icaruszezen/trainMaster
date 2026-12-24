@@ -201,6 +201,47 @@ def _interpolate_pos_embed_if_needed(model: Any, state: Mapping[str, Any]) -> di
     return adjusted
 
 
+def _strip_common_prefix(state: Mapping[str, Any], model_keys: set[str]) -> dict[str, Any]:
+    """若权重字典带有一致的 model./module./backbone. 前缀且剥离后能匹配目标模型，则自动剥离。"""
+    if not state or not model_keys:
+        return dict(state)
+    direct_hits = sum(1 for k in state if k in model_keys)
+    if direct_hits > 0:
+        return dict(state)
+    for prefix in ("module.", "model.", "backbone."):
+        stripped = {(k[len(prefix) :] if k.startswith(prefix) else k): v for k, v in state.items()}
+        if any(k in model_keys for k in stripped):
+            return stripped
+    return dict(state)
+
+
+def _validate_loaded_backbone(
+    model: Any,
+    incompatible: Any,
+    spec: BackboneSpec,
+    weight_path: Path,
+) -> None:
+    """校验骨干核心权重确实加载，避免格式不匹配（如 HF transformers 与 timm 键名不同）时静默使用随机权重。"""
+    missing_raw = list(getattr(incompatible, "missing_keys", ()) or ())
+    if not missing_raw:
+        return
+    # num_classes=0 模型可忽略分类头相关键；核心 patch_embed/blocks/norm 键缺失则直接报错。
+    ignorable_prefixes = ("head.", "fc_norm.", "head_norm.", "norm_head.")
+    missing_core = [k for k in missing_raw if not k.startswith(ignorable_prefixes)]
+    if not missing_core:
+        return
+    model_state = model.state_dict() if callable(getattr(model, "state_dict", None)) else {}
+    total_core = max(1, sum(1 for k in model_state if not k.startswith(ignorable_prefixes)))
+    # 若超过 10% 的骨干键缺失或 patch_embed 缺失，判定权重文件与 timm 架构不匹配。
+    missing_patch = any(k.startswith("patch_embed.") for k in missing_core)
+    if missing_patch or (len(missing_core) / float(total_core)) > 0.10:
+        sample = ", ".join(missing_core[:5])
+        raise RuntimeError(
+            f"权重文件 {weight_path.name} 与骨干 {spec.timm_name}（{spec.label}）结构不匹配："
+            f"缺少 {len(missing_core)}/{total_core} 个核心权重键（如 {sample}）"
+        )
+
+
 def load_dino_backbone(
     models_dir: Path,
     backbone_key: str,
@@ -227,8 +268,13 @@ def load_dino_backbone(
         ) from exc
 
     state = load_state_dict_file(weight_path)
+    model_keys = (
+        set(model.state_dict().keys()) if callable(getattr(model, "state_dict", None)) else set()
+    )
+    state = _strip_common_prefix(state, model_keys)
     adjusted = _interpolate_pos_embed_if_needed(model, state)
-    model.load_state_dict(adjusted, strict=False)
+    incompatible = model.load_state_dict(adjusted, strict=False)
+    _validate_loaded_backbone(model, incompatible, spec, weight_path)
     model.eval().to(device)
     return model, spec, resolved_size, weight_path
 
@@ -304,7 +350,11 @@ def preprocess_bgr_tensor(
 
 
 def unmap_heatmap_to_orig(grid_map: Any, geom: Mapping[str, Any]) -> Any:
-    """将 (grid, grid) 特征异常图按前处理几何信息精确逆映射回原图 (orig_h, orig_w)。"""
+    """将 (grid, grid) 特征异常图按前处理几何信息精确逆映射回原图 (orig_h, orig_w)。
+
+    在 letterbox 模式下先将灰边外的 patch 位置用最近有效边缘值外推，再线性上采样并严格裁剪回有效内容区域，
+    避免灰边 0 值通过双线性插值渗入工件边缘导致边缘缺陷得分被人为压低。
+    """
     import cv2
     import numpy as np
 
@@ -313,6 +363,13 @@ def unmap_heatmap_to_orig(grid_map: Any, geom: Mapping[str, Any]) -> Any:
     arr = np.asarray(grid_map, dtype=np.float32)
     if str(geom.get("mode", "stretch")) == "letterbox":
         img_size = int(geom["img_size"])
+        if arr.ndim == 2 and arr.shape[0] == arr.shape[1] and arr.shape[0] > 0:
+            valid = letterbox_valid_patch_mask(int(arr.shape[0]), geom)
+            ys, xs = np.where(valid)
+            if ys.size > 0 and xs.size > 0:
+                y_idx = np.clip(np.arange(arr.shape[0]), int(ys.min()), int(ys.max()))
+                x_idx = np.clip(np.arange(arr.shape[1]), int(xs.min()), int(xs.max()))
+                arr = arr[np.ix_(y_idx, x_idx)]
         up = cv2.resize(arr, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
         y0 = int(geom["pad_top"])
         x0 = int(geom["pad_left"])
@@ -372,6 +429,11 @@ def extract_patch_tokens(
     n_patches = grid * grid
     with torch.no_grad():
         feats = model.forward_features(tensor)
+        if getattr(feats, "ndim", 0) != 3 or int(feats.shape[1]) < n_patches:
+            raise RuntimeError(
+                f"骨干 forward_features 输出形状异常：{tuple(getattr(feats, 'shape', ()))}"
+                f"（期望 3D 且 token 数 >= {n_patches}）"
+            )
         patches = feats[:, -n_patches:, :].squeeze(0)
         patches = F.normalize(patches.float(), dim=-1)
     return patches, grid, geom

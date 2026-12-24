@@ -272,7 +272,7 @@ function ProjectDetail({ id }: { id: number }) {
           />
         </TabsContent>
         <TabsContent value="ok-pools">
-          <ProjectOKPools projectId={project.id} />
+          <ProjectOKPools key={project.id} projectId={project.id} />
         </TabsContent>
         <TabsContent value="classes">
           <ProjectClasses

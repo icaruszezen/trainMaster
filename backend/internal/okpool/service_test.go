@@ -1,7 +1,9 @@
 package okpool
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestExtractDomainKey(t *testing.T) {
@@ -106,5 +108,36 @@ func TestComputeManifestHashIsOrderIndependent(t *testing.T) {
 	}
 	if ComputeManifestHash(c) == h1 {
 		t.Fatalf("expected different hash when domain changes")
+	}
+}
+
+func TestSanitizeDomainKeyUTF8AndControlChars(t *testing.T) {
+	// 150 Chinese characters (>120 runes, >400 bytes): truncation must preserve valid UTF-8.
+	longCN := strings.Repeat("相", 150)
+	got := sanitizeDomainKey(longCN, "default")
+	if !utf8.ValidString(got) {
+		t.Fatalf("sanitizeDomainKey produced invalid UTF-8: %q", got)
+	}
+	if len([]rune(got)) != 120 {
+		t.Fatalf("expected 120 runes, got %d", len([]rune(got)))
+	}
+
+	// Control characters including NUL, CR, LF, TAB must be stripped.
+	withCtrl := "cam\x00_11\r\n\t/train"
+	gotCtrl := sanitizeDomainKey(withCtrl, "default")
+	if gotCtrl != "cam_11_train" {
+		t.Fatalf("sanitizeDomainKey(%q) = %q, want %q", withCtrl, gotCtrl, "cam_11_train")
+	}
+
+	if gotDot := sanitizeDomainKey("..", "default"); gotDot != "default" {
+		t.Fatalf("expected fallback for '..', got %q", gotDot)
+	}
+}
+
+func TestEscapeLikePattern(t *testing.T) {
+	got := escapeLikePattern(`camera_11%train\a`)
+	want := `camera\_11\%train\\a`
+	if got != want {
+		t.Fatalf("escapeLikePattern = %q, want %q", got, want)
 	}
 }

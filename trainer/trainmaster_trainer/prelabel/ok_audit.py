@@ -50,6 +50,8 @@ KIND_OK_AUDIT = "ok_pool_audit"
 OK_AUDIT_WORK_PREFIX = "ok-audit-"
 CHILD_MODULE = "trainmaster_trainer.prelabel.ok_audit"
 DEFAULT_AUDIT_TIMEOUT = 3600.0
+# Keep total encoded heatmap bytes comfortably below backend maxOKAuditCompleteBytes (64 MiB).
+MAX_TOTAL_HEATMAP_B64_BYTES = 36 * 1024 * 1024
 
 
 def _pick_device(requested: str | None) -> str:
@@ -72,17 +74,33 @@ def compute_domain_dedup_and_loo(
     knn_k: int = 3,
     max_memory_tokens: int = 12000,
     domain_key: str = "default",
+    device: str = "cpu",
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[Any]]:
-    """纯 NumPy 域内去重 + LOO patch 离群打分（便于独立单测与离线复用）。
+    """域内去重 + LOO patch 离群打分（默认纯 NumPy；当 device 为 cuda 时自动加速 matmul）。
 
     参数：
     - global_vecs: (N, D) float32 L2 归一化全局向量
     - patch_list: 长度 N 的列表，每项为 (P, D) float32 L2 归一化 patch 矩阵
     - valid_masks: 可选长度 N 的布尔一维掩码列表（标记非 letterbox 灰边的有效 patch）
+    - device: "cpu" 或 "cuda:N"；CUDA 可用时用 GPU 加速 kNN 相似度矩阵计算
+    - on_progress: 可选进度回调 (done, total)
 
     返回：(per_item_metrics, per_item_patch_maps_1d)
     """
     import numpy as np
+
+    use_torch_cuda = False
+    torch_mod: Any = None
+    if str(device or "cpu").strip().lower().startswith("cuda"):
+        try:
+            import torch as _torch
+
+            if _torch.cuda.is_available():
+                use_torch_cuda = True
+                torch_mod = _torch
+        except Exception:
+            use_torch_cuda = False
 
     n = len(patch_list)
     if n == 0:
@@ -134,7 +152,7 @@ def compute_domain_dedup_and_loo(
     k_eff = max(1, int(knn_k))
     max_tok = max(64, int(max_memory_tokens))
 
-    # 预构建仅包含每个簇代表图的特征，按需过滤自身代表。
+    # 预构建仅包含每个簇代表图的有效 patch 特征，按需过滤自身代表。
     kept_valid_patches: dict[int, Any] = {}
     for li in leader_indices:
         arr = np.asarray(patch_list[li], dtype=np.float32)
@@ -143,6 +161,27 @@ def compute_domain_dedup_and_loo(
             if vm.shape[0] == arr.shape[0] and np.any(vm):
                 arr = arr[vm]
         kept_valid_patches[li] = arr
+
+    # 缓存每个 leader 对应的 other_bank（同一簇内的重复帧共享同一份 other_bank）。
+    bank_cache: dict[int, Any] = {}
+
+    def _get_other_bank(my_leader: int) -> Any:
+        if my_leader in bank_cache:
+            return bank_cache[my_leader]
+        other_leaders = [li for li in leader_indices if li != my_leader]
+        if not other_leaders:
+            bank_cache[my_leader] = None
+            return None
+        other_bank = np.concatenate([kept_valid_patches[li] for li in other_leaders], axis=0)
+        if other_bank.shape[0] > max_tok:
+            sel = np.linspace(0, other_bank.shape[0] - 1, max_tok).astype(np.int64)
+            other_bank = other_bank[sel]
+        # 只保留最近一份缓存以避免多簇占满内存；仅当簇内有重复图时受益。
+        if len(cluster_members.get(my_leader, ())) > 1:
+            if len(bank_cache) >= 4:
+                bank_cache.clear()
+            bank_cache[my_leader] = other_bank
+        return other_bank
 
     for i in range(n):
         q = np.asarray(patch_list[i], dtype=np.float32)
@@ -153,34 +192,44 @@ def compute_domain_dedup_and_loo(
             if cand_vm.shape[0] == p_cnt and np.any(cand_vm):
                 vm = cand_vm
 
-        my_leader = leader_of[i]
-        other_leaders = [li for li in leader_indices if li != my_leader]
-        if not other_leaders:
+        other_bank = _get_other_bank(leader_of[i])
+        if other_bank is None:
             # 域内仅剩 1 张去重样本时无法做 LOO，分值置 0。
             scores.append(0.0)
             patch_maps.append(np.zeros((p_cnt,), dtype=np.float32))
+            if on_progress is not None and ((i + 1) % 10 == 0 or i + 1 == n):
+                on_progress(i + 1, n)
             continue
 
-        other_bank = np.concatenate([kept_valid_patches[li] for li in other_leaders], axis=0)
-        if other_bank.shape[0] > max_tok:
-            sel = np.linspace(0, other_bank.shape[0] - 1, max_tok).astype(np.int64)
-            other_bank = other_bank[sel]
-
-        # 计算余弦距离 (1 - cos_sim) 的 top-k 均值
-        sim = q @ other_bank.T
+        # 仅对有效 patch 做相似度计算，letterbox 窄长图可跳过 50%~75% 灰边矩阵乘。
+        q_eff = q[vm] if vm is not None else q
         kk = min(k_eff, int(other_bank.shape[0]))
-        if kk == 1:
-            top_sim = np.max(sim, axis=1)
+        if use_torch_cuda and torch_mod is not None:
+            with torch_mod.no_grad():
+                q_t = torch_mod.from_numpy(q_eff).to(device)
+                b_t = torch_mod.from_numpy(other_bank).to(device)
+                sim_t = torch_mod.matmul(q_t, b_t.T)
+                if kk == 1:
+                    top_sim_t = sim_t.max(dim=1).values
+                else:
+                    top_sim_t = torch_mod.topk(
+                        sim_t, k=kk, dim=1, largest=True, sorted=False
+                    ).values.mean(dim=1)
+                valid_d = (1.0 - top_sim_t).clamp(0.0, 2.0).cpu().numpy().astype(np.float32)
         else:
-            part = np.partition(sim, sim.shape[1] - kk, axis=1)[:, -kk:]
-            top_sim = np.mean(part, axis=1)
-        dist = np.clip(1.0 - top_sim, 0.0, 2.0).astype(np.float32)
+            sim = q_eff @ other_bank.T
+            if kk == 1:
+                top_sim = np.max(sim, axis=1)
+            else:
+                part = np.partition(sim, sim.shape[1] - kk, axis=1)[:, -kk:]
+                top_sim = np.mean(part, axis=1)
+            valid_d = np.clip(1.0 - top_sim, 0.0, 2.0).astype(np.float32)
+
         if vm is not None:
-            dist_masked = np.where(vm, dist, 0.0)
-            valid_d = dist[vm]
+            dist_masked = np.zeros((p_cnt,), dtype=np.float32)
+            dist_masked[vm] = valid_d
         else:
-            dist_masked = dist
-            valid_d = dist
+            dist_masked = valid_d
 
         if valid_d.size == 0:
             img_score = 0.0
@@ -191,6 +240,8 @@ def compute_domain_dedup_and_loo(
             img_score = 0.5 * max_d + 0.5 * float(np.mean(top5_vals))
         scores.append(round(float(img_score), 6))
         patch_maps.append(dist_masked)
+        if on_progress is not None and ((i + 1) % 10 == 0 or i + 1 == n):
+            on_progress(i + 1, n)
 
     # 3. 域内百分位排名（0~100，越高越可疑）
     score_arr = np.asarray(scores, dtype=np.float64)
@@ -279,6 +330,10 @@ def run_audit_child(spec: Mapping[str, Any], emit: Callable[[dict[str, Any]], No
     per_domain_summary: dict[str, Any] = {}
     total_dedup_dropped = 0
     total_unreadable = 0
+    total_heatmap_b64_bytes = 0
+    # Split global heatmap byte budget evenly per domain so multi-domain pools never hit HTTP 413.
+    num_domains = max(1, len(by_domain))
+    per_domain_hm_budget = max(512 * 1024, MAX_TOTAL_HEATMAP_B64_BYTES // num_domains)
 
     for domain_key in sorted(by_domain.keys()):
         dom_items = by_domain[domain_key]
@@ -354,15 +409,38 @@ def run_audit_child(spec: Mapping[str, Any], emit: Callable[[dict[str, Any]], No
             knn_k=knn_k,
             max_memory_tokens=max_tokens,
             domain_key=domain_key,
+            device=device,
+            on_progress=lambda _sd, _st, dk=domain_key, cur_done=done: emit(
+                {"event": "progress", "stage": f"scoring:{dk}", "done": cur_done, "total": total}
+            ),
         )
 
-        # 选出本域内 Top-K 高危离群图渲染叠加热力图
+        # 选出本域内 Top-K 高危离群图渲染叠加热力图（按分数从高到低渲染并受总字节预算约束防 413）
         ranked_idx = sorted(
             range(len(valid_entries)),
             key=lambda idx: float(metrics[idx]["loo_score"]),
             reverse=True,
         )
-        heatmap_indices = set(ranked_idx[:top_k_heatmaps]) if top_k_heatmaps > 0 else set()
+        heatmap_b64_by_idx: dict[int, str] = {}
+        dom_hm_bytes = 0
+        if top_k_heatmaps > 0:
+            for idx in ranked_idx[:top_k_heatmaps]:
+                if (
+                    dom_hm_bytes >= per_domain_hm_budget
+                    or total_heatmap_b64_bytes >= MAX_TOTAL_HEATMAP_B64_BYTES
+                ):
+                    break
+                it = valid_entries[idx]
+                bgr = cv2.imread(str(it["path"]), cv2.IMREAD_COLOR)
+                if bgr is not None:
+                    grid = grids[idx]
+                    heat_2d = patch_maps[idx].reshape(grid, grid)
+                    heat_orig = unmap_heatmap_to_orig(heat_2d, geoms[idx])
+                    b64 = _render_heatmap_overlay_b64(bgr, heat_orig)
+                    if b64 and total_heatmap_b64_bytes + len(b64) <= MAX_TOTAL_HEATMAP_B64_BYTES:
+                        heatmap_b64_by_idx[idx] = b64
+                        dom_hm_bytes += len(b64)
+                        total_heatmap_b64_bytes += len(b64)
 
         dom_scores: list[float] = []
         dom_dropped = 0
@@ -379,15 +457,8 @@ def run_audit_child(spec: Mapping[str, Any], emit: Callable[[dict[str, Any]], No
                 "dedup_cluster_id": m["dedup_cluster_id"],
                 "is_dedup_kept": m["is_dedup_kept"],
             }
-            if idx in heatmap_indices:
-                bgr = cv2.imread(str(it["path"]), cv2.IMREAD_COLOR)
-                if bgr is not None:
-                    grid = grids[idx]
-                    heat_2d = patch_maps[idx].reshape(grid, grid)
-                    heat_orig = unmap_heatmap_to_orig(heat_2d, geoms[idx])
-                    b64 = _render_heatmap_overlay_b64(bgr, heat_orig)
-                    if b64:
-                        entry_out["heatmap_b64"] = b64
+            if idx in heatmap_b64_by_idx:
+                entry_out["heatmap_b64"] = heatmap_b64_by_idx[idx]
             results.append(entry_out)
 
         total_dedup_dropped += dom_dropped
@@ -430,7 +501,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    for _env_key in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        os.environ.setdefault(_env_key, "4")
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
+    sys.stdout.flush()
     json_out = os.fdopen(os.dup(1), "w", encoding="utf-8")
     os.dup2(2, 1)
 
@@ -483,6 +563,12 @@ class OKPoolAuditTask:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._cancelled = False
+        self._timed_out = False
+        self._remote_cancelled = False
+        self._stage = "claimed"
+        self._done = 0
+        self._total = 0
+        self._last_hb_mono = time.monotonic()
 
     def _headers(self) -> dict[str, str]:
         return {"X-Node-Key": self.node_key}
@@ -495,6 +581,11 @@ class OKPoolAuditTask:
             _kill(proc)
 
     def _heartbeat(self, stage: str, done: int = 0, total: int = 0) -> None:
+        with self._lock:
+            self._stage = stage
+            self._done = done
+            self._total = total
+            self._last_hb_mono = time.monotonic()
         url = self.task.get("progress_url")
         if not isinstance(url, str) or not url:
             return
@@ -505,6 +596,18 @@ class OKPoolAuditTask:
                 headers=self._headers(),
                 timeout=30.0,
             )
+        except ApiError as exc:
+            if exc.status in (404, 409):
+                log.info(
+                    "ok_audit task %s canceled or reassigned remotely (HTTP %s)",
+                    self.task.get("id"),
+                    exc.status,
+                )
+                with self._lock:
+                    self._remote_cancelled = True
+                self.cancel()
+            else:
+                log.debug("ok_audit progress report API error: %s", exc)
         except Exception:
             log.debug("ok_audit progress report failed", exc_info=True)
 
@@ -550,23 +653,42 @@ class OKPoolAuditTask:
 
             for idx, it in enumerate(raw_items, 1):
                 if self._cancelled:
+                    if self._remote_cancelled:
+                        return "canceled"
                     raise TaskFailed("OK 样本库体检任务已取消", retryable=True)
                 url = str(it.get("url") or "")
                 suffix = Path(str(it.get("rel_path") or "img.jpg")).suffix or ".jpg"
                 dest = img_dir / f"item_{int(it['item_id'])}{suffix}"
+                item_path = ""
                 if url:
-                    _download_file(self.client, self.node_key, url, dest, timeout=120.0)
+                    try:
+                        _download_file(self.client, self.node_key, url, dest, timeout=120.0)
+                        item_path = str(dest)
+                    except ApiError as exc:
+                        if exc.status == 404:
+                            log.warning(
+                                "ok_audit task %s skipping missing image item %s (404)",
+                                audit_id,
+                                it.get("item_id"),
+                            )
+                        else:
+                            raise
                 child_items.append(
                     {
                         "item_id": int(it["item_id"]),
                         "domain_key": str(it.get("domain_key") or "default"),
-                        "path": str(dest),
+                        "path": item_path,
                     }
                 )
                 now = time.monotonic()
                 if now - last_hb >= self.progress_interval:
                     self._heartbeat("downloading", idx, total)
                     last_hb = now
+
+            if self._cancelled:
+                if self._remote_cancelled:
+                    return "canceled"
+                raise TaskFailed("OK 样本库体检任务已取消", retryable=True)
 
             requested_device = str(self.task.get("device") or "").strip() or None
             if requested_device is None and self.device_selector is not None:
@@ -624,35 +746,72 @@ class OKPoolAuditTask:
             stderr_t = threading.Thread(target=_drain_stderr, daemon=True)
             stderr_t.start()
 
+            # Keep the backend lease alive and detect remote cancel / timeout even when child is busy scoring.
+            stop_hb = threading.Event()
+            started_mono = time.monotonic()
+            hb_period = max(0.5, min(float(self.progress_interval or 15.0), 30.0))
+            poll_step = min(hb_period, 5.0)
+            if self.timeout > 0:
+                poll_step = min(poll_step, max(0.05, self.timeout / 4.0))
+
+            def _keepalive_and_watchdog() -> None:
+                while not stop_hb.wait(timeout=poll_step):
+                    now_m = time.monotonic()
+                    if self.timeout > 0 and (now_m - started_mono) >= self.timeout:
+                        with self._lock:
+                            self._timed_out = True
+                        self.cancel()
+                        return
+                    with self._lock:
+                        elapsed_since_hb = now_m - self._last_hb_mono
+                        st, dn, tt = self._stage, self._done, self._total
+                    if elapsed_since_hb >= hb_period:
+                        self._heartbeat(st, dn, tt)
+
+            hb_t = threading.Thread(target=_keepalive_and_watchdog, daemon=True)
+            hb_t.start()
+
             complete_msg: dict[str, Any] | None = None
             error_msg: dict[str, Any] | None = None
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except Exception:
-                    continue
-                ev = msg.get("event")
-                if ev == "progress":
-                    now = time.monotonic()
-                    if now - last_hb >= min(self.progress_interval, 5.0):
-                        self._heartbeat(
-                            str(msg.get("stage") or "running"),
-                            int(msg.get("done") or 0),
-                            int(msg.get("total") or total),
-                        )
-                        last_hb = now
-                elif ev == "complete":
-                    complete_msg = msg
-                elif ev == "error":
-                    error_msg = msg
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        continue
+                    ev = msg.get("event")
+                    if ev == "progress":
+                        st = str(msg.get("stage") or "running")
+                        dn = int(msg.get("done") or 0)
+                        tt = int(msg.get("total") or total)
+                        with self._lock:
+                            self._stage, self._done, self._total = st, dn, tt
+                        now = time.monotonic()
+                        if now - last_hb >= min(self.progress_interval, 5.0):
+                            self._heartbeat(st, dn, tt)
+                            last_hb = now
+                    elif ev == "complete":
+                        complete_msg = msg
+                    elif ev == "error":
+                        error_msg = msg
+            finally:
+                stop_hb.set()
+                hb_t.join(timeout=2.0)
 
             rc = proc.wait(timeout=30.0)
             stderr_t.join(timeout=2.0)
+            if self._timed_out:
+                raise TaskFailed(
+                    f"OK 样本库体检执行超时（超过 {int(self.timeout)} 秒）",
+                    retryable=False,
+                )
             if self._cancelled:
+                if self._remote_cancelled:
+                    return "canceled"
                 raise TaskFailed("OK 样本库体检任务已取消", retryable=True)
             if error_msg is not None:
                 raise TaskFailed(
@@ -666,8 +825,10 @@ class OKPoolAuditTask:
                     detail=stderr_text,
                 )
 
-            # 分批上报结果并完成任务
+            # 上报结果并完成任务
             self._heartbeat("uploading", total, total)
+            if self._remote_cancelled:
+                return "canceled"
             self.client.post(
                 complete_url,
                 {

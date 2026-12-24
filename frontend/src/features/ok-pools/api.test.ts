@@ -27,6 +27,9 @@ describe("ok-pools api helpers", () => {
     expect(okItemHeatmapUrl(4, 1, 99)).toBe(
       "/api/v1/projects/4/ok-pools/1/items/99/heatmap"
     )
+    expect(okItemHeatmapUrl(4, 1, 99, "12/item_99.jpg")).toBe(
+      "/api/v1/projects/4/ok-pools/1/items/99/heatmap?v=12%2Fitem_99.jpg"
+    )
     expect(okPoolKeys.snapshotDiff(4, 1, 2, 3)).toEqual([
       "projects",
       4,

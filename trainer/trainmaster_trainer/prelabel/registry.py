@@ -56,6 +56,15 @@ MODEL_SPECS: dict[str, LocalModelSpec] = {
                     "dinov3_vits16_pretrain.pth",
                 ),
             ),
+            WeightRequirement(
+                "dinov3-vitb16/model.safetensors",
+                alternatives=(
+                    "dinov3_vitb16_timm/model.safetensors",
+                    "dinov3-vitb16/pytorch_model.bin",
+                    "dinov3_vitb16_pretrain.pth",
+                ),
+                optional=True,
+            ),
         ),
     ),
     "anomalib": LocalModelSpec(

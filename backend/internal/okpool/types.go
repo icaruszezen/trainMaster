@@ -322,13 +322,13 @@ type PromoteSafeResult struct {
 type CreateAuditInput struct {
 	Scope             string   `json:"scope"` // staging | verified | all
 	DomainKeys        []string `json:"domain_keys"`
-	Backbone          string   `json:"backbone"`    // dinov3_vits16 | dinov2_vits14 | dinov2_vitb14
+	Backbone          string   `json:"backbone"`    // dinov3_vits16 | dinov3_vitb16 | dinov2_vits14 | dinov2_vitb14
 	ResizeMode        string   `json:"resize_mode"` // letterbox | stretch
 	ImageSize         int      `json:"image_size"`
 	DedupSimThreshold float64  `json:"dedup_sim_threshold"`
 	KNNK              int      `json:"knn_k"`
 	MaxMemoryTokens   int      `json:"max_memory_tokens"`
-	TopKHeatmaps      int      `json:"top_k_heatmaps"`
+	TopKHeatmaps      *int     `json:"top_k_heatmaps,omitempty"`
 	TargetNodeID      *int64   `json:"target_node_id,omitempty"`
 	TargetDevice      string   `json:"target_device"`
 }

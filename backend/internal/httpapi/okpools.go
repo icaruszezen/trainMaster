@@ -222,6 +222,7 @@ func (s *server) serveOKPoolItemHeatmap(w http.ResponseWriter, r *http.Request) 
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }
 

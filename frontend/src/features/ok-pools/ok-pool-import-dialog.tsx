@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Database, FolderUp, Layers, Sparkles } from "lucide-react"
 import { toast } from "sonner"
@@ -80,11 +80,27 @@ export function OKPoolImportDialog({
   const [dsDomainOverride, setDsDomainOverride] = useState("")
 
   // ---- Tab 3: Direct Upload ----
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [uploadFiles, setUploadFiles] = useState<File[]>([])
   const [uploadDomain, setUploadDomain] = useState("")
   const [uploadTargetStatus, setUploadTargetStatus] = useState<
     "verified" | "staging"
   >("verified")
+
+  const clearUploadSelection = () => {
+    setUploadFiles([])
+    if (fileInputRef.current) {
+      fileInputRef.current.value = ""
+    }
+  }
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      clearUploadSelection()
+      setUploadProgress("")
+    }
+    onOpenChange(nextOpen)
+  }
 
   const selectedDataset = useMemo(() => {
     const idNum = Number(datasetId)
@@ -160,7 +176,7 @@ export function OKPoolImportDialog({
       toast.success(
         `已导入 ${formatNumber(res.imported)} 张 OK 样本（覆盖 ${domCount} 个域，跳过已存在 ${formatNumber(res.skipped_existing)} 张）`
       )
-      setUploadFiles([])
+      clearUploadSelection()
       onImported(res)
       onOpenChange(false)
     } catch (err) {
@@ -172,7 +188,7 @@ export function OKPoolImportDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="max-w-2xl">
         <DialogHeader>
           <DialogTitle>导入 OK 正样本</DialogTitle>
@@ -354,12 +370,18 @@ export function OKPoolImportDialog({
                   <SelectValue placeholder="请选择数据集" />
                 </SelectTrigger>
                 <SelectContent>
-                  {(sources.data?.datasets ?? []).map((ds) => (
-                    <SelectItem key={ds.id} value={String(ds.id)}>
-                      #{ds.id} {ds.name}（共 {formatNumber(ds.image_count)}{" "}
-                      张，空标注 {formatNumber(ds.empty_count)} 张）
-                    </SelectItem>
-                  ))}
+                  {(sources.data?.datasets ?? []).length === 0 ? (
+                    <div className="px-2 py-4 text-center text-xs text-muted-foreground">
+                      暂无可用数据集，可切换至「直传纯 OK 图」上传
+                    </div>
+                  ) : (
+                    (sources.data?.datasets ?? []).map((ds) => (
+                      <SelectItem key={ds.id} value={String(ds.id)}>
+                        #{ds.id} {ds.name}（共 {formatNumber(ds.image_count)}{" "}
+                        张，空标注 {formatNumber(ds.empty_count)} 张）
+                      </SelectItem>
+                    ))
+                  )}
                 </SelectContent>
               </Select>
             </div>
@@ -464,6 +486,7 @@ export function OKPoolImportDialog({
                 图片自动上传至项目专属 OK 数据集（落盘于活跃存储节点 NAS），并零拷贝注册到本 OK 样本库。
               </p>
               <Input
+                ref={fileInputRef}
                 type="file"
                 accept="image/*"
                 multiple
@@ -519,7 +542,7 @@ export function OKPoolImportDialog({
         <DialogFooter>
           <Button
             variant="outline"
-            onClick={() => onOpenChange(false)}
+            onClick={() => handleOpenChange(false)}
             disabled={submitting}
           >
             取消

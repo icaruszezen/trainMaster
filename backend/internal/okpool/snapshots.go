@@ -40,7 +40,7 @@ func (s *Service) CreateSnapshot(ctx context.Context, projectID, poolID int64, i
 			return err
 		}
 
-		conds := []string{"i.pool_id = $1", "i.status = 'verified'"}
+		conds := []string{"i.pool_id = $1", "i.status = 'verified'", "d.deleted_at IS NULL"}
 		args := []any{poolID}
 		argIdx := 2
 		if !in.IncludeDuplicates {
@@ -55,6 +55,7 @@ func (s *Service) CreateSnapshot(ctx context.Context, projectID, poolID int64, i
 			SELECT i.dataset_id, i.image_id, i.domain_key, di.rel_path, di.width, di.height
 			FROM ok_pool_items i
 			JOIN dataset_images di ON di.id = i.image_id
+			JOIN datasets d ON d.id = i.dataset_id
 			WHERE %s
 			ORDER BY i.domain_key ASC, i.image_id ASC`, strings.Join(conds, " AND ")), args...)
 		if err != nil {
@@ -81,6 +82,10 @@ func (s *Service) CreateSnapshot(ctx context.Context, projectID, poolID int64, i
 			manifestEntries = append(manifestEntries, manifestEntry{ImageID: r.imageID, DomainKey: r.domainKey})
 			domainCounts[r.domainKey]++
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
 		rows.Close()
 
 		if len(items) == 0 {
@@ -104,13 +109,17 @@ func (s *Service) CreateSnapshot(ctx context.Context, projectID, poolID int64, i
 		snap.DomainCounts = domainCounts
 		snap.CreatedAt = snap.CreatedAt.UTC()
 
-		for _, it := range items {
-			if _, err := tx.Exec(ctx, `INSERT INTO ok_pool_snapshot_items
-				(snapshot_id, dataset_id, image_id, domain_key, rel_path, width, height)
-				VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-				snap.ID, it.datasetID, it.imageID, it.domainKey, it.relPath, it.width, it.height); err != nil {
-				return err
-			}
+		copyRows := make([][]any, len(items))
+		for i, it := range items {
+			copyRows[i] = []any{snap.ID, it.datasetID, it.imageID, it.domainKey, it.relPath, it.width, it.height}
+		}
+		if _, err := tx.CopyFrom(
+			ctx,
+			pgx.Identifier{"ok_pool_snapshot_items"},
+			[]string{"snapshot_id", "dataset_id", "image_id", "domain_key", "rel_path", "width", "height"},
+			pgx.CopyFromRows(copyRows),
+		); err != nil {
+			return err
 		}
 		out = snap
 		return nil
@@ -233,11 +242,24 @@ func (s *Service) DiffSnapshots(ctx context.Context, projectID, poolID, baseID, 
 	perDom := make(map[string]DomainDiff)
 	var added, removed, unchanged int
 	for iid, dk := range targetMap {
-		if _, ok := baseMap[iid]; ok {
-			unchanged++
-			d := perDom[dk]
-			d.Unchanged++
-			perDom[dk] = d
+		if baseDK, ok := baseMap[iid]; ok {
+			if baseDK == dk {
+				unchanged++
+				d := perDom[dk]
+				d.Unchanged++
+				perDom[dk] = d
+			} else {
+				// Image moved from baseDK to dk: count as removed from baseDK and added to dk.
+				removed++
+				oldD := perDom[baseDK]
+				oldD.Removed++
+				perDom[baseDK] = oldD
+
+				added++
+				newD := perDom[dk]
+				newD.Added++
+				perDom[dk] = newD
+			}
 		} else {
 			added++
 			d := perDom[dk]

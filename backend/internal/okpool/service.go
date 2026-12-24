@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"path"
 	"slices"
 	"strings"
@@ -208,16 +209,17 @@ func scanPool(sc poolScanner) (Pool, error) {
 
 func (s *Service) decoratePool(ctx context.Context, p *Pool) error {
 	rows, err := s.db.Query(ctx, `
-		SELECT domain_key,
-		       count(*) FILTER (WHERE status = 'staging')::int AS staging_cnt,
-		       count(*) FILTER (WHERE status = 'verified')::int AS verified_cnt,
-		       count(*) FILTER (WHERE status = 'verified' AND is_dedup_kept)::int AS verified_kept_cnt,
-		       count(*) FILTER (WHERE status = 'rejected')::int AS rejected_cnt,
-		       count(*) FILTER (WHERE NOT is_dedup_kept)::int AS dedup_dropped_cnt
-		FROM ok_pool_items
-		WHERE pool_id = $1
-		GROUP BY domain_key
-		ORDER BY domain_key ASC`, p.ID)
+		SELECT i.domain_key,
+		       count(*) FILTER (WHERE i.status = 'staging')::int AS staging_cnt,
+		       count(*) FILTER (WHERE i.status = 'verified')::int AS verified_cnt,
+		       count(*) FILTER (WHERE i.status = 'verified' AND i.is_dedup_kept)::int AS verified_kept_cnt,
+		       count(*) FILTER (WHERE i.status = 'rejected')::int AS rejected_cnt,
+		       count(*) FILTER (WHERE NOT i.is_dedup_kept)::int AS dedup_dropped_cnt
+		FROM ok_pool_items i
+		JOIN datasets d ON d.id = i.dataset_id
+		WHERE i.pool_id = $1 AND d.deleted_at IS NULL
+		GROUP BY i.domain_key
+		ORDER BY i.domain_key ASC`, p.ID)
 	if err != nil {
 		return err
 	}
@@ -229,7 +231,7 @@ func (s *Service) decoratePool(ctx context.Context, p *Pool) error {
 		if err := rows.Scan(&d.DomainKey, &d.StagingCount, &d.VerifiedCount, &d.VerifiedKeptCount, &d.RejectedCount, &d.DedupDroppedCount); err != nil {
 			return err
 		}
-		d.BelowMinimum = d.VerifiedKeptCount < p.MinDomainSamples
+		d.BelowMinimum = (d.StagingCount > 0 || d.VerifiedCount > 0) && d.VerifiedKeptCount < p.MinDomainSamples
 		if d.BelowMinimum {
 			belowMin++
 		}
@@ -248,12 +250,16 @@ func (s *Service) decoratePool(ctx context.Context, p *Pool) error {
 	p.RejectedCount = rejectedTotal
 	p.BelowMinDomains = belowMin
 
-	if a, err := s.latestAudit(ctx, p.ID); err == nil && a != nil {
-		p.LatestAudit = a
+	a, err := s.latestAudit(ctx, p.ID)
+	if err != nil {
+		return err
 	}
-	if snap, err := s.latestSnapshot(ctx, p.ID); err == nil && snap != nil {
-		p.LatestSnapshot = snap
+	p.LatestAudit = a
+	snap, err := s.latestSnapshot(ctx, p.ID)
+	if err != nil {
+		return err
 	}
+	p.LatestSnapshot = snap
 	return nil
 }
 
@@ -361,6 +367,10 @@ func (s *Service) UpdatePool(ctx context.Context, projectID, poolID int64, in Up
 				}
 				pairs = append(pairs, x)
 			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
 			rows.Close()
 			for _, x := range pairs {
 				dk := ExtractDomainKey(x.relPath, rule, "")
@@ -383,18 +393,28 @@ func (s *Service) UpdatePool(ctx context.Context, projectID, poolID int64, in Up
 
 // DeletePool soft-deletes an OK pool.
 func (s *Service) DeletePool(ctx context.Context, projectID, poolID int64) error {
-	if _, err := s.GetPool(ctx, projectID, poolID); err != nil {
+	if err := s.ensureProject(ctx, projectID); err != nil {
 		return err
 	}
-	var activeAudits int
-	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM ok_pool_audits WHERE pool_id = $1 AND status IN ('queued', 'running')`, poolID).Scan(&activeAudits); err != nil {
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var lockedID int64
+		if err := tx.QueryRow(ctx, `SELECT id FROM ok_pools
+			WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL FOR UPDATE`, poolID, projectID).Scan(&lockedID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return &Error{Kind: ErrNotFound, Message: "OK 样本库不存在"}
+			}
+			return err
+		}
+		var activeAudits int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM ok_pool_audits WHERE pool_id = $1 AND status IN ('queued', 'running')`, poolID).Scan(&activeAudits); err != nil {
+			return err
+		}
+		if activeAudits > 0 {
+			return &Error{Kind: ErrConflict, Message: "该 OK 样本库有正在进行的净化体检任务，请先取消后再删除"}
+		}
+		_, err := tx.Exec(ctx, `UPDATE ok_pools SET deleted_at = now(), updated_at = now() WHERE id = $1`, poolID)
 		return err
-	}
-	if activeAudits > 0 {
-		return &Error{Kind: ErrConflict, Message: "该 OK 样本库有正在进行的净化体检任务，请先取消后再删除"}
-	}
-	_, err := s.db.Exec(ctx, `UPDATE ok_pools SET deleted_at = now(), updated_at = now() WHERE id = $1`, poolID)
-	return err
+	})
 }
 
 // ListItems queries pool items with filtering, sorting (LOO outliers first by default), and pagination.
@@ -414,7 +434,7 @@ func (s *Service) ListItems(ctx context.Context, projectID, poolID int64, q List
 		pageSize = 200
 	}
 
-	conds := []string{"i.pool_id = $1"}
+	conds := []string{"i.pool_id = $1", "d.deleted_at IS NULL"}
 	args := []any{poolID}
 	argIdx := 2
 	if st := strings.TrimSpace(q.Status); st != "" && st != "all" {
@@ -434,8 +454,8 @@ func (s *Service) ListItems(ctx context.Context, projectID, poolID int64, q List
 		conds = append(conds, "i.is_dedup_kept = true")
 	}
 	if search := strings.TrimSpace(q.Search); search != "" {
-		conds = append(conds, fmt.Sprintf("(di.rel_path ILIKE $%d OR i.domain_key ILIKE $%d OR i.note ILIKE $%d)", argIdx, argIdx, argIdx))
-		args = append(args, "%"+search+"%")
+		conds = append(conds, fmt.Sprintf("(di.rel_path ILIKE $%d ESCAPE '\\' OR i.domain_key ILIKE $%d ESCAPE '\\' OR i.note ILIKE $%d ESCAPE '\\')", argIdx, argIdx, argIdx))
+		args = append(args, "%"+escapeLikePattern(search)+"%")
 		argIdx++
 	}
 	whereSQL := strings.Join(conds, " AND ")
@@ -444,6 +464,7 @@ func (s *Service) ListItems(ctx context.Context, projectID, poolID int64, q List
 	countSQL := fmt.Sprintf(`SELECT count(*)
 		FROM ok_pool_items i
 		JOIN dataset_images di ON di.id = i.image_id
+		JOIN datasets d ON d.id = i.dataset_id
 		WHERE %s`, whereSQL)
 	if err := s.db.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
 		return ListItemsResult{}, err
@@ -540,33 +561,56 @@ func (s *Service) ListImportSources(ctx context.Context, projectID int64) (Impor
 		dsIDs = append(dsIDs, d.ID)
 		datasets = append(datasets, d)
 	}
+	if err := dsRows.Err(); err != nil {
+		dsRows.Close()
+		return ImportSources{}, err
+	}
 	dsRows.Close()
 
 	if len(dsIDs) > 0 {
 		fRows, err := s.db.Query(ctx, `
+			WITH norm AS (
+				SELECT dataset_id,
+				       annotation_state,
+				       ltrim(regexp_replace(replace(rel_path, '\', '/'), '/+', '/', 'g'), '/') AS norm_path
+				FROM dataset_images
+				WHERE dataset_id = ANY($1)
+			)
 			SELECT dataset_id,
-			       CASE WHEN position('/' in rel_path) > 0
-			            THEN split_part(regexp_replace(rel_path, '/[^/]+$', ''), '/',
-			                            array_length(string_to_array(regexp_replace(rel_path, '/[^/]+$', ''), '/'), 1))
-			            ELSE '(root)' END AS leaf_dir,
+			       COALESCE(
+			           NULLIF(
+			               CASE WHEN position('/' in norm_path) > 0
+			                    THEN split_part(regexp_replace(norm_path, '/[^/]+$', ''), '/',
+			                                    array_length(string_to_array(regexp_replace(norm_path, '/[^/]+$', ''), '/'), 1))
+			                    ELSE '' END,
+			               ''
+			           ),
+			           '(root)'
+			       ) AS leaf_dir,
 			       count(*)::int AS total,
 			       count(*) FILTER (WHERE annotation_state = 'empty')::int AS empty_cnt
-			FROM dataset_images
-			WHERE dataset_id = ANY($1)
+			FROM norm
 			GROUP BY dataset_id, leaf_dir
 			ORDER BY dataset_id, leaf_dir`, dsIDs)
-		if err == nil {
-			for fRows.Next() {
-				var did int64
-				var fi FolderInfo
-				if fRows.Scan(&did, &fi.Name, &fi.Total, &fi.EmptyCount) == nil {
-					if idx, ok := dsIdx[did]; ok {
-						datasets[idx].LeafFolders = append(datasets[idx].LeafFolders, fi)
-					}
-				}
-			}
-			fRows.Close()
+		if err != nil {
+			return ImportSources{}, err
 		}
+		for fRows.Next() {
+			var did int64
+			var fi FolderInfo
+			if err := fRows.Scan(&did, &fi.Name, &fi.Total, &fi.EmptyCount); err != nil {
+				fRows.Close()
+				return ImportSources{}, err
+			}
+			if idx, ok := dsIdx[did]; ok {
+				datasets[idx].LeafFolders = append(datasets[idx].LeafFolders, fi)
+			}
+		}
+		if err := fRows.Err(); err != nil {
+			fRows.Close()
+			return ImportSources{}, err
+		}
+		fRows.Close()
 	}
 
 	// 2. Ready reviews associated with this project OR touching any dataset of this project.
@@ -599,6 +643,10 @@ func (s *Service) ListImportSources(ctx context.Context, projectID int64) (Impor
 		}
 		r.CreatedAt = r.CreatedAt.UTC()
 		reviews = append(reviews, r)
+	}
+	if err := rvRows.Err(); err != nil {
+		rvRows.Close()
+		return ImportSources{}, err
 	}
 	rvRows.Close()
 
@@ -651,8 +699,8 @@ func (s *Service) ImportFromDataset(ctx context.Context, projectID, poolID int64
 		argIdx++
 	}
 	if pref := strings.Trim(strings.ReplaceAll(strings.TrimSpace(in.PathPrefix), "\\", "/"), "/"); pref != "" {
-		conds = append(conds, fmt.Sprintf("(rel_path = $%d OR rel_path LIKE $%d)", argIdx, argIdx+1))
-		args = append(args, pref, pref+"/%")
+		conds = append(conds, fmt.Sprintf("(rel_path = $%d OR rel_path LIKE $%d ESCAPE '\\')", argIdx, argIdx+1))
+		args = append(args, pref, escapeLikePattern(pref)+"/%")
 		argIdx += 2
 	}
 	if len(in.ImageIDs) > 0 {
@@ -688,6 +736,10 @@ func (s *Service) ImportFromDataset(ctx context.Context, projectID, poolID int64
 		c.domainKey = ExtractDomainKey(c.relPath, pool.DomainRule, in.DomainOverride)
 		cands = append(cands, c)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return ImportResult{}, err
+	}
 	rows.Close()
 
 	sourceKind := SourceDatasetEmpty
@@ -710,11 +762,10 @@ func (s *Service) ImportFromDataset(ctx context.Context, projectID, poolID int64
 	})
 
 	perDomLimit := in.MaxPerDomain
-	perDomSeen := make(map[string]int)
 	domainCounts := make(map[string]int)
 	imported := 0
 	skipped := 0
-	matched := 0
+	matched := len(cands)
 
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var verifiedAt any
@@ -722,11 +773,9 @@ func (s *Service) ImportFromDataset(ctx context.Context, projectID, poolID int64
 			verifiedAt = time.Now().UTC()
 		}
 		for _, c := range cands {
-			if perDomLimit > 0 && perDomSeen[c.domainKey] >= perDomLimit {
+			if perDomLimit > 0 && domainCounts[c.domainKey] >= perDomLimit {
 				continue
 			}
-			matched++
-			perDomSeen[c.domainKey]++
 			tag, err := tx.Exec(ctx, `INSERT INTO ok_pool_items
 				(pool_id, dataset_id, image_id, domain_key, status, source_kind, source_meta, verified_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -800,6 +849,15 @@ func (s *Service) ImportFromReviews(ctx context.Context, projectID, poolID int64
 		return ImportResult{}, &Error{Kind: ErrInvalid, Message: "目标池只能是 staging 或 verified"}
 	}
 
+	// Verify all requested reviews exist and are ready.
+	var readyCount int
+	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM reviews WHERE id = ANY($1) AND status = 'ready'`, reviewIDs).Scan(&readyCount); err != nil {
+		return ImportResult{}, err
+	}
+	if readyCount != len(reviewIDs) {
+		return ImportResult{}, &Error{Kind: ErrInvalid, Message: "所选审图任务中存在不存在或尚未就绪的记录"}
+	}
+
 	minMatches := 1
 	if consensus == "intersection" {
 		minMatches = len(reviewIDs)
@@ -811,8 +869,10 @@ func (s *Service) ImportFromReviews(ctx context.Context, projectID, poolID int64
 		       min(ri.ai_metadata->>'triage_bucket') AS bucket
 		FROM review_images ri
 		JOIN dataset_images di ON di.id = ri.image_id
+		JOIN datasets d ON d.id = di.dataset_id
 		WHERE ri.review_id = ANY($1)
 		  AND ri.ai_metadata->>'triage_bucket' = ANY($2)
+		  AND d.deleted_at IS NULL
 		GROUP BY di.dataset_id, di.id, di.rel_path
 		HAVING count(DISTINCT ri.review_id) >= $3
 		ORDER BY md5(di.id::text) ASC`,
@@ -837,14 +897,17 @@ func (s *Service) ImportFromReviews(ctx context.Context, projectID, poolID int64
 		c.domainKey = ExtractDomainKey(c.relPath, pool.DomainRule, in.DomainOverride)
 		cands = append(cands, c)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return ImportResult{}, err
+	}
 	rows.Close()
 
 	perDomLimit := in.MaxPerDomain
-	perDomSeen := make(map[string]int)
 	domainCounts := make(map[string]int)
 	imported := 0
 	skipped := 0
-	matched := 0
+	matched := len(cands)
 
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var verifiedAt any
@@ -852,11 +915,9 @@ func (s *Service) ImportFromReviews(ctx context.Context, projectID, poolID int64
 			verifiedAt = time.Now().UTC()
 		}
 		for _, c := range cands {
-			if perDomLimit > 0 && perDomSeen[c.domainKey] >= perDomLimit {
+			if perDomLimit > 0 && domainCounts[c.domainKey] >= perDomLimit {
 				continue
 			}
-			matched++
-			perDomSeen[c.domainKey]++
 			sourceKind := SourceReviewP3OK
 			if c.bucket == "p2_yolo_fp" {
 				sourceKind = SourceReviewP2FP
@@ -918,9 +979,13 @@ func (s *Service) BatchItems(ctx context.Context, projectID, poolID int64, in Ba
 				SET status = 'verified', verified_at = now(), updated_at = now()
 				WHERE pool_id = $1 AND id = ANY($2)`, poolID, in.ItemIDs)
 		case "reject":
+			note := strings.TrimSpace(in.Note)
+			if len([]rune(note)) > 500 {
+				return &Error{Kind: ErrInvalid, Message: "备注不能超过 500 个字符"}
+			}
 			tag, err = tx.Exec(ctx, `UPDATE ok_pool_items
-				SET status = 'rejected', note = CASE WHEN $3 <> '' THEN $3 ELSE note END, updated_at = now()
-				WHERE pool_id = $1 AND id = ANY($2)`, poolID, in.ItemIDs, strings.TrimSpace(in.Note))
+				SET status = 'rejected', verified_at = NULL, note = CASE WHEN $3 <> '' THEN $3 ELSE note END, updated_at = now()
+				WHERE pool_id = $1 AND id = ANY($2)`, poolID, in.ItemIDs, note)
 		case "stage":
 			tag, err = tx.Exec(ctx, `UPDATE ok_pool_items
 				SET status = 'staging', verified_at = NULL, updated_at = now()
@@ -958,7 +1023,14 @@ func (s *Service) PromoteSafeStaging(ctx context.Context, projectID, poolID int6
 	if _, err := s.GetPool(ctx, projectID, poolID); err != nil {
 		return PromoteSafeResult{}, err
 	}
-	conds := []string{"pool_id = $1", "status = 'staging'"}
+	if in.MaxLOOScore == nil && in.MaxLOORankPct == nil {
+		return PromoteSafeResult{}, &Error{Kind: ErrInvalid, Message: "请至少设置 LOO 分数上限或百分位上限"}
+	}
+	conds := []string{
+		"pool_id = $1",
+		"status = 'staging'",
+		"EXISTS (SELECT 1 FROM datasets d WHERE d.id = ok_pool_items.dataset_id AND d.deleted_at IS NULL)",
+	}
 	args := []any{poolID}
 	argIdx := 2
 	if dk := strings.TrimSpace(in.DomainKey); dk != "" {
@@ -967,12 +1039,15 @@ func (s *Service) PromoteSafeStaging(ctx context.Context, projectID, poolID int6
 		argIdx++
 	}
 	if in.MaxLOOScore != nil {
+		if math.IsNaN(*in.MaxLOOScore) || math.IsInf(*in.MaxLOOScore, 0) || *in.MaxLOOScore < 0 {
+			return PromoteSafeResult{}, &Error{Kind: ErrInvalid, Message: "LOO 分数上限必须为非负有效数值"}
+		}
 		conds = append(conds, fmt.Sprintf("loo_score IS NOT NULL AND loo_score <= $%d", argIdx))
 		args = append(args, *in.MaxLOOScore)
 		argIdx++
 	}
 	if in.MaxLOORankPct != nil {
-		if *in.MaxLOORankPct < 0 || *in.MaxLOORankPct > 100 {
+		if math.IsNaN(*in.MaxLOORankPct) || math.IsInf(*in.MaxLOORankPct, 0) || *in.MaxLOORankPct < 0 || *in.MaxLOORankPct > 100 {
 			return PromoteSafeResult{}, &Error{Kind: ErrInvalid, Message: "百分位阈值须在 0–100 之间"}
 		}
 		conds = append(conds, fmt.Sprintf("loo_rank_pct IS NOT NULL AND loo_rank_pct <= $%d", argIdx))
@@ -1033,6 +1108,12 @@ func (s *Service) EnsureUploadDataset(ctx context.Context, projectID, poolID int
 		Description: fmt.Sprintf("项目「%s」OK 样本库直传正样本底库（自动创建）", proj.Name),
 	})
 	if err != nil {
+		if errors.Is(err, dataset.ErrConflict) || errors.Is(err, dataset.ErrNameTaken) {
+			if qErr := s.db.QueryRow(ctx, `SELECT id, name FROM datasets WHERE lower(name) = lower($1) AND deleted_at IS NULL`, dsName).Scan(&existingID, &existingName); qErr == nil {
+				_, _ = s.projects.AddDatasets(ctx, projectID, []int64{existingID})
+				return UploadDatasetRef{DatasetID: existingID, DatasetName: existingName, Created: false}, nil
+			}
+		}
 		return UploadDatasetRef{}, err
 	}
 	if _, err := s.projects.AddDatasets(ctx, projectID, []int64{created.ID}); err != nil {

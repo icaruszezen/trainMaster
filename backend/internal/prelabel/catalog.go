@@ -81,6 +81,14 @@ var ModelCatalog = []ModelSpec{
 				ApproxSize:   "83 MB",
 				HFRepo:       "timm/vit_small_patch16_dinov3.lvd1689m",
 			},
+			{
+				Path:         "dinov3-vitb16",
+				IsDir:        true,
+				Optional:     true,
+				Alternatives: []string{"dinov3_vitb16_timm", "dinov3_vitb16_pretrain.pth"},
+				Description:  "可选：DINOv3 ViT-B/16 大骨干权重目录（手动放置后可用于高精度模式）",
+				ApproxSize:   "343 MB",
+			},
 		},
 		DownloadHint: "HF_ENDPOINT=https://hf-mirror.com hf download timm/vit_small_patch16_dinov3.lvd1689m --local-dir /data/prelabel/models/dinov3-vits16",
 		DefaultParams: map[string]any{

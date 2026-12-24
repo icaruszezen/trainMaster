@@ -215,3 +215,235 @@ def test_ok_pool_audit_task_runs_child_and_reports_complete(tmp_path: Path) -> N
     assert len(complete_calls) == 1
     assert complete_calls[0]["items"][0]["item_id"] == 101
     assert complete_calls[0]["items"][0]["loo_score"] == 0.42
+
+
+def test_unmap_heatmap_no_zero_bleed_on_edge_defect() -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    rgb = np.zeros((150, 600, 3), dtype=np.uint8)
+    _, geom = backbones.letterbox_rgb(rgb, 512, pad_value=114)
+    mask = backbones.letterbox_valid_patch_mask(32, geom)
+    # Uniform anomaly score 1.0 on ALL valid patches, 0.0 on padding rows.
+    grid_map = np.where(mask, 1.0, 0.0).astype(np.float32)
+    orig_map = backbones.unmap_heatmap_to_orig(grid_map, geom)
+    assert orig_map.shape == (150, 600)
+    # Top and bottom edges must NOT be attenuated toward 0 by adjacent padding rows.
+    assert float(orig_map[0, :].min()) > 0.99
+    assert float(orig_map[-1, :].min()) > 0.99
+
+
+def test_validate_loaded_backbone_rejects_mismatched_keys(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    class FakeModel:
+        def state_dict(self) -> dict[str, object]:
+            return {
+                "patch_embed.proj.weight": None,
+                "blocks.0.attn.qkv.weight": None,
+                "blocks.1.attn.qkv.weight": None,
+                "norm.weight": None,
+            }
+
+    spec = backbones.BACKBONE_SPECS["dinov3_vits16"]
+    bad = SimpleNamespace(
+        missing_keys=["patch_embed.proj.weight", "blocks.0.attn.qkv.weight"],
+        unexpected_keys=[],
+    )
+    with pytest.raises(RuntimeError, match="结构不匹配"):
+        backbones._validate_loaded_backbone(FakeModel(), bad, spec, tmp_path / "model.safetensors")
+
+    # Classifier head keys alone must NOT trigger an error.
+    ok = SimpleNamespace(missing_keys=["head.weight", "fc_norm.bias"], unexpected_keys=[])
+    backbones._validate_loaded_backbone(FakeModel(), ok, spec, tmp_path / "model.safetensors")
+
+    # Common wrapper prefixes are stripped when matching target keys.
+    stripped = backbones._strip_common_prefix(
+        {"model.patch_embed.proj.weight": 1, "model.norm.weight": 2},
+        set(FakeModel().state_dict().keys()),
+    )
+    assert "patch_embed.proj.weight" in stripped
+
+
+def test_compute_domain_dedup_and_loo_respects_valid_mask() -> None:
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(7)
+    base = rng.normal(size=(9, 12)).astype(np.float32)
+    base /= np.linalg.norm(base, axis=1, keepdims=True)
+    # Only middle 3 patches (3,4,5) are valid; padding patches (0..2, 6..8) differ wildly on item 2.
+    vm = np.array([False, False, False, True, True, True, False, False, False], dtype=bool)
+    patches = []
+    globals_ = []
+    for i in range(3):
+        p = base.copy()
+        if i == 2:
+            p[~vm] = -base[~vm]  # wild difference ONLY in masked padding region
+        patches.append(p)
+        g = p[vm].mean(axis=0)
+        globals_.append(g / np.linalg.norm(g))
+
+    metrics, maps = ok_audit.compute_domain_dedup_and_loo(
+        np.stack(globals_, axis=0),
+        patches,
+        valid_masks=[vm, vm, vm],
+        dedup_sim_threshold=1.0,
+        knn_k=1,
+    )
+    # Masked padding noise must yield 0.0 anomaly score on all 3 items.
+    for m, mp in zip(metrics, maps, strict=True):
+        assert m["loo_score"] < 1e-4
+        assert float(np.max(mp[~vm])) == 0.0
+
+
+def test_ok_pool_audit_task_skips_404_image_and_detects_remote_cancel_and_timeout(
+    tmp_path: Path,
+) -> None:
+    from trainmaster_trainer.client import ApiError
+
+    # 1. Single 404 image should be passed with path="" instead of aborting the whole audit.
+    seen_items: list[dict] = []
+
+    class ClientWith404:
+        def download(self, url: str, dest: Path, headers=None, timeout=None) -> None:
+            if "missing" in url:
+                raise ApiError(404, "not_found", "not found")
+            dest.write_bytes(b"img-bytes")
+
+        def post(self, url: str, payload: dict, headers=None, timeout=None) -> dict:
+            if url.endswith("/complete"):
+                seen_items.extend(payload.get("items") or [])
+            return {"ok": True}
+
+    echo_child = tmp_path / "echo_child.py"
+    echo_child.write_text(
+        "\n".join(
+            [
+                "import argparse, json",
+                "p = argparse.ArgumentParser()",
+                "p.add_argument('--spec-file', required=True)",
+                "spec = json.loads(open(p.parse_args().spec_file, encoding='utf-8').read())",
+                "out = [",
+                "    {'item_id': it['item_id'], 'domain_key': it['domain_key'],",
+                "     'path': it['path'], 'is_dedup_kept': True}",
+                "    for it in spec['items']",
+                "]",
+                "print(json.dumps({'event': 'complete', 'ok': True, 'items': out, 'summary': {}}), flush=True)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    runner = ok_audit.OKPoolAuditTask(
+        {
+            "kind": ok_audit.KIND_OK_AUDIT,
+            "id": 101,
+            "options": {"backbone": "dinov3_vits16"},
+            "items": [
+                {"item_id": 1, "domain_key": "c1", "rel_path": "a.jpg", "url": "/ok/1"},
+                {"item_id": 2, "domain_key": "c1", "rel_path": "b.jpg", "url": "/missing/2"},
+            ],
+            "progress_url": "/p",
+            "complete_url": "/complete",
+            "fail_url": "/fail",
+        },
+        client=ClientWith404(),  # type: ignore[arg-type]
+        node_key="n1",
+        state_dir=tmp_path,
+        command=[sys.executable, str(echo_child)],
+        progress_interval=0.5,
+    )
+    assert runner.run() == "succeeded"
+    by_id = {it["item_id"]: it for it in seen_items}
+    assert by_id[1]["path"] != ""
+    assert by_id[2]["path"] == ""
+
+    # 2. Timeout kills hanging child process cleanly.
+    hang_child = tmp_path / "hang_child.py"
+    hang_child.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    fails: list[dict] = []
+
+    class SimpleClient:
+        def download(self, url: str, dest: Path, headers=None, timeout=None) -> None:
+            dest.write_bytes(b"x")
+
+        def post(self, url: str, payload: dict, headers=None, timeout=None) -> dict:
+            if url.endswith("/fail"):
+                fails.append(payload)
+            return {"ok": True}
+
+    runner_to = ok_audit.OKPoolAuditTask(
+        {
+            "kind": ok_audit.KIND_OK_AUDIT,
+            "id": 102,
+            "options": {"backbone": "dinov3_vits16"},
+            "items": [],
+            "progress_url": "/p",
+            "complete_url": "/complete",
+            "fail_url": "/fail",
+        },
+        client=SimpleClient(),  # type: ignore[arg-type]
+        node_key="n1",
+        state_dir=tmp_path,
+        command=[sys.executable, str(hang_child)],
+        progress_interval=0.5,
+        timeout=0.4,
+    )
+    assert runner_to.run() == "failed"
+    assert len(fails) == 1 and "超时" in fails[0]["error"]
+
+    # 3. Remote 409 on heartbeat cancels hanging child promptly without failing it.
+    class CancelClient:
+        def download(self, url: str, dest: Path, headers=None, timeout=None) -> None:
+            dest.write_bytes(b"x")
+
+        def post(self, url: str, payload: dict, headers=None, timeout=None) -> dict:
+            if url.endswith("/p"):
+                raise ApiError(409, "conflict", "canceled")
+            return {"ok": True}
+
+    runner_cancel = ok_audit.OKPoolAuditTask(
+        {
+            "kind": ok_audit.KIND_OK_AUDIT,
+            "id": 103,
+            "options": {"backbone": "dinov3_vits16"},
+            "items": [],
+            "progress_url": "/p",
+            "complete_url": "/complete",
+            "fail_url": "/fail",
+        },
+        client=CancelClient(),  # type: ignore[arg-type]
+        node_key="n1",
+        state_dir=tmp_path,
+        command=[sys.executable, str(hang_child)],
+        progress_interval=0.1,
+        timeout=10.0,
+    )
+    assert runner_cancel.run() == "canceled"
+
+
+def test_serve_dinov3_supports_memory_bank_endpoints(tmp_path: Path) -> None:
+    from http import HTTPStatus
+
+    from trainmaster_trainer.prelabel.serve import ServedModelInstance
+
+    class _DummyClient:
+        pass
+
+    inst = ServedModelInstance(
+        spec={
+            "id": 7,
+            "name": "dinov3-svc",
+            "model": "dinov3",
+            "port": 18105,
+            "device": "cpu",
+        },
+        client=_DummyClient(),  # type: ignore[arg-type]
+        node_key="n1",
+        state_dir=tmp_path,
+        data_dir=tmp_path,
+    )
+    info = inst._info_payload()
+    assert "POST /memory-bank" in info["endpoints"]
+    assert "DELETE /memory-bank" in info["endpoints"]
+    # When worker is not started yet, memory-bank clear must return 503 (NOT 400 "不支持记忆库").
+    status, payload = inst.handle_memory_bank_clear()
+    assert status == HTTPStatus.SERVICE_UNAVAILABLE
+    assert "不支持记忆库" not in payload["error"]

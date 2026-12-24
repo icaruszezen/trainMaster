@@ -140,6 +140,7 @@ export type OKPoolItem = {
   dedup_cluster_id: string
   is_dedup_kept: boolean
   has_heatmap: boolean
+  audit_heatmap?: string
   note: string
   verified_at?: string | null
   created_at: string
@@ -348,9 +349,14 @@ export function okItemFileUrl(datasetId: number, imageId: number) {
 export function okItemHeatmapUrl(
   projectId: number,
   poolId: number,
-  itemId: number
+  itemId: number,
+  cacheVersion?: string
 ) {
-  return `${poolBase(projectId)}/${poolId}/items/${itemId}/heatmap`
+  const base = `${poolBase(projectId)}/${poolId}/items/${itemId}/heatmap`
+  if (cacheVersion) {
+    return `${base}?v=${encodeURIComponent(cacheVersion)}`
+  }
+  return base
 }
 
 // ---- Mutations ----
@@ -545,6 +551,9 @@ export async function uploadPureOKImages(params: {
   const batchSize = 40
   const uploadPath = `${importPath(dsRef.dataset_id, imp.id)}/files`
   const stamp = new Date().toISOString().slice(0, 10)
+  const batchId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+  const batchPrefix = `${stamp}/${batchId}`
+  let hasSubfolderRel = false
   for (let i = 0; i < files.length; i += batchSize) {
     const chunk = files.slice(i, i + batchSize)
     onProgress?.(
@@ -557,12 +566,13 @@ export async function uploadPureOKImages(params: {
       ).webkitRelativePath?.replace(/\\/g, "/")
       let relPath: string
       if (cleanDomain) {
-        relPath = `${stamp}/${cleanDomain}/${file.name}`
+        relPath = `${batchPrefix}/${cleanDomain}/${file.name}`
       } else if (webkitRel && webkitRel.includes("/")) {
         // 保留用户上传文件夹的原始相机子目录层级
-        relPath = `${stamp}/${webkitRel}`
+        hasSubfolderRel = true
+        relPath = `${batchPrefix}/${webkitRel}`
       } else {
-        relPath = `${stamp}/${file.name}`
+        relPath = `${batchPrefix}/${file.name}`
       }
       form.append("path", relPath)
       form.append("file", file, file.name)
@@ -576,9 +586,11 @@ export async function uploadPureOKImages(params: {
   // 轮询直到数据集导入扫描完成（最长 120 秒）
   const pollUrl = importPath(dsRef.dataset_id, imp.id)
   const deadline = Date.now() + 120_000
+  let scanSucceeded = false
   while (Date.now() < deadline) {
     const cur = await apiGet<DatasetImport>(pollUrl)
     if (cur.status === "succeeded") {
+      scanSucceeded = true
       break
     }
     if (cur.status === "failed" || cur.status === "canceled") {
@@ -586,14 +598,18 @@ export async function uploadPureOKImages(params: {
     }
     await new Promise((r) => setTimeout(r, 800))
   }
+  if (!scanSucceeded) {
+    throw new Error("OK 图片上传扫描入库超时，请稍后在数据集中确认扫描完成后再从数据集导入")
+  }
 
   onProgress?.("正在将新上传图片登记到 OK 样本库...")
   return importOKFromDataset(projectId, poolId, {
     dataset_id: dsRef.dataset_id,
     annotation_state: "all",
-    path_prefix: cleanDomain ? `${stamp}/${cleanDomain}` : stamp,
+    path_prefix: cleanDomain ? `${batchPrefix}/${cleanDomain}` : batchPrefix,
     target_status: targetStatus,
     source_kind_override: "manual_upload",
-    domain_override: cleanDomain || undefined,
+    // 平铺上传且未指定域时显式归入 default，避免按上传日期/批次目录误分域
+    domain_override: cleanDomain || (hasSubfolderRel ? undefined : "default"),
   })
 }

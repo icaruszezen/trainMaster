@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   AlertTriangle,
@@ -133,21 +133,34 @@ export function ProjectOKPools({ projectId }: Props) {
 
   const latestAudit = auditsQuery.data?.items?.[0] ?? pool?.latest_audit ?? null
   const auditRunning = isAuditActive(latestAudit)
+  const activePoolId = pool?.id ?? 0
 
-  const refreshAll = () => {
+  const refreshAll = useCallback(() => {
     void qc.invalidateQueries({ queryKey: okPoolKeys.all(projectId) })
-    if (pool) {
+    if (activePoolId > 0) {
       void qc.invalidateQueries({
-        queryKey: okPoolKeys.audits(projectId, pool.id),
+        queryKey: okPoolKeys.audits(projectId, activePoolId),
       })
       void qc.invalidateQueries({
-        queryKey: ["projects", projectId, "ok-pools", pool.id, "items"],
+        queryKey: ["projects", projectId, "ok-pools", activePoolId, "items"],
       })
       void qc.invalidateQueries({
-        queryKey: okPoolKeys.snapshots(projectId, pool.id),
+        queryKey: okPoolKeys.snapshots(projectId, activePoolId),
       })
     }
-  }
+  }, [qc, projectId, activePoolId])
+
+  // Auto-refresh pool stats & image grid when a running audit transitions to a terminal state.
+  const prevAuditStateRef = useRef<{ id: number; active: boolean } | null>(null)
+  useEffect(() => {
+    if (!latestAudit) return
+    const prev = prevAuditStateRef.current
+    const nowActive = isAuditActive(latestAudit)
+    if (prev && prev.id === latestAudit.id && prev.active && !nowActive) {
+      refreshAll()
+    }
+    prevAuditStateRef.current = { id: latestAudit.id, active: nowActive }
+  }, [latestAudit, refreshAll])
 
   const items = itemsQuery.data?.items ?? []
   const totalItems = itemsQuery.data?.total ?? 0
@@ -199,11 +212,17 @@ export function ProjectOKPools({ projectId }: Props) {
 
   const handleSafePromote = async () => {
     if (!pool) return
+    const trimmed = safePct.trim()
+    const pct = Number(trimmed)
+    if (trimmed === "" || !Number.isFinite(pct) || pct < 0 || pct > 100) {
+      toast.error("请输入 0–100 之间的有效百分位上限")
+      return
+    }
     setBusy(true)
     try {
       const res = await promoteSafeOKPoolItems(projectId, pool.id, {
         domain_key: domainFilter || undefined,
-        max_loo_rank_pct: Number(safePct),
+        max_loo_rank_pct: pct,
         exclude_duplicates: safeExcludeDup,
       })
       toast.success(
@@ -605,7 +624,12 @@ export function ProjectOKPools({ projectId }: Props) {
                   const checked = selectedIds.includes(item.id)
                   const useHm = showHeatmap && item.has_heatmap
                   const imgSrc = useHm
-                    ? okItemHeatmapUrl(projectId, pool.id, item.id)
+                    ? okItemHeatmapUrl(
+                        projectId,
+                        pool.id,
+                        item.id,
+                        item.audit_heatmap || item.updated_at
+                      )
                     : okItemThumbnailUrl(item.dataset_id, item.image_id)
                   const highRisk =
                     item.loo_rank_pct !== null && item.loo_rank_pct >= 90
@@ -767,6 +791,9 @@ export function ProjectOKPools({ projectId }: Props) {
               将已完成 DINO LOO
               体检且风险百分位不超过阈值的候选图批量转正入「正式 OK
               池」，顶部高危离群图保留在候选池供人工复核。
+              {domainFilter
+                ? `（当前仅作用于已筛选域：${domainFilter}）`
+                : "（作用于全部域）"}
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-3">
@@ -853,7 +880,8 @@ export function ProjectOKPools({ projectId }: Props) {
                       src={okItemHeatmapUrl(
                         projectId,
                         pool.id,
-                        previewItem.id
+                        previewItem.id,
+                        previewItem.audit_heatmap || previewItem.updated_at
                       )}
                       alt="LOO Heatmap"
                       className="max-h-[60vh] w-full rounded border bg-muted object-contain"

@@ -63,8 +63,12 @@ export function OKPoolSnapshotsPanel({
   const [baseId, setBaseId] = useState<number>(0)
   const [targetId, setTargetId] = useState<number>(0)
 
-  const effectiveTargetId = targetId || (snapshots[0]?.id ?? 0)
-  const effectiveBaseId = baseId || (snapshots[1]?.id ?? 0)
+  const effectiveTargetId = snapshots.some((s) => s.id === targetId)
+    ? targetId
+    : (snapshots[0]?.id ?? 0)
+  const effectiveBaseId = snapshots.some((s) => s.id === baseId)
+    ? baseId
+    : (snapshots[1]?.id ?? 0)
   const diffQuery = useQuery(
     okPoolSnapshotDiffQuery(
       projectId,
@@ -223,18 +227,24 @@ export function OKPoolSnapshotsPanel({
                 </Select>
               </div>
 
-              {diffQuery.data && (
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <Badge className="bg-emerald-600 text-white hover:bg-emerald-600 tabular-nums">
-                    +{formatNumber(diffQuery.data.added_count)} 新增
-                  </Badge>
-                  <Badge variant="destructive" className="tabular-nums">
-                    -{formatNumber(diffQuery.data.removed_count)} 移除
-                  </Badge>
-                  <Badge variant="secondary" className="tabular-nums">
-                    {formatNumber(diffQuery.data.unchanged_count)} 不变
-                  </Badge>
-                </div>
+              {effectiveBaseId === effectiveTargetId ? (
+                <span className="text-xs text-muted-foreground">
+                  请选择两个不同的快照版本进行对比
+                </span>
+              ) : (
+                diffQuery.data && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <Badge className="bg-emerald-600 text-white hover:bg-emerald-600 tabular-nums">
+                      +{formatNumber(diffQuery.data.added_count)} 新增
+                    </Badge>
+                    <Badge variant="destructive" className="tabular-nums">
+                      -{formatNumber(diffQuery.data.removed_count)} 移除
+                    </Badge>
+                    <Badge variant="secondary" className="tabular-nums">
+                      {formatNumber(diffQuery.data.unchanged_count)} 不变
+                    </Badge>
+                  </div>
+                )
               )}
             </div>
 

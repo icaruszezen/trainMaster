@@ -72,6 +72,8 @@ CREATE TABLE ok_pool_audits (
 );
 CREATE INDEX ok_pool_audits_pool_idx
     ON ok_pool_audits (pool_id, id DESC);
+CREATE UNIQUE INDEX ok_pool_audits_active_pool_idx
+    ON ok_pool_audits (pool_id) WHERE status IN ('queued', 'running');
 CREATE INDEX ok_pool_audits_queue_idx
     ON ok_pool_audits (id) WHERE status = 'queued';
 CREATE INDEX ok_pool_audits_running_idx

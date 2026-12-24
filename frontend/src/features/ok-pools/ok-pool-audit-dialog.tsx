@@ -43,9 +43,11 @@ export function OKPoolAuditDialog({
   onCreated,
 }: Props) {
   const nodes = useQuery({ ...computeNodesQuery, enabled: open })
-  const [scope, setScope] = useState<"staging" | "verified" | "all">(
-    stagingCount > 0 ? "staging" : "verified"
-  )
+  const [scopeChoice, setScopeChoice] = useState<
+    "staging" | "verified" | "all" | null
+  >(null)
+  const scope: "staging" | "verified" | "all" =
+    scopeChoice ?? (stagingCount > 0 ? "staging" : "verified")
   const [backbone, setBackbone] = useState("dinov3_vits16")
   const [resizeMode, setResizeMode] = useState<"letterbox" | "stretch">(
     "letterbox"
@@ -53,7 +55,7 @@ export function OKPoolAuditDialog({
   const [dedupThr, setDedupThr] = useState("0.992")
   const [topKHeatmaps, setTopKHeatmaps] = useState("20")
   const [nodeId, setNodeId] = useState<string>("auto")
-  const [device, setDevice] = useState<string>("cuda:0")
+  const [device, setDevice] = useState<string>("auto")
   const [submitting, setSubmitting] = useState(false)
 
   const onlineNodes = useMemo(
@@ -71,22 +73,48 @@ export function OKPoolAuditDialog({
       label: `GPU ${g.index} · ${g.name}`,
     }))
   }, [selectedNode])
+  const nodeLoadedWithoutGPUs = Boolean(
+    nodes.data && selectedNode && gpuDevices.length === 0
+  )
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setScopeChoice(null)
+    }
+    onOpenChange(nextOpen)
+  }
 
   const handleStart = async () => {
+    const parsedDedup = Number(dedupThr)
+    if (!Number.isFinite(parsedDedup) || parsedDedup < 0.5 || parsedDedup > 1) {
+      toast.error("去重相似度阈值须在 0.50–1.00 之间")
+      return
+    }
+    const trimmedTopK = topKHeatmaps.trim()
+    const parsedTopK = trimmedTopK === "" ? 20 : Number(trimmedTopK)
+    if (
+      !Number.isFinite(parsedTopK) ||
+      !Number.isInteger(parsedTopK) ||
+      parsedTopK < 0 ||
+      parsedTopK > 100
+    ) {
+      toast.error("每域高危热力图数须为 0–100 之间的整数")
+      return
+    }
     setSubmitting(true)
     try {
       const created = await createOKPoolAudit(projectId, poolId, {
         scope,
         backbone,
         resize_mode: resizeMode,
-        dedup_sim_threshold: Number(dedupThr) || 0.992,
-        top_k_heatmaps: Math.max(0, Number(topKHeatmaps) || 20),
+        dedup_sim_threshold: parsedDedup,
+        top_k_heatmaps: parsedTopK,
         target_node_id: nodeId === "auto" ? null : Number(nodeId),
         target_device: device === "auto" ? "" : device,
       })
       toast.success("已发起 OK 样本库 DINO 净化体检任务")
       onCreated(created)
-      onOpenChange(false)
+      handleOpenChange(false)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "发起体检失败")
     } finally {
@@ -95,7 +123,7 @@ export function OKPoolAuditDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>发起 OK 样本库净化体检（去重 + DINO LOO）</DialogTitle>
@@ -112,7 +140,7 @@ export function OKPoolAuditDialog({
               <Select
                 value={scope}
                 onValueChange={(v) =>
-                  setScope(v as "staging" | "verified" | "all")
+                  setScopeChoice(v as "staging" | "verified" | "all")
                 }
               >
                 <SelectTrigger>
@@ -226,7 +254,7 @@ export function OKPoolAuditDialog({
                         {g.label}
                       </SelectItem>
                     ))
-                  ) : (
+                  ) : nodeLoadedWithoutGPUs ? null : (
                     <>
                       <SelectItem value="cuda:0">GPU 0 (cuda:0)</SelectItem>
                       <SelectItem value="cuda:2">GPU 2 (cuda:2)</SelectItem>
@@ -242,7 +270,7 @@ export function OKPoolAuditDialog({
         <DialogFooter>
           <Button
             variant="outline"
-            onClick={() => onOpenChange(false)}
+            onClick={() => handleOpenChange(false)}
             disabled={submitting}
           >
             取消

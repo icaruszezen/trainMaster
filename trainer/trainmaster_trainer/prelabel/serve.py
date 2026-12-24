@@ -761,7 +761,7 @@ class ServedModelInstance:
             "POST /predict",
             "POST /v1/predict",
         ]
-        if self.model in ("dinov2", "anomalib", "musc"):
+        if self.model in ("dinov2", "dinov3", "anomalib", "musc"):
             endpoints.extend(["POST /memory-bank", "DELETE /memory-bank"])
         return {
             "id": self.id,
@@ -909,7 +909,7 @@ class ServedModelInstance:
             shutil.rmtree(req_dir, ignore_errors=True)
 
     def handle_memory_bank_set(self, content_type: str, body: bytes) -> tuple[int, dict[str, Any]]:
-        if self.model not in ("dinov2", "anomalib", "musc"):
+        if self.model not in ("dinov2", "dinov3", "anomalib", "musc"):
             return HTTPStatus.BAD_REQUEST, {
                 "ok": False,
                 "error": f"模型 {self.model} 不需要 OK 特征记忆库",
@@ -975,7 +975,7 @@ class ServedModelInstance:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)}
 
     def handle_memory_bank_clear(self) -> tuple[int, dict[str, Any]]:
-        if self.model not in ("dinov2", "anomalib", "musc"):
+        if self.model not in ("dinov2", "dinov3", "anomalib", "musc"):
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"模型 {self.model} 不支持记忆库"}
         self._last_activity_mono = self._clock()
         try:

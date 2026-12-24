@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 const defaultDomainName = "default"
@@ -42,20 +43,34 @@ func NormalizeDomainRule(in *DomainRule) (DomainRule, error) {
 }
 
 func sanitizeDomainKey(raw, fallback string) string {
-	s := strings.TrimSpace(raw)
+	// Strip ASCII/Unicode control characters (including NUL, CR, LF, TAB) before trimming.
+	s := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, raw)
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return fallback
 	}
-	// Avoid control chars or slashes inside a domain key.
+	// Avoid slashes inside a domain key.
 	s = strings.ReplaceAll(s, "\\", "_")
 	s = strings.ReplaceAll(s, "/", "_")
-	if len(s) > 120 {
-		s = s[:120]
+	// Truncate by rune count (never raw bytes) so multi-byte UTF-8 characters stay valid.
+	if runes := []rune(s); len(runes) > 120 {
+		s = strings.TrimSpace(string(runes[:120]))
 	}
 	if s == "" || s == "." || s == ".." {
 		return fallback
 	}
 	return s
+}
+
+// escapeLikePattern escapes %, _, and \ for PostgreSQL LIKE/ILIKE queries using ESCAPE '\'.
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 // ExtractDomainKey computes a domain key from an image's relative path according to rule and optional override.
