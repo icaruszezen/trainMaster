@@ -312,6 +312,7 @@ export function CurrentPackage({
           <Stat label="待审核" value={counts.pending} />
           <Stat label="已审核" value={counts.approved} />
           <Stat label="需加样" value={counts.needs_sample} />
+          <Stat label="OK 正样本" value={counts.ok_sample ?? 0} />
           <Stat label="改过标注" value={counts.edited} />
         </div>
         <p className="text-muted-foreground">

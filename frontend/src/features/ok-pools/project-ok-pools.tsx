@@ -67,6 +67,7 @@ const SOURCE_LABELS: Record<OKSourceKind, string> = {
   dataset_subfolder: "子目录",
   review_p3_ok: "审图 p3_ok",
   review_p2_fp: "审图误报",
+  review_manual_ok: "人工审查 OK",
   unlabeled_screen: "无标初筛",
   other: "其它",
 }

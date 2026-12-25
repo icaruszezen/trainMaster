@@ -38,10 +38,11 @@ describe("parseReviewFilters", () => {
       boxes: "without",
       inference: "failed",
     })
-    expect(parse("status=reviewed&edited=unedited&boxes=with")).toMatchObject({
+    expect(parse("status=reviewed&edited=unedited&boxes=with&ok_sample=ok")).toMatchObject({
       status: "reviewed",
       edited: "unedited",
       boxes: "with",
+      okSample: "ok",
     })
   })
 
@@ -109,6 +110,7 @@ describe("hasReviewFilters", () => {
       { edited: "unedited" },
       { boxes: "with" },
       { inference: "failed" },
+      { okSample: "ok" },
     ] as const) {
       expect(hasReviewFilters({ ...ALL_REVIEW_IMAGES, ...change })).toBe(true)
     }

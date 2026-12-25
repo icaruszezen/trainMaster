@@ -62,6 +62,7 @@ type Counts struct {
 	Pending         int           `json:"pending"`
 	Approved        int           `json:"approved"`
 	NeedsSample     int           `json:"needs_sample"`
+	OKSample        int           `json:"ok_sample"`
 	Edited          int           `json:"edited"`
 	Merged          int           `json:"merged"` // always 0: merging happens on the platform
 	BucketCounts    *BucketCounts `json:"bucket_counts,omitempty"`
@@ -114,6 +115,7 @@ type Image struct {
 	PredictionCount   int                  `json:"prediction_count"`
 	Edited            bool                 `json:"edited"`
 	Status            string               `json:"status"`
+	OKSample          bool                 `json:"ok_sample"`
 	Revision          int                  `json:"revision"`
 	ReviewedAt        *time.Time           `json:"reviewed_at"`
 	MergedAt          *time.Time           `json:"merged_at"` // always null

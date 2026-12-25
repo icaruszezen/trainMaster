@@ -617,6 +617,7 @@ func (s *Service) ListImportSources(ctx context.Context, projectID int64) (Impor
 	rvRows, err := s.db.Query(ctx, `
 		SELECT r.id, r.name, r.source_kind, r.created_at,
 		       count(ri.image_id)::int AS total_cnt,
+		       count(ri.image_id) FILTER (WHERE ri.ok_sample)::int AS manual_ok,
 		       count(ri.image_id) FILTER (WHERE ri.ai_metadata->>'triage_bucket' = 'p3_ok')::int AS p3_ok,
 		       count(ri.image_id) FILTER (WHERE ri.ai_metadata->>'triage_bucket' = 'p2_yolo_fp')::int AS p2_fp
 		FROM reviews r
@@ -637,7 +638,7 @@ func (s *Service) ListImportSources(ctx context.Context, projectID int64) (Impor
 	reviews := make([]ImportSourceReview, 0)
 	for rvRows.Next() {
 		var r ImportSourceReview
-		if err := rvRows.Scan(&r.ID, &r.Name, &r.SourceKind, &r.CreatedAt, &r.TotalCount, &r.P3OKCount, &r.P2FPCount); err != nil {
+		if err := rvRows.Scan(&r.ID, &r.Name, &r.SourceKind, &r.CreatedAt, &r.TotalCount, &r.ManualOKCount, &r.P3OKCount, &r.P2FPCount); err != nil {
 			rvRows.Close()
 			return ImportSources{}, err
 		}
@@ -808,8 +809,13 @@ func (s *Service) ImportFromDataset(ctx context.Context, projectID, poolID int64
 	}, nil
 }
 
-// ImportFromReviews imports candidate OK images from one or more ready reviews' triage buckets
-// (e.g., p3_ok, p2_yolo_fp), supporting multi-review intersection (consensus) and per-domain sampling caps.
+// ImportFromReviews imports OK images from one or more ready reviews:
+//   - Manual OK samples (include_manual_ok): always union across selected reviews with no
+//     per-domain cap. Defaults to verified (and always goes to verified when mixed with AI
+//     triage buckets); existing staging items are promoted to verified while existing verified
+//     and rejected items are skipped.
+//   - AI triage buckets (triage_buckets, e.g., p3_ok, p2_yolo_fp): respects consensus
+//     (intersection/union), max_per_domain, and target_status (defaults to staging).
 func (s *Service) ImportFromReviews(ctx context.Context, projectID, poolID int64, in ImportReviewInput) (ImportResult, error) {
 	pool, err := s.GetPool(ctx, projectID, poolID)
 	if err != nil {
@@ -831,8 +837,10 @@ func (s *Service) ImportFromReviews(ctx context.Context, projectID, poolID int64
 			buckets = append(buckets, b)
 		}
 	}
-	if len(buckets) == 0 {
-		buckets = []string{"p3_ok"}
+	hasManual := in.IncludeManualOK
+	hasBuckets := len(buckets) > 0
+	if !hasManual && !hasBuckets {
+		return ImportResult{}, &Error{Kind: ErrInvalid, Message: "请至少勾选「人工审查 OK 图」或一个 AI 分桶（如 p3_ok、p2_yolo_fp）"}
 	}
 	consensus := strings.ToLower(strings.TrimSpace(in.Consensus))
 	if consensus == "" {
@@ -841,12 +849,30 @@ func (s *Service) ImportFromReviews(ctx context.Context, projectID, poolID int64
 	if consensus != "intersection" && consensus != "union" {
 		return ImportResult{}, &Error{Kind: ErrInvalid, Message: "多审图合并模式只能是 intersection（交集）或 union（并集）"}
 	}
-	targetStatus := strings.ToLower(strings.TrimSpace(in.TargetStatus))
-	if targetStatus == "" {
-		targetStatus = StatusStaging
-	}
-	if targetStatus != StatusStaging && targetStatus != StatusVerified {
+	reqTarget := strings.ToLower(strings.TrimSpace(in.TargetStatus))
+	if reqTarget != "" && reqTarget != StatusStaging && reqTarget != StatusVerified {
 		return ImportResult{}, &Error{Kind: ErrInvalid, Message: "目标池只能是 staging 或 verified"}
+	}
+	var manualTarget, aiTarget string
+	switch {
+	case hasManual && !hasBuckets:
+		manualTarget = reqTarget
+		if manualTarget == "" {
+			manualTarget = StatusVerified
+		}
+	case hasManual && hasBuckets:
+		// Mixed import: manually reviewed OK samples always go directly to the verified pool;
+		// AI triage buckets follow target_status (defaulting to staging).
+		manualTarget = StatusVerified
+		aiTarget = reqTarget
+		if aiTarget == "" {
+			aiTarget = StatusStaging
+		}
+	default:
+		aiTarget = reqTarget
+		if aiTarget == "" {
+			aiTarget = StatusStaging
+		}
 	}
 
 	// Verify all requested reviews exist and are ready.
@@ -858,92 +884,207 @@ func (s *Service) ImportFromReviews(ctx context.Context, projectID, poolID int64
 		return ImportResult{}, &Error{Kind: ErrInvalid, Message: "所选审图任务中存在不存在或尚未就绪的记录"}
 	}
 
-	minMatches := 1
-	if consensus == "intersection" {
-		minMatches = len(reviewIDs)
+	type manualCand struct {
+		datasetID int64
+		imageID   int64
+		relPath   string
+		reviewID  int64
+		domainKey string
+	}
+	var manualCands []manualCand
+	manualSeen := make(map[int64]bool)
+	if hasManual {
+		mRows, err := s.db.Query(ctx, `
+			SELECT DISTINCT ON (di.id) di.dataset_id, di.id, di.rel_path, ri.review_id
+			FROM review_images ri
+			JOIN dataset_images di ON di.id = ri.image_id
+			JOIN datasets d ON d.id = di.dataset_id
+			WHERE ri.review_id = ANY($1)
+			  AND ri.ok_sample = true
+			  AND d.deleted_at IS NULL
+			ORDER BY di.id ASC, ri.review_id DESC`,
+			reviewIDs)
+		if err != nil {
+			return ImportResult{}, err
+		}
+		for mRows.Next() {
+			var c manualCand
+			if err := mRows.Scan(&c.datasetID, &c.imageID, &c.relPath, &c.reviewID); err != nil {
+				mRows.Close()
+				return ImportResult{}, err
+			}
+			c.domainKey = ExtractDomainKey(c.relPath, pool.DomainRule, in.DomainOverride)
+			manualCands = append(manualCands, c)
+			manualSeen[c.imageID] = true
+		}
+		if err := mRows.Err(); err != nil {
+			mRows.Close()
+			return ImportResult{}, err
+		}
+		mRows.Close()
 	}
 
-	// Deterministic pseudo-random spread via md5(image_id) when max_per_domain is capped so we sample across time batches.
-	rows, err := s.db.Query(ctx, `
-		SELECT di.dataset_id, di.id, di.rel_path,
-		       min(ri.ai_metadata->>'triage_bucket') AS bucket
-		FROM review_images ri
-		JOIN dataset_images di ON di.id = ri.image_id
-		JOIN datasets d ON d.id = di.dataset_id
-		WHERE ri.review_id = ANY($1)
-		  AND ri.ai_metadata->>'triage_bucket' = ANY($2)
-		  AND d.deleted_at IS NULL
-		GROUP BY di.dataset_id, di.id, di.rel_path
-		HAVING count(DISTINCT ri.review_id) >= $3
-		ORDER BY md5(di.id::text) ASC`,
-		reviewIDs, buckets, minMatches)
-	if err != nil {
-		return ImportResult{}, err
-	}
-	type cand struct {
+	type aiCand struct {
 		datasetID int64
 		imageID   int64
 		relPath   string
 		bucket    string
 		domainKey string
 	}
-	var cands []cand
-	for rows.Next() {
-		var c cand
-		if err := rows.Scan(&c.datasetID, &c.imageID, &c.relPath, &c.bucket); err != nil {
+	var aiCands []aiCand
+	if hasBuckets {
+		minMatches := 1
+		if consensus == "intersection" {
+			minMatches = len(reviewIDs)
+		}
+		// Deterministic pseudo-random spread via md5(image_id) when max_per_domain is capped so we sample across time batches.
+		rows, err := s.db.Query(ctx, `
+			SELECT di.dataset_id, di.id, di.rel_path,
+			       min(ri.ai_metadata->>'triage_bucket') AS bucket
+			FROM review_images ri
+			JOIN dataset_images di ON di.id = ri.image_id
+			JOIN datasets d ON d.id = di.dataset_id
+			WHERE ri.review_id = ANY($1)
+			  AND ri.ai_metadata->>'triage_bucket' = ANY($2)
+			  AND d.deleted_at IS NULL
+			GROUP BY di.dataset_id, di.id, di.rel_path
+			HAVING count(DISTINCT ri.review_id) >= $3
+			ORDER BY md5(di.id::text) ASC`,
+			reviewIDs, buckets, minMatches)
+		if err != nil {
+			return ImportResult{}, err
+		}
+		for rows.Next() {
+			var c aiCand
+			if err := rows.Scan(&c.datasetID, &c.imageID, &c.relPath, &c.bucket); err != nil {
+				rows.Close()
+				return ImportResult{}, err
+			}
+			if manualSeen[c.imageID] {
+				continue // Already handled with higher precedence as manually verified OK.
+			}
+			c.domainKey = ExtractDomainKey(c.relPath, pool.DomainRule, in.DomainOverride)
+			aiCands = append(aiCands, c)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
 			return ImportResult{}, err
 		}
-		c.domainKey = ExtractDomainKey(c.relPath, pool.DomainRule, in.DomainOverride)
-		cands = append(cands, c)
-	}
-	if err := rows.Err(); err != nil {
 		rows.Close()
-		return ImportResult{}, err
 	}
-	rows.Close()
 
 	perDomLimit := in.MaxPerDomain
 	domainCounts := make(map[string]int)
+	aiDomainCounts := make(map[string]int)
 	imported := 0
+	promotedExisting := 0
 	skipped := 0
-	matched := len(cands)
+	manualAddedOrPromoted := 0
+	matched := len(manualCands) + len(aiCands)
+	overrideDomain := strings.TrimSpace(in.DomainOverride) != ""
 
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		var verifiedAt any
-		if targetStatus == StatusVerified {
-			verifiedAt = time.Now().UTC()
-		}
-		for _, c := range cands {
-			if perDomLimit > 0 && domainCounts[c.domainKey] >= perDomLimit {
-				continue
+		now := time.Now().UTC()
+
+		// 1. Manual OK samples: union across reviews, no per-domain cap.
+		if len(manualCands) > 0 {
+			var manualVerifiedAt any
+			if manualTarget == StatusVerified {
+				manualVerifiedAt = now
 			}
-			sourceKind := SourceReviewP3OK
-			if c.bucket == "p2_yolo_fp" {
-				sourceKind = SourceReviewP2FP
-			}
-			metaBytes, _ := json.Marshal(map[string]any{
-				"review_ids":     reviewIDs,
-				"consensus":      consensus,
-				"triage_bucket":  c.bucket,
-				"triage_buckets": buckets,
-			})
-			tag, err := tx.Exec(ctx, `INSERT INTO ok_pool_items
-				(pool_id, dataset_id, image_id, domain_key, status, source_kind, source_meta, verified_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-				ON CONFLICT (pool_id, image_id) DO NOTHING`,
-				poolID, c.datasetID, c.imageID, c.domainKey, targetStatus, sourceKind, metaBytes, verifiedAt)
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() > 0 {
-				imported++
-				domainCounts[c.domainKey]++
-			} else {
+			for _, c := range manualCands {
+				metaBytes, _ := json.Marshal(map[string]any{
+					"review_ids":       reviewIDs,
+					"source_review_id": c.reviewID,
+					"manual_ok":        true,
+				})
+				tag, err := tx.Exec(ctx, `INSERT INTO ok_pool_items
+					(pool_id, dataset_id, image_id, domain_key, status, source_kind, source_meta, verified_at)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+					ON CONFLICT (pool_id, image_id) DO NOTHING`,
+					poolID, c.datasetID, c.imageID, c.domainKey, manualTarget, SourceReviewManualOK, metaBytes, manualVerifiedAt)
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() > 0 {
+					imported++
+					manualAddedOrPromoted++
+					domainCounts[c.domainKey]++
+					continue
+				}
+				// Already in pool: when importing manual OK to verified, promote existing staging items
+				// into verified (while leaving verified and rejected items untouched).
+				if manualTarget == StatusVerified {
+					var promotedDomain string
+					var promoteErr error
+					if overrideDomain {
+						promoteErr = tx.QueryRow(ctx, `UPDATE ok_pool_items
+							SET status = 'verified', domain_key = $3, source_kind = $4, source_meta = $5,
+							    verified_at = $6, updated_at = now()
+							WHERE pool_id = $1 AND image_id = $2 AND status = 'staging'
+							RETURNING domain_key`,
+							poolID, c.imageID, c.domainKey, SourceReviewManualOK, metaBytes, now).Scan(&promotedDomain)
+					} else {
+						promoteErr = tx.QueryRow(ctx, `UPDATE ok_pool_items
+							SET status = 'verified', source_kind = $3, source_meta = $4,
+							    verified_at = $5, updated_at = now()
+							WHERE pool_id = $1 AND image_id = $2 AND status = 'staging'
+							RETURNING domain_key`,
+							poolID, c.imageID, SourceReviewManualOK, metaBytes, now).Scan(&promotedDomain)
+					}
+					if promoteErr == nil {
+						promotedExisting++
+						manualAddedOrPromoted++
+						domainCounts[promotedDomain]++
+						continue
+					}
+					if !errors.Is(promoteErr, pgx.ErrNoRows) {
+						return promoteErr
+					}
+				}
 				skipped++
 			}
 		}
-		if imported > 0 {
+
+		// 2. AI triage buckets: respects consensus, max_per_domain, and aiTarget.
+		if len(aiCands) > 0 {
+			var aiVerifiedAt any
+			if aiTarget == StatusVerified {
+				aiVerifiedAt = now
+			}
+			for _, c := range aiCands {
+				if perDomLimit > 0 && aiDomainCounts[c.domainKey] >= perDomLimit {
+					continue
+				}
+				sourceKind := SourceReviewP3OK
+				if c.bucket == "p2_yolo_fp" {
+					sourceKind = SourceReviewP2FP
+				}
+				metaBytes, _ := json.Marshal(map[string]any{
+					"review_ids":     reviewIDs,
+					"consensus":      consensus,
+					"triage_bucket":  c.bucket,
+					"triage_buckets": buckets,
+				})
+				tag, err := tx.Exec(ctx, `INSERT INTO ok_pool_items
+					(pool_id, dataset_id, image_id, domain_key, status, source_kind, source_meta, verified_at)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+					ON CONFLICT (pool_id, image_id) DO NOTHING`,
+					poolID, c.datasetID, c.imageID, c.domainKey, aiTarget, sourceKind, metaBytes, aiVerifiedAt)
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() > 0 {
+					imported++
+					aiDomainCounts[c.domainKey]++
+					domainCounts[c.domainKey]++
+				} else {
+					skipped++
+				}
+			}
+		}
+
+		if imported > 0 || promotedExisting > 0 {
 			_, _ = tx.Exec(ctx, `UPDATE ok_pools SET updated_at = now() WHERE id = $1`, poolID)
 		}
 		return nil
@@ -951,12 +1092,17 @@ func (s *Service) ImportFromReviews(ctx context.Context, projectID, poolID int64
 	if err != nil {
 		return ImportResult{}, err
 	}
+	resultTarget := aiTarget
+	if hasManual && (!hasBuckets || manualAddedOrPromoted > 0) {
+		resultTarget = manualTarget
+	}
 	return ImportResult{
-		Imported:        imported,
-		SkippedExisting: skipped,
-		Matched:         matched,
-		TargetStatus:    targetStatus,
-		DomainCounts:    domainCounts,
+		Imported:         imported,
+		PromotedExisting: promotedExisting,
+		SkippedExisting:  skipped,
+		Matched:          matched,
+		TargetStatus:     resultTarget,
+		DomainCounts:     domainCounts,
 	}, nil
 }
 

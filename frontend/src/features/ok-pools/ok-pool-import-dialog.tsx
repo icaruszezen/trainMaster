@@ -57,16 +57,17 @@ export function OKPoolImportDialog({
   const [submitting, setSubmitting] = useState(false)
   const [uploadProgress, setUploadProgress] = useState("")
 
-  // ---- Tab 1: Review Triage Buckets ----
+  // ---- Tab 1: Review Sources (Manual OK + AI Triage Buckets) ----
   const [selectedReviewIds, setSelectedReviewIds] = useState<number[]>([])
+  const [includeManualOK, setIncludeManualOK] = useState(true)
   const [consensus, setConsensus] = useState<"intersection" | "union">(
     "intersection"
   )
-  const [buckets, setBuckets] = useState<string[]>(["p3_ok"])
+  const [buckets, setBuckets] = useState<string[]>([])
   const [reviewMaxPerDomain, setReviewMaxPerDomain] = useState("150")
   const [reviewTargetStatus, setReviewTargetStatus] = useState<
     "staging" | "verified"
-  >("staging")
+  >("verified")
   const [reviewDomainOverride, setReviewDomainOverride] = useState("")
 
   // ---- Tab 2: Dataset Zero-Copy ----
@@ -113,13 +114,28 @@ export function OKPoolImportDialog({
     )
   }
 
-  const toggleBucket = (bucket: string) => {
-    setBuckets((prev) =>
-      prev.includes(bucket)
-        ? prev.filter((x) => x !== bucket)
-        : [...prev, bucket]
-    )
+  const toggleManualOK = () => {
+    const next = !includeManualOK
+    setIncludeManualOK(next)
+    if (next && buckets.length === 0) {
+      setReviewTargetStatus("verified")
+    }
   }
+
+  const toggleBucket = (bucket: string) => {
+    const next = buckets.includes(bucket)
+      ? buckets.filter((x) => x !== bucket)
+      : [...buckets, bucket]
+    setBuckets(next)
+    if (buckets.length === 0 && next.length > 0) {
+      setReviewTargetStatus("staging")
+    } else if (buckets.length > 0 && next.length === 0 && includeManualOK) {
+      setReviewTargetStatus("verified")
+    }
+  }
+
+  const hasAIBuckets = buckets.length > 0
+  const isMixedReviewImport = includeManualOK && hasAIBuckets
 
   const handleSubmit = async () => {
     setSubmitting(true)
@@ -131,17 +147,20 @@ export function OKPoolImportDialog({
           toast.error("请至少选择一个审图任务")
           return
         }
-        if (buckets.length === 0) {
-          toast.error("请至少选择一个分桶（如 p3_ok 或 p2_yolo_fp）")
+        if (!includeManualOK && buckets.length === 0) {
+          toast.error("请至少勾选「人工审查 OK 图」或一个 AI 分桶")
           return
         }
         res = await importOKFromReviews(projectId, poolId, {
           review_ids: selectedReviewIds,
-          consensus,
+          include_manual_ok: includeManualOK,
+          consensus: hasAIBuckets ? consensus : undefined,
           triage_buckets: buckets,
           target_status: reviewTargetStatus,
           domain_override: reviewDomainOverride.trim() || undefined,
-          max_per_domain: Math.max(0, Number(reviewMaxPerDomain) || 0),
+          max_per_domain: hasAIBuckets
+            ? Math.max(0, Number(reviewMaxPerDomain) || 0)
+            : 0,
         })
       } else if (tab === "dataset") {
         const did = Number(datasetId)
@@ -173,8 +192,11 @@ export function OKPoolImportDialog({
       }
 
       const domCount = Object.keys(res.domain_counts ?? {}).length
+      const promoted = res.promoted_existing ?? 0
       toast.success(
-        `已导入 ${formatNumber(res.imported)} 张 OK 样本（覆盖 ${domCount} 个域，跳过已存在 ${formatNumber(res.skipped_existing)} 张）`
+        `已导入 ${formatNumber(res.imported)} 张 OK 样本${
+          promoted > 0 ? `，候选池转正 ${formatNumber(promoted)} 张` : ""
+        }（覆盖 ${domCount} 个域，跳过已存在 ${formatNumber(res.skipped_existing)} 张）`
       )
       clearUploadSelection()
       onImported(res)
@@ -193,9 +215,9 @@ export function OKPoolImportDialog({
         <DialogHeader>
           <DialogTitle>导入 OK 正样本</DialogTitle>
           <DialogDescription>
-            支持从审图分桶、数据集（零拷贝引用）或直接上传新采集的纯 OK
-            图入库。来自 AI 分桶的候选默认进入「待净化候选池」，经 DINO LOO
-            体检剔除疑似漏检后再批量转正。
+            支持从审图任务（人工审查 OK 图或 AI 分桶）、数据集（零拷贝引用）或直接上传新采集的纯 OK
+            图入库。人工审查 OK 图默认直入「正式 OK 池」，AI 分桶候选默认进入「待净化候选池」经 DINO LOO
+            体检后再批量转正。
           </DialogDescription>
         </DialogHeader>
 
@@ -207,7 +229,7 @@ export function OKPoolImportDialog({
           <TabsList className="grid w-full grid-cols-3">
             <TabsTrigger value="reviews" className="gap-1.5">
               <Sparkles className="size-3.5" />
-              审图分桶（推荐）
+              审图导入（推荐）
             </TabsTrigger>
             <TabsTrigger value="dataset" className="gap-1.5">
               <Database className="size-3.5" />
@@ -219,10 +241,10 @@ export function OKPoolImportDialog({
             </TabsTrigger>
           </TabsList>
 
-          {/* Tab 1: Review Triage */}
+          {/* Tab 1: Review Import (Manual OK + AI Triage Buckets) */}
           <TabsContent value="reviews" className="grid gap-4">
             <div className="grid gap-2">
-              <Label>选择已就绪的预标注审图任务（多选可取交集提纯）</Label>
+              <Label>选择已就绪的审图任务（支持模型审图与预标注审图）</Label>
               <div className="max-h-44 space-y-1.5 overflow-y-auto rounded-md border p-2">
                 {sources.isPending ? (
                   <p className="py-4 text-center text-xs text-muted-foreground">
@@ -235,6 +257,10 @@ export function OKPoolImportDialog({
                 ) : (
                   sources.data?.reviews.map((rv) => {
                     const checked = selectedReviewIds.includes(rv.id)
+                    const showAIBadges =
+                      rv.source_kind === "prelabel" ||
+                      rv.p3_ok_count > 0 ||
+                      rv.p2_yolo_fp_count > 0
                     return (
                       <label
                         key={rv.id}
@@ -256,12 +282,26 @@ export function OKPoolImportDialog({
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
-                          <Badge variant="secondary" className="tabular-nums">
-                            p3_ok {formatNumber(rv.p3_ok_count)}
+                          <Badge
+                            variant="outline"
+                            className={
+                              rv.manual_ok_count > 0
+                                ? "border-sky-600/40 bg-sky-500/12 text-sky-700 tabular-nums dark:border-sky-400/40 dark:text-sky-400"
+                                : "text-muted-foreground tabular-nums"
+                            }
+                          >
+                            人工OK {formatNumber(rv.manual_ok_count)}
                           </Badge>
-                          <Badge variant="outline" className="tabular-nums">
-                            p2_fp {formatNumber(rv.p2_yolo_fp_count)}
-                          </Badge>
+                          {showAIBadges && (
+                            <>
+                              <Badge variant="secondary" className="tabular-nums">
+                                p3_ok {formatNumber(rv.p3_ok_count)}
+                              </Badge>
+                              <Badge variant="outline" className="tabular-nums">
+                                p2_fp {formatNumber(rv.p2_yolo_fp_count)}
+                              </Badge>
+                            </>
+                          )}
                         </div>
                       </label>
                     )
@@ -270,62 +310,82 @@ export function OKPoolImportDialog({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
-              <div className="grid gap-2">
-                <Label>导入分桶</Label>
-                <div className="flex flex-wrap gap-3 pt-1">
-                  <label className="flex cursor-pointer items-center gap-2 text-sm">
-                    <Checkbox
-                      checked={buckets.includes("p3_ok")}
-                      onCheckedChange={() => toggleBucket("p3_ok")}
-                    />
-                    <span>p3_ok（高置信正常）</span>
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2 text-sm">
-                    <Checkbox
-                      checked={buckets.includes("p2_yolo_fp")}
-                      onCheckedChange={() => toggleBucket("p2_yolo_fp")}
-                    />
-                    <span>p2_yolo_fp（VLM 驳回误报）</span>
-                  </label>
-                </div>
+            <div className="grid gap-2">
+              <Label>导入来源</Label>
+              <div className="flex flex-wrap gap-x-4 gap-y-2 pt-0.5">
+                <label className="flex cursor-pointer items-center gap-2 text-sm font-medium">
+                  <Checkbox
+                    checked={includeManualOK}
+                    onCheckedChange={toggleManualOK}
+                  />
+                  <span>人工审查 OK 图（审图界面按 C 标记）</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-sm">
+                  <Checkbox
+                    checked={buckets.includes("p3_ok")}
+                    onCheckedChange={() => toggleBucket("p3_ok")}
+                  />
+                  <span>p3_ok（高置信正常）</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-sm">
+                  <Checkbox
+                    checked={buckets.includes("p2_yolo_fp")}
+                    onCheckedChange={() => toggleBucket("p2_yolo_fp")}
+                  />
+                  <span>p2_yolo_fp（VLM 驳回误报）</span>
+                </label>
               </div>
-
-              <div className="grid gap-2">
-                <Label>多审图合并策略</Label>
-                <Select
-                  value={consensus}
-                  onValueChange={(v) =>
-                    setConsensus(v as "intersection" | "union")
-                  }
-                  disabled={selectedReviewIds.length < 2}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="intersection">
-                      取交集（多轮审图共同判定，纯度最高）
-                    </SelectItem>
-                    <SelectItem value="union">取并集（扩大召回）</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
+              {includeManualOK && (
+                <p className="text-xs text-muted-foreground">
+                  {isMixedReviewImport
+                    ? "人工审查 OK 图将全量取并集直入「正式 OK 池」（候选池中已有样本自动转正）；下方的合并策略、抽样上限与入库位置仅作用于 AI 分桶。"
+                    : "人工审查 OK 图在多审图间固定取并集且全量导入（不受抽样上限截断）；已在候选池中的样本导入正式池时将自动转正。"}
+                </p>
+              )}
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
-              <div className="grid gap-1.5">
-                <Label htmlFor="rv-max-dom">每域抽样上限（0=不限）</Label>
-                <Input
-                  id="rv-max-dom"
-                  type="number"
-                  min={0}
-                  value={reviewMaxPerDomain}
-                  onChange={(e) => setReviewMaxPerDomain(e.target.value)}
-                />
+            {hasAIBuckets && (
+              <div className="grid grid-cols-2 gap-4">
+                <div className="grid gap-1.5">
+                  <Label>AI 分桶多审图合并策略</Label>
+                  <Select
+                    value={consensus}
+                    onValueChange={(v) =>
+                      setConsensus(v as "intersection" | "union")
+                    }
+                    disabled={selectedReviewIds.length < 2}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="intersection">
+                        取交集（多轮审图共同判定，纯度最高）
+                      </SelectItem>
+                      <SelectItem value="union">取并集（扩大召回）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="grid gap-1.5">
+                  <Label htmlFor="rv-max-dom">
+                    AI 分桶每域抽样上限（0=不限）
+                  </Label>
+                  <Input
+                    id="rv-max-dom"
+                    type="number"
+                    min={0}
+                    value={reviewMaxPerDomain}
+                    onChange={(e) => setReviewMaxPerDomain(e.target.value)}
+                  />
+                </div>
               </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
               <div className="grid gap-1.5">
-                <Label>入库位置</Label>
+                <Label>
+                  {isMixedReviewImport ? "AI 分桶入库位置" : "入库位置"}
+                </Label>
                 <Select
                   value={reviewTargetStatus}
                   onValueChange={(v) =>
@@ -336,10 +396,16 @@ export function OKPoolImportDialog({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="staging">
-                      待净化候选池（推荐）
+                    <SelectItem value="verified">
+                      {hasAIBuckets
+                        ? "直接进正式 OK 池"
+                        : "正式 OK 池（人工 OK 推荐）"}
                     </SelectItem>
-                    <SelectItem value="verified">直接进正式 OK 池</SelectItem>
+                    <SelectItem value="staging">
+                      {hasAIBuckets
+                        ? "待净化候选池（AI 分桶推荐）"
+                        : "待净化候选池"}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>

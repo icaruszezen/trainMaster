@@ -649,7 +649,16 @@ function ReviewCountsGrid({ review }: { review: Review }) {
         value={formatNumber(counts.approved)}
         icon={CircleCheck}
       >
-        <span>识别正确，不需要再学习</span>
+        {(counts.ok_sample ?? 0) > 0 ? (
+          <Link
+            to={reviewWorkspacePath(review.id, { okSample: "ok" })}
+            className="text-sky-700 underline-offset-4 hover:underline dark:text-sky-400"
+          >
+            含人工 OK 正样本 {formatNumber(counts.ok_sample ?? 0)} 张
+          </Link>
+        ) : (
+          <span>识别正确，不需要再学习</span>
+        )}
       </StatCard>
       <StatCard
         title="需加样"
@@ -726,6 +735,9 @@ function DatasetsCard({
                   <TableHead className="text-right">待审核</TableHead>
                   <TableHead className="text-right">已审核</TableHead>
                   <TableHead className="text-right">需加样</TableHead>
+                  <TableHead className="hidden text-right md:table-cell">
+                    OK 正样本
+                  </TableHead>
                   <TableHead className="hidden text-right lg:table-cell">
                     已修改
                   </TableHead>
@@ -760,6 +772,10 @@ function DatasetsCard({
                     <CountCell value={dataset.counts.approved} />
                     <CountCell value={dataset.counts.needs_sample} />
                     <CountCell
+                      value={dataset.counts.ok_sample ?? 0}
+                      className="hidden md:table-cell"
+                    />
+                    <CountCell
                       value={dataset.counts.edited}
                       className="hidden lg:table-cell"
                     />
@@ -792,8 +808,10 @@ function DatasetsCard({
                 <ReviewStatusBar counts={dataset.counts} />
                 <ReviewStatusLegend counts={dataset.counts} />
                 <p className="text-xs text-muted-foreground tabular-nums">
-                  共 {formatNumber(dataset.counts.total)} 张 · 已修改{" "}
-                  {formatNumber(dataset.counts.edited)} · 已合并{" "}
+                  共 {formatNumber(dataset.counts.total)} 张
+                  {(dataset.counts.ok_sample ?? 0) > 0 &&
+                    ` · OK 正样本 ${formatNumber(dataset.counts.ok_sample ?? 0)}`}
+                  {" · "}已修改 {formatNumber(dataset.counts.edited)} · 已合并{" "}
                   {formatNumber(dataset.counts.merged)}
                 </p>
                 <DatasetActions

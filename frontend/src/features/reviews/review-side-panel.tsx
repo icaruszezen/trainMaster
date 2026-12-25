@@ -5,6 +5,7 @@ import {
   Flame,
   Layers,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
 } from "lucide-react"
 import { Link } from "react-router"
@@ -63,45 +64,97 @@ const MARK_ORDER: readonly ReviewImageStatus[] = [
 
 type MarkButtonsProps = {
   status: ReviewImageStatus
+  /** 是否已被人工标记为 OK 正样本。 */
+  okSample: boolean
   /** 正在标记的状态（按钮显示进度）。 */
   marking: ReviewImageStatus | null
+  /** 正在切换 OK 正样本标记。 */
+  markingOK?: boolean
+  /** 当前图片是否存在标注框（有框时不允许新标为 OK 正样本）。 */
+  hasBoxes?: boolean
   /** 不能标记（还没有识别等），说明原因；null 为可以标记。 */
   disabledReason: string | null
   onMark: (status: ReviewImageStatus) => void
+  onToggleOKSample: () => void
   /** 紧凑的一行（窄屏时画布下方的状态栏）。 */
   compact?: boolean
 }
 
-/** 已审核（S）/ 需加样（X）/ 待审核（U）三个按钮，当前状态的按钮为实心。 */
+/** 已审核（S）/ 需加样（X）/ OK 正样本（C）/ 待审核（U）按钮。 */
 export function ReviewMarkButtons({
   status,
+  okSample,
   marking,
+  markingOK = false,
+  hasBoxes = false,
   disabledReason,
   onMark,
+  onToggleOKSample,
   compact = false,
 }: MarkButtonsProps) {
+  const busy = marking !== null || markingOK
+  const okBlockedByBoxes = !okSample && hasBoxes
+  const okButton = (
+    <Button
+      key="ok_sample"
+      variant="outline"
+      size={compact ? "sm" : "default"}
+      aria-pressed={okSample}
+      disabled={disabledReason !== null || busy}
+      title={
+        disabledReason ??
+        (okSample
+          ? "已标为 OK 正样本，再次点击或按 C 取消标记"
+          : okBlockedByBoxes
+            ? "当前图片存在标注框，请先按 Shift+C 清空框后再标为 OK 正样本"
+            : "标为人工确认的 OK 正样本（可在项目 OK 样本库直接导入正式池；待审核图将联动标为已审核）")
+      }
+      onClick={onToggleOKSample}
+      className={cn(
+        "justify-center gap-1.5 font-medium",
+        !compact && "h-10",
+        okSample
+          ? "border-transparent bg-sky-600 text-white hover:bg-sky-600/90 dark:bg-sky-600 dark:hover:bg-sky-600/90"
+          : okBlockedByBoxes
+            ? "border-dashed border-sky-600/30 text-muted-foreground hover:bg-muted/60"
+            : "border-sky-600/40 text-sky-700 hover:bg-sky-500/10 dark:border-sky-400/40 dark:text-sky-400"
+      )}
+    >
+      {markingOK ? <Spinner /> : <ShieldCheck aria-hidden />}
+      {compact ? "OK" : okSample ? "已标 OK" : "OK 正样本"}
+      <Kbd
+        className={cn(
+          "ml-0.5",
+          okSample && "bg-black/10 text-current dark:bg-white/15"
+        )}
+      >
+        C
+      </Kbd>
+    </Button>
+  )
+
   return (
     <div
-      className={cn("grid gap-1.5", compact ? "grid-cols-3" : "grid-cols-2")}
+      className={cn("grid gap-1.5", compact ? "grid-cols-4" : "grid-cols-2")}
       role="group"
       aria-label="标记审核状态"
     >
-      {MARK_ORDER.map((value) => {
+      {MARK_ORDER.flatMap((value) => {
         const Icon = reviewImageStatusIcons[value]
         const active = status === value
         const styles = reviewImageStatusStyles[value]
-        return (
+        const btn = (
           <Button
             key={value}
             variant="outline"
             size={compact ? "sm" : "default"}
             aria-pressed={active}
-            disabled={disabledReason !== null || marking !== null}
+            disabled={disabledReason !== null || busy}
             title={disabledReason ?? reviewImageStatusHints[value]}
             onClick={() => onMark(value)}
             className={cn(
               "justify-center gap-1.5 font-medium",
-              !compact && value === "pending" && "col-span-2",
+              !compact && value === "pending" && "h-10",
               !compact && value !== "pending" && "h-11",
               active ? styles.active : styles.idle
             )}
@@ -118,13 +171,20 @@ export function ReviewMarkButtons({
             </Kbd>
           </Button>
         )
+        return value === "needs_sample" ? [btn, okButton] : [btn]
       })}
     </div>
   )
 }
 
-type ReviewStatusCardProps = Omit<MarkButtonsProps, "status" | "compact"> & {
-  detail: Pick<ReviewImageDetail, "status" | "reviewed_at" | "edited">
+type ReviewStatusCardProps = Omit<
+  MarkButtonsProps,
+  "status" | "okSample" | "compact"
+> & {
+  detail: Pick<
+    ReviewImageDetail,
+    "status" | "ok_sample" | "reviewed_at" | "edited"
+  >
   autoAdvance: boolean
   onAutoAdvanceChange: (value: boolean) => void
 }
@@ -135,35 +195,56 @@ type ReviewStatusCardProps = Omit<MarkButtonsProps, "status" | "compact"> & {
 export function ReviewStatusCard({
   detail,
   marking,
+  markingOK,
+  hasBoxes,
   disabledReason,
   onMark,
+  onToggleOKSample,
   autoAdvance,
   onAutoAdvanceChange,
 }: ReviewStatusCardProps) {
+  const okSample = Boolean(detail.ok_sample)
   return (
     <PanelSection
       title="审核状态"
-      action={<ReviewImageStatusBadge status={detail.status} />}
+      action={
+        <div className="flex items-center gap-1">
+          {okSample && (
+            <Badge
+              variant="outline"
+              className="gap-1 border-sky-600/30 bg-sky-500/12 px-1.5 py-0 text-[11px] font-medium text-sky-700 dark:border-sky-400/30 dark:text-sky-400"
+            >
+              <ShieldCheck className="size-3" aria-hidden />
+              OK
+            </Badge>
+          )}
+          <ReviewImageStatusBadge status={detail.status} />
+        </div>
+      }
     >
       <div className="grid gap-3 rounded-lg border bg-card p-3">
         <ReviewMarkButtons
           status={detail.status}
+          okSample={okSample}
           marking={marking}
+          markingOK={markingOK}
+          hasBoxes={hasBoxes}
           disabledReason={disabledReason}
           onMark={onMark}
+          onToggleOKSample={onToggleOKSample}
         />
         <p className="text-xs text-muted-foreground">
           {disabledReason ??
             (detail.status === "pending"
-              ? "已审核：识别结果正确，模型不需要再学习这张图片；需加样：这张图片需要参与后续的训练。"
-              : `标记于 ${formatDateTime(detail.reviewed_at)}${detail.edited ? "，审图标注已修改" : ""}。`)}
+              ? "已审核：识别结果正确；需加样：参与后续训练；OK 正样本（仅无框图）：供项目 OK 样本库直入正式池。"
+              : `标记于 ${formatDateTime(detail.reviewed_at)}${detail.edited ? "，审图标注已修改" : ""}${okSample ? "，已标为 OK 正样本" : ""}。`)}
         </p>
         <div className="flex items-center justify-between gap-3 border-t pt-3">
           <Label
             htmlFor="review-auto-advance"
             className="text-xs font-normal text-muted-foreground"
           >
-            标为已审核 / 需加样后自动跳到下一张
+            标为已审核 / 需加样 / OK 后自动跳到下一张
           </Label>
           <Switch
             id="review-auto-advance"

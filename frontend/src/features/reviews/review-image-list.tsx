@@ -349,6 +349,23 @@ export function ReviewImageList({
           >
             识别失败
           </FilterToggle>
+          <Toggle
+            variant="outline"
+            size="sm"
+            pressed={filters.okSample === "ok"}
+            onPressedChange={(on) =>
+              onFiltersChange({ okSample: on ? "ok" : "all" })
+            }
+            title="人工标记为 OK 正样本的图片（可在项目 OK 样本库直接导入正式池）"
+            className="h-7 gap-1 rounded-full px-2.5 text-xs font-normal tabular-nums data-[state=on]:border-sky-500/50 data-[state=on]:bg-sky-500/10 data-[state=on]:text-sky-700 dark:data-[state=on]:text-sky-300"
+          >
+            OK 正样本
+            {(scoped.ok_sample ?? 0) > 0 && (
+              <span className="opacity-80">
+                {formatNumber(scoped.ok_sample ?? 0)}
+              </span>
+            )}
+          </Toggle>
           {hasBuckets && (
             <Toggle
               variant="outline"
@@ -449,6 +466,7 @@ export function ReviewImageList({
                 onClick={() =>
                   onFiltersChange({
                     ...ALL_REVIEW_IMAGES,
+                    okSample: "all",
                     aiBucket: "all",
                     sort: "position",
                   })
@@ -596,7 +614,7 @@ function ImageRow({
       type="button"
       onClick={onOpen}
       aria-current={current ? "true" : undefined}
-      aria-label={`第 ${formatNumber(rowNumber)} 张，${image.file_name}，${status}，${meta}${image.edited ? "，已修改" : ""}`}
+      aria-label={`第 ${formatNumber(rowNumber)} 张，${image.file_name}，${status}，${meta}${image.ok_sample ? "，OK 正样本" : ""}${image.edited ? "，已修改" : ""}`}
       title={image.path}
       ref={rowRef}
       className={cn(
@@ -637,6 +655,14 @@ function ImageRow({
           >
             {meta}
           </span>
+          {image.ok_sample && (
+            <span
+              className="rounded-sm border border-sky-600/30 bg-sky-500/12 px-1 text-[10px] leading-4 font-medium text-sky-700 dark:border-sky-400/30 dark:text-sky-400"
+              title="人工确认的 OK 正样本"
+            >
+              OK
+            </span>
+          )}
           {image.edited && (
             <span className="rounded-sm bg-primary/10 px-1 text-primary">
               已修改

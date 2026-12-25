@@ -524,6 +524,9 @@ export function uploadSummaryText(summary: ReviewUploadSummary) {
     summary.status_changes > 0
       ? `审核状态 ${formatNumber(summary.status_changes)}`
       : null,
+    (summary.ok_sample_changes ?? 0) > 0
+      ? `OK 正样本 ${formatNumber(summary.ok_sample_changes ?? 0)}`
+      : null,
     summary.annotation_changes > 0
       ? `标注 ${formatNumber(summary.annotation_changes)}`
       : null,

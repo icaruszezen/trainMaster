@@ -27,14 +27,14 @@ var (
 	reviewKeys = []string{"id", "name", "description", "source_kind", "model", "model_exists", "project", "options", "status", "stage",
 		"attempts", "node", "error", "error_detail", "result", "queue_position", "workers_online", "counts", "datasets",
 		"last_upload", "active_merge", "last_merge", "created_at", "updated_at", "started_at", "finished_at"}
-	reviewCountKeys = []string{"total", "inferred", "inference_failed", "pending", "approved", "needs_sample", "edited",
+	reviewCountKeys = []string{"total", "inferred", "inference_failed", "pending", "approved", "needs_sample", "ok_sample", "edited",
 		"merged"}
 	reviewDatasetKeys  = []string{"id", "name", "folder", "counts", "next_version"}
 	reviewModelKeys    = []string{"id", "project_id", "project_name", "version", "yolo_version", "task", "file_name", "class_names"}
 	reviewOptionKeys   = []string{"conf", "iou", "imgsz", "max_det"}
 	reviewImageKeyList = []string{"id", "review_id", "dataset_id", "image_id", "position", "path", "file_name",
 		"package_path", "annotation_path", "width", "height", "image_version", "inferred", "inference_error",
-		"object_count", "labels", "prediction_count", "edited", "status", "revision", "reviewed_at", "merged_at",
+		"object_count", "labels", "prediction_count", "edited", "status", "ok_sample", "revision", "reviewed_at", "merged_at",
 		"annotation_version"}
 	reviewTaskKeys = []string{"kind", "id", "lease_seconds", "model", "options", "image_count", "remaining", "model_url",
 		"images_url", "progress_url", "results_url", "complete_url", "fail_url"}
@@ -278,7 +278,7 @@ func TestReviewAPIFlow(t *testing.T) {
 	if rawImages["total"] != 3.0 {
 		t.Errorf("total = %v", rawImages["total"])
 	}
-	for _, q := range []string{"status=x", "edited=x", "boxes=x", "inference=x", "limit=201", "offset=-1", "dataset_id=0"} {
+	for _, q := range []string{"status=x", "edited=x", "boxes=x", "inference=x", "ok_sample=x", "limit=201", "offset=-1", "dataset_id=0"} {
 		wantError(t, e.do("GET", base+"/images?"+q, nil), 400, codeBadRequest, "")
 	}
 	if l := want[List[review.Image]](t, e.do("GET", base+"/images?inference=failed", nil), 200); l.Total != 1 || l.Items[0].ID != ids[1] {
@@ -317,6 +317,19 @@ func TestReviewAPIFlow(t *testing.T) {
 	if marked.Status != "needs_sample" || marked.ReviewedAt == nil || marked.Revision != 2 {
 		t.Errorf("marked = %+v", marked)
 	}
+	// Manual OK sample: rejected while image has boxes, accepted on 0-box image (ids[1] failed inference with 0 boxes).
+	wantError(t, e.do("PUT", fmt.Sprintf("%s/images/%d/ok-sample", base, ids[0]), map[string]any{"ok_sample": true}),
+		422, codeValidationFailed, "标注框")
+	okMarked := want[review.ImageDetail](t, e.do("PUT", fmt.Sprintf("%s/images/%d/ok-sample", base, ids[1]), map[string]any{"ok_sample": true}), 200)
+	if !okMarked.OKSample || okMarked.Status != "approved" {
+		t.Errorf("okMarked = %+v", okMarked)
+	}
+	if l := want[List[review.Image]](t, e.do("GET", base+"/images?ok_sample=ok", nil), 200); l.Total != 1 || l.Items[0].ID != ids[1] {
+		t.Errorf("ok_sample=ok list = %+v", l)
+	}
+	// Restore ids[1] back to un-OK pending so subsequent assertions stay untouched.
+	want[review.ImageDetail](t, e.do("PUT", fmt.Sprintf("%s/images/%d/ok-sample", base, ids[1]), map[string]any{"ok_sample": false}), 200)
+	want[review.ImageDetail](t, e.do("PUT", fmt.Sprintf("%s/images/%d/status", base, ids[1]), map[string]any{"status": "pending"}), 200)
 
 	// Files, labels, classes.
 	rec = e.do("GET", fmt.Sprintf("%s/images/%d/file?v=%s", base, ids[0], saved.ImageVersion), nil)

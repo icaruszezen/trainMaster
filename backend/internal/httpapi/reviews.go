@@ -36,6 +36,7 @@ func (s *server) reviewRoutes(r chi.Router) {
 		r.Get("/images/{imageID}/neighbors", s.getReviewImageNeighbors)
 		r.Put("/images/{imageID}/annotation", s.saveReviewAnnotation)
 		r.Put("/images/{imageID}/status", s.setReviewImageStatus)
+		r.Put("/images/{imageID}/ok-sample", s.setReviewImageOKSample)
 		r.Post("/batch-status", s.batchSetReviewImageStatus)
 		r.Get("/images/{imageID}/file", s.serveReviewImage)
 		r.Get("/images/{imageID}/thumbnail", s.serveReviewThumbnail)
@@ -277,6 +278,9 @@ func reviewImageFilters(w http.ResponseWriter, r *http.Request) (review.ImageQue
 	if q.Inference, ok = enumParam(w, r, "inference", review.FilterAll, review.FilterFailed); !ok {
 		return q, false
 	}
+	if q.OKSample, ok = enumParam(w, r, "ok_sample", review.FilterAll, review.FilterOKSample); !ok {
+		return q, false
+	}
 	if q.AIBucket, ok = enumParam(w, r, "ai_bucket", review.FilterAll,
 		reviewfile.AIBucketP0Leak, reviewfile.AIBucketP1Suspect,
 		reviewfile.AIBucketP2YoloFP, reviewfile.AIBucketP2YoloOK, reviewfile.AIBucketP3OK); !ok {
@@ -390,6 +394,27 @@ func (s *server) setReviewImageStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	img, err := s.reviews.SetStatus(r.Context(), id, imageID, req.Status)
+	if err != nil {
+		s.reviewError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, img)
+}
+
+type setReviewOKSampleRequest struct {
+	OKSample bool `json:"ok_sample"`
+}
+
+func (s *server) setReviewImageOKSample(w http.ResponseWriter, r *http.Request) {
+	id, imageID, ok := reviewImageIDs(w, r)
+	if !ok {
+		return
+	}
+	var req setReviewOKSampleRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	img, err := s.reviews.SetOKSample(r.Context(), id, imageID, req.OKSample)
 	if err != nil {
 		s.reviewError(w, r, err)
 		return

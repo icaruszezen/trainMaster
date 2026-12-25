@@ -36,6 +36,7 @@ const INFERENCE_VALUES: readonly ReviewImageFilters["inference"][] = [
   "all",
   "failed",
 ]
+const OK_SAMPLE_VALUES: readonly ("all" | "ok")[] = ["all", "ok"]
 const AI_BUCKET_VALUES: readonly ("all" | ReviewAIBucket)[] = [
   "all",
   "p0_leak",
@@ -68,6 +69,10 @@ export function parseReviewFilters(
     boxes: oneOf(params.get("boxes"), BOXES_VALUES),
     inference: oneOf(params.get("inference"), INFERENCE_VALUES),
   }
+  const okSample = oneOf(params.get("ok_sample"), OK_SAMPLE_VALUES)
+  if (okSample !== "all") {
+    filters.okSample = okSample
+  }
   const aiBucket = oneOf(params.get("ai_bucket"), AI_BUCKET_VALUES)
   if (aiBucket !== "all") {
     filters.aiBucket = aiBucket
@@ -88,6 +93,7 @@ const FILTER_PARAMS = [
   "edited",
   "boxes",
   "inference",
+  "ok_sample",
   "ai_bucket",
   "sort",
 ] as const

@@ -15,6 +15,7 @@ import {
   batchSetReviewStatus,
   reviewSourceKeys,
   saveReviewAnnotation,
+  setReviewImageOKSample,
   setReviewImageStatus,
   type BatchReviewStatusInput,
   type ReviewImage,
@@ -178,6 +179,22 @@ export async function markReviewImage(
 ) {
   await cancelReviewImageReads(queryClient, source, imageId)
   const detail = await setReviewImageStatus(source, imageId, status)
+  applyReviewImage(queryClient, source, detail)
+  return detail
+}
+
+/**
+ * 标记或取消图片的人工 OK 正样本标记并更新缓存，返回修改后的详情。调用前先保存
+ * 这张图片的修改（编辑器中先 flush）。
+ */
+export async function markReviewImageOKSample(
+  queryClient: QueryClient,
+  source: ReviewSource,
+  imageId: number,
+  okSample: boolean
+) {
+  await cancelReviewImageReads(queryClient, source, imageId)
+  const detail = await setReviewImageOKSample(source, imageId, okSample)
   applyReviewImage(queryClient, source, detail)
   return detail
 }

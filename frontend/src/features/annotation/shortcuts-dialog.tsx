@@ -30,7 +30,7 @@ export function ShortcutsDialog({
           <DialogTitle>快捷键</DialogTitle>
           <DialogDescription>
             {review
-              ? "S / X / U 标记审核状态，其余快捷键与标注工作台相同（沿用 LabelImg 的习惯：W 画框、A / D 切换图片），在输入框中输入时不生效。候选类别依次是模型所属项目的类别列表（没有时是模型的类别）、审图结果中已有的类别和模型的类别。"
+              ? "S / X / U 标记审核状态，C 标为 / 取消 OK 正样本，其余快捷键与标注工作台相同（沿用 LabelImg 的习惯：W 画框、A / D 切换图片），在输入框中输入时不生效。候选类别依次是模型所属项目的类别列表（没有时是模型的类别）、审图结果中已有的类别和模型的类别。"
               : "快捷键沿用 LabelImg 的习惯（W 画框、A / D 切换图片），在输入框中输入时不生效。候选类别依次是数据集所属项目的类别列表（在项目页面中管理）和数据集中已有的类别。"}
           </DialogDescription>
         </DialogHeader>

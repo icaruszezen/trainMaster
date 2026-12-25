@@ -141,6 +141,34 @@ describe("counts", () => {
     expect(back.counts.edited).toBe(2)
   })
 
+  it("counts ok_sample toggles alongside status linkage", () => {
+    const marked = adjustReviewCounts(
+      summary,
+      image(),
+      image({ status: "approved", ok_sample: true })
+    )
+    expect(marked.counts).toMatchObject({
+      pending: 5,
+      approved: 4,
+      ok_sample: 1,
+    })
+    expect(marked.datasets[1].counts).toMatchObject({
+      pending: 1,
+      approved: 4,
+      ok_sample: 1,
+    })
+    const unmarked = adjustReviewCounts(
+      marked,
+      image({ status: "approved", ok_sample: true }),
+      image({ status: "approved", ok_sample: false })
+    )
+    expect(unmarked.counts).toMatchObject({
+      pending: 5,
+      approved: 4,
+      ok_sample: 0,
+    })
+  })
+
   it("returns the same object without a change and never goes below 0", () => {
     expect(adjustReviewCounts(summary, image(), image())).toBe(summary)
     const zero = adjustReviewCounts(

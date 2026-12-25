@@ -294,6 +294,7 @@ func manifestProblem(err error) error {
 // it started from (see readLocalChange).
 type localChange struct {
 	status     string                     // the new status; "" unchanged
+	okSample   *bool                      // the new ok_sample flag; nil unchanged
 	objects    []dataset.AnnotationObject // the new annotation, normalized, if setObjects
 	setObjects bool
 }
@@ -334,20 +335,21 @@ func (s *Service) applyResults(ctx context.Context, reviewID int64, res *results
 			// Compared with the package, or for an image continuing from an
 			// earlier upload of this package, with the platform now (a
 			// package zipped again has the package's statuses).
-			baseStatus, baseVersion := img.BaseStatus, img.BaseAnnotationVersion
+			baseStatus, baseVersion, baseOKSample := img.BaseStatus, img.BaseAnnotationVersion, img.BaseOKSample
 			if k.continues {
 				baseVersion = k.annotationVersion
 				if res.manifest.Kind == reviewfile.KindResults {
 					baseStatus = k.status
+					baseOKSample = k.okSample
 				}
 			}
-			lc, msg := readLocalChange(res, img, baseStatus, baseVersion)
+			lc, msg := readLocalChange(res, img, baseStatus, baseVersion, baseOKSample)
 			if msg != "" {
 				up.Summary.Invalid++
 				problem(img, ProblemInvalid, msg)
 				continue
 			}
-			if lc.status == "" && !lc.setObjects {
+			if lc.status == "" && lc.okSample == nil && !lc.setObjects {
 				up.Summary.Unchanged++
 				continue
 			}
@@ -377,6 +379,9 @@ func (s *Service) applyResults(ctx context.Context, reviewID int64, res *results
 				if what.status {
 					up.Summary.StatusChanges++
 				}
+				if what.okSample {
+					up.Summary.OKSampleChanges++
+				}
 				if what.annotation {
 					up.Summary.AnnotationChanges++
 				}
@@ -394,6 +399,7 @@ type knownImage struct {
 	// The state now, and whether an earlier upload of the package made it
 	// (see imageRow.continues).
 	status, annotationVersion string
+	okSample                  bool
 	continues                 bool
 }
 
@@ -407,7 +413,7 @@ func (s *Service) knownImages(ctx context.Context, reviewID int64, packageID str
 	}
 	rows, err := s.db.Query(ctx, `SELECT id, image_id, annotation_path,
 			$3 <> '' AND coalesce(upload_package_id = $3 AND upload_revision = revision, false),
-			status, annotation_version
+			status, annotation_version, ok_sample
 		FROM review_images WHERE review_id = $1 AND id = ANY($2)`, reviewID, ids, packageID)
 	if err != nil {
 		return nil, err
@@ -415,7 +421,7 @@ func (s *Service) knownImages(ctx context.Context, reviewID int64, packageID str
 	known := make(map[int64]knownImage, len(ids))
 	var id int64
 	var k knownImage
-	scans := []any{&id, &k.imageID, &k.annotationPath, &k.continues, &k.status, &k.annotationVersion}
+	scans := []any{&id, &k.imageID, &k.annotationPath, &k.continues, &k.status, &k.annotationVersion, &k.okSample}
 	_, err = pgx.ForEachRow(rows, scans, func() error {
 		known[id] = k
 		return nil
@@ -427,9 +433,13 @@ func (s *Service) knownImages(ctx context.Context, reviewID int64, packageID str
 // from: the status baseStatus and the VOC file of version baseVersion
 // (those of the package, see applyResults). A VOC file that cannot be used
 // makes the whole image invalid (msg says why).
-func readLocalChange(res *results, img *reviewfile.ManifestImage, baseStatus, baseVersion string) (lc localChange, msg string) {
+func readLocalChange(res *results, img *reviewfile.ManifestImage, baseStatus, baseVersion string, baseOKSample bool) (lc localChange, msg string) {
 	if img.Status != baseStatus {
 		lc.status = img.Status
+	}
+	if img.OKSample != baseOKSample {
+		v := img.OKSample
+		lc.okSample = &v
 	}
 	f := res.entry(img.Annotation)
 	if f == nil {
@@ -479,10 +489,18 @@ func (s *Service) applyResult(ctx context.Context, reviewID int64, packageID str
 		if lc.status != "" && lc.status != r.Status {
 			ch.status = lc.status
 		}
+		if lc.okSample != nil && *lc.okSample != r.OKSample {
+			v := *lc.okSample
+			ch.okSample = &v
+		}
 		if lc.setObjects && (a.err != "" || a.data == nil || !reviewfile.SameObjects(a.file.Objects, lc.objects)) {
 			ch.objects, ch.setObjects = lc.objects, true
 		}
-		if ch.status == "" && !ch.setObjects {
+		if ch.setObjects && len(ch.objects) > 0 && r.OKSample && ch.okSample == nil {
+			f := false
+			ch.okSample = &f
+		}
+		if ch.status == "" && ch.okSample == nil && !ch.setObjects {
 			return ch, nil // the platform has it already
 		}
 		// Changed on the platform since the download; unless by an earlier
@@ -497,6 +515,17 @@ func (s *Service) applyResult(ctx context.Context, reviewID int64, packageID str
 				return ch, err
 			}
 			ch.objects = objects
+		}
+		if ch.okSample != nil && *ch.okSample {
+			if ch.setObjects {
+				if len(ch.objects) > 0 {
+					return ch, &Error{Kind: ErrInvalid, Message: "该图片存在标注框，不能标为 OK 正样本"}
+				}
+			} else if a.err != "" {
+				return ch, &Error{Kind: ErrInvalid, Message: "审图标注文件无法读取，无法标为 OK 正样本"}
+			} else if len(a.file.Objects) > 0 {
+				return ch, &Error{Kind: ErrInvalid, Message: "该图片存在标注框，不能标为 OK 正样本"}
+			}
 		}
 		return ch, nil
 	})

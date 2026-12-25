@@ -157,7 +157,10 @@ export function statusFilterOptions(
   ]
 }
 
-type CountedImage = Pick<ReviewImage, "dataset_id" | "status" | "edited">
+type CountedImage = Pick<
+  ReviewImage,
+  "dataset_id" | "status" | "edited" | "ok_sample"
+>
 
 function shift(
   counts: ReviewCounts,
@@ -172,18 +175,28 @@ function shift(
   if (before.edited !== after.edited) {
     next.edited = Math.max(0, next.edited + (after.edited ? 1 : -1))
   }
+  if (Boolean(before.ok_sample) !== Boolean(after.ok_sample)) {
+    next.ok_sample = Math.max(
+      0,
+      (next.ok_sample ?? 0) + (after.ok_sample ? 1 : -1)
+    )
+  }
   return next
 }
 
 /**
- * 一张图片的审核状态或“已修改”变了之后的图片数（整个任务与它所在的数据集），
- * 用于保存、标记后立即更新界面上的计数（随后再从服务端读取）。没有变化时返回
- * 原对象。
+ * 一张图片的审核状态、“已修改”或 OK 正样本标记变了之后的图片数（整个任务与它
+ * 所在的数据集），用于保存、标记后立即更新界面上的计数（随后再从服务端读取）。
+ * 没有变化时返回原对象。
  */
 export function adjustReviewCounts<
   T extends Pick<ReviewSummary, "counts" | "datasets">,
 >(review: T, before: CountedImage, after: CountedImage): T {
-  if (before.status === after.status && before.edited === after.edited) {
+  if (
+    before.status === after.status &&
+    before.edited === after.edited &&
+    Boolean(before.ok_sample) === Boolean(after.ok_sample)
+  ) {
     return review
   }
   return {
