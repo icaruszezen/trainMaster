@@ -66,6 +66,8 @@ export type Command =
   | { type: "negative" }
   /** 审图时标记这张图片的审核状态（S 已审核、X 需加样、U 待审核）。 */
   | { type: "review"; status: ReviewMark }
+  /** 审图时切换这张图片的 OK 正样本标记（C，仅无框图片）。 */
+  | { type: "reviewOKSample" }
   | { type: "help" }
 
 /** 与 `KeyboardEvent` 中用到的字段一致，便于测试。 */
@@ -199,7 +201,11 @@ export function commandForKey(
     case "KeyD":
       return { type: "image", direction: 1, unannotated: shift }
     case "KeyC":
-      return shift ? { type: "clearAll" } : null
+      return shift
+        ? { type: "clearAll" }
+        : context.review
+          ? { type: "reviewOKSample" }
+          : null
     case "Equal":
     case "NumpadAdd":
       return { type: "zoom", direction: 1 }
@@ -584,6 +590,11 @@ export function shortcutHelp(
         label: "标为已审核（识别结果正确，模型不需要再学习这张图片）",
       },
       { keys: ["X"], label: "标为需加样（这张图片需要参与后续的训练）" },
+      {
+        keys: ["C"],
+        label:
+          "标为 / 取消 OK 正样本（仅无框图片；待审核图自动联动标为已审核）",
+      },
       { keys: ["U"], label: "改回待审核" },
       {
         keys: ["Shift+D", "Shift+A"],

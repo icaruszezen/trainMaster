@@ -30,9 +30,10 @@ const resultsSuffix = "-审图结果"
 // ExportResult describes exported results (POST /api/export).
 type ExportResult struct {
 	ExportInfo
-	Images            int `json:"images"`             // in review.json
-	StatusChanges     int `json:"status_changes"`     // images whose status differs from the package
-	AnnotationChanges int `json:"annotation_changes"` // VOC files that differ from the package
+	Images            int `json:"images"`                      // in review.json
+	StatusChanges     int `json:"status_changes"`              // images whose status differs from the package
+	OKSampleChanges   int `json:"ok_sample_changes,omitempty"` // images whose ok_sample flag differs from the package
+	AnnotationChanges int `json:"annotation_changes"`          // VOC files that differ from the package
 	// Skipped counts changed VOC files left out because they cannot be read
 	// (the platform would refuse the whole image; its status still counts).
 	Skipped       int      `json:"skipped"`
@@ -76,12 +77,13 @@ func (p *Package) Export() (ExportResult, error) {
 		a := readAnnotationIn(root, img.m.Annotation)
 		img.setAnnotation(a)
 		mi := *img.m
-		mi.Status, mi.ReviewedAt, mi.Edited = img.status, img.reviewedAt, img.edited
+		mi.Status, mi.OKSample, mi.ReviewedAt, mi.Edited = img.status, img.okSample, img.reviewedAt, img.edited
 		// Results zips carry only review progress & edited VOC files, not bulky AI metadata or _ai_assets references.
 		mi.AIMetadata = nil
 		mi.HeatmapAsset = ""
 		mi.PanelAssets = nil
 		changedStatus := img.status != img.m.BaseStatus
+		changedOKSample := img.okSample != img.m.BaseOKSample
 		changedVOC := a.version != img.m.BaseAnnotationVersion && a.data != nil
 		switch {
 		case changedVOC && a.err != "":
@@ -102,7 +104,10 @@ func (p *Package) Export() (ExportResult, error) {
 		if changedStatus {
 			res.StatusChanges++
 		}
-		if !changedStatus && !changedVOC {
+		if changedOKSample {
+			res.OKSampleChanges++
+		}
+		if !changedStatus && !changedOKSample && !changedVOC {
 			res.Unchanged++
 		}
 		res.Counts.count(img)
@@ -174,9 +179,9 @@ func resultsReadme(m *reviewfile.Manifest, res ExportResult, exportedAt time.Tim
 	line("")
 	line("审图任务：#%d %s", m.Review.ID, m.Review.Name)
 	line("导出时间：%s（UTC）", exportedAt.Format("2006-01-02 15:04:05"))
-	line("图片：%d 张（待审核 %d、已审核 %d、需加样 %d）", res.Images, res.Counts.Pending, res.Counts.Approved,
-		res.Counts.NeedsSample)
-	line("本地修改：%d 张图片的审核状态，%d 个标注文件", res.StatusChanges, res.AnnotationChanges)
+	line("图片：%d 张（待审核 %d、已审核 %d、需加样 %d、人工 OK 正样本 %d）", res.Images, res.Counts.Pending, res.Counts.Approved,
+		res.Counts.NeedsSample, res.Counts.OKSample)
+	line("本地修改：%d 张图片的审核状态，%d 张图片的 OK 正样本标记，%d 个标注文件", res.StatusChanges, res.OKSampleChanges, res.AnnotationChanges)
 	line("")
 	line("这个压缩包是本地审图程序导出的审图结果。请回到平台上这个审图任务的页面，点“上传审图结果”，")
 	line("选择这个压缩包（不用解压）。平台读取后才会更新图片的审核状态和审图标注。")

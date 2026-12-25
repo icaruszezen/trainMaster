@@ -88,6 +88,14 @@ describe("summaries", () => {
       "3 张图片改了审核状态，1 张图片改了标注；36 张没有修改。"
     )
     expect(
+      exportSummary({
+        ...result,
+        status_changes: 0,
+        ok_sample_changes: 2,
+        annotation_changes: 0,
+      })
+    ).toBe("2 张图片改了 OK 正样本标记；36 张没有修改。")
+    expect(
       exportSummary({ ...result, status_changes: 0, annotation_changes: 0 })
     ).toContain("没有任何修改")
   })

@@ -26,6 +26,7 @@ const (
 	FilterWith     = "with"    // boxes
 	FilterWithout  = "without" // boxes
 	FilterFailed   = "failed"  // inference
+	FilterOKSample = "ok"      // manual OK sample
 
 	SortPosition = "position"
 	SortRiskDesc = "risk_desc"
@@ -48,6 +49,7 @@ type ImageQuery struct {
 	Edited    string // edited or unedited
 	Boxes     string // with or without (boxes of the review annotation)
 	Inference string // failed
+	OKSample  string // ok
 	AIBucket  string // all, p0_leak, p1_suspect, p2_yolo_fp, p2_yolo_ok, p3_ok
 	Sort      string // position (default) or risk_desc
 }
@@ -73,6 +75,11 @@ func (q ImageQuery) validate() error {
 	case "", FilterAll, FilterFailed:
 	default:
 		return bad("inference 参数只能是 all 或 failed")
+	}
+	switch q.OKSample {
+	case "", FilterAll, FilterOKSample:
+	default:
+		return bad("ok_sample 参数只能是 all 或 ok")
 	}
 	if q.AIBucket != "" && q.AIBucket != FilterAll && !reviewfile.ValidAIBucket(q.AIBucket) {
 		return bad("ai_bucket 参数无效，可选值：all、p0_leak、p1_suspect、p2_yolo_fp、p2_yolo_ok、p3_ok")
@@ -121,6 +128,9 @@ func imageFilter(reviewID int64, q ImageQuery, args *sqlArgs) string {
 	}
 	if q.Inference == FilterFailed {
 		where += " AND ri.inference_error <> ''"
+	}
+	if q.OKSample == FilterOKSample {
+		where += " AND ri.ok_sample"
 	}
 	if q.AIBucket != "" && q.AIBucket != FilterAll {
 		where += " AND ri.ai_bucket = " + args.add(q.AIBucket)
@@ -424,7 +434,12 @@ func (s *Service) SaveAnnotation(ctx context.Context, reviewID, imageID int64, i
 		if err != nil {
 			return imageChange{}, err
 		}
-		return imageChange{objects: objects, setObjects: true}, nil
+		ch := imageChange{objects: objects, setObjects: true}
+		if len(objects) > 0 && r.OKSample {
+			f := false
+			ch.okSample = &f
+		}
+		return ch, nil
 	})
 }
 
@@ -436,6 +451,30 @@ func (s *Service) SetStatus(ctx context.Context, reviewID, imageID int64, status
 	}
 	return s.changeImage(ctx, reviewID, imageID, func(imageRow, annotationFile) (imageChange, error) {
 		return imageChange{status: status}, nil
+	})
+}
+
+// SetOKSample marks or unmarks an image as a manually reviewed OK positive sample.
+// Only images with no annotation boxes can be marked as OK. Marking a pending
+// image as OK atomically transitions its review status to approved; images
+// already marked approved or needs_sample keep their status. Unmarking OK
+// leaves the review status unchanged.
+func (s *Service) SetOKSample(ctx context.Context, reviewID, imageID int64, okSample bool) (ImageDetail, error) {
+	return s.changeImage(ctx, reviewID, imageID, func(r imageRow, a annotationFile) (imageChange, error) {
+		if okSample {
+			if a.err != "" {
+				return imageChange{}, &Error{Kind: ErrInvalid, Message: "审图标注文件无法读取，无法标为 OK 正样本"}
+			}
+			if len(a.file.Objects) > 0 {
+				return imageChange{}, &Error{Kind: ErrInvalid, Message: "该图片当前存在标注框，请先清空框（Shift+C）后再标为 OK 正样本"}
+			}
+		}
+		v := okSample
+		ch := imageChange{okSample: &v}
+		if okSample && r.Status == reviewfile.StatusPending {
+			ch.status = reviewfile.StatusApproved
+		}
+		return ch, nil
 	})
 }
 
@@ -461,6 +500,7 @@ type imageChange struct {
 	objects    []dataset.AnnotationObject // the new annotation, if setObjects
 	setObjects bool
 	status     string // the new status; "" keeps it
+	okSample   *bool  // the new manual OK sample flag; nil keeps it
 	// The package whose uploaded results make the change ("" none): noted
 	// with the revision it makes (see imageRow.continues).
 	uploadPackageID string
@@ -468,10 +508,10 @@ type imageChange struct {
 
 // changed tells which kinds of change applyChange made.
 type changed struct {
-	status, annotation bool
+	status, annotation, okSample bool
 }
 
-func (c changed) any() bool { return c.status || c.annotation }
+func (c changed) any() bool { return c.status || c.annotation || c.okSample }
 
 // changeImage changes a review image under its lock (see changeImageRow)
 // and returns the image as changed.
@@ -597,11 +637,15 @@ func (s *Service) applyChange(ctx context.Context, tx pgx.Tx, root *os.Root, row
 		sets = append(sets, "status = "+args.add(ch.status), "reviewed_at = "+reviewed)
 		what.status = true
 	}
+	if ch.okSample != nil && *ch.okSample != row.OKSample {
+		sets = append(sets, "ok_sample = "+args.add(*ch.okSample))
+		what.okSample = true
+	}
 	if !what.any() {
 		return nil, changed{}, nil
 	}
 	changes := 0 // one revision per kind of change
-	for _, c := range []bool{what.status, what.annotation} {
+	for _, c := range []bool{what.status, what.annotation, what.okSample} {
 		if c {
 			changes++
 		}
@@ -611,8 +655,8 @@ func (s *Service) applyChange(ctx context.Context, tx pgx.Tx, root *os.Root, row
 		sets = append(sets, "upload_package_id = "+args.add(ch.uploadPackageID), "upload_revision = revision + "+changesArg)
 	}
 	q := "UPDATE review_images SET " + strings.Join(sets, ", ") + ", revision = revision + " + changesArg +
-		", updated_at = now() WHERE id = " + args.add(row.ID) + " RETURNING revision, status, reviewed_at"
-	if err := tx.QueryRow(ctx, q, args...).Scan(&row.Revision, &row.Status, &row.ReviewedAt); err != nil {
+		", updated_at = now() WHERE id = " + args.add(row.ID) + " RETURNING revision, status, reviewed_at, ok_sample"
+	if err := tx.QueryRow(ctx, q, args...).Scan(&row.Revision, &row.Status, &row.ReviewedAt, &row.OKSample); err != nil {
 		if restore != nil {
 			restore()
 		}

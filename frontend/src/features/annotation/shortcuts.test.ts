@@ -229,7 +229,7 @@ describe("commandForKey in the review editor", () => {
     review: true,
   }
 
-  it("marks the review status with S, X and U", () => {
+  it("marks the review status with S, X, U and toggles OK sample with C", () => {
     expect(commandForKey(key("KeyS"), review)).toEqual({
       type: "review",
       status: "approved",
@@ -242,6 +242,9 @@ describe("commandForKey in the review editor", () => {
       type: "review",
       status: "pending",
     })
+    expect(commandForKey(key("KeyC"), review)).toEqual({
+      type: "reviewOKSample",
+    })
     // Also with a box selected, and on any layout (the physical key).
     expect(
       commandForKey(
@@ -249,10 +252,16 @@ describe("commandForKey in the review editor", () => {
         { ...review, hasSelection: true }
       )
     ).toEqual({ type: "review", status: "approved" })
+    expect(
+      commandForKey(
+        { ...key("KeyC"), key: "с" },
+        { ...review, hasSelection: true }
+      )
+    ).toEqual({ type: "reviewOKSample" })
   })
 
-  it("leaves S, X and U unbound when annotating", () => {
-    for (const code of ["KeyS", "KeyX", "KeyU"]) {
+  it("leaves S, X, U and C unbound when annotating", () => {
+    for (const code of ["KeyS", "KeyX", "KeyU", "KeyC"]) {
       expect(commandForKey(key(code), pc), code).toBeNull()
     }
   })
@@ -295,6 +304,9 @@ describe("commandForKey in the review editor", () => {
     })
     expect(commandForKey(key("KeyC", { shiftKey: true }), review)).toEqual({
       type: "clearAll",
+    })
+    expect(commandForKey(key("KeyC", { ctrlKey: true }), review)).toEqual({
+      type: "copy",
     })
   })
 })

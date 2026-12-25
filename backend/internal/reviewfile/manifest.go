@@ -133,7 +133,9 @@ type ManifestImage struct {
 	BaseStatus            string            `json:"base_status"`
 	BaseRevision          int               `json:"base_revision"`
 	BaseAnnotationVersion string            `json:"base_annotation_version"` // of the packaged VOC file ("" none)
+	BaseOKSample          bool              `json:"base_ok_sample,omitempty"`
 	Status                string            `json:"status"`
+	OKSample              bool              `json:"ok_sample,omitempty"`
 	ReviewedAt            *time.Time        `json:"reviewed_at"`
 	Edited                bool              `json:"edited"`
 	AIBucket              string            `json:"ai_bucket,omitempty"`

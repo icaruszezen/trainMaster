@@ -56,6 +56,7 @@ type image struct {
 	datasetName string
 
 	status     string
+	okSample   bool
 	reviewedAt *time.Time
 
 	width, height *int // from the manifest, or read from the file when it gives none
@@ -165,16 +166,19 @@ func (img *image) revision() int {
 	if img.status != img.m.BaseStatus {
 		r++
 	}
+	if img.okSample != img.m.BaseOKSample {
+		r++
+	}
 	if img.annotationVersion != img.m.BaseAnnotationVersion {
 		r++
 	}
 	return r
 }
 
-// statusChanged reports whether the status (or the time it was set)
-// differs from the package: what review-progress.json keeps.
+// statusChanged reports whether the status, ok_sample flag (or the time it
+// was set) differs from the package: what review-progress.json keeps.
 func (img *image) statusChanged() bool {
-	return img.status != img.m.BaseStatus || !sameTime(img.reviewedAt, img.m.ReviewedAt)
+	return img.status != img.m.BaseStatus || img.okSample != img.m.BaseOKSample || !sameTime(img.reviewedAt, img.m.ReviewedAt)
 }
 
 func sameTime(a, b *time.Time) bool {
@@ -284,7 +288,7 @@ func loadFromRoot(ctx context.Context, root *os.Root, dir string, o loadOptions)
 		img := &image{
 			m: mi, position: i, fileName: path.Base(mi.SourcePath), lowerPath: strings.ToLower(mi.SourcePath),
 			datasetName: p.datasets[mi.DatasetID].Name,
-			status:      mi.BaseStatus, reviewedAt: mi.ReviewedAt, width: mi.Width, height: mi.Height,
+			status:      mi.BaseStatus, okSample: mi.BaseOKSample, reviewedAt: mi.ReviewedAt, width: mi.Width, height: mi.Height,
 		}
 		p.images[i], p.byID[mi.ID] = img, img
 	}
@@ -296,6 +300,9 @@ func loadFromRoot(ctx context.Context, root *os.Root, dir string, o loadOptions)
 		for _, e := range progress.Images {
 			if img := p.byID[e.ID]; img != nil && reviewfile.ValidStatus(e.Status) {
 				img.status, img.reviewedAt = e.Status, utcPtr(e.ReviewedAt)
+				if e.OKSample != nil {
+					img.okSample = *e.OKSample
+				}
 			}
 		}
 		p.lastExport = progress.LastExport
@@ -430,6 +437,7 @@ type ImageQuery struct {
 	Edited    string // edited or unedited
 	Boxes     string // with or without
 	Inference string // failed
+	OKSample  string // ok
 	AIBucket  string // all, p0_leak, p1_suspect, p2_yolo_fp, p2_yolo_ok, p3_ok
 	Sort      string // position or risk_desc
 }
@@ -443,6 +451,7 @@ const (
 	filterWith     = "with"
 	filterWithout  = "without"
 	filterFailed   = "failed"
+	filterOKSample = "ok"
 
 	sortPosition = "position"
 	sortRiskDesc = "risk_desc"
@@ -477,6 +486,7 @@ func (q ImageQuery) matcher() func(img *image) bool {
 			q.Boxes == filterWith && img.objectCount == 0,
 			q.Boxes == filterWithout && img.objectCount > 0,
 			q.Inference == filterFailed && img.m.InferenceError == "",
+			q.OKSample == filterOKSample && !img.okSample,
 			q.AIBucket != "" && q.AIBucket != filterAll && img.m.AIBucket != q.AIBucket:
 			return false
 		}
@@ -493,7 +503,7 @@ func (p *Package) toImage(img *image) Image {
 		Path: m.SourcePath, FileName: img.fileName, PackagePath: m.Path, AnnotationPath: m.Annotation,
 		Width: img.width, Height: img.height, ImageVersion: img.imageVersion, Inferred: true,
 		InferenceError: m.InferenceError, ObjectCount: img.objectCount, Labels: nonNil(img.labels),
-		PredictionCount: predictions, Edited: img.edited, Status: img.status, Revision: img.revision(),
+		PredictionCount: predictions, Edited: img.edited, Status: img.status, OKSample: img.okSample, Revision: img.revision(),
 		ReviewedAt: img.reviewedAt, AnnotationVersion: img.annotationVersion,
 		AIBucket: m.AIBucket, AIRiskScore: m.AIRiskScore,
 	}
@@ -520,6 +530,9 @@ func (c *Counts) count(img *image) {
 		c.Approved++
 	case reviewfile.StatusNeedsSample:
 		c.NeedsSample++
+	}
+	if img.okSample {
+		c.OKSample++
 	}
 	if img.edited {
 		c.Edited++
@@ -770,6 +783,58 @@ func (p *Package) SaveAnnotation(id int64, in SaveInput) (ImageDetail, error) {
 		a = annotationFile{data: data, version: v, file: dataset.VOCFile{Objects: objects}}
 	}
 	img.setAnnotation(a)
+	if len(a.file.Objects) > 0 && img.okSample {
+		oldOK := img.okSample
+		img.okSample = false
+		if err := p.writeProgress(root); err != nil {
+			img.okSample = oldOK
+			return ImageDetail{}, err
+		}
+	}
+	return p.detail(img, a.file.Objects), nil
+}
+
+// SetOKSample marks or unmarks an image as a manually reviewed OK positive
+// sample. Only images with no annotation boxes may be marked OK. Marking a
+// pending image as OK atomically sets its status to approved; images already
+// approved or needs_sample keep their status. Unmarking OK leaves status
+// unchanged.
+func (p *Package) SetOKSample(id int64, okSample bool) (ImageDetail, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	root, err := p.openRoot()
+	if err != nil {
+		return ImageDetail{}, err
+	}
+	img := p.byID[id]
+	if img == nil {
+		return ImageDetail{}, errImageMissing
+	}
+	a := readAnnotationIn(root, img.m.Annotation)
+	img.setAnnotation(a)
+	if okSample {
+		if a.err != "" {
+			return ImageDetail{}, &Error{Kind: ErrInvalid, Message: "审图标注文件无法读取，无法标为 OK 正样本"}
+		}
+		if len(a.file.Objects) > 0 {
+			return ImageDetail{}, &Error{Kind: ErrInvalid, Message: "该图片当前存在标注框，请先清空框（Shift+C）后再标为 OK 正样本"}
+		}
+	}
+	nextStatus := img.status
+	nextTime := img.reviewedAt
+	if okSample && img.status == reviewfile.StatusPending {
+		nextStatus = reviewfile.StatusApproved
+		t := p.now().UTC().Truncate(time.Microsecond)
+		nextTime = &t
+	}
+	if img.okSample != okSample || img.status != nextStatus {
+		oldOK, oldStatus, oldTime := img.okSample, img.status, img.reviewedAt
+		img.okSample, img.status, img.reviewedAt = okSample, nextStatus, nextTime
+		if err := p.writeProgress(root); err != nil {
+			img.okSample, img.status, img.reviewedAt = oldOK, oldStatus, oldTime
+			return ImageDetail{}, err
+		}
+	}
 	return p.detail(img, a.file.Objects), nil
 }
 
@@ -957,6 +1022,7 @@ type progressFile struct {
 type progressImage struct {
 	ID         int64      `json:"id"`
 	Status     string     `json:"status"`
+	OKSample   *bool      `json:"ok_sample,omitempty"`
 	ReviewedAt *time.Time `json:"reviewed_at"`
 }
 
@@ -996,7 +1062,8 @@ func (p *Package) writeProgress(root *os.Root) error {
 	}
 	for _, img := range p.images {
 		if img.statusChanged() {
-			pf.Images = append(pf.Images, progressImage{ID: img.m.ID, Status: img.status, ReviewedAt: img.reviewedAt})
+			ok := img.okSample
+			pf.Images = append(pf.Images, progressImage{ID: img.m.ID, Status: img.status, OKSample: &ok, ReviewedAt: img.reviewedAt})
 		}
 	}
 	data, err := json.MarshalIndent(&pf, "", "  ")

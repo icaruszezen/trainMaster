@@ -89,12 +89,20 @@ export function progressSummary(counts: ReviewCounts) {
 
 /** 导出的审图结果中有哪些修改。 */
 export function exportSummary(result: ExportResult) {
-  if (result.status_changes === 0 && result.annotation_changes === 0) {
+  const okChanges = result.ok_sample_changes ?? 0
+  if (
+    result.status_changes === 0 &&
+    okChanges === 0 &&
+    result.annotation_changes === 0
+  ) {
     return "没有任何修改：上传后平台上的审图任务不会变化。"
   }
   const parts: string[] = []
   if (result.status_changes > 0) {
     parts.push(`${formatNumber(result.status_changes)} 张图片改了审核状态`)
+  }
+  if (okChanges > 0) {
+    parts.push(`${formatNumber(okChanges)} 张图片改了 OK 正样本标记`)
   }
   if (result.annotation_changes > 0) {
     parts.push(`${formatNumber(result.annotation_changes)} 张图片改了标注`)

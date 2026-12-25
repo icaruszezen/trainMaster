@@ -307,6 +307,7 @@ type packageDataset struct {
 type packedImage struct {
 	revision     int
 	status       string
+	okSample     bool
 	reviewedAt   *time.Time
 	edited       bool
 	version      string // of the packed VOC file, "" without one
@@ -449,7 +450,7 @@ func (p *Package) writeImages(ctx context.Context, zw *zip.Writer) (map[int64]*p
 		var args sqlArgs
 		where := selectionFilter(p.req.reviewID, p.req.datasetIDs, p.req.statuses, p.req.aiBuckets, &args)
 		rows, err := p.s.db.Query(ctx, `SELECT ri.id, ri.dataset_id, ri.position, ri.rel_path, ri.package_path,
-				ri.annotation_path, ri.revision, ri.status, ri.reviewed_at, ri.edited,
+				ri.annotation_path, ri.revision, ri.status, ri.ok_sample, ri.reviewed_at, ri.edited,
 				ri.ai_bucket, ri.ai_risk_score, ri.ai_metadata
 			FROM review_images ri WHERE `+where+" AND ri.position > "+args.add(last)+
 			" ORDER BY ri.position LIMIT "+args.add(packageBatch), args...)
@@ -466,7 +467,7 @@ func (p *Package) writeImages(ctx context.Context, zw *zip.Writer) (map[int64]*p
 		batch, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 			var b row
 			err := r.Scan(&b.id, &b.datasetID, &b.position, &b.relPath, &b.packagePath, &b.annotations,
-				&b.state.revision, &b.state.status, &b.state.reviewedAt, &b.state.edited,
+				&b.state.revision, &b.state.status, &b.state.okSample, &b.state.reviewedAt, &b.state.edited,
 				&b.state.aiBucket, &b.state.aiRiskScore, &b.aiMetaRaw)
 			b.state.reviewedAt = utcPtr(b.state.reviewedAt)
 			return b, err
@@ -737,8 +738,8 @@ func (p *Package) writeManifest(ctx context.Context, zw *zip.Writer, packed map[
 				continue // not packed: missing, or not selected
 			}
 			img.HasAnnotation = st.version != ""
-			img.BaseStatus, img.BaseRevision, img.BaseAnnotationVersion = st.status, st.revision, st.version
-			img.Status, img.ReviewedAt, img.Edited = st.status, st.reviewedAt, st.edited
+			img.BaseStatus, img.BaseRevision, img.BaseAnnotationVersion, img.BaseOKSample = st.status, st.revision, st.version, st.okSample
+			img.Status, img.OKSample, img.ReviewedAt, img.Edited = st.status, st.okSample, st.reviewedAt, st.edited
 			img.AIBucket = st.aiBucket
 			img.AIRiskScore = st.aiRiskScore
 			img.AIMetadata = st.aiMetadata

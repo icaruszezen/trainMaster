@@ -50,6 +50,7 @@ func (s *Server) routes() http.Handler {
 			r.Get("/images/{imageID}/neighbors", s.getNeighbors)
 			r.Put("/images/{imageID}/annotation", s.saveAnnotation)
 			r.Put("/images/{imageID}/status", s.setStatus)
+			r.Put("/images/{imageID}/ok-sample", s.setOKSample)
 			r.Post("/batch-status", s.batchSetStatus)
 			r.Get("/ai-assets/{kind}/{file}", s.serveAIAsset)
 			r.Get("/images/{imageID}/file", s.serveImage)
@@ -258,6 +259,9 @@ func imageFilters(w http.ResponseWriter, r *http.Request) (ImageQuery, bool) {
 	if q.Inference, ok = enumParam(w, r, "inference", filterAll, filterFailed); !ok {
 		return q, false
 	}
+	if q.OKSample, ok = enumParam(w, r, "ok_sample", filterAll, filterOKSample); !ok {
+		return q, false
+	}
 	if q.AIBucket, ok = enumParam(w, r, "ai_bucket", filterAll,
 		reviewfile.AIBucketP0Leak, reviewfile.AIBucketP1Suspect,
 		reviewfile.AIBucketP2YoloFP, reviewfile.AIBucketP2YoloOK, reviewfile.AIBucketP3OK); !ok {
@@ -386,6 +390,30 @@ func (s *Server) setStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d, err := p.SetStatus(id, req.Status)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *Server) setOKSample(w http.ResponseWriter, r *http.Request) {
+	id, ok := imageID(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		OKSample bool `json:"ok_sample"`
+	}
+	if !decodeJSON(w, r, &req, maxJSONBody) {
+		return
+	}
+	p, err := s.currentFor(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	d, err := p.SetOKSample(id, req.OKSample)
 	if err != nil {
 		s.fail(w, r, err)
 		return

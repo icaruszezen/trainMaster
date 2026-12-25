@@ -366,3 +366,185 @@ func TestIntegrationOKPoolLifecycle(t *testing.T) {
 		t.Fatalf("EnsureUploadDataset #2: (%+v, %v)", ref2, err)
 	}
 }
+
+func TestIntegrationOKPoolManualOKImport(t *testing.T) {
+	db := dbtest.New(t)
+	st, err := storage.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.DiscardHandler)
+	dsSvc := dataset.NewService(dataset.Options{DB: db.Pool, Storage: st, Logger: log})
+	projSvc := project.NewService(project.Options{DB: db.Pool, Logger: log})
+	svc := NewService(Options{
+		DB:       db.Pool,
+		Storage:  st,
+		Datasets: dsSvc,
+		Projects: projSvc,
+		Logger:   log,
+	})
+	ctx := context.Background()
+
+	ds, err := dsSvc.CreateDataset(ctx, dataset.CreateDatasetInput{Name: "人工OK导入测试集"})
+	if err != nil {
+		t.Fatalf("CreateDataset: %v", err)
+	}
+	proj, err := projSvc.CreateProject(ctx, project.CreateProjectInput{
+		Name:       "人工OK测试项目",
+		DatasetIDs: []int64{ds.ID},
+	})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	// Seed 6 images all in camera_11_train so we can also test MaxPerDomain=1 does NOT truncate manual OK.
+	rels := []string{
+		"batch1/camera_11_train/img_0_manual_r1.jpg",     // 0: manual OK in r1 only
+		"batch1/camera_11_train/img_1_manual_r2.jpg",     // 1: manual OK in r2 only
+		"batch1/camera_11_train/img_2_staging_to_ok.jpg", // 2: pre-existing in staging, marked manual OK in r1
+		"batch1/camera_11_train/img_3_rejected_ok.jpg",   // 3: pre-existing in rejected, marked manual OK in r1 (must stay rejected)
+		"batch1/camera_11_train/img_4_p3_both.jpg",       // 4: p3_ok in r1 & r2 (NOT manual OK)
+		"batch1/camera_11_train/img_5_overlap.jpg",       // 5: BOTH manual OK (r1) AND p3_ok (r1 & r2)
+	}
+	now := time.Now().UTC()
+	var imgIDs []int64
+	for _, rel := range rels {
+		var id int64
+		if err := db.Pool.QueryRow(ctx, `INSERT INTO dataset_images
+			(dataset_id, rel_path, size_bytes, mod_time, width, height, annotation_state, sort_key)
+			VALUES ($1, $2, 512, $3, 640, 480, 'none', $4) RETURNING id`,
+			ds.ID, rel, now, dataset.ImageSortKey(rel)).Scan(&id); err != nil {
+			t.Fatalf("seed image %s: %v", rel, err)
+		}
+		imgIDs = append(imgIDs, id)
+	}
+	_, _ = db.Pool.Exec(ctx, `UPDATE datasets SET image_count = $2 WHERE id = $1`, ds.ID, len(rels))
+
+	var r1ID, r2ID int64
+	if err := db.Pool.QueryRow(ctx, `INSERT INTO reviews (name, project_id, model_ref, options, status, source_kind)
+		VALUES ('Model Review 1', $1, '{}', '{}', 'ready', 'model') RETURNING id`, proj.ID).Scan(&r1ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Pool.QueryRow(ctx, `INSERT INTO reviews (name, project_id, model_ref, options, status, source_kind)
+		VALUES ('Prelabel Review 2', $1, '{}', '{}', 'ready', 'prelabel') RETURNING id`, proj.ID).Scan(&r2ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, rid := range []int64{r1ID, r2ID} {
+		if _, err := db.Pool.Exec(ctx, `INSERT INTO review_datasets (review_id, dataset_id, position, folder, dataset_name)
+			VALUES ($1, $2, 0, 'ds1', $3)`, rid, ds.ID, ds.Name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pos := map[int64]int{}
+	addRevImg := func(rid int64, idx int, okSample bool, bucket string) {
+		p := pos[rid]
+		pos[rid] = p + 1
+		rel := rels[idx]
+		meta := "{}"
+		if bucket != "" {
+			meta = fmt.Sprintf(`{"triage_bucket":%q}`, bucket)
+		}
+		if _, err := db.Pool.Exec(ctx, `INSERT INTO review_images
+			(review_id, dataset_id, image_id, position, rel_path, file_name, package_path, annotation_path, image_version, status, ok_sample, ai_metadata)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'v1', 'approved', $9, $10::jsonb)`,
+			rid, ds.ID, imgIDs[idx], p, rel, path.Base(rel), "ds1/"+rel, fmt.Sprintf("ds1/a_%d.xml", p), okSample, meta); err != nil {
+			t.Fatalf("seed review_image: %v", err)
+		}
+	}
+	addRevImg(r1ID, 0, true, "")
+	addRevImg(r2ID, 1, true, "")
+	addRevImg(r1ID, 2, true, "p3_ok")
+	addRevImg(r1ID, 3, true, "")
+	addRevImg(r1ID, 4, false, "p3_ok")
+	addRevImg(r2ID, 4, false, "p3_ok")
+	addRevImg(r1ID, 5, true, "p3_ok")
+	addRevImg(r2ID, 5, false, "p3_ok")
+
+	pools, err := svc.ListPools(ctx, proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := pools[0]
+
+	// 1. ListImportSources reports accurate manual_ok_count.
+	sources, err := svc.ListImportSources(ctx, proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manualByID := map[int64]int{}
+	for _, rv := range sources.Reviews {
+		manualByID[rv.ID] = rv.ManualOKCount
+	}
+	if manualByID[r1ID] != 4 || manualByID[r2ID] != 1 {
+		t.Fatalf("unexpected manual_ok_count: %+v", manualByID)
+	}
+
+	// 2. Empty sources (neither IncludeManualOK nor TriageBuckets) must fail validation (no silent p3_ok fallback).
+	if _, err := svc.ImportFromReviews(ctx, proj.ID, pool.ID, ImportReviewInput{
+		ReviewIDs: []int64{r1ID},
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid when no source selected, got %v", err)
+	}
+
+	// 3. Pre-seed img 2 in staging and img 3 in rejected.
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO ok_pool_items (pool_id, dataset_id, image_id, domain_key, status, source_kind)
+		VALUES ($1, $2, $3, 'camera_11_train', 'staging', 'review_p3_ok'),
+		       ($1, $2, $4, 'camera_11_train', 'rejected', 'review_p3_ok')`,
+		pool.ID, ds.ID, imgIDs[2], imgIDs[3]); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Mixed import: IncludeManualOK=true + TriageBuckets=["p3_ok"], Consensus="intersection", MaxPerDomain=1, TargetStatus="staging".
+	// Expected:
+	// - Manual OK (union across r1 & r2, uncapped despite MaxPerDomain=1):
+	//     img 0 -> new verified (review_manual_ok)
+	//     img 1 -> new verified (review_manual_ok)
+	//     img 5 -> new verified (review_manual_ok)  [also in p3_ok intersection, handled as manual OK once!]
+	//     img 2 -> promoted from staging to verified (review_manual_ok)
+	//     img 3 -> skipped (remains rejected!)
+	// - AI p3_ok intersection (MaxPerDomain=1, TargetStatus=staging):
+	//     img 4 -> new staging (review_p3_ok)
+	res, err := svc.ImportFromReviews(ctx, proj.ID, pool.ID, ImportReviewInput{
+		ReviewIDs:       []int64{r1ID, r2ID},
+		IncludeManualOK: true,
+		Consensus:       "intersection",
+		TriageBuckets:   []string{"p3_ok"},
+		TargetStatus:    StatusStaging,
+		MaxPerDomain:    1,
+	})
+	if err != nil {
+		t.Fatalf("mixed ImportFromReviews: %v", err)
+	}
+	if res.Imported != 4 || res.PromotedExisting != 1 || res.SkippedExisting != 1 || res.TargetStatus != StatusVerified {
+		t.Fatalf("unexpected mixed import result: %+v", res)
+	}
+
+	// Verify DB statuses and source_kinds.
+	verified, err := svc.ListItems(ctx, proj.ID, pool.ID, ListItemsQuery{Status: StatusVerified})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verified.Total != 4 {
+		t.Fatalf("verified total = %d, want 4", verified.Total)
+	}
+	for _, it := range verified.Items {
+		if it.SourceKind != SourceReviewManualOK {
+			t.Fatalf("expected verified item %d source_kind=%q, got %q", it.ImageID, SourceReviewManualOK, it.SourceKind)
+		}
+	}
+	staging, err := svc.ListItems(ctx, proj.ID, pool.ID, ListItemsQuery{Status: StatusStaging})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staging.Total != 1 || staging.Items[0].ImageID != imgIDs[4] || staging.Items[0].SourceKind != SourceReviewP3OK {
+		t.Fatalf("unexpected staging items: %+v", staging.Items)
+	}
+	rejected, err := svc.ListItems(ctx, proj.ID, pool.ID, ListItemsQuery{Status: StatusRejected})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rejected.Total != 1 || rejected.Items[0].ImageID != imgIDs[3] {
+		t.Fatalf("expected img 3 to remain rejected, got %+v", rejected.Items)
+	}
+}

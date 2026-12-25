@@ -106,6 +106,7 @@ import {
 } from "@/features/reviews/api"
 import {
   markReviewImage,
+  markReviewImageOKSample,
   persistReviewAnnotation,
   saveReviewEditorAnnotation,
   savedReviewDetail,
@@ -393,6 +394,7 @@ function Editor({
   const [savedAt, setSavedAt] = useState<Date | null>(null)
   const [navigating, setNavigating] = useState(false)
   const [marking, setMarking] = useState<ReviewImageStatus | null>(null)
+  const [markingOK, setMarkingOK] = useState(false)
 
   // 对话框与面板。
   const [helpOpen, setHelpOpen] = useState(false)
@@ -1021,6 +1023,86 @@ function Editor({
     }
   }
 
+  /**
+   * 切换人工 OK 正样本标记（C 键 / 按钮）：仅无框图片允许标为 OK；若当前为待审核
+   * 则由服务端同事务联动标为已审核，开启“自动跳到下一张”时自动跳转；取消标记时
+   * 不改审核状态也不跳转。
+   */
+  const toggleOKSample = async () => {
+    const start = loadedRef.current
+    if (!current || !start || markingRef.current || navigating) {
+      return
+    }
+    if (markBlocked) {
+      toast.info(markBlocked)
+      return
+    }
+    const beforeOK = Boolean(latest?.ok_sample ?? current.ok_sample)
+    const nextOK = !beforeOK
+    if (nextOK) {
+      if (latest?.annotation_error) {
+        toast.error("审图标注文件无法读取，无法标为 OK 正样本")
+        return
+      }
+      if (doc.objects.length > 0) {
+        toast.info(
+          `当前图片有 ${formatNumber(doc.objects.length)} 个标注框，请先按 Shift+C 清空框后再标为 OK 正样本`,
+          { duration: 2200 }
+        )
+        return
+      }
+    }
+    markingRef.current = true
+    setMarkingOK(true)
+    try {
+      if (!(await flushWithNotice(saver, "标记"))) {
+        return
+      }
+      if (!isCurrent(start)) {
+        return
+      }
+      const beforeStatus = latest?.status ?? current.status
+      const updated = await markReviewImageOKSample(
+        queryClient,
+        source,
+        start.detail.id,
+        nextOK
+      )
+      if (!isCurrent(start)) {
+        return
+      }
+      if (!nextOK) {
+        toast("已取消 OK 正样本标记", { duration: 1200 })
+        return
+      }
+      const linkedApproved =
+        beforeStatus === "pending" && updated.status === "approved"
+      if (!autoAdvance) {
+        toast(
+          linkedApproved
+            ? "已标为 OK 正样本（并联动标为已审核）"
+            : "已标为 OK 正样本",
+          { duration: 1400 }
+        )
+        return
+      }
+      toast(
+        linkedApproved ? "已标为 OK 正样本（已审核）" : "已标为 OK 正样本",
+        { duration: 1000 }
+      )
+      await step(1, false, start.detail.id)
+    } catch (error) {
+      if (isCurrent(start)) {
+        toast.error("标记失败", {
+          description: error instanceof Error ? error.message : undefined,
+        })
+      }
+    } finally {
+      markingRef.current = false
+      setMarkingOK(false)
+    }
+  }
+
   // ---- 快捷键 ----
   const run = (command: Command): false | void => {
     const result = boxes.run(command)
@@ -1039,6 +1121,9 @@ function Editor({
         return
       case "review":
         void mark(command.status)
+        return
+      case "reviewOKSample":
+        void toggleOKSample()
         return
       case "help":
         setHelpOpen(true)
@@ -1083,6 +1168,8 @@ function Editor({
       ? carry.viewport
       : null
   const status = latest?.status ?? "pending"
+  const okSample = Boolean(latest?.ok_sample)
+  const hasBoxes = doc.objects.length > 0
   const canReset =
     editable &&
     latest !== null &&
@@ -1121,12 +1208,16 @@ function Editor({
         <ReviewStatusCard
           detail={{
             status,
+            ok_sample: okSample,
             reviewed_at: latest.reviewed_at,
             edited: latest.inferred && !sameBoxes(doc.objects, predictions),
           }}
           marking={marking}
+          markingOK={markingOK}
+          hasBoxes={hasBoxes}
           disabledReason={markBlocked}
           onMark={(value) => void mark(value)}
+          onToggleOKSample={() => void toggleOKSample()}
           autoAdvance={autoAdvance}
           onAutoAdvanceChange={setAutoAdvance}
         />
@@ -1323,9 +1414,13 @@ function Editor({
               <div className="min-w-0 flex-1">
                 <ReviewMarkButtons
                   status={status}
+                  okSample={okSample}
                   marking={marking}
+                  markingOK={markingOK}
+                  hasBoxes={hasBoxes}
                   disabledReason={markBlocked}
                   onMark={(value) => void mark(value)}
+                  onToggleOKSample={() => void toggleOKSample()}
                   compact
                 />
               </div>

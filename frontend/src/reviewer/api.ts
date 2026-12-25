@@ -114,6 +114,8 @@ export type ExportResult = ExportInfo & {
   images: number
   /** 审核状态与审图包中不同的图片。 */
   status_changes: number
+  /** OK 正样本标记与审图包中不同的图片。 */
+  ok_sample_changes?: number
   /** 导出的标注文件（标注改过的图片）。 */
   annotation_changes: number
   /** 改过但无法读取、没有导出的标注文件（它们的审核状态照常导出）。 */

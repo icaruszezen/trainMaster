@@ -22,6 +22,7 @@ const (
 	SourceDatasetSubfolder = "dataset_subfolder"
 	SourceReviewP3OK       = "review_p3_ok"
 	SourceReviewP2FP       = "review_p2_fp"
+	SourceReviewManualOK   = "review_manual_ok"
 	SourceUnlabeledScreen  = "unlabeled_screen"
 	SourceOther            = "other"
 )
@@ -281,20 +282,22 @@ type UploadDatasetRef struct {
 }
 
 type ImportReviewInput struct {
-	ReviewIDs      []int64  `json:"review_ids"`
-	Consensus      string   `json:"consensus"`      // "intersection" | "union"
-	TriageBuckets  []string `json:"triage_buckets"` // e.g. ["p3_ok", "p2_yolo_fp"]
-	TargetStatus   string   `json:"target_status"`  // defaults to "staging"
-	DomainOverride string   `json:"domain_override"`
-	MaxPerDomain   int      `json:"max_per_domain"`
+	ReviewIDs       []int64  `json:"review_ids"`
+	IncludeManualOK bool     `json:"include_manual_ok"`
+	Consensus       string   `json:"consensus"`      // "intersection" | "union" (AI triage buckets only)
+	TriageBuckets   []string `json:"triage_buckets"` // e.g. ["p3_ok", "p2_yolo_fp"]
+	TargetStatus    string   `json:"target_status"`  // defaults to "verified" for manual-only, else "staging"
+	DomainOverride  string   `json:"domain_override"`
+	MaxPerDomain    int      `json:"max_per_domain"` // AI triage buckets only
 }
 
 type ImportResult struct {
-	Imported        int            `json:"imported"`
-	SkippedExisting int            `json:"skipped_existing"`
-	Matched         int            `json:"matched"`
-	TargetStatus    string         `json:"target_status"`
-	DomainCounts    map[string]int `json:"domain_counts"`
+	Imported         int            `json:"imported"`
+	PromotedExisting int            `json:"promoted_existing"`
+	SkippedExisting  int            `json:"skipped_existing"`
+	Matched          int            `json:"matched"`
+	TargetStatus     string         `json:"target_status"`
+	DomainCounts     map[string]int `json:"domain_counts"`
 }
 
 type BatchActionInput struct {
@@ -356,15 +359,16 @@ type FolderInfo struct {
 	EmptyCount int    `json:"empty_count"`
 }
 
-// ImportSourceReview summarizes one ready review (and its triage bucket counts) as an OK import candidate.
+// ImportSourceReview summarizes one ready review (manual OK count + triage bucket counts) as an OK import candidate.
 type ImportSourceReview struct {
-	ID         int64     `json:"id"`
-	Name       string    `json:"name"`
-	SourceKind string    `json:"source_kind"`
-	TotalCount int       `json:"total_count"`
-	P3OKCount  int       `json:"p3_ok_count"`
-	P2FPCount  int       `json:"p2_yolo_fp_count"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID            int64     `json:"id"`
+	Name          string    `json:"name"`
+	SourceKind    string    `json:"source_kind"`
+	TotalCount    int       `json:"total_count"`
+	ManualOKCount int       `json:"manual_ok_count"`
+	P3OKCount     int       `json:"p3_ok_count"`
+	P2FPCount     int       `json:"p2_yolo_fp_count"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 type ImportSources struct {

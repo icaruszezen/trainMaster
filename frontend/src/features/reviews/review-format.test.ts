@@ -383,13 +383,16 @@ describe("uploads and merges", () => {
         images: 30,
         applied: 5,
         status_changes: 5,
+        ok_sample_changes: 2,
         annotation_changes: 1,
         unchanged: 24,
         conflicts: 1,
         invalid: 0,
         unknown: 0,
       })
-    ).toBe("应用 5 张（审核状态 5、标注 1），没有变化 24 张，冲突 1 张")
+    ).toBe(
+      "应用 5 张（审核状态 5、OK 正样本 2、标注 1），没有变化 24 张，冲突 1 张"
+    )
     expect(
       uploadSummaryText({
         images: 3,

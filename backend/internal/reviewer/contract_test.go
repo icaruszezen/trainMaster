@@ -96,9 +96,9 @@ func TestJSONMatchesPlatform(t *testing.T) {
 	}
 	// The filters and page sizes are the platform's.
 	local := []any{filterAll, filterReviewed, filterEdited, filterUnedited, filterWith, filterWithout, filterFailed,
-		defaultImageLimit, maxImageLimit}
+		filterOKSample, defaultImageLimit, maxImageLimit}
 	platform := []any{review.FilterAll, review.FilterReviewed, review.FilterEdited, review.FilterUnedited, review.FilterWith,
-		review.FilterWithout, review.FilterFailed, review.DefaultImageLimit, review.MaxImageLimit}
+		review.FilterWithout, review.FilterFailed, review.FilterOKSample, review.DefaultImageLimit, review.MaxImageLimit}
 	if !slices.Equal(local, platform) {
 		t.Errorf("filters %v, the platform's %v", local, platform)
 	}

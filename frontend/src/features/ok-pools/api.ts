@@ -20,6 +20,7 @@ export type OKSourceKind =
   | "dataset_subfolder"
   | "review_p3_ok"
   | "review_p2_fp"
+  | "review_manual_ok"
   | "unlabeled_screen"
   | "other"
 
@@ -175,6 +176,7 @@ export type OKImportSourceReview = {
   name: string
   source_kind: string
   total_count: number
+  manual_ok_count: number
   p3_ok_count: number
   p2_yolo_fp_count: number
   created_at: string
@@ -187,6 +189,7 @@ export type OKImportSources = {
 
 export type OKImportResult = {
   imported: number
+  promoted_existing?: number
   skipped_existing: number
   matched: number
   target_status: OKPoolItemStatus
@@ -413,8 +416,9 @@ export function importOKFromReviews(
   poolId: number,
   body: {
     review_ids: number[]
+    include_manual_ok?: boolean
     consensus?: "intersection" | "union"
-    triage_buckets: string[]
+    triage_buckets?: string[]
     target_status?: "staging" | "verified"
     domain_override?: string
     max_per_domain?: number

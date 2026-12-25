@@ -82,6 +82,8 @@ export type ReviewCounts = {
   pending: number
   approved: number
   needs_sample: number
+  /** 人工标记为 OK 正样本的图片数。 */
+  ok_sample?: number
   /** 审图标注与模型的识别结果不同。 */
   edited: number
   /** 合并过到数据集（进了某个审图版本）。 */
@@ -117,6 +119,7 @@ export type ReviewUploadSummary = {
   images: number
   applied: number
   status_changes: number
+  ok_sample_changes?: number
   annotation_changes: number
   unchanged: number
   conflicts: number
@@ -372,7 +375,9 @@ export type ReviewImage = {
   /** 审图标注与模型的识别结果不同。 */
   edited: boolean
   status: ReviewImageStatus
-  /** 每次保存标注或修改审核状态加 1。 */
+  /** 是否由人工标记为 OK 正样本（与审核状态解耦）。 */
+  ok_sample?: boolean
+  /** 每次保存标注、修改审核状态或切换 OK 正样本标记加 1。 */
   revision: number
   /** 最后一次标为已审核 / 需加样的时间，待审核时为 null。 */
   reviewed_at: string | null
@@ -486,6 +491,8 @@ export type ReviewImageFilters = {
   edited: "all" | "edited" | "unedited"
   boxes: "all" | "with" | "without"
   inference: "all" | "failed"
+  /** 仅查看人工标记的 OK 正样本；省略或 `"all"` 为全部。 */
+  okSample?: "all" | "ok"
   /** AI 漏检分桶筛选；省略或 `"all"` 为全部。 */
   aiBucket?: "all" | ReviewAIBucket
   /** 排序方式；省略或 `"position"` 为默认顺序，`"risk_desc"` 为按风险分降序。 */
@@ -514,6 +521,9 @@ export function reviewImageFilterParams(
   if (filters.edited !== "all") params.edited = filters.edited
   if (filters.boxes !== "all") params.boxes = filters.boxes
   if (filters.inference !== "all") params.inference = filters.inference
+  if (filters.okSample && filters.okSample !== "all") {
+    params.ok_sample = filters.okSample
+  }
   if (filters.aiBucket && filters.aiBucket !== "all") {
     params.ai_bucket = filters.aiBucket
   }
@@ -792,6 +802,20 @@ export function setReviewImageStatus(
     "PUT",
     `${source.base}/images/${imageId}/status`,
     { status },
+    withSourceHeaders(source)
+  )
+}
+
+/** 标记或取消图片的人工 OK 正样本标记（仅无框图片；待审核图自动联动已审核）。 */
+export function setReviewImageOKSample(
+  source: ReviewSource,
+  imageId: number,
+  okSample: boolean
+) {
+  return apiSend<ReviewImageDetail>(
+    "PUT",
+    `${source.base}/images/${imageId}/ok-sample`,
+    { ok_sample: okSample },
     withSourceHeaders(source)
   )
 }
