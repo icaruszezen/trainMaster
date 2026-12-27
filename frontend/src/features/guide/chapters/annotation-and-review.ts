@@ -317,7 +317,10 @@ export const annotationAndReviewChapters: GuideChapter[] = [
             title: "画布视图控制",
             items: [
               { keys: ["滚轮"], description: "以光标为中心缩放（最高 32×）" },
-              { keys: ["空格+拖动"], description: "平移画布（或中键拖动）" },
+              {
+                keys: ["右键拖动", "空格+拖动"],
+                description: "平移画布（或中键拖动；画框中途拖动可保留角点）",
+              },
               { keys: ["F"], description: "缩放至适应窗口" },
               { keys: ["Ctrl+0"], description: "按原图 100% 像素显示" },
               { keys: ["Z"], description: "缩放聚焦到当前选中的框" },

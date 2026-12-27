@@ -1,5 +1,6 @@
 import {
   memo,
+  useCallback,
   useEffect,
   useImperativeHandle,
   useMemo,
@@ -14,8 +15,12 @@ import { ImageOff } from "lucide-react"
 
 import { Spinner } from "@/components/ui/spinner"
 import {
+  finishPanDrag,
   resolveCanvasHover,
   resolvePrimaryPointerAction,
+  resolveSecondaryPointerAction,
+  stepPanDrag,
+  type PanDrag,
 } from "@/features/annotation/canvas-interaction"
 import type { EditorObject } from "@/features/annotation/document"
 import {
@@ -66,6 +71,9 @@ const MAX_LABELED_OBJECTS = 300
 const PIXELATED_SCALE = 4
 const ZOOM_STEP = 1.25
 
+const sameViewport = (a: Viewport, b: Viewport) =>
+  a.x === b.x && a.y === b.y && a.scale === b.scale
+
 /** 事件是否发生在叠加的浮层（`data-canvas-overlay`）里：其中的滚轮、手势不缩放画布。 */
 const inOverlay = (target: EventTarget | null) =>
   target instanceof Element && target.closest("[data-canvas-overlay]") !== null
@@ -104,7 +112,7 @@ export type CanvasHandle = {
 }
 
 type Drag =
-  | { kind: "pan"; pointerId: number; start: Point; origin: Viewport }
+  | PanDrag
   | {
       kind: "pinch"
       ids: [number, number]
@@ -279,15 +287,82 @@ export function AnnotationCanvas({
   const pointers = useRef(new Map<number, Point>())
 
   // 换成其它工具或变为只读时取消正在画的框（包括两次单击画框中等待第二次
-  // 单击的框），否则之后的单击会把它画完。
+  // 单击的框，以及中途被右键平移暂停的画框），否则之后的单击会把它画完。
   const canDraw = tool === "rect" && !readOnly
   const [couldDraw, setCouldDraw] = useState(canDraw)
   if (couldDraw !== canDraw) {
     setCouldDraw(canDraw)
-    if (!canDraw && drag?.kind === "draw") {
-      setDrag(null)
+    if (!canDraw) {
+      if (drag?.kind === "draw") {
+        setDrag(null)
+      } else if (drag?.kind === "pan" && drag.resumeDraw !== null) {
+        setDrag({ ...drag, resumeDraw: null })
+      }
     }
   }
+
+  // 右键拖动平移期间若指针移出画布外再松开，Windows Chrome / Edge WebView2 会在
+  // 画布外元素上触发 contextmenu；在拖动期间及松手后短暂拦截一次窗口级 contextmenu，
+  // 避免工具栏或侧边栏意外弹出原生右键菜单。
+  const contextMenuGuard = useRef<{
+    active: boolean
+    armedUntilRelease: boolean
+    timer: number | null
+    handler: ((event: MouseEvent) => void) | null
+  }>({
+    active: false,
+    armedUntilRelease: false,
+    timer: null,
+    handler: null,
+  })
+
+  const clearContextMenuGuard = useCallback(() => {
+    const guard = contextMenuGuard.current
+    if (guard.timer !== null) {
+      window.clearTimeout(guard.timer)
+      guard.timer = null
+    }
+    if (guard.handler) {
+      window.removeEventListener("contextmenu", guard.handler, true)
+      guard.handler = null
+    }
+    guard.active = false
+    guard.armedUntilRelease = false
+  }, [])
+
+  const armContextMenuGuard = useCallback(() => {
+    const guard = contextMenuGuard.current
+    if (guard.timer !== null) {
+      window.clearTimeout(guard.timer)
+      guard.timer = null
+    }
+    guard.active = true
+    guard.armedUntilRelease = false
+    if (!guard.handler) {
+      const handler = (event: MouseEvent) => {
+        event.preventDefault()
+        if (guard.armedUntilRelease) {
+          clearContextMenuGuard()
+        }
+      }
+      guard.handler = handler
+      window.addEventListener("contextmenu", handler, true)
+    }
+  }, [clearContextMenuGuard])
+
+  const releaseContextMenuGuard = useCallback(() => {
+    const guard = contextMenuGuard.current
+    if (!guard.active) {
+      return
+    }
+    guard.armedUntilRelease = true
+    if (guard.timer !== null) {
+      window.clearTimeout(guard.timer)
+    }
+    guard.timer = window.setTimeout(clearContextMenuGuard, 150)
+  }, [clearContextMenuGuard])
+
+  useEffect(() => clearContextMenuGuard, [clearContextMenuGuard])
 
   // 给非 React 事件（滚轮）读取的最新值。
   const latest = useRef({ viewport, limits })
@@ -439,6 +514,22 @@ export function AnnotationCanvas({
     const onBlur = () => {
       setSpaceHeld(false)
       setAltHeld(false)
+      pointers.current.clear()
+      releaseContextMenuGuard()
+      setDrag((current) => {
+        if (current?.kind !== "pan") {
+          return current
+        }
+        if (current.pending || !current.resumeDraw) {
+          return null
+        }
+        return {
+          kind: "draw",
+          pointerId: null,
+          click: true,
+          ...current.resumeDraw,
+        }
+      })
     }
     window.addEventListener("keydown", onKeyDown)
     window.addEventListener("keyup", onKeyUp)
@@ -448,7 +539,7 @@ export function AnnotationCanvas({
       window.removeEventListener("keyup", onKeyUp)
       window.removeEventListener("blur", onBlur)
     }
-  }, [])
+  }, [releaseContextMenuGuard])
 
   const center = () => ({ x: container.width / 2, y: container.height / 2 })
 
@@ -489,6 +580,10 @@ export function AnnotationCanvas({
         setDrag(null)
         return true
       }
+      if (drag?.kind === "pan" && drag.resumeDraw !== null) {
+        setDrag({ ...drag, resumeDraw: null })
+        return true
+      }
       return false
     },
   }))
@@ -526,13 +621,64 @@ export function AnnotationCanvas({
   const drawPoint = (anchor: Point, point: Point, square: boolean) =>
     square ? squarePoint(anchor, point) : point
 
+  const endPan = (pan: PanDrag, screen: Point | null, shiftKey: boolean) => {
+    if (pan.rightButton) {
+      releaseContextMenuGuard()
+    }
+    const currentViewport = viewport ?? pan.origin
+    const result = finishPanDrag(pan, screen, currentViewport, shiftKey)
+    switch (result.kind) {
+      case "cancelDraw":
+        setDrag(null)
+        return
+      case "resumeDraw":
+        if (!sameViewport(result.viewport, currentViewport)) {
+          setUserViewport(result.viewport)
+        }
+        setDrag({
+          kind: "draw",
+          pointerId: null,
+          click: true,
+          ...result.draw,
+        })
+        return
+      case "end":
+        if (
+          result.viewport &&
+          !sameViewport(result.viewport, currentViewport)
+        ) {
+          setUserViewport(result.viewport)
+        }
+        setDrag(null)
+        return
+    }
+  }
+
+  const onMouseDown = (event: ReactMouseEvent<HTMLDivElement>) => {
+    // 类别选择浮层正打开时，在画布上按右键拖动不抢走浮层输入框焦点，避免触发
+    // onBlur 关闭浮层、丢弃刚画好的框。
+    if (
+      event.button === 2 &&
+      !inOverlay(event.target) &&
+      inOverlay(document.activeElement)
+    ) {
+      event.preventDefault()
+    }
+  }
+
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!viewport || !imageSize) {
+    if (!viewport || !imageSize || inOverlay(event.target)) {
       return
     }
     const element = event.currentTarget
-    // 让输入框等失去焦点，快捷键随即生效。
-    element.focus({ preventScroll: true })
+    const preserveOverlayFocus =
+      event.button === 2 && inOverlay(document.activeElement)
+    if (preserveOverlayFocus) {
+      event.preventDefault()
+    } else {
+      // 让输入框等失去焦点，快捷键随即生效。
+      element.focus({ preventScroll: true })
+    }
     // 触屏与触控笔：不再产生松开之后才派发的兼容鼠标事件，否则短拖动画好框后
     // 弹出的类别选择框会被随后的 mousedown 关掉（画布已在上面获得焦点）。
     if (cancelsPointerDown(event.pointerType)) {
@@ -559,21 +705,41 @@ export function AnnotationCanvas({
       return
     }
 
-    if (event.button === 2) {
-      // 右键：取消正在画的框。
-      if (drag?.kind === "draw") {
-        setDrag(null)
+    const startPan = (
+      options: {
+        rightButton?: boolean
+        pending?: boolean
+        resumeDraw?: PanDrag["resumeDraw"]
+      } = {}
+    ) => {
+      const rightButton = options.rightButton ?? false
+      if (rightButton) {
+        armContextMenuGuard()
       }
-      return
-    }
-    const startPan = () => {
       element.setPointerCapture(event.pointerId)
       setDrag({
         kind: "pan",
         pointerId: event.pointerId,
         start: screen,
         origin: viewport,
+        rightButton,
+        pending: options.pending ?? false,
+        resumeDraw: options.resumeDraw ?? null,
       })
+    }
+
+    if (event.button === 2) {
+      // 右键：全模式平移画布；两次单击画框中途按 4px 阈值区分轻点取消与拖动平移后继续画框。
+      const secondary = resolveSecondaryPointerAction(drag)
+      if (secondary.kind === "pan") {
+        event.preventDefault()
+        startPan({
+          rightButton: true,
+          pending: secondary.pending,
+          resumeDraw: secondary.resumeDraw,
+        })
+      }
+      return
     }
     if (event.button === 1 || spaceHeld || tool === "pan") {
       event.preventDefault()
@@ -692,11 +858,22 @@ export function AnnotationCanvas({
     switch (drag.kind) {
       case "pan":
         if (drag.pointerId === event.pointerId) {
-          setUserViewport({
-            ...drag.origin,
-            x: drag.origin.x + screen.x - drag.start.x,
-            y: drag.origin.y + screen.y - drag.start.y,
-          })
+          if (
+            drag.rightButton &&
+            event.pointerType === "mouse" &&
+            (event.buttons & 2) === 0
+          ) {
+            pointers.current.delete(event.pointerId)
+            endPan(drag, null, event.shiftKey)
+            return
+          }
+          const step = stepPanDrag(drag, screen, DRAG_THRESHOLD)
+          if (step.drag !== drag) {
+            setDrag(step.drag)
+          }
+          if (step.viewport && !sameViewport(step.viewport, viewport)) {
+            setUserViewport(step.viewport)
+          }
         }
         return
       case "pinch": {
@@ -778,7 +955,7 @@ export function AnnotationCanvas({
     switch (drag.kind) {
       case "pan":
         if (drag.pointerId === event.pointerId) {
-          setDrag(null)
+          endPan(drag, local(event), event.shiftKey)
         }
         return
       case "pinch":
@@ -838,10 +1015,21 @@ export function AnnotationCanvas({
 
   const onPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
     pointers.current.delete(event.pointerId)
+    if (drag?.kind === "pan" && drag.pointerId === event.pointerId) {
+      endPan(drag, null, false)
+      return
+    }
     if (drag && drag.kind !== "draw") {
       setDrag(null)
     } else if (drag?.kind === "draw" && drag.pointerId === event.pointerId) {
       setDrag(null)
+    }
+  }
+
+  const onLostPointerCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (drag?.kind === "pan" && drag.pointerId === event.pointerId) {
+      pointers.current.delete(event.pointerId)
+      endPan(drag, null, event.shiftKey)
     }
   }
 
@@ -876,9 +1064,11 @@ export function AnnotationCanvas({
         : objects,
     [objects, draftBox]
   )
+  const activeDraw =
+    drag?.kind === "draw" ? drag : drag?.kind === "pan" ? drag.resumeDraw : null
   const drawBox =
-    drag?.kind === "draw" && imageSize
-      ? boxFromPoints(drag.anchor, drag.current, imageSize)
+    activeDraw && imageSize
+      ? boxFromPoints(activeDraw.anchor, activeDraw.current, imageSize)
       : null
   // 虚线框：正在画的框，或画好后正在选择类别的框（开始画下一个框时选择框已关闭）。
   const outlineBox = drawBox ?? pendingBox ?? null
@@ -948,10 +1138,12 @@ export function AnnotationCanvas({
       // （那样指针位置与图片的对应关系就错了）。
       className="relative min-h-0 min-w-0 flex-1 touch-none overflow-clip bg-muted/60 outline-none select-none"
       style={{ cursor }}
+      onMouseDown={onMouseDown}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerCancel}
+      onLostPointerCapture={onLostPointerCapture}
       onPointerLeave={() => setHover(null)}
       onDoubleClick={onDoubleClick}
       onContextMenu={(event) => event.preventDefault()}
