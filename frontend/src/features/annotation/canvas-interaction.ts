@@ -1,12 +1,16 @@
 /**
  * 标注画布的指针交互与悬停状态判定（纯函数，便于测试）：
  * 左键按下时决定完成两次单击画框、按住 Alt 强制画框、拖动手柄缩放、选中/拖动
- * 已有框、空白处画框还是平移；以及悬停时的命中、光标与十字辅助线显示。
+ * 已有框、空白处画框还是平移；右键按下/拖动/松开时支持全模式平移画布，并在
+ * 两次单击画框中途按拖动阈值区分轻点取消与拖动平移后继续画框；以及悬停时的
+ * 命中、光标与十字辅助线显示。
  */
 import {
   HANDLE_CURSORS,
   handleAt,
   hitCandidates,
+  squarePoint,
+  toImage,
   type Box,
   type Handle,
   type Point,
@@ -105,8 +109,163 @@ export function resolvePrimaryPointerAction(
   return { kind: "pan" }
 }
 
+export type PendingClickDraw = {
+  anchor: Point
+  current: Point
+  startScreen: Point
+}
+
+export type PanDrag = {
+  kind: "pan"
+  pointerId: number
+  start: Point
+  origin: Viewport
+  /** 是否由右键触发平移（用于兜底拦截移出画布外松手时产生的原生右键菜单）。 */
+  rightButton: boolean
+  /**
+   * 仅在两次单击画框中途按右键时为 true：位移不超过阈值松开视为轻点取消画框，
+   * 超过阈值后进入真正平移并在松开时恢复未完成的画框。
+   */
+  pending: boolean
+  /** 两次单击画框中途被右键平移暂停的画框状态；平移结束后恢复。 */
+  resumeDraw: PendingClickDraw | null
+}
+
+export type SecondaryPointerDrag =
+  | {
+      kind: "draw"
+      pointerId: number | null
+      anchor: Point
+      current: Point
+      startScreen: Point
+      click: boolean
+    }
+  | { kind: "pan" | "pinch" | "move" | "resize" }
+  | null
+
+export type SecondaryPointerAction =
+  | { kind: "pan"; pending: boolean; resumeDraw: PendingClickDraw | null }
+  | { kind: "ignore" }
+
+/**
+ * 右键按下时的交互决策：
+ * - 空闲时（任意工具/只读模式、空白处或已有框上）立即进入平移（零延迟）；
+ * - 两次单击画框等待第二点时进入待判定平移（超过拖动阈值才平移，轻点松开则取消画框）；
+ * - 其它进行中的指针拖动（左键拖动画框/移动/缩放、双指捏合等）忽略右键，避免状态冲突。
+ */
+export function resolveSecondaryPointerAction(
+  drag: SecondaryPointerDrag
+): SecondaryPointerAction {
+  if (drag === null) {
+    return { kind: "pan", pending: false, resumeDraw: null }
+  }
+  if (drag.kind === "draw" && drag.click && drag.pointerId === null) {
+    return {
+      kind: "pan",
+      pending: true,
+      resumeDraw: {
+        anchor: drag.anchor,
+        current: drag.current,
+        startScreen: drag.startScreen,
+      },
+    }
+  }
+  return { kind: "ignore" }
+}
+
+export function panViewport(
+  origin: Viewport,
+  start: Point,
+  screen: Point
+): Viewport {
+  return {
+    ...origin,
+    x: origin.x + screen.x - start.x,
+    y: origin.y + screen.y - start.y,
+  }
+}
+
+export type PanStepResult = {
+  drag: PanDrag
+  viewport: Viewport | null
+}
+
+/** 推进平移拖动；处于待判定态时只有位移超过 `threshold` 才开始平移视口。 */
+export function stepPanDrag(
+  drag: PanDrag,
+  screen: Point,
+  threshold: number
+): PanStepResult {
+  if (drag.pending) {
+    const distance = Math.hypot(
+      screen.x - drag.start.x,
+      screen.y - drag.start.y
+    )
+    if (distance <= threshold) {
+      return { drag, viewport: null }
+    }
+    return {
+      drag: { ...drag, pending: false },
+      viewport: panViewport(drag.origin, drag.start, screen),
+    }
+  }
+  return {
+    drag,
+    viewport: panViewport(drag.origin, drag.start, screen),
+  }
+}
+
+export type PanFinishResult =
+  | { kind: "end"; viewport: Viewport | null }
+  | { kind: "cancelDraw" }
+  | {
+      kind: "resumeDraw"
+      viewport: Viewport
+      draw: PendingClickDraw
+    }
+
+/**
+ * 结束平移拖动：
+ * - 未超过阈值松开（仅两次单击画框中途的右键轻点）：取消画框；
+ * - 已发生平移且暂停了两次单击画框：按最终视口恢复未完成的画框，并将预览角点更新到松手位置；
+ * - 普通平移：直接结束。
+ */
+export function finishPanDrag(
+  drag: PanDrag,
+  screen: Point | null,
+  viewport: Viewport,
+  shiftKey: boolean
+): PanFinishResult {
+  if (drag.pending) {
+    return { kind: "cancelDraw" }
+  }
+  const finalViewport = screen
+    ? panViewport(drag.origin, drag.start, screen)
+    : viewport
+  if (drag.resumeDraw) {
+    const nextPoint = screen
+      ? toImage(finalViewport, screen)
+      : drag.resumeDraw.current
+    return {
+      kind: "resumeDraw",
+      viewport: finalViewport,
+      draw: {
+        ...drag.resumeDraw,
+        current: shiftKey
+          ? squarePoint(drag.resumeDraw.anchor, nextPoint)
+          : nextPoint,
+      },
+    }
+  }
+  return {
+    kind: "end",
+    viewport: screen ? finalViewport : null,
+  }
+}
+
 export type DragVisual =
-  | { kind: "pan" | "pinch" | "draw" | "move" }
+  | { kind: "pan"; pending?: boolean }
+  | { kind: "pinch" | "draw" | "move" }
   | { kind: "resize"; handle: Handle }
   | null
 
@@ -173,8 +332,11 @@ export function resolveCanvasHover(input: CanvasHoverInput): CanvasHoverState {
         })()
       : null
 
+  const isPendingRightPan = drag?.kind === "pan" && drag.pending === true
+  const isActivePan = drag?.kind === "pan" && !drag.pending
+
   const cursor =
-    drag?.kind === "pan" || drag?.kind === "pinch"
+    isActivePan || drag?.kind === "pinch"
       ? "grabbing"
       : spaceHeld || tool === "pan"
         ? "grab"
@@ -198,11 +360,13 @@ export function resolveCanvasHover(input: CanvasHoverInput): CanvasHoverState {
     canDraw &&
     hover !== null &&
     !spaceHeld &&
-    drag?.kind !== "pan" &&
+    !isActivePan &&
     drag?.kind !== "pinch" &&
     drag?.kind !== "move" &&
     drag?.kind !== "resize" &&
-    (drag?.kind === "draw" || (hoverHandle === null && hoverUid === null))
+    (drag?.kind === "draw" ||
+      isPendingRightPan ||
+      (hoverHandle === null && hoverUid === null))
 
   return { hoverHandle, hoverUid, cursor, showCrosshair }
 }

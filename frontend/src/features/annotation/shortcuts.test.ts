@@ -728,6 +728,7 @@ describe("shortcutHelp", () => {
     expect(review.get("Shift+D")).toContain("待审核")
     expect(review.get("Shift+C")).toContain("清空")
     expect(review.get("W")).toContain("Alt")
+    expect(review.get("右键拖动")).toContain("平移")
     expect(review.has("N")).toBe(false)
     expect(shortcutHelp(false, { review: true })[0].title).toBe("审核")
 
@@ -737,5 +738,6 @@ describe("shortcutHelp", () => {
     expect(annotate.get("Shift+D")).toContain("未标注")
     expect(annotate.get("Shift+C")).toContain("清空")
     expect(annotate.get("W")).toContain("Alt")
+    expect(annotate.get("右键拖动")).toContain("平移")
   })
 })

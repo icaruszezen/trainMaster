@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  finishPanDrag,
   resolveCanvasHover,
   resolvePrimaryPointerAction,
+  resolveSecondaryPointerAction,
+  stepPanDrag,
   type CanvasBox,
+  type PanDrag,
 } from "@/features/annotation/canvas-interaction"
 import type { Viewport } from "@/features/annotation/geometry"
 
@@ -420,6 +424,238 @@ describe("resolveCanvasHover", () => {
       hoverUid: null,
       cursor: "grab",
       showCrosshair: false,
+    })
+  })
+
+  it("keeps crosshair while right-click pan is pending during two-click draw, and shows grabbing once active", () => {
+    const inside = { x: 45, y: 45 }
+    expect(
+      resolveCanvasHover({
+        viewport,
+        hover: inside,
+        hoverImage: inside,
+        objects,
+        editableSelection: outer,
+        tool: "rect",
+        readOnly: false,
+        drag: { kind: "pan", pending: true },
+        spaceHeld: false,
+        altHeld: false,
+        hitTolerance: 4,
+      })
+    ).toEqual({
+      hoverHandle: null,
+      hoverUid: null,
+      cursor: "crosshair",
+      showCrosshair: true,
+    })
+
+    expect(
+      resolveCanvasHover({
+        viewport,
+        hover: inside,
+        hoverImage: inside,
+        objects,
+        editableSelection: outer,
+        tool: "rect",
+        readOnly: false,
+        drag: { kind: "pan", pending: false },
+        spaceHeld: false,
+        altHeld: false,
+        hitTolerance: 4,
+      })
+    ).toEqual({
+      hoverHandle: null,
+      hoverUid: null,
+      cursor: "grabbing",
+      showCrosshair: false,
+    })
+  })
+})
+
+describe("right-click panning", () => {
+  const resumeDraw = {
+    anchor: { x: 100, y: 100 },
+    current: { x: 150, y: 120 },
+    startScreen: { x: 200, y: 200 },
+  }
+
+  it("starts immediate pan when idle and pending pan during two-click drawing", () => {
+    expect(resolveSecondaryPointerAction(null)).toEqual({
+      kind: "pan",
+      pending: false,
+      resumeDraw: null,
+    })
+
+    expect(
+      resolveSecondaryPointerAction({
+        kind: "draw",
+        pointerId: null,
+        click: true,
+        ...resumeDraw,
+      })
+    ).toEqual({
+      kind: "pan",
+      pending: true,
+      resumeDraw,
+    })
+  })
+
+  it("ignores right-click while another pointer drag is already active", () => {
+    expect(
+      resolveSecondaryPointerAction({
+        kind: "draw",
+        pointerId: 1,
+        click: false,
+        ...resumeDraw,
+      })
+    ).toEqual({ kind: "ignore" })
+    expect(
+      resolveSecondaryPointerAction({
+        kind: "draw",
+        pointerId: 1,
+        click: true,
+        ...resumeDraw,
+      })
+    ).toEqual({ kind: "ignore" })
+    expect(resolveSecondaryPointerAction({ kind: "move" })).toEqual({
+      kind: "ignore",
+    })
+    expect(resolveSecondaryPointerAction({ kind: "resize" })).toEqual({
+      kind: "ignore",
+    })
+    expect(resolveSecondaryPointerAction({ kind: "pan" })).toEqual({
+      kind: "ignore",
+    })
+    expect(resolveSecondaryPointerAction({ kind: "pinch" })).toEqual({
+      kind: "ignore",
+    })
+  })
+
+  it("pans immediately with zero lag when idle and waits for threshold when pending", () => {
+    const origin: Viewport = { scale: 2, x: 10, y: 20 }
+    const idlePan: PanDrag = {
+      kind: "pan",
+      pointerId: 1,
+      start: { x: 50, y: 60 },
+      origin,
+      rightButton: true,
+      pending: false,
+      resumeDraw: null,
+    }
+    const immediate = stepPanDrag(idlePan, { x: 51, y: 60 }, 4)
+    expect(immediate.drag).toBe(idlePan)
+    expect(immediate.viewport).toEqual({ scale: 2, x: 11, y: 20 })
+
+    const pendingPan: PanDrag = {
+      ...idlePan,
+      pending: true,
+      resumeDraw,
+    }
+    // Distance == 4 does not exceed threshold yet.
+    const within = stepPanDrag(pendingPan, { x: 54, y: 60 }, 4)
+    expect(within.drag).toBe(pendingPan)
+    expect(within.viewport).toBeNull()
+
+    // Distance > 4 promotes pending pan to active pan and preserves resumeDraw.
+    const active = stepPanDrag(pendingPan, { x: 55, y: 60 }, 4)
+    expect(active.drag).toEqual({
+      ...pendingPan,
+      pending: false,
+    })
+    expect(active.viewport).toEqual({ scale: 2, x: 15, y: 20 })
+  })
+
+  it("cancels two-click draw on short right-click and resumes draw after right-drag pan", () => {
+    const origin: Viewport = { scale: 2, x: 0, y: 0 }
+    const pendingPan: PanDrag = {
+      kind: "pan",
+      pointerId: 1,
+      start: { x: 200, y: 200 },
+      origin,
+      rightButton: true,
+      pending: true,
+      resumeDraw,
+    }
+    expect(
+      finishPanDrag(pendingPan, { x: 202, y: 201 }, origin, false)
+    ).toEqual({
+      kind: "cancelDraw",
+    })
+
+    const panned: PanDrag = {
+      ...pendingPan,
+      pending: false,
+    }
+    const releaseScreen = { x: 100, y: 150 }
+    const expectedViewport: Viewport = { scale: 2, x: -100, y: -50 }
+    expect(
+      finishPanDrag(panned, releaseScreen, expectedViewport, false)
+    ).toEqual({
+      kind: "resumeDraw",
+      viewport: expectedViewport,
+      draw: {
+        ...resumeDraw,
+        // (100 - (-100)) / 2 = 100, (150 - (-50)) / 2 = 100
+        current: { x: 100, y: 100 },
+      },
+    })
+
+    // Shift constrains resumed current corner to a square relative to anchor.
+    // nextPoint = toImage(shiftedViewport, shiftedRelease) = (100, 100);
+    // relative to anchor (50, 80), dx=50 > dy=20 => squarePoint => (100, 130).
+    const shiftedRelease = { x: 240, y: 210 }
+    const shiftedViewport: Viewport = { scale: 2, x: 40, y: 10 }
+    expect(
+      finishPanDrag(
+        {
+          ...panned,
+          start: { x: 200, y: 200 },
+          resumeDraw: {
+            ...resumeDraw,
+            anchor: { x: 50, y: 80 },
+          },
+        },
+        shiftedRelease,
+        shiftedViewport,
+        true
+      )
+    ).toEqual({
+      kind: "resumeDraw",
+      viewport: shiftedViewport,
+      draw: {
+        ...resumeDraw,
+        anchor: { x: 50, y: 80 },
+        current: { x: 100, y: 130 },
+      },
+    })
+
+    // Missing coordinates (e.g. lostpointercapture / blur) still restore anchor safely.
+    expect(finishPanDrag(panned, null, expectedViewport, false)).toEqual({
+      kind: "resumeDraw",
+      viewport: expectedViewport,
+      draw: resumeDraw,
+    })
+  })
+
+  it("ends regular right-drag pan cleanly with or without release coordinates", () => {
+    const origin: Viewport = { scale: 1, x: 0, y: 0 }
+    const regularPan: PanDrag = {
+      kind: "pan",
+      pointerId: 1,
+      start: { x: 10, y: 10 },
+      origin,
+      rightButton: true,
+      pending: false,
+      resumeDraw: null,
+    }
+    expect(finishPanDrag(regularPan, { x: 40, y: 25 }, origin, false)).toEqual({
+      kind: "end",
+      viewport: { scale: 1, x: 30, y: 15 },
+    })
+    expect(finishPanDrag(regularPan, null, origin, false)).toEqual({
+      kind: "end",
+      viewport: null,
     })
   })
 })

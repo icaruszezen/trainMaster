@@ -247,7 +247,11 @@ export function ReviewToolbar(props: ReviewToolbarProps) {
           >
             <Square />
           </ToolToggle>
-          <ToolToggle value="pan" label="平移画面（或按住空格）" keys={[]}>
+          <ToolToggle
+            value="pan"
+            label="平移画面（或右键拖动 / 按住空格）"
+            keys={[]}
+          >
             <Hand />
           </ToolToggle>
         </ToggleGroup>
